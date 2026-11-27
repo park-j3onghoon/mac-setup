@@ -85,16 +85,13 @@ class PriorityPolicy:
                 and all(w.percent is not None for w in usage.windows))
 
 
-class StrictPriorityPolicy:
+class StrictPriorityPolicy(PriorityPolicy):
     """The first account in order below the threshold, read in the same cycle.
 
     A failed lookup of an earlier account decides nothing, so the current login stays; with every
     account at the threshold the active account stays, and the preferred one without an active
     account (the Codex switcher's rule, codex README 「전환과 초기화」).
     """
-
-    def __init__(self, threshold, shortest_poll):
-        self.threshold, self.shortest_poll = threshold, shortest_poll
 
     def choose(self, order, active, readings, now):
         for name in order:
@@ -105,12 +102,6 @@ class StrictPriorityPolicy:
                 return Decision(name, 'available')
         return Decision(active or order[0], 'all_at_threshold')
 
-    def available(self, usage, now):
-        return bool(usage.windows) and all(
-            w.percent is not None and w.percent < self.threshold and not w.blocked for w in usage.windows)
-
-    def poll_seconds(self, usage):
-        return _tiered_poll_seconds(usage, self.threshold, self.shortest_poll)
 
 
 def _tiered_poll_seconds(usage, threshold, shortest):

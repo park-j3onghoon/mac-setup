@@ -5,6 +5,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
 import math
+import socket
 import ssl
 import time
 from urllib.error import HTTPError, URLError
@@ -22,6 +23,7 @@ class ApiError(SwitcherError):
         self.oauth_error = oauth_error
         self.status = status
         self.retry_after = retry_after
+        self.not_sent = False
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -84,6 +86,8 @@ def parse_usage(data, now):
             window = Window(window.name, None if None in percents else max(percents),
                             min(resets, default=None), previous.blocked or window.blocked)
         combined[window.name] = window
+    for required in ('five_hour', 'seven_day'):
+        combined.setdefault(required, Window(required, None, None))
     return Usage(now, tuple(combined.values()))
 
 
@@ -138,7 +142,11 @@ class Anthropic:
                     pass
             exc.close()
             raise ApiError(operation, exc.code, retry, oauth_error) from None
-        except (URLError, TimeoutError, OSError, ValueError, HTTPException):
+        except URLError as exc:
+            error = ApiError(operation)
+            error.not_sent = isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
+            raise error from None
+        except (TimeoutError, OSError, ValueError, HTTPException):
             raise ApiError(operation) from None
 
     def profile(self, oauth):

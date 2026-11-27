@@ -270,7 +270,7 @@ def observe(app):
                     current = app.vault.read_active_for_measurement()
                     if (current and current.get('claudeAiOauth') == active['oauth']
                             and read_json(app.live.config).get('oauthAccount') == account):
-                        app.vault.write(email, active)
+                        app.backup_active(email, active)
                 reading = app.read_usage(candidate, bundle['oauth'], time.time())
                 readings[candidate] = asdict(reading)
             except ApiError as exc:

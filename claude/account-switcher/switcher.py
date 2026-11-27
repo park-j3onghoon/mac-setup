@@ -159,6 +159,13 @@ def halts_keychain_work(exc, awake=system_awake):
     return str(exc) == COMPATIBILITY_FAILURE and awake()
 
 
+def halt_on_writer_error(app, apply, exc):
+    if apply and halts_keychain_work(exc):
+        app.state.save('halt', {'observed_at': time.time(),
+                                'error_type': type(exc).__name__, 'reason': str(exc)})
+        print(json.dumps({'halted': str(exc)}), flush=True)
+
+
 def measurement_deadline(state):
     try:
         error = state.load('measurement_error')
@@ -191,21 +198,21 @@ def tick_once(app, apply, last_outcome):
             'observed_at': time.time(), 'state': 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        if apply and halts_keychain_work(exc):
-            app.state.save('halt', {'observed_at': time.time(),
-                                    'error_type': type(exc).__name__, 'reason': str(exc)})
-            print(json.dumps({'halted': str(exc)}), flush=True)
+        halt_on_writer_error(app, apply, exc)
         return None, max(60, getattr(exc, 'retry_after', 0)), outcome
     app.state.save(health, {
         'observed_at': time.time(), 'state': 'running',
         'reason': report['reason'], 'threshold': app.config['threshold'],
         'error_stages': report.get('error_stages', {}),
+        'reauthentication_required': report.get('reauthentication_required', []),
         'compatibility': getattr(app, 'compatibility', {})})
     outcome = (report['active'], report['target'], report['reason'],
-               report['switched'], tuple(sorted(report['errors'].items())))
+               report['switched'], tuple(sorted(report['errors'].items())),
+               tuple(report.get('reauthentication_required', ())))
     if outcome != last_outcome:
         print(json.dumps({k: report[k] for k in (
-            'observed_at', 'active', 'target', 'reason', 'switched', 'errors')}), flush=True)
+            'observed_at', 'active', 'target', 'reason', 'switched', 'errors')}
+                         | {'reauthentication_required': report.get('reauthentication_required', [])}), flush=True)
     if report['reason'] == 'waiting_for_retry_after':
         return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), outcome
     if report['reason'] == 'waiting_for_operation':
@@ -377,8 +384,16 @@ def install_service(app):
     if not all(roster.get(e, {}).get('registered') for e in app.accounts):
         raise SwitcherError('Enroll both accounts before installing the background service')
     app.check_version()
-    # A read-only preflight must work before installing an unattended writer.
     report = app.tick(apply=False)
+    if set(report['errors'].values()) == {'inactive_token_needs_refresh'}:
+        with app.writer_operation():
+            app.ensure_writer_enabled()
+            for email in report['errors']:
+                saved = app.vault.read(email)
+                if saved is None:
+                    raise SwitcherError('Inactive account registration changed during installation')
+                app.refresh_inactive(email, saved, time.time())
+        report = app.tick(apply=False)
     if report['errors'] or set(report['usage']) != set(app.accounts):
         raise SwitcherError('Both account metadata checks must succeed before service installation')
     directory = Path.home() / 'Library/LaunchAgents'
@@ -558,7 +573,11 @@ def run_app_command(args, state, app):
     elif args.command == 'doctor':
         return doctor(app)
     elif args.command == 'once':
-        report = app.tick(apply=args.apply)
+        try:
+            report = app.tick(apply=args.apply)
+        except (SwitcherError, KeychainError, OSError, ValueError) as exc:
+            halt_on_writer_error(app, args.apply, exc)
+            raise
         print(json.dumps(report, indent=2))
     elif args.command == 'measure-once':
         with state.lock('daemon'):
