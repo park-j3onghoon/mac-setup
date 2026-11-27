@@ -178,7 +178,7 @@ def ensure(settings):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         state = load()
-        if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout") and SOCKET.exists() and running(state):
+        if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
             try:
                 with socket.socket(socket.AF_UNIX) as probe:
                     probe.settimeout(.3)

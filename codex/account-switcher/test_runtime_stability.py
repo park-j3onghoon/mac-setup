@@ -284,6 +284,26 @@ class RuntimeStabilityTest(unittest.TestCase):
             self.rt.continue_batch(client)
         self.assertEqual([c.args[0] for c in self.rt.continue_thread.call_args_list], ['bad', 'good'])
 
+    def test_changing_config_directory_relinks_managed_profiles(self):
+        home = self.home / 'runtime'
+        for name in ('one', 'two'):
+            source = self.home / name
+            source.mkdir()
+            (source / 'config.toml').touch()
+            (source / 'daily.config.toml').write_text(name)
+            runtime.prepare_home(home, self.home, config=source / 'config.toml')
+            self.assertEqual((home / 'daily.config.toml').read_text(), name)
+
+    def test_only_explicitly_retired_workspace_can_be_handed_off(self):
+        self.rt.workspace_handoffs = {'company': {'previous': 'former', 'registered': self.profiles['company'].account_id}}
+        def account(value):
+            return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': value}}
+        self.rt.client.request.side_effect = [account('former'), account('unrelated')]
+        self.rt.observe_account()
+        self.assertIsNone(self.rt.active)
+        with self.assertRaises(UsageUnavailable):
+            self.rt.observe_account()
+
     def test_migrate_regular_config_preserves_original_contents(self):
         fixed, shared = self.home / 'company.toml', self.home / 'runtime'
         fixed.write_text('company')
@@ -308,6 +328,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         samples = [({n: {'used_percent': pct, 'windows': {}, 'observed_at': 1000}
                      for n, pct in batch.items()}, {}) for batch in batches]
         with (patch.object(supervisor.time, 'time', side_effect=lambda: clock[0]),
+              patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]),
               patch.object(supervisor, 'changed_file', side_effect=lambda path: (files or {}).get(path, {})),
               patch.object(supervisor, 'poll_delay', return_value=60),
               patch.object(supervisor, 'preference', return_value=request or {}),

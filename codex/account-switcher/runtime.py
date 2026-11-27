@@ -74,6 +74,7 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
     # Company comes first, so the shared server opens with the company setup (MCP servers,
     # model); earlier versions linked the personal config here.
     target = home / "config.toml"
+    previous_config = target.readlink() if target.is_symlink() else None
     if (target.is_file() and not target.is_symlink()
             or target.is_symlink() and target.readlink() != config):
         with tempfile.TemporaryDirectory(dir=home) as directory:
@@ -87,8 +88,20 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
         raise UsageUnavailable(f'Cannot link shared configuration over {target}')
     else:
         link_missing(target, config)
-    for profile_config in Path(config).parent.glob('*.config.toml'):
-        link_missing(home / profile_config.name, profile_config)
+    sources = {path.name: path for path in Path(config).parent.glob('*.config.toml')}
+    for link in home.glob('*.config.toml'):
+        if not link.is_symlink():
+            continue
+        source = sources.get(link.name)
+        if source and source != link.readlink():
+            with tempfile.TemporaryDirectory(dir=home) as directory:
+                replacement = Path(directory) / link.name
+                replacement.symlink_to(source)
+                os.replace(replacement, link)
+        elif not source and previous_config and link.readlink() == previous_config.parent / link.name:
+            link.unlink()
+    for name, source in sources.items():
+        link_missing(home / name, source)
     for name in ("AGENTS.md", "skills", "agents", "rules",
                  "plugins", "packages", "hooks.json", ".hook-trust"):
         target = home / name
@@ -239,6 +252,7 @@ def all_idle(client, deadline=None, progress=None):
     if 'threads' not in progress:
         progress['threads'] = loaded_threads(client)
     for _, thread in progress['threads']:
+        progress['observed_at'] = time.monotonic()
         if not quiet(thread):
             return False
         if time.monotonic() >= deadline:
@@ -270,6 +284,8 @@ class Runtime:
         self.exit_watch = None
         self.active = None
         self.must_observe_account = False
+        self.observed_account_id = None
+        self.workspace_handoffs = {}
         self.continued = {}
         self.followups = {}
         self.quota_periods = {}
@@ -375,12 +391,20 @@ class Runtime:
             self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
                               notification=self.activity)
         response = self.client.request("account/read", {"refreshToken": False})
-        if response.get("account") is None:
+        self.observed_account_id = None
+        if 'account' not in response:
+            raise UsageUnavailable('Runtime did not report its current login')
+        if response['account'] is None:
             return
         account = (response.get("workspaceRouting") or {}).get("chatgptAccountId")
+        self.observed_account_id = account
         self.active = next((name for name, profile in self.profiles.items()
                             if account and profile.account_id == account), None)
         if self.active is None:
+            for name, handoff in self.workspace_handoffs.items():
+                if (name in self.profiles and account and handoff.get('previous') == account
+                        and handoff.get('registered') == self.profiles[name].account_id):
+                    return
             raise UsageUnavailable("Existing runtime account is outside the saved profiles")
 
     def running(self):
@@ -517,15 +541,19 @@ class Runtime:
         interrupted = []
         self.drain_errors = {}
         for thread_id, thread in loaded_threads(self.client, errors=self.drain_errors):
-            if quiet(thread):
-                continue
             try:
+                if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
+                    raise UsageUnavailable('Invalid thread status')
+                if quiet(thread):
+                    continue
                 turn = newest_turn(self.client, thread_id)
+                if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
+                    raise UsageUnavailable('Invalid turn status')
                 if not turn or turn["status"] != "inProgress":
                     continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
             except (UsageUnavailable, OSError) as error:
-                if 'no active turn to interrupt' not in str(error).lower():
+                if not getattr(error, 'no_active_turn', False):
                     self.drain_errors[thread_id] = type(error).__name__
                 continue
             interrupted.append([thread_id, turn["id"]])
@@ -645,7 +673,7 @@ class Runtime:
     def idle_ready(self, name, tokens):
         if self.idle_job is None:
             with self.activity_lock:
-                progress = {}
+                progress = {'observed_at': time.monotonic()}
                 self.idle_job = {'name': name, 'tokens': tokens, 'client': self.client,
                                  'serial': self.activity_serial, 'progress': progress,
                                  'future': self.worker_pool().submit(all_idle, self.client,
@@ -660,7 +688,8 @@ class Runtime:
             raise
         self.idle_job = None
         with self.activity_lock:
-            valid = (job['name'] == name and job['tokens'] == tokens
+            valid = (time.monotonic() - job['progress']['observed_at'] < 300
+                     and job['name'] == name and job['tokens'] == tokens
                      and job['client'] is self.client and job['serial'] == self.activity_serial)
             if valid and idle is None:
                 job['future'] = self.worker_pool().submit(all_idle, self.client,

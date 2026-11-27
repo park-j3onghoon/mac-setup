@@ -61,6 +61,7 @@ class RpcRejected(UsageUnavailable):
     """The server explicitly rejected the request; a transport failure is uncertain."""
 
     no_history = False
+    no_active_turn = False
     thread_missing = False
 
 
@@ -210,6 +211,8 @@ class Rpc:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
                 rejected = RpcRejected(f"Codex {method} failed")
+                if method == 'turn/interrupt':
+                    rejected.no_active_turn = message['error'].get('message') == 'no active turn to interrupt'
                 if method == 'thread/read':
                     thread_id = (params or {}).get('threadId')
                     detail = message['error'].get('message')

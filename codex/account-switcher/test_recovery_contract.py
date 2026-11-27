@@ -32,6 +32,19 @@ class RecoveryContract(unittest.TestCase):
         with self.assertRaises(UsageUnavailable):
             utilization({'rateLimits': {'limitId': 'code-review', 'primary': {'usedPercent': 0}}})
 
+    def test_omitted_binding_window_remains_until_reset(self):
+        previous = {'windows': {'secondary': {'used_percent': 100, 'resets_at': 110}}}
+        fresh = lambda at: {'observed_at': at, 'windows': {}, 'used_percent': 2}
+        self.assertEqual(record(previous, fresh(100))['used_percent'], 100)
+        self.assertEqual(record(previous, fresh(111))['used_percent'], 2)
+
+    def test_older_concurrent_allowed_sample_does_not_replace_denial(self):
+        previous = {'observed_at': 103, 'ordinary_usage_allowed': False, 'windows': {}, 'used_percent': 100}
+        current = {'observed_at': 101, 'ordinary_usage_allowed': True, 'windows': {}, 'used_percent': 2}
+        merged = record(previous, current)
+        self.assertFalse(merged['ordinary_usage_allowed'])
+        self.assertEqual((merged['observed_at'], merged['used_percent']), (103, 100))
+
     def test_refresh_success_with_expired_token_backs_off(self):
         get = lambda _: {'expires': 0, 'chatgptAccountId': 'one', 'accessToken': 'test'}
         with patch('profiles.credentials', side_effect=get):
