@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 from policy import UsageUnavailable
 from unix_ws import UnixWebSocket, WRITE_TIMEOUT, write_all
@@ -151,12 +151,26 @@ class Rpc:
             try:
                 payload = json.dumps(message).encode()
                 fenced = getattr(_sending, 'guard', None)
-                with fenced[1]() if fenced and fenced[0] == message.get('method') else nullcontext():
+                guard = fenced[1] if fenced and fenced[0] == message.get('method') else None
+                options = {}
+                if guard is not None:
+                    with guard():
+                        pass
+                    options['guard'] = guard
+                if cancel is not None:
+                    options['cancel'] = cancel
+                if self.websocket:
+                    self.websocket.send(payload, deadline=deadline, **options)
+                else:
+                    write_all(self.process.stdin.fileno(), (payload + b'\n',), deadline, **options)
+            except RpcNotSent as error:
+                if getattr(error, 'bytes_written', 0):
+                    self.closed = True
+                    self.wake_reader()
                     if self.websocket:
-                        self.websocket.send(payload, deadline=deadline)
-                    else:
-                        write_all(self.process.stdin.fileno(), (payload + b'\n',), deadline, cancel)
-            except RpcNotSent:
+                        self.websocket.close()
+                    elif self.process:
+                        self.process.terminate()
                 raise
             except (ValueError, OSError) as error:
                 self.closed = True

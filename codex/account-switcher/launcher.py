@@ -267,7 +267,7 @@ def update_clis():
     return int(failed or not confirmed)
 
 
-def direct_usages(state, settings):
+def direct_usages(state, settings, *, observed_ids=None):
     homes = settings.homes
     bindings = registered_accounts(homes, RUNTIME, state)
     current = {}
@@ -294,6 +294,8 @@ def direct_usages(state, settings):
             fresh = record(saved, sample)
             save(dict(fresh, account_id=current[name]), path)
         usages[name] = fresh['used_percent']
+        if observed_ids is not None:
+            observed_ids[name] = current[name]
         try:
             choose(usages, policy=settings.policy)
         except UsageUnavailable:
@@ -316,7 +318,6 @@ def main(arguments):
     if arguments == ["--account-status"]:
         return show_status(load_settings())
     if len(arguments) == 2 and arguments[0] == '--account-register':
-        from profiles import credentials
         homes = load_settings().homes
         name = arguments[1]
         if name not in homes:
@@ -345,7 +346,7 @@ def main(arguments):
     if explicit != "auto":
         selected = explicit
     else:
-        usages = {}
+        usages, observed_ids = {}, {}
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
@@ -368,14 +369,17 @@ def main(arguments):
                 state = load()
             if state.get('usage_request_at', 0) >= requested:
                 for name, info in state.get('accounts', {}).items():
-                    if name not in state.get('errors', {}):
+                    if name not in state.get('errors', {}) and info.get('account_id'):
                         usages[name] = info['used_percent']
-                if not usages:
+                        observed_ids[name] = info['account_id']
+                if not usages and state.get('errors'):
                     raise UsageUnavailable('Fresh profile usage is unavailable')
         if not usages:
-            usages = direct_usages(state, settings)
+            usages = direct_usages(state, settings, observed_ids=observed_ids)
         summary = ", ".join(f"{name} {used:g}% used" for name, used in usages.items())
         selected = choose(usages, policy=settings.policy)
+        if observed_ids.get(selected) != credentials(settings.homes[selected])['chatgptAccountId']:
+            raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
     if command_name(arguments) not in ('doctor', 'login', 'help', 'completion') and not (home / "auth.json").is_file():

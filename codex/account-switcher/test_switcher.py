@@ -178,11 +178,15 @@ class LauncherTest(unittest.TestCase):
         run.assert_called_once_with(["resume", "--last"], DEFAULT_SETTINGS)
 
     def test_full_company_falls_back_without_rewriting_credentials(self):
+        def sample(_state, _settings, *, observed_ids):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 90, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher, "load", return_value={}), \
              patch("service.running", return_value=False), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, "direct_usages", return_value={'company': 90, 'personal': 5}), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
                 launcher.main(["--cd", "/project", "exec", "do work"])

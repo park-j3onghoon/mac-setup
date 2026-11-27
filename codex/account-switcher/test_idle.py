@@ -362,6 +362,17 @@ class ProxyTest(unittest.TestCase):
             self.proxy.pending[request['id']].put({'result': server.request(request['method'], request['params'])})
         self.fail('unsubscribe was not requested')
 
+    def test_input_during_inflight_unsubscribe_waits_for_ack(self):
+        reply = self.reach_unsubscribe()
+        before = self.server.send.call_count
+        self.send_client({'id': 99, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
+        self.proxy.inspect_idle()
+        self.assertEqual(self.server.send.call_count, before)
+        reply.put({'result': {}})
+        for _ in range(3):
+            self.proxy.inspect_idle()
+        self.assertIn('thread', self.proxy.wake_requests)
+
     def test_late_unsubscribe_success_suppresses_the_park_notification(self):
         self.reach_unsubscribe()
         request_id = self.proxy.check_id
@@ -603,6 +614,23 @@ class ProxyTest(unittest.TestCase):
         ids = [json.loads(call.args[0])['id'] for call in self.server.send.call_args_list]
         self.assertIn(1, ids)
         self.assertNotIn(0, ids)
+
+    def test_switcher_receives_drain_reason_through_routing(self):
+        raw = json.dumps({'id': 42, 'error': {'data': {'reason': 'serverShuttingDown'}}}).encode()
+        self.proxy.receive('server', raw)
+        side, payload, route = self.proxy.events.get_nowait()
+        with patch.object(self.proxy, 'report_drain') as report:
+            self.proxy.forward_server(route, payload)
+        report.assert_called_once()
+
+    def test_retracking_child_preserves_realtime_and_environment(self):
+        self.proxy.idle.realtime.add('thread')
+        self.send_server({'method': 'thread/environment/connected', 'params': {'threadId': 'thread'}})
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 1)
+        self.assertTrue(self.proxy.idle.environments['thread'])
+        self.assertIn('thread', self.proxy.idle.realtime)
+        self.send_server({'method': 'thread/environment/disconnected', 'params': {'threadId': 'thread'}})
+        self.assertFalse(self.proxy.idle.environments['thread'])
 
     def test_settings_changed_by_another_connection_keep_current_runtime(self):
         """실제로 변경된 sticky 설정은 이전 start params로 덮어쓰지 않는다."""
