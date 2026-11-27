@@ -15,6 +15,7 @@ SECURITY = '/usr/bin/security'
 # and passes it as arguments beyond it ("exceeds security -i stdin limit; using argv").
 SECURITY_STDIN_LIMIT = 4032
 MAX_CREDENTIAL_BYTES = 262144
+CTL_KERN, KERN_PROCARGS2 = 1, 49  # <sys/sysctl.h>
 
 
 class KeychainError(RuntimeError):
@@ -42,6 +43,22 @@ def system_awake(runner=subprocess.run):
             capabilities = line.split(':', 1)[1].split()
             return not capabilities or 'Graphics' in capabilities
     return True
+
+
+def process_arguments(pid):
+    """Another process's argv word for word; ps joins the words with spaces."""
+    libc = C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    mib = (C.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
+    size = C.c_size_t()
+    if libc.sysctl(mib, 3, None, C.byref(size), None, 0):
+        raise OSError(C.get_errno(), f'Process arguments unreadable: pid={pid}')
+    data = C.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, data, C.byref(size), None, 0):
+        raise OSError(C.get_errno(), f'Process arguments unreadable: pid={pid}')
+    # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated.
+    raw = data.raw[:size.value]
+    words = raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')
+    return [os.fsdecode(word) for word in words[:int.from_bytes(raw[:4], sys.byteorder)]]
 
 
 class DictionaryKeyCallbacks(C.Structure):

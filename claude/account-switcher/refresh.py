@@ -17,7 +17,8 @@ import shlex
 import subprocess
 import time
 
-from macos import system_awake
+from launch_options import relaunch_command
+from macos import process_arguments, system_awake
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
@@ -59,6 +60,10 @@ LIMIT_WAIT_STEP_SECONDS = 30
 WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
+# Claude Code 2.1.331 offers /restart only while its process holds freshly fetched feature flags
+# (`tengu_fancy_wand`, `hasFreshFeatures`), and sessions stopped at a usage limit had lost them:
+# 30 refusals in 3 sessions on 2026-11-26~27.
+RESTART_REFUSED = 'Unknown command: /restart'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
 # limit stop (2026-11-16 11:08~11:09), so they do not mean the user asked to go on.
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
@@ -223,6 +228,23 @@ def prompt_counts(path, prompt):
             total += 1
             attempts += not answered
     return attempts, total
+
+
+def restart_refusals(path):
+    """Claude Code's notes refusing `/restart` since the model last answered."""
+    refusals = 0
+    for line in transcript_lines(path):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('type') == 'assistant':
+            break
+        if entry.get('type') == 'system' and entry.get('content') == RESTART_REFUSED:
+            refusals += 1
+    return refusals
 
 
 def is_limit_error(entry):
@@ -422,6 +444,25 @@ def process_environment(pid, runner=subprocess.run):
                     text=True, timeout=5, check=False)
     words = result.stdout.split() if result.returncode == 0 else []
     return dict(word.split('=', 1) for word in words if '=' in word)
+
+
+def parent_shell(pid, runner):
+    """The interactive shell a session runs from, else None."""
+    result = runner(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True,
+                    timeout=5, check=False)
+    parent = result.stdout.strip()
+    if result.returncode or not parent.isdecimal() or process_state(int(parent), runner)[1] not in WORKING_CHILDREN:
+        return None
+    return int(parent)
+
+
+def process_state(pid, runner):
+    """(ps state, program name) of a process; ('', '') once it exited."""
+    result = runner(['/bin/ps', '-o', 'stat=,comm=', '-p', str(pid)], capture_output=True, text=True,
+                    timeout=5, check=False)
+    state, _, command = result.stdout.strip().partition(' ')
+    # A login shell's name starts with -.
+    return state, Path(command.strip().lstrip('-')).name
 
 
 def hook_ancestors():
@@ -667,10 +708,17 @@ class SelfRestart:
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
                 return self.continue_after_window() if self.limited() else 'not_ready'
+            refusals = self.refusals()
+
+            def answered():
+                return restarted() or self.refusals() > refusals
+
             # The user may restart meanwhile or start a draft after the last look.
             typed = self.type('/restart', only_if=lambda: not restarted())
-            if not self.wait(restarted, RESTART_TIMEOUT_SECONDS if typed else 0):
+            if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
                 return 'restart_unconfirmed' if typed else 'not_ready'
+            if not restarted() and not self.relaunch():
+                return 'restart_refused'
         if not self.limited():
             outcome = 'restarted'
         elif (self.wait(self.ready, RESTART_TIMEOUT_SECONDS)
@@ -680,6 +728,31 @@ class SelfRestart:
             outcome = 'restarted_continuation_deferred'
         self.state.save(self.receipt, {'phase': outcome, 'since': pending['since']})
         return outcome
+
+    def refusals(self):
+        """Claude Code's refusals of `/restart` so far; none before the session has a transcript."""
+        try:
+            return restart_refusals(self.transcript_path())
+        except SessionUnavailable:
+            return 0
+
+    def relaunch(self):
+        """Exit the session refusing `/restart` and start it again from its shell with the
+        command line of its process; True once the new process registers."""
+        pid = self.last_session['pid']
+        command = relaunch_command(process_arguments(pid), self.session_id)
+        shell = parent_shell(pid, self.runner)
+        if not (command and shell and self.type('/exit')):
+            return False
+        if not self.wait(lambda: '+' in process_state(shell, self.runner)[0], RESTART_TIMEOUT_SECONDS):
+            return False
+        self.terminal.submit(self.pane, command)
+        session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
+                            RESTART_TIMEOUT_SECONDS)
+        if session is None:
+            return False
+        self.last_session = session
+        return True
 
     def resume(self):
         """Type RESUME_PROMPT into the empty input box of a turn an interruption cut,

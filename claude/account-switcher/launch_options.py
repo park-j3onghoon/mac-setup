@@ -1,5 +1,6 @@
 """Claude CLI launch options a new process of the same session keeps."""
 
+import shlex
 
 # Only reconstruct launch options whose meaning survives a new process. Other command
 # lines go straight through to the native CLI, including auth, print and background agents.
@@ -55,3 +56,19 @@ def resume_options(args):
         elif arg.startswith('-') or arg in COMMANDS:
             return None
     return keep
+
+
+def relaunch_command(arguments, session_id):
+    """A shell command that starts the session again from the argv of its current process, or None.
+    The inline --settings JSON cmux's claude wrapper adds goes back as it was, since the command
+    runs the executable itself and not the wrapper."""
+    settings, rest, i = [], [], 1
+    while i < len(arguments):
+        if arguments[i] == '--settings' and arguments[i + 1:i + 2] and arguments[i + 1].startswith('{'):
+            settings += arguments[i:i + 2]
+            i += 2
+        else:
+            rest.append(arguments[i])
+            i += 1
+    options = resume_options(rest)
+    return None if options is None else shlex.join([arguments[0], '--resume', session_id, *settings, *options])

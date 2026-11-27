@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,10 @@ SWITCHED_AT = 2_000_000_000.0
 STARTED = 'Fri Nov 13 03:17:55 2026'
 SURFACE = '60276FAD-6982-41D8-B120-828FA6E34BC8'
 SESSION = 'aaaaaaaa-1111-2222-3333-444444444444'
+CLAUDE = '/Users/me/.local/bin/claude'
+# cmux's claude wrapper passes its hooks as inline JSON with spaces (2026-11-27).
+HOOK_SETTINGS = ['--settings', '{"hooks": {"Stop": [{"command": "\\"${HOOK_BIN:-hook}\\" stop"}]}}']
+OPTIONS = ['--model', 'opus', '--effort', 'max', '--permission-mode', 'auto']
 
 
 def screen(prompt_line='❯', footer='  ⏵⏵ auto mode on (shift+tab to cycle)'):
@@ -103,9 +108,9 @@ class SessionFixture:
         self.clock = Clock(SWITCHED_AT + 60)
         self.register(status, started_at)
 
-    def register(self, status, started_at):
-        (self.home / 'sessions' / '101.json').write_text(json.dumps({
-            'pid': 101, 'sessionId': SESSION, 'kind': 'interactive', 'procStart': STARTED,
+    def register(self, status, started_at, pid=101):
+        (self.home / 'sessions' / f'{pid}.json').write_text(json.dumps({
+            'pid': pid, 'sessionId': SESSION, 'kind': 'interactive', 'procStart': STARTED,
             'status': status, 'startedAt': int(started_at * 1000)}))
 
     def started_at(self):
@@ -114,6 +119,10 @@ class SessionFixture:
     def transcript(self, *entries):
         path = self.home / 'projects' / '-Users-test' / f'{SESSION}.jsonl'
         path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+
+    def note(self, entry):
+        with (self.home / 'projects' / '-Users-test' / f'{SESSION}.jsonl').open('a') as stream:
+            stream.write(json.dumps(entry) + '\n')
 
     def subagent(self, meta, written=None):
         """Subagent agent-abc's transcript and meta file, last written at written when given."""
@@ -157,6 +166,33 @@ class FakeRunner:
                     self.screen_text = limit_choices()
             return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
         return Mock(returncode=0, stdout=self.screen_text if argv[1] == 'read-screen' else '')
+
+
+class RefusingRunner(FakeRunner):
+    """Claude Code 2.1.332 holding a session at a usage limit: it refuses `/restart` with a note in
+    the transcript (2026-11-27), `/exit` gives the pane back to the shell the session runs from, and
+    the command typed there starts the same session in process 102."""
+
+    def __init__(self, fixture, shell='-zsh'):
+        super().__init__(fixture, restarts=False)
+        self.shell, self.foreground = shell, False
+
+    def __call__(self, argv, **kwargs):
+        if argv[:3] == ['/bin/ps', '-o', 'ppid=']:
+            return Mock(returncode=0, stdout='100\n')
+        if argv[:3] == ['/bin/ps', '-o', 'stat=,comm=']:
+            return Mock(returncode=0, stdout=f"{'Ss+' if self.foreground else 'Ss'} {self.shell}\n")
+        result = super().__call__(argv, **kwargs)
+        text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
+        if text == '/restart':
+            self.fixture.note({'type': 'system', 'subtype': 'informational',
+                               'content': 'Unknown command: /restart'})
+        elif text == '/exit':
+            (self.fixture.home / 'sessions' / '101.json').unlink()
+            self.foreground = True
+        elif text and ' --resume ' in text:
+            self.fixture.register('idle', self.fixture.clock() + 1, pid=102)
+        return result
 
 
 class FakeTerminal:
@@ -671,6 +707,34 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
         # then
         self.assertEqual((outcome, runner.typed), ('no_switch', []))
+
+    def test_a_refused_restart_exits_and_resumes_the_session_with_its_own_command(self):
+        """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 셸에서 세션이 처음 받은 명령 그대로 다시 띄우고 이어서 넣는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+
+        with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        relaunch = shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS])
+        self.assertEqual((outcome, runner.typed),
+                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_a_refused_restart_the_helper_cannot_relaunch_is_left_to_the_user(self):
+        """셸에서 뜬 세션이 아니거나 새 프로세스로 옮길 수 없는 옵션이 있으면 `/exit`를 넣지 않고 거부로 남긴다."""
+        for shell, arguments in (('cmux', [CLAUDE, '--resume', SESSION, *OPTIONS]),
+                                 ('-zsh', [CLAUDE, '--settings', '/custom/settings.json', *OPTIONS])):
+            with self.subTest(shell=shell, arguments=arguments):
+                fixture = SessionFixture(Path(self.tmp.name) / shell)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = RefusingRunner(fixture, shell=shell)
+
+                with patch('refresh.process_arguments', return_value=arguments):
+                    outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restart_refused', ['/restart']))
 
     def test_restart_that_never_happens_is_reported(self):
         """`/restart`를 넣어도 등록 시작 시각이 그대로면 재시작 미확인으로 알리고 더 넣지 않는다."""

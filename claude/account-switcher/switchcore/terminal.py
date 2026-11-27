@@ -21,5 +21,6 @@ class Terminal(Protocol):
     def submit(self, pane: str, text: str) -> None:
         """Type text and Enter in one request, so nothing the user types can fall between them.
         OSError when the terminal does not confirm the submit: the text may have been typed. Only
-        code constants go in, never text from settings or transcripts, since a Claude Code prompt
-        runs a line that starts with ! as a shell command."""
+        code constants go in, and a session's own quoted command line once its shell holds the
+        pane; never text from settings or transcripts, since a Claude Code prompt runs a line that
+        starts with ! as a shell command."""
