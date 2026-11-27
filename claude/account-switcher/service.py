@@ -628,8 +628,8 @@ class Switcher:
             self.state.save('runtime', runtime)
         return report
 
-    def next_delay(self, now):
-        runtime = self.state.load('runtime')
+    def next_delay(self, now, observation=None):
+        runtime = self.state.load('runtime') if observation is None else observation
         # A failed lookup keeps the last windows (marked stale); they still tell how close the
         # account is, so 429 answers do not shrink the interval.
         active = saved_usage(runtime.get('usage', {}).get(runtime.get('active')))
@@ -647,8 +647,8 @@ class Switcher:
                 elif isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset:
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
-        deadlines = [min((t for t in limits.get(key, {}).values() if t > now), default=0)
-                     for key in self.accounts]
+        deadlines = [max(0, limits.get(key, {}).get('usage', 0) - now) for key in self.accounts]
+        deadlines = [now + delay if delay else 0 for delay in deadlines]
         if all(deadlines):
             wake = max(wake, min(deadlines))
         elif any(deadlines):

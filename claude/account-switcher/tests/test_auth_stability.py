@@ -196,7 +196,7 @@ class AuthStabilityTests(unittest.TestCase):
     def test_observer_does_not_hold_writer_and_records_its_mode(self):
         stop = Mock()
         stop.is_set.return_value = True
-        with self.state.lock('daemon'), patch('switcher.threading.Event', return_value=stop), patch('switcher.signal.signal'):
+        with self.state.lock('daemon'), patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'):
             switcher.run(self.app, False)
         self.assertFalse(self.state.load('service_settings'))
         self.assertEqual(self.state.load('observer_settings')['mode'], 'observe')
@@ -205,7 +205,7 @@ class AuthStabilityTests(unittest.TestCase):
         stop = Mock()
         stop.is_set.return_value = True
         foreign = State(self.root / 'other-state')
-        with foreign.lock('claude-account-writer', directory=self.app.live.home), patch('switcher.threading.Event', return_value=stop), patch('switcher.signal.signal'), self.assertRaises(LockBusy):
+        with foreign.lock('claude-account-writer', directory=self.app.live.home), patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), self.assertRaises(LockBusy):
             switcher.run(self.app, True)
 
     def test_installation_checks_current_writer_ownership(self):

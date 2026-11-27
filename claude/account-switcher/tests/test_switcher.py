@@ -34,7 +34,7 @@ class PreferencePollingTests(unittest.TestCase):
                     return None, 60, None
 
                 stop.wait.side_effect = wait
-                with patch('switcher.threading.Event', return_value=stop), patch('switcher.signal.signal'), \
+                with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
                         patch('switcher.time.monotonic', side_effect=lambda: clock[0]), \
                         patch('switcher.time.time', side_effect=lambda: clock[0]), \
                         patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \
@@ -62,7 +62,7 @@ class PreferencePollingTests(unittest.TestCase):
                     return None, 60, None
 
                 stop.wait.side_effect = wait
-                with patch('switcher.threading.Event', return_value=stop), patch('switcher.signal.signal'), \
+                with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
                         patch('switcher.time.monotonic', side_effect=lambda: clock[0]), \
                         patch('switcher.time.time', side_effect=lambda: clock[0]), \
                         patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \

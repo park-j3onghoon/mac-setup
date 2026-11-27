@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
+from threading import Event
 import time
 
 from api import Anthropic, ApiError
@@ -217,7 +218,8 @@ def tick_once(app, apply, last_outcome):
         return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), outcome
     if report['reason'] == 'waiting_for_operation':
         return report, 5, outcome
-    return report, app.next_delay(time.time()), outcome
+    delay = app.next_delay(time.time()) if apply else app.next_delay(time.time(), report)
+    return report, delay, outcome
 
 
 def measure_and_review(app, measurement, report, delay):
@@ -258,7 +260,7 @@ def measure_and_review(app, measurement, report, delay):
                                                'type': type(exc).__name__,
                                                'retry_at': error.get('retry_at', 0)})
     try:
-        review_if_due(app.state)
+        review_if_due(app.state, max_reports=1)
         measurement.prune(time.time())
     except (SwitcherError, OSError, ValueError) as exc:
         print(json.dumps({'monitoring_error': type(exc).__name__}), flush=True)
@@ -328,14 +330,16 @@ def reading_requested(app, since):
 
 
 def run(app, apply):
-    stopping = threading.Event()
+    stopping = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopping.set())
     last_outcome = None
     measurement = Measurement(app.state, Path(app.config['config_home']) / 'projects')
     mode_lock = (app.state.lock('claude-account-writer', directory=writer_directory(app))
                  if apply else app.state.lock('observer'))
-    with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()):
+    with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()), \
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor:
+        measuring = None
         app.writer_daemon = apply
         if apply:
             with os.fdopen(os.dup(locked), 'w') as stream:
@@ -363,8 +367,13 @@ def run(app, apply):
                 requested = None
             ticked_at = time.time()
             report, delay, last_outcome = tick_once(app, apply, last_outcome)
-            if apply:
-                delay = measure_and_review(app, measurement, report, delay)
+            if apply and (measuring is None or measuring.done()):
+                if measuring is not None:
+                    try:
+                        measuring.result()
+                    except (OSError, ValueError, SwitcherError) as error:
+                        print(json.dumps({'measurement_error': type(error).__name__}), flush=True)
+                measuring = monitor.submit(measure_and_review, app, measurement, report, delay)
             deadline = time.monotonic() + delay
             while not stopping.is_set() and time.monotonic() < deadline:
                 try:
@@ -415,7 +424,7 @@ def install_service(app):
             raise SwitcherError('Another configuration owns the active account writer')
         if destination.is_symlink():
             raise SwitcherError('Service plist path is a symlink')
-        repair = False
+        repair = migrate = loaded = False
         if destination.exists():
             existing = destination.read_bytes()
             intended = plistlib.dumps(data)
@@ -423,31 +432,54 @@ def install_service(app):
             repair = (len(existing) < len(intended) and intended.startswith(existing)
                       and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600)
             if existing != intended and not repair:
-                raise SwitcherError('Existing service plist belongs to another configuration')
+                try:
+                    previous = plistlib.loads(existing)
+                    arguments = previous.get('ProgramArguments') or []
+                    normalized = dict(previous, ProgramArguments=[sys.executable, *arguments[1:]])
+                    migrate = (info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+                               and bool(arguments) and normalized == data)
+                except (ValueError, TypeError, AttributeError, plistlib.InvalidFileException):
+                    migrate = False
+                if not migrate:
+                    raise SwitcherError('Existing service plist belongs to another configuration')
             if subprocess.run(['/bin/launchctl', 'print', f'{domain}/{LABEL}'],
                               capture_output=True, timeout=10).returncode == 0:
                 if repair:
                     raise SwitcherError('Loaded service has an incomplete plist; check its registration')
-                print(f'Background service already installed: {writer_status(app)}')
-                return
-        if repair or not destination.exists():
+                loaded = True
+                if not migrate:
+                    print(f'Background service already installed: {writer_status(app)}')
+                    return
+        if repair or migrate or not destination.exists():
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
                 try:
                     plistlib.dump(data, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    if repair:
+                    if repair or migrate:
                         os.replace(stream.name, destination)
                     else:
                         os.link(stream.name, destination)
                 finally:
                     Path(stream.name).unlink(missing_ok=True)
-        result = subprocess.run(['/bin/launchctl', 'bootstrap', domain, str(destination)],
-                                capture_output=True, timeout=10)
-        if result.returncode and subprocess.run(
-                ['/bin/launchctl', 'print', f'{domain}/{LABEL}'],
-                capture_output=True, timeout=10).returncode:
-            raise SwitcherError(f'launchctl bootstrap failed: status={result.returncode}')
+        call = lambda *args: subprocess.run(['/bin/launchctl', *args], capture_output=True, timeout=10)
+        try:
+            if migrate and loaded and call('bootout', f'{domain}/{LABEL}').returncode:
+                raise SwitcherError('Could not replace the existing service registration')
+            result = call('bootstrap', domain, str(destination))
+            if result.returncode and call('print', f'{domain}/{LABEL}').returncode:
+                raise SwitcherError(f'launchctl bootstrap failed: status={result.returncode}')
+        except (OSError, subprocess.SubprocessError, SwitcherError):
+            if migrate:
+                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as backup:
+                    backup.write(existing)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+                os.replace(backup.name, destination)
+                if loaded and call('print', f'{domain}/{LABEL}').returncode:
+                    if call('bootstrap', domain, str(destination)).returncode:
+                        raise SwitcherError('Original plist restored; service needs registration')
+            raise
     print(f'Background service installed: {writer_status(app)}')
 
 
@@ -533,7 +565,14 @@ def enroll(app, role):
 
 def doctor(app):
     app.check_version()
-    _, account = app.live.read()
+    blob, account = app.live.read()
+    try:
+        if app.account_key(account['emailAddress']) not in app.accounts:
+            raise SwitcherError('Active account is outside the roster')
+        app.verify_identity({'oauth': blob['claudeAiOauth'], 'account': account})
+        live_verified = True
+    except (SwitcherError, KeychainError, ValueError):
+        live_verified = False
     registered = {}
     for email in app.accounts:
         try:
@@ -551,8 +590,8 @@ def doctor(app):
         else:
             registered[email] = True
     print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
-                      'active': account['emailAddress'], 'registered': registered}, indent=2))
-    return 0 if all(registered.values()) else 1
+                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered}, indent=2))
+    return 0 if live_verified and all(registered.values()) else 1
 
 
 def run_app_command(args, state, app):
@@ -569,11 +608,14 @@ def run_app_command(args, state, app):
     elif args.command == 'restore-enrollment':
         with app.writer_operation():
             intent = app.vault.read('__transaction__')
-            if not intent or 'enrollment' not in intent:
+            if not intent or not {'enrollment', 'restore'}.intersection(intent):
                 raise SwitcherError('No pending enrollment to restore')
             _, current = app.live.read()
             app.check_version(recovery_email=current.get('emailAddress'))
-            app.finish_enrollment_intent(intent, restore=True)
+            if 'restore' in intent:
+                app.recover_journal(intent)
+            else:
+                app.finish_enrollment_intent(intent, restore=True)
     elif args.command == 'doctor':
         return doctor(app)
     elif args.command == 'once':

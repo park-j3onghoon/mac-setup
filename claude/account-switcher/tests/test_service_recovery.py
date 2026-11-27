@@ -106,7 +106,7 @@ class ServiceRecoveryTests(unittest.TestCase):
                 self.assertFalse(orphan.exists())
                 event.set()
             return None, 0, None
-        with patch('switcher.threading.Event', return_value=event), patch('switcher.signal.signal'), \
+        with patch('switcher.Event', return_value=event), patch('switcher.signal.signal'), \
                 patch('switcher.time.monotonic', side_effect=lambda: at[0]), \
                 patch('switcher.tick_once', side_effect=tick), patch('switcher.measure_and_review', return_value=0):
             run(self.app, False)

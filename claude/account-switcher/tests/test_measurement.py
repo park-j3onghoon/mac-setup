@@ -80,6 +80,15 @@ class TokenTailTests(unittest.TestCase):
         counts = self.tail.sample(self.now + 120)['by_model']['claude-opus-5-5']
         self.assertEqual(sum(counts.values()), 0)
 
+    def test_budgeted_scan_resumes_at_record_boundary_and_counts_each_request_once(self):
+        self.tail.sample(self.now)
+        self.append('activity.jsonl', [event(str(i), self.now + 5) for i in range(3)], self.now + 5)
+        with patch('measurement.SAMPLE_BYTES', 1):
+            samples = [self.tail.sample(self.now + 6 + i) for i in range(4)]
+        self.assertEqual([s['scan_deferred'] for s in samples], [True, True, False, False])
+        self.assertEqual(sum(s['by_model'].get('claude-opus-5-5', {}).get('requests', 0)
+                             for s in samples), 3)
+
     def test_partial_json_line_is_retried_without_losing_tokens(self):
         p = self.append('a.jsonl', [], self.now)
         self.tail.sample(self.now)
