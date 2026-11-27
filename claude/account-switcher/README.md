@@ -246,10 +246,8 @@ Claude에게 이전 결과를 확인하고 살아 있는 프로세스는 기다�
   있으면 빈 입력창으로 보지 않는다(2026-11-27 PR 브랜치 세션이 「· PR #번호」 때문에 멈췄다).
 - `/restart` 거부: Claude Code 2.1.331부터 `/restart`는 프로세스가 새로 받은 feature flag를 들고
   있을 때만 열린다. 한도에 멈춘 세션은 그 값을 잃어 「Unknown command: /restart」로 거부했다
-  (2026-11-26~27 세션 3개에서 30번). 거부 기록이 대화 기록에 새로 생기면 `/exit`로 나가고, 세션을
-  띄운 셸이 창을 되찾은 뒤 그 프로세스의 argv(sysctl `KERN_PROCARGS2`)로 `--resume` 명령을 넣는다.
-  cmux가 붙인 인라인 `--settings` JSON은 그대로 넘긴다. 셸에서 뜬 세션이 아니거나 새 프로세스로
-  옮길 수 없는 옵션이 있으면 `restart_refused`로 남긴다.
+  (2026-11-26~27 세션 3개에서 30번). 거부되면 상태에 `restart_refused`와 대화 ID를 남기고 입력을 멈춘다.
+  사용자는 초안을 마무리한 뒤 직접 종료하고 원래 작업 폴더에서 `claude --resume <대화 ID>`로 이어갈 수 있다.
 - 백그라운드 세션(`/background`나 `claude --bg`로 띄운 세션, 등록 `kind: bg`)은 다루지 않는다.
   `/restart`가 없고, 유일한 재시작인 `claude respawn <id>`는 그 세션을 보던 창을 셸이나 세션 목록으로
   떨어뜨린다. 한도에 멈추면 `claude respawn <id>`로 다시 띄운 뒤 세션을 열어 이어서 입력한다.

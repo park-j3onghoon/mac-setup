@@ -19,6 +19,7 @@ from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_window
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
+IMMEDIATE_REQUEST_SECONDS = 120
 
 
 def collect(profiles):
@@ -202,6 +203,10 @@ def monitor(runtime, profiles, stop, state):
                          preference_immediate=requested.get('immediate') is True)
             next_poll = retry_switch_at = 0
             idle_retry_delay = 2
+        if state.get('preference_immediate'):
+            requested_at = state.get('preference_at')
+            if not isinstance(requested_at, (int, float)) or not 0 <= now - requested_at <= IMMEDIATE_REQUEST_SECONDS:
+                state.pop('preference_immediate', None)
         if now >= next_release:
             complete = True
             try:
@@ -279,7 +284,8 @@ def monitor(runtime, profiles, stop, state):
             try:
                 old = runtime.active
                 changed = runtime.select(desired, force=state.get('preference_immediate', False)
-                                         and desired == state["preferred"])
+                                         and desired == state["preferred"]
+                                         and 0 <= time.time() - state['preference_at'] <= IMMEDIATE_REQUEST_SECONDS)
                 if changed and runtime.active == state['preferred']:
                     state.pop('preference_immediate', None)
                 if changed and old != runtime.active:

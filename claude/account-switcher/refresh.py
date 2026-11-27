@@ -17,8 +17,7 @@ import shlex
 import subprocess
 import time
 
-from launch_options import relaunch_command
-from macos import process_arguments, system_awake
+from macos import system_awake
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
@@ -124,14 +123,12 @@ def input_ready(screen):
         r'(?: \(shift\+tab to cycle\))?(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
 
 
-def notification_text(entry):
+def message_text(entry):
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
     if isinstance(content, str):
         return content
-    origin = entry.get('origin')
-    if isinstance(content, list) and (isinstance(origin, dict) and origin.get('kind') == 'task-notification'
-                                      or entry.get('promptSource') == 'system'):
+    if isinstance(content, list):
         return ''.join(block['text'] for block in content if isinstance(block, dict)
                        and block.get('type') == 'text' and isinstance(block.get('text'), str))
     return ''
@@ -141,7 +138,7 @@ def is_generated(entry):
     origin = entry.get('origin')
     system = (entry.get('promptSource') == 'system' or
               isinstance(origin, dict) and origin.get('kind') == 'task-notification')
-    return bool(entry.get('isMeta') or system and notification_text(entry).lstrip().startswith(GENERATED_PREFIXES))
+    return bool(entry.get('isMeta') or system and message_text(entry).lstrip().startswith(GENERATED_PREFIXES))
 
 
 def latest_message(projects_dir, session_id):
@@ -224,7 +221,7 @@ def prompt_counts(path, prompt):
             break
         if entry['type'] == 'assistant' and not entry.get('isApiErrorMessage'):
             answered = True
-        elif entry['type'] == 'user' and notification_text(entry).strip() == prompt:
+        elif entry['type'] == 'user' and not is_generated(entry) and message_text(entry).strip() == prompt:
             total += 1
             attempts += not answered
     return attempts, total
@@ -446,25 +443,6 @@ def process_environment(pid, runner=subprocess.run):
     return dict(word.split('=', 1) for word in words if '=' in word)
 
 
-def parent_shell(pid, runner):
-    """The interactive shell a session runs from, else None."""
-    result = runner(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True,
-                    timeout=5, check=False)
-    parent = result.stdout.strip()
-    if result.returncode or not parent.isdecimal() or process_state(int(parent), runner)[1] not in WORKING_CHILDREN:
-        return None
-    return int(parent)
-
-
-def process_state(pid, runner):
-    """(ps state, program name) of a process; ('', '') once it exited."""
-    result = runner(['/bin/ps', '-o', 'stat=,comm=', '-p', str(pid)], capture_output=True, text=True,
-                    timeout=5, check=False)
-    state, _, command = result.stdout.strip().partition(' ')
-    # A login shell's name starts with -.
-    return state, Path(command.strip().lstrip('-')).name
-
-
 def hook_ancestors():
     result = subprocess.run(['/bin/ps', '-ax', '-o', 'pid=,ppid='], capture_output=True,
                             text=True, timeout=3, check=True)
@@ -509,27 +487,34 @@ def wraps_mcp(descendants, runner):
     except ValueError:
         return False
     # Only inspect the package or program that the interpreter runs, not its task arguments.
-    program = next((arg for arg in argv[1:] if not arg.startswith('-')), '')
+    arguments = argv[2:] if name in ('uv', 'npm', 'bun') and argv[1:2] in (['run'], ['exec']) else argv[1:]
+    program = next((arg for arg in arguments if not arg.startswith('-')), '')
     return bool(MCP_NAME.search(program))
 
 
 def background_work(session, children, projects_dir, now, runner=subprocess.run, *, check_completion=False):
     """Treat task shells, children without stdio streams on fds 0 and 1, and running subagents as
     active work."""
-    servers, stack = [], [session['pid']]
+    servers, stack = [], [(session['pid'], None)]
     while stack:
-        for child, name in children.get(stack.pop(), []):
+        parent, verified_child = stack.pop()
+        for child, name in children.get(parent, []):
             # ps shows a child that exited but was never reaped as <defunct>: `/restart` execs in
             # place, and a child of the image before it stayed so for a day (2026-11-27).
-            if name in ('caffeinate', '<defunct>'):
+            if name == '<defunct>':
+                continue
+            if name == 'caffeinate':
+                stack.append((child, None))
                 continue
             # Ordinary task shells remain busy. A shell that wraps an identifiable MCP server and
             # every other child must talk over stdio streams like Claude Code's own MCP servers
             # (2026-11-23: `uv run …/mcp_server.py` and its python over unix sockets).
-            if name in WORKING_CHILDREN and not wraps_mcp(children.get(child, []), runner):
+            descendants = children.get(child, [])
+            wrapped = (descendants[0][0] if wraps_mcp(descendants, runner) else None)
+            if child != verified_child and not wrapped and not wraps_mcp([(child, name)], runner):
                 return True
             servers.append(str(child))
-            stack.append(child)
+            stack.append((child, wrapped))
     if servers:
         # A task, also one a shell execs, keeps /dev/null or its task output file on fd 0 or 1
         # (2026-11-23: Bash and Monitor tasks).
@@ -668,6 +653,9 @@ class SelfRestart:
         pending = self.pending()
         if pending:
             return self.confirm(pending)
+        saved = self.state.load(self.receipt)
+        if saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state):
+            return 'restart_refused'
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
                 and self.predates(last_switch(self.state))):
@@ -717,7 +705,9 @@ class SelfRestart:
             typed = self.type('/restart', only_if=lambda: not restarted())
             if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
                 return 'restart_unconfirmed' if typed else 'not_ready'
-            if not restarted() and not self.relaunch():
+            if not restarted():
+                self.state.save(self.receipt, {'phase': 'restart_refused', 'since': pending['since'],
+                                               'session_id': self.session_id})
                 return 'restart_refused'
         if not self.limited():
             outcome = 'restarted'
@@ -735,24 +725,6 @@ class SelfRestart:
             return restart_refusals(self.transcript_path())
         except SessionUnavailable:
             return 0
-
-    def relaunch(self):
-        """Exit the session refusing `/restart` and start it again from its shell with the
-        command line of its process; True once the new process registers."""
-        pid = self.last_session['pid']
-        command = relaunch_command(process_arguments(pid), self.session_id)
-        shell = parent_shell(pid, self.runner)
-        if not (command and shell and self.type('/exit')):
-            return False
-        if not self.wait(lambda: '+' in process_state(shell, self.runner)[0], RESTART_TIMEOUT_SECONDS):
-            return False
-        self.terminal.submit(self.pane, command)
-        session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
-                            RESTART_TIMEOUT_SECONDS)
-        if session is None:
-            return False
-        self.last_session = session
-        return True
 
     def resume(self):
         """Type RESUME_PROMPT into the empty input box of a turn an interruption cut,

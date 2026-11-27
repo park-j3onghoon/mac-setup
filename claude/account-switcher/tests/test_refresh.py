@@ -708,33 +708,20 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual((outcome, runner.typed), ('no_switch', []))
 
-    def test_a_refused_restart_exits_and_resumes_the_session_with_its_own_command(self):
-        """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 셸에서 세션이 처음 받은 명령 그대로 다시 띄우고 이어서 넣는다."""
+    def test_pipeline_worker_and_caffeinate_descendant_preserve_running_work(self):
+        fixture = self.fixture()
+        from refresh import background_work
+        for tree in ({101: [(202, 'caffeinate')], 202: [(203, 'sh')]}, {101: [(202, 'convert')]}):
+            self.assertTrue(background_work({'pid': 101, 'sessionId': SESSION}, tree,
+                                           fixture.home / 'projects', fixture.clock(), runner=Mock()))
+
+    def test_refused_restart_leaves_the_terminal_input_untouched(self):
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())
         runner = RefusingRunner(fixture)
-
-        with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
-            outcome = fixture.restart(runner).run()
-
-        relaunch = shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS])
-        self.assertEqual((outcome, runner.typed),
-                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
-
-    def test_a_refused_restart_the_helper_cannot_relaunch_is_left_to_the_user(self):
-        """셸에서 뜬 세션이 아니거나 새 프로세스로 옮길 수 없는 옵션이 있으면 `/exit`를 넣지 않고 거부로 남긴다."""
-        for shell, arguments in (('cmux', [CLAUDE, '--resume', SESSION, *OPTIONS]),
-                                 ('-zsh', [CLAUDE, '--settings', '/custom/settings.json', *OPTIONS])):
-            with self.subTest(shell=shell, arguments=arguments):
-                fixture = SessionFixture(Path(self.tmp.name) / shell)
-                record_switch(fixture.state, SWITCHED_AT)
-                fixture.transcript(user_text('작업해 줘'), limit_error())
-                runner = RefusingRunner(fixture, shell=shell)
-
-                with patch('refresh.process_arguments', return_value=arguments):
-                    outcome = fixture.restart(runner).run()
-
-                self.assertEqual((outcome, runner.typed), ('restart_refused', ['/restart']))
+        for _ in range(2):
+            self.assertEqual(fixture.restart(runner).run(), 'restart_refused')
+        self.assertEqual(runner.typed, ['/restart'])
 
     def test_restart_that_never_happens_is_reported(self):
         """`/restart`를 넣어도 등록 시작 시각이 그대로면 재시작 미확인으로 알리고 더 넣지 않는다."""

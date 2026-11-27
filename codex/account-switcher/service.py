@@ -108,6 +108,18 @@ def install_service(*, watch=True):
         install_registration(destination, watch)
 
 
+def publish_registration(destination, data):
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{LABEL}-', dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def install_registration(destination, watch):
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
@@ -126,10 +138,11 @@ def install_registration(destination, watch):
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
-    already_loaded = False
+    already_loaded = replace_loaded = False
+    original = destination.read_bytes() if destination.exists() else None
     if registered.returncode == 0:
         try:
-            saved = plistlib.loads(destination.read_bytes())
+            saved = plistlib.loads(original or b'')
         except (FileNotFoundError, ValueError, plistlib.InvalidFileException):
             saved = {}
         output = registered.stdout if isinstance(registered.stdout, str) else ''
@@ -153,21 +166,30 @@ def install_registration(destination, watch):
                 return
         else:
             already_loaded = False
+            replace_loaded = True
+            if not saved:
+                raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
+    publish_registration(destination, plistlib.dumps(configuration))
+    if already_loaded:
+        return
+    removed = False
+    try:
+        if replace_loaded:
             result = launchctl('bootout', target)
             if result.returncode:
                 raise UsageUnavailable("Could not replace the obsolete supervisor registration")
-    descriptor, temporary = tempfile.mkstemp(prefix=f'.{LABEL}-', dir=destination.parent)
-    try:
-        with os.fdopen(descriptor, 'wb') as stream:
-            plistlib.dump(configuration, stream)
-        os.replace(temporary, destination)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    if already_loaded:
-        return
-    result = launchctl('bootstrap', domain, str(destination))
-    if result.returncode and job_status(target).returncode:
-        raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+            removed = True
+        result = launchctl('bootstrap', domain, str(destination))
+        if result.returncode and job_status(target).returncode:
+            raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+    except (OSError, subprocess.SubprocessError, UsageUnavailable):
+        if original is not None:
+            publish_registration(destination, original)
+            if removed and job_status(target).returncode:
+                rollback = launchctl('bootstrap', domain, str(destination))
+                if rollback.returncode and job_status(target).returncode:
+                    raise UsageUnavailable('Previous service file restored; supervisor bootstrap failed')
+        raise
     pending.unlink(missing_ok=True)
 
 

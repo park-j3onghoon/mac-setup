@@ -59,16 +59,14 @@ def hook():
         if not isinstance(session_id, str) or not session_id.replace('-', '').isalnum() or not pane:
             return 0
         sweep_if_due(state)
-        if session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID'):
-            return 0
+        managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
         managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
         if managed_pid.isdecimal():
             try:
                 managed = read_json(Path.home() / '.claude/sessions' / f'{managed_pid}.json')
             except (FileNotFoundError, ValueError):
                 managed = {}
-            if managed.get('sessionId') == session_id:
-                return 0
+            managed_session |= managed.get('sessionId') == session_id
         restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
         hint = transcript_hint(session_id, payload.get('transcript_path'))
         restart.transcript = hint
@@ -93,6 +91,9 @@ def hook():
         except SessionUnavailable:
             # The Stop hook must return while a temporarily missing transcript is republished.
             needed = True
+        if managed_session:
+            needed = False
+            interrupted = interrupted and not pending and not restart.needed()
         modes = [mode for mode, wanted in (('--resume', interrupted), ('--helper', needed))
                  if wanted]
         if not modes:

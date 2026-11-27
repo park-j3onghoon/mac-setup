@@ -140,11 +140,12 @@ class Handoff(NamedTuple):
     pid: int
 
 
-def switch_target(pid, launched, since, config_home):
+def switch_target(pid, launched, since, config_home, session=None):
     """Identify the owned child and committed switch before offering a handoff."""
     if type(since) not in (int, float) or not launched < since <= time.time():
         return None
-    session = read_json(config_home / 'sessions' / f'{pid}.json')
+    if session is None:
+        session = read_json(config_home / 'sessions' / f'{pid}.json')
     if (session.get('pid') != pid or session.get('kind') != 'interactive'
             or not int(launched * 1000) <= session.get('startedAt', 0) < since * 1000):
         return None
@@ -223,6 +224,7 @@ def run_session(binary, args, options, state, config_home, interval=2):
             if stopping is not None:
                 child.send_signal(stopping)
             restart = None
+            registry = None
             shutdown_deadline = None
             warned_shutdown = False
             while True:
@@ -240,9 +242,12 @@ def run_session(binary, args, options, state, config_home, interval=2):
                     continue
                 try:
                     since = state.load('session_refresh').get('since')
+                    registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
+                    if restart and registry.get('sessionId') != restart.sid:
+                        restart = None
                     if since is None or since in (initial_switch, handled_switch) or (restart and since == restart.since):
                         continue
-                    target = switch_target(child.pid, launched, since, config_home)
+                    target = switch_target(child.pid, launched, since, config_home, registry)
                     if target and os.access(binary, os.X_OK) and child.poll() is None:
                         if restart is None:
                             notice(f'계정이 전환되었습니다. 초안을 보내거나 보관한 뒤 /exit 하면 같은 대화를 새 계정으로 엽니다. '
@@ -251,6 +256,20 @@ def run_session(binary, args, options, state, config_home, interval=2):
                 except (OSError, KeyError, TypeError, ValueError, SwitcherError, subprocess.SubprocessError):
                     # The registry and first transcript may still be publishing.
                     continue
+            if stopping is None and code == 0:
+                try:
+                    since = state.load('session_refresh').get('since')
+                    try:
+                        registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
+                    except FileNotFoundError:
+                        pass
+                    if restart and (not registry or registry.get('sessionId') != restart.sid):
+                        restart = None
+                    if (registry and since is not None and since not in (initial_switch, handled_switch)
+                            and (restart is None or restart.since != since) and os.access(binary, os.X_OK)):
+                        restart = switch_target(child.pid, launched, since, config_home, registry)
+                except (OSError, KeyError, TypeError, ValueError, SwitcherError, subprocess.SubprocessError):
+                    restart = None
             child = None
             if receipt:
                 try:
@@ -269,7 +288,7 @@ def run_session(binary, args, options, state, config_home, interval=2):
                     remaining = background_work({'pid': restart.pid, 'sessionId': sid},
                                                 process_children(subprocess.run), projects,
                                                 time.time(), check_completion=True)
-                    unfinished = not completed(last) or restart.background or remaining
+                    unfinished = not completed(last) or remaining
             except (OSError, KeyError, ValueError, SwitcherError, subprocess.SubprocessError):
                 unfinished = True
             args = [*options, '--resume', sid]
