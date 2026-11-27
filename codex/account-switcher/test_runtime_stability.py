@@ -362,6 +362,8 @@ class RuntimeStabilityTest(unittest.TestCase):
             supervisor.check_upgrade(self.rt, saved)
         self.assertEqual(observed[0]['restore_account'], 'company')
         self.assertEqual(observed[0]['upgrade_status'], 'draining')
+        self.assertIs(observed[0]['drain_signal_sent'], False)
+        self.assertIs(state.read_checkpoint(self.home / state.STATE_FILE.name)['drain_signal_sent'], True)
 
     def test_restoration_error_permits_healthy_profile(self):
         self.rt.active = None

@@ -152,10 +152,19 @@ class UpdateTest(unittest.TestCase):
             state["upgrade_error"] = "TimeoutError"
             self.assertFalse(launcher.report_runtime_update())
 
+    def test_thread_read_failure_does_not_hide_other_running_turns(self):
+        self.threads.return_value = [(n, {'status': {'type': 'active'}}) for n in ('lost', 'active')]
+        with patch('runtime.newest_turn', side_effect=[RpcRejected('read failed'),
+                                                     {'id': 'turn', 'status': 'inProgress'}]):
+            result = self.runtime.interrupt_running_turns()
+        self.assertEqual(result, [['active', 'turn']])
+        self.assertIn('lost', self.runtime.drain_errors)
+
     def test_replacement_gets_the_account_of_the_drained_server(self):
         old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")
         old.client.version, new.client.version = "0.169.0", "0.170.0"
-        state = {"runtime_pid": 101, "runtime_pid_start": "old", "upgrade_status": "draining", "restore_account": "personal"}
+        state = {"runtime_pid": 101, "runtime_pid_start": "old", "upgrade_status": "draining",
+                 "drain_signal_sent": True, "restore_account": "personal"}
         calls = []
 
         def monitor(runtime, profiles, stop, state):

@@ -213,12 +213,19 @@ def loaded_thread_ids(client, deadline=None):
             return
 
 
-def loaded_threads(client, deadline=None):
+def loaded_threads(client, deadline=None, *, errors=None):
     """Yield (thread id, thread without turns) for every thread loaded in the runtime."""
     for thread_id in loaded_thread_ids(client, deadline):
-        yield thread_id, scan_request(client, 'thread/read', {
-            'threadId': thread_id, 'includeTurns': False,
-        }, deadline).get('thread', {})
+        try:
+            thread = scan_request(client, 'thread/read', {
+                'threadId': thread_id, 'includeTurns': False,
+            }, deadline).get('thread', {})
+        except (OSError, UsageUnavailable) as exc:
+            if errors is None:
+                raise
+            errors[thread_id] = type(exc).__name__
+            continue
+        yield thread_id, thread
 
 
 def quiet(thread):
@@ -274,6 +281,8 @@ class Runtime:
         self.continuation_error = None
         self.restore_error = None
         self.before_drain = None
+        self.drain_errors = {}
+        self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
         self.continuation_cursor = None
@@ -506,16 +515,18 @@ class Runtime:
         if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
         interrupted = []
-        for thread_id, thread in loaded_threads(self.client):
+        self.drain_errors = {}
+        for thread_id, thread in loaded_threads(self.client, errors=self.drain_errors):
             if quiet(thread):
                 continue
-            turn = newest_turn(self.client, thread_id)
-            if not turn or turn["status"] != "inProgress":
-                continue
             try:
+                turn = newest_turn(self.client, thread_id)
+                if not turn or turn["status"] != "inProgress":
+                    continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
-            except RpcRejected:
-                # 목록을 읽은 뒤 끝난 턴은 서버가 "no active turn to interrupt"로 거절한다.
+            except (UsageUnavailable, OSError) as error:
+                if 'no active turn to interrupt' not in str(error).lower():
+                    self.drain_errors[thread_id] = type(error).__name__
                 continue
             interrupted.append([thread_id, turn["id"]])
         return interrupted
@@ -634,10 +645,9 @@ class Runtime:
     def idle_ready(self, name, tokens):
         if self.idle_job is None:
             with self.activity_lock:
-                deadline = time.monotonic() + 300
                 progress = {}
                 self.idle_job = {'name': name, 'tokens': tokens, 'client': self.client,
-                                 'serial': self.activity_serial, 'deadline': deadline, 'progress': progress,
+                                 'serial': self.activity_serial, 'progress': progress,
                                  'future': self.worker_pool().submit(all_idle, self.client,
                                      deadline=time.monotonic() + 30, progress=progress)}
         job = self.idle_job
@@ -650,7 +660,7 @@ class Runtime:
             raise
         self.idle_job = None
         with self.activity_lock:
-            valid = (time.monotonic() < job['deadline'] and job['name'] == name and job['tokens'] == tokens
+            valid = (job['name'] == name and job['tokens'] == tokens
                      and job['client'] is self.client and job['serial'] == self.activity_serial)
             if valid and idle is None:
                 job['future'] = self.worker_pool().submit(all_idle, self.client,
@@ -680,7 +690,9 @@ class Runtime:
         if not force and not self.idle_ready(name, tokens):
             return False
         now = time.time()
-        if not self.policy.available(to_usage(profile.usage()['used_percent'], now), now):
+        used = profile.usage()['used_percent']
+        initial_capacity = self.active is None and self.initial_threshold_account == name and used < 100
+        if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')
         tokens = profile.tokens()
         with self.activity_lock:

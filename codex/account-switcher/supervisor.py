@@ -8,6 +8,7 @@ import signal
 import threading
 import time
 
+from switchcore.policy import StrictPriorityPolicy
 from policy import UsageUnavailable, choose, is_available
 from profiles import Profile, RegistrationMismatch, load_settings, registered_accounts
 from runtime import Runtime, prepare_home, server_package_cache
@@ -39,12 +40,16 @@ def check_upgrade(runtime, state):
     if server_package_cache(installed, runtime.home) and installed.parent.parent.name != state["runtime_version"]:
         state["upgrade_target"] = installed.parent.parent.name
         def checkpoint(active):
-            state.update(restore_account=active, upgrade_status='draining', drain_started_at=time.time(),
+            state.update(restore_account=active, upgrade_status='draining', drain_signal_sent=False, drain_started_at=time.time(),
                          updated_at=time.time())
             save(state, runtime.home / STATE_FILE.name, durable=True)
         runtime.before_drain = checkpoint
         try:
-            state["upgrade_status"] = "draining" if runtime.drain_for_upgrade(installed) else "waiting_for_idle"
+            if runtime.drain_for_upgrade(installed):
+                state.update(upgrade_status='draining', drain_signal_sent=True)
+                save(state, runtime.home / STATE_FILE.name, durable=True)
+            else:
+                state['upgrade_status'] = 'waiting_for_idle'
         except (OSError, ValueError):
             if state.get('upgrade_status') == 'draining':
                 state['upgrade_status'] = 'waiting_for_idle'
@@ -93,7 +98,7 @@ def monitor(runtime, profiles, stop, state):
         if (report and state.get("upgrade_status") not in DRAIN_STATUSES
                 and (report['pid'], report['pid_start']) == (runtime.pid, runtime.pid_start)):
             # 감독 밖에서 보낸 SIGHUP도 Codex의 같은 drain이라 이 서버가 종료돼야 터미널이 새 턴을 보낼 수 있다.
-            state.update(upgrade_status='draining', drain_started_at=report['observed_at'])
+            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=report['observed_at'])
         if state.get("runtime_version") and state.get("upgrade_status") not in DRAIN_STATUSES and now >= next_upgrade:
             try:
                 check_upgrade(runtime, state)
@@ -116,6 +121,8 @@ def monitor(runtime, profiles, stop, state):
             except Exception as error:
                 state['upgrade_error'] = type(error).__name__
             else:
+                if isinstance(runtime.drain_errors, dict):
+                    state['drain_thread_errors'] = runtime.drain_errors
                 if interrupted:
                     state['last_drain_interrupt'] = {'at': now, 'turns': interrupted}
         if state.get("upgrade_status") == "draining":
@@ -223,8 +230,13 @@ def monitor(runtime, profiles, stop, state):
                     if name in fresh and usable(fresh[name]):
                         desired = name
                         break
-            if runtime.active and len(fresh) == 2 and not any(usable(v) for v in fresh.values()):
+            runtime.initial_threshold_account = None
+            if len(fresh) == 2 and not any(usable(v) for v in fresh.values()):
                 desired = runtime.active
+                if desired is None and isinstance(policy, StrictPriorityPolicy):
+                    desired = next((name for name in (state['preferred'], *profiles)
+                                    if fresh[name]['used_percent'] < 100), None)
+                    runtime.initial_threshold_account = desired
             if state['preferred'] in fresh and not usable(fresh[state['preferred']]):
                 state.pop('preference_immediate', None)
             if desired != previous_desired:
@@ -297,7 +309,8 @@ def run_runtimes(profiles, stop, state, settings):
             if isinstance(runtime.restore_error, str):
                 state['restore_error'] = runtime.restore_error
             same_runtime = (runtime.pid, runtime.pid_start) == (state.get("runtime_pid"), state.get("runtime_pid_start"))
-            if not same_runtime or state.get("upgrade_status") not in DRAIN_STATUSES:
+            if (not same_runtime or state.get("upgrade_status") not in DRAIN_STATUSES
+                    or state.get('drain_signal_sent') is not True):
                 state.pop("upgrade_status", None)
                 state.pop("upgrade_target", None)
                 state.pop("restore_account", None)

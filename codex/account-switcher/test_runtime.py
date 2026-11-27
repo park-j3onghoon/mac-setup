@@ -1096,9 +1096,9 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(state["preferred"], "personal")
 
     def test_running_monitor_applies_fallback_and_both_high_policy(self):
-        batches = [({"company": usage(company, 9999, 1000),
-                     "personal": usage(personal, 9999, 1000)}, {})
-                   for company, personal in ((5, 20), (95, 20), (95, 95), (0, 95))]
+        batches = [({"company": usage(company, 9999, 1000 + i * 61),
+                     "personal": usage(personal, 9999, 1000 + i * 61)}, {})
+                   for i, (company, personal) in enumerate(((5, 20), (95, 20), (95, 95), (0, 95)))]
         selected, state = self.run_monitor(batches)
         self.assertEqual(selected, ["company", "personal", "personal", "company"])
         self.assertEqual(state["active"], "company")
