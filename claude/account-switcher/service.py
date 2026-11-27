@@ -1,5 +1,6 @@
 """Enrollment, polling, and a recoverable swap of only Claude's account fields."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import json
@@ -139,8 +140,14 @@ class Switcher:
         cache[account['emailAddress']] = identity
         self._verified_identities = cache
 
+    @contextmanager
+    def writer_operation(self):
+        directory = getattr(self.vault, 'writer_lock_directory', self.live.home)
+        with self.state.lock('claude-credential-operation', directory=directory), self.state.lock():
+            yield
+
     def capture(self, expected_email):
-        with self.state.lock():
+        with self.writer_operation():
             return self.capture_locked(expected_email)
 
     def capture_locked(self, expected_email):
@@ -365,6 +372,8 @@ class Switcher:
         if not self.policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked():
+            if self.vault.read(target_email) != target:
+                raise SwitcherError('Target credential changed before commit; retry on the next poll')
             blob, account = self.live.read()
             if (account['emailAddress'] != expected['account']['emailAddress']
                     or fingerprint(blob['claudeAiOauth']) != fingerprint(expected['oauth'])):
@@ -421,7 +430,7 @@ class Switcher:
     def tick(self, apply=False, now=None):
         clock = time.time if now is None else (lambda: now)
         try:
-            with self.state.lock():
+            with self.writer_operation() if apply else self.state.lock():
                 if apply:
                     self.ensure_writer_enabled()
                 return self._tick_locked(apply, clock)

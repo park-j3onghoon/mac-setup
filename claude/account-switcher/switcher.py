@@ -487,7 +487,7 @@ def run_state_command(args, state):
 def enroll(app, role):
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
-    with app.state.lock():
+    with app.writer_operation():
         app.prepare_write(app.vault.read('__transaction__'))
         _, account = app.live.read()
         previous = app.capture_locked(account['emailAddress'])
@@ -548,7 +548,7 @@ def run_app_command(args, state, app):
     elif args.command == 'enroll':
         enroll(app, args.role)
     elif args.command == 'restore-enrollment':
-        with state.lock():
+        with app.writer_operation():
             intent = app.vault.read('__transaction__')
             if not intent or 'enrollment' not in intent:
                 raise SwitcherError('No pending enrollment to restore')

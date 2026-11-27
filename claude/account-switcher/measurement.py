@@ -231,7 +231,7 @@ def observe(app):
         threshold = app.state.load('service_settings').get('threshold')
     except (SwitcherError, ValueError, OSError):
         threshold = None
-    with app.state.lock():
+    with app.writer_operation():
         account = read_json(app.live.config).get('oauthAccount', {})
         email = app.account_key(account.get('emailAddress'))
         if email not in app.accounts:
