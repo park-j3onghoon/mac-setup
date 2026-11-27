@@ -152,6 +152,8 @@ class FakeRunner:
         self.typed = []
 
     def __call__(self, argv, **kwargs):
+        if argv[0] == '/usr/bin/pmset':
+            return Mock(returncode=0, stdout='Current System Capabilities are: CPU Graphics Network')
         if argv[0] == '/bin/ps' and self.ps_timeouts:
             self.ps_timeouts -= 1
             raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
@@ -914,8 +916,11 @@ class StuckSessionTests(unittest.TestCase):
         self.assertEqual(self.found(user_text('작업해 줘'), assistant_text('끝났습니다.')), [])
         outside = 'claude TERM=xterm'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=outside), [])
-        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=7'
+        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=managed), [])
+        inherited = managed.replace('PID=101', 'PID=7')
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=inherited),
+                         [(SESSION, SURFACE, 101, '--helper')])
         self.assertEqual(self.found(*cut), [])
         self.assertEqual(self.found(*retried, window_open=False), [])
         # Within the window a restart can still move it to the new account.

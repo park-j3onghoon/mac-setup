@@ -18,11 +18,10 @@ import subprocess
 import time
 
 from macos import system_awake
+from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
-# managed_session.py sets these on the sessions it reopens itself after a switch.
-MANAGED_ENVIRONMENT = ('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID', 'MAC_SETUP_MANAGED_CLAUDE_PID')
 # What to check before going on, after a restart or an interruption.
 CONTINUE_STEPS = (
     '먼저 마지막 요청, 실행 중인 프로세스와 남은 결과를 '
@@ -74,8 +73,13 @@ PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your mes
 RULE_MIN_DASHES = 10
 
 
-def record_switch(state, switched_at):
-    state.save(STATE, {'since': switched_at})
+def record_switch(state, switched_at, generation=None):
+    previous = state.load(STATE)
+    latest = previous.get('generation', 0)
+    if generation is None:
+        generation = latest + 1
+    if generation > latest:
+        state.save(STATE, {'since': switched_at, 'generation': generation})
 
 
 def receipt_name(session_id, pane):
@@ -285,6 +289,13 @@ def compact_record(stream, start, end):
     stream.seek(start)
     if end - start <= 32768:
         return stream.read(end - start)
+    try:
+        projected = project(stream, end - start, error_record=True)
+        if projected.get('isApiErrorMessage') and projected.get('type') == 'assistant':
+            return json.dumps(projected).encode()
+    except (ValueError, UnicodeError):
+        pass
+    stream.seek(start)
     result = bytearray()
     inside = escaped = False
     literal = bytearray()
@@ -338,14 +349,6 @@ def compact_record(stream, start, end):
                     result.extend(literal)
                 result.append(34)
                 inside = False
-    if b'isApiErrorMessage' in result:
-        try:
-            entry = json.loads(result)
-        except ValueError:
-            return result
-        if isinstance(entry, dict) and entry.get('isApiErrorMessage'):
-            stream.seek(start)
-            return stream.read(end - start)
     return result
 
 
@@ -414,22 +417,26 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run):
             continue
         if entry.get('kind') != 'interactive' or type(pid) is not int:
             continue
-        if is_interruption(last):
-            attempts, total = prompt_counts(transcript, RESUME_PROMPT)
-            mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
-        elif is_limit_error(last):
-            # Past the window a continue goes in once; after that only a new switch can help.
-            tried = (switch_pending(state, now) is None
-                     and prompt_counts(transcript, CONTINUE_PROMPT)[1])
-            mode = None if tried else '--helper'
-        else:
-            mode = None
-        if not mode:
+        try:
+            if is_interruption(last):
+                attempts, total = prompt_counts(transcript, RESUME_PROMPT)
+                mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
+            elif is_limit_error(last):
+                tried = switch_pending(state, now) is None and prompt_counts(transcript, CONTINUE_PROMPT)[1]
+                mode = None if tried else '--helper'
+            else:
+                mode = None
+            if not mode:
+                continue
+            environment = process_environment(pid, runner)
+            managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
+                       or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
+            since = switch_pending(state, now) if managed and mode == '--resume' else None
+            if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
+                continue
+            pane = terminal.pane_in(environment)
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
             continue
-        environment = process_environment(pid, runner)
-        if any(key in environment for key in MANAGED_ENVIRONMENT):
-            continue
-        pane = terminal.pane_in(environment)
         if pane:
             found.append((session_id, pane, pid, mode))
     return found
@@ -577,6 +584,7 @@ class SelfRestart:
         self.registry_hint = None
         self.ancestors = None
         self.first_lookup = self.monotonic()
+        self.last_resumed = None
         self.receipt = receipt_name(session_id, pane)
 
     def session(self):
@@ -676,7 +684,7 @@ class SelfRestart:
         if since is None:
             return 'no_switch'
         pending = {key: self.last_session[key] for key in ('pid', 'procStart', 'startedAt')}
-        pending.update(phase='waiting', since=since)
+        pending.update(phase='waiting', since=since, session_id=self.session_id)
         self.state.save(self.receipt, pending)
         return self.confirm(pending)
 
@@ -716,7 +724,7 @@ class SelfRestart:
             outcome = 'restarted_and_continued'
         else:
             outcome = 'restarted_continuation_deferred'
-        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since']})
+        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'], 'session_id': self.session_id})
         return outcome
 
     def refusals(self):
@@ -747,11 +755,11 @@ class SelfRestart:
             except FileNotFoundError:
                 self.transcript = None
                 raise SessionUnavailable('Session transcript is being replaced') from None
-            if not is_interruption(entry):
+            if not is_interruption(entry) or entry == self.last_resumed:
                 return 'resume_superseded'
             if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
                 return 'resume_gave_up'
-            return entry if system_awake(self.runner) and self.answerable() else None
+            return entry if system_awake(self.runner, unknown=False) and self.answerable() else None
 
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
@@ -765,7 +773,10 @@ class SelfRestart:
             # The user may continue meanwhile or start a draft after the last look.
             return last_message(self.projects, self.session_id, self.transcript_path()) == result
 
-        return 'resumed' if self.type(RESUME_PROMPT, only_if=still_cut) else 'resume_not_ready'
+        if self.type(RESUME_PROMPT, only_if=still_cut):
+            self.last_resumed = result
+            return 'resumed'
+        return 'resume_not_ready'
 
     def transcript_path(self):
         """The hook's transcript, else the newest one of this session."""

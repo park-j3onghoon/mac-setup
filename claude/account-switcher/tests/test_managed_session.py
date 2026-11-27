@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from managed_session import (claim_continuation, finish_receipt, recovery_message, run_session,
+from managed_session import (claim_continuation, finish_receipt, receipt_in_history, recovery_message, run_session,
                              resume_options, switch_target)
 from storage import State
 
@@ -89,6 +89,37 @@ class ManagedSessionTests(unittest.TestCase):
             self.assertEqual(calls, [True, False])
             self.assertIn('same', state.load('resume_prompts')['pending'])
             self.assertTrue(alert.called)
+
+    def test_malformed_older_entry_keeps_clean_exit_uncertain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / 'projects' / 'one'
+            project.mkdir(parents=True)
+            (project / 'same.jsonl').write_text('{broken\n' + json.dumps({'type': 'user', 'message': {'content': 'hello'}}))
+            self.assertIsNone(receipt_in_history(root / 'projects', 'same', 10))
+            (project / 'same.jsonl').write_text(json.dumps({'type': 'user', 'message': {'content': 17}}))
+            self.assertIsNone(receipt_in_history(root / 'projects', 'same', 10))
+
+    def test_equal_wall_times_preserve_distinct_recovery_generations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = State(Path(directory) / 'state')
+            for generation in (1, 2):
+                state.save('session_refresh', {'since': 10, 'generation': generation})
+                self.assertTrue(claim_continuation(state, 'one', 10, generation=generation))
+                self.assertFalse(claim_continuation(state, 'one', 10, generation=generation))
+            self.assertNotEqual(recovery_message('one', 10, 1), recovery_message('one', 10, 2))
+            self.assertFalse(claim_continuation(state, 'one', 10, generation=1))
+
+    def test_receipt_search_does_not_hold_the_shared_claim_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            def search(*args):
+                with state.lock('resume-prompts'):
+                    return False
+            with patch('managed_session.receipt_in_history', side_effect=search):
+                self.assertTrue(claim_continuation(state, 'one', 10, projects=root))
+                finish_receipt(state, 'one', 10, root, clean_exit=True)
 
     def test_explicit_exec_failure_releases_reservation_before_retry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,6 +205,7 @@ class ManagedSessionTests(unittest.TestCase):
                     log.write_text(json.dumps(entry))
                     self.assertEqual(switch_target(4242, 9, 11, home)[2], need)
                 self.assertIsNone(switch_target(4242, 10.1, 11, home))
+                self.assertIsNotNone(switch_target(4242, 9, 8, home, advanced=True))
                 with patch('managed_session.time.time', return_value=11):
                     for event in [11.001, float('inf'), float('nan'), True, '11', 9]:
                         self.assertIsNone(switch_target(4242, 9, event, home))

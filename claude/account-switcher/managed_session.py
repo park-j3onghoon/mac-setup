@@ -1,6 +1,7 @@
 """Reopen the foreground Claude process on a committed local account switch."""
 
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -17,39 +18,44 @@ from storage import State, SwitcherError, read_json
 from switcher import check_environment
 
 
-def continuation_id(sid, since):
-    return str(uuid5(NAMESPACE_URL, f'claude-account-switcher/{sid}/{float(since).hex()}'))
+def continuation_id(sid, since, generation=None):
+    key = f'claude-account-switcher/{sid}/{float(since).hex()}'
+    return str(uuid5(NAMESPACE_URL, key if generation is None else f'{key}/{generation}'))
 
 
-def recovery_message(sid, since):
-    return f'{CONTINUE_PROMPT}\n[계정 전환 복구 ID {continuation_id(sid, since)}]'
+def recovery_message(sid, since, generation=None):
+    return f'{CONTINUE_PROMPT}\n[계정 전환 복구 ID {continuation_id(sid, since, generation)}]'
 
 
-def receipt_in_history(projects, sid, since):
+def receipt_in_history(projects, sid, since, generation=None):
     """A durable user message is the receipt. Missing/unreadable history is inconclusive."""
-    expected = recovery_message(sid, since)
-    marker = continuation_id(sid, since).encode()
+    expected = recovery_message(sid, since, generation)
     readable = False
     incomplete = False
     for path in projects.glob(f'*/{sid}.jsonl'):
         try:
             for raw in transcript_lines(path):
-                if readable and marker not in raw:
-                    continue
                 try:
                     entry = json.loads(raw)
                 except ValueError:
                     incomplete = True
                     continue
-                if isinstance(entry, dict) and entry.get('type') in ('user', 'assistant'):
+                if not isinstance(entry, dict) or not isinstance(entry.get('type'), str):
+                    incomplete = True
+                    continue
+                if entry.get('type') in ('user', 'assistant'):
                     readable = True
-                if not isinstance(entry, dict) or entry.get('type') != 'user':
+                if entry.get('type') != 'user':
                     continue
                 message = entry.get('message')
                 if not isinstance(message, dict):
                     incomplete = True
                     continue
                 content = message.get('content')
+                if not isinstance(content, (str, list)) or isinstance(content, list) and any(
+                        not isinstance(block, dict) or not isinstance(block.get('type'), str)
+                        or block['type'] == 'text' and not isinstance(block.get('text'), str) for block in content):
+                    incomplete = True
                 if content == expected or isinstance(content, list) and any(
                         isinstance(block, dict) and block.get('type') == 'text' and block.get('text') == expected
                         for block in content):
@@ -68,13 +74,14 @@ def notice(message):
         print(f'[claude] {message}', file=sys.stderr, flush=True)
 
 
-def finish_receipt(state, sid, since, projects, *, clean_exit):
+def finish_receipt(state, sid, since, projects, *, clean_exit, generation=None):
     """Resolve only our saved claim; a newer switch may already own the state file."""
+    received = receipt_in_history(projects, sid, since, generation)
     with state.lock('resume-prompts', blocking=True):
         record = state.load('resume_prompts')
-        if record.get('since') != since or sid not in record.get('pending', []):
+        if (record.get('since') != since or record.get('generation') != generation
+                or sid not in record.get('pending', [])):
             return
-        received = receipt_in_history(projects, sid, since)
         if received is not True and (not clean_exit or received is None):
             notice(f'복구 지시 접수 여부를 확인할 수 없습니다. 대화 {sid}의 마지막 입력을 확인해 주세요.')
             return
@@ -86,19 +93,24 @@ def finish_receipt(state, sid, since, projects, *, clean_exit):
         state.save('resume_prompts', record)
 
 
-def claim_continuation(state, sid, since, launch=None, *, projects=None):
+def claim_continuation(state, sid, since, launch=None, *, projects=None, generation=None):
     # Save the claim before spawning. A crash across exec is uncertain until the
     # deterministic marker appears in the transcript; another terminal must not resend it.
+    received = projects is not None and receipt_in_history(projects, sid, since, generation) is True
     with state.lock('resume-prompts', blocking=True):
         previous = state.load('resume_prompts')
-        current = state.load('session_refresh').get('since')
+        marker = state.load('session_refresh')
+        current = marker.get('since')
+        if generation is not None and marker.get('generation') != generation:
+            return launch(False) if launch else False
         if current is not None and current != since or current is None and previous.get('since', 0) > since:
             return launch(False) if launch else False
-        record = previous if previous.get('since') == since else {'since': since, 'sessions': []}
+        record = (previous if previous.get('since') == since and previous.get('generation') == generation
+                  else {'since': since, 'generation': generation, 'sessions': []})
         pending = record.setdefault('pending', [])
         if sid in record.get('sessions', []):
             return launch(False) if launch else False
-        if projects is not None and receipt_in_history(projects, sid, since) is True:
+        if received:
             if sid in pending:
                 pending.remove(sid)
             record.setdefault('sessions', []).append(sid)
@@ -138,16 +150,19 @@ class Handoff(NamedTuple):
     since: float
     background: bool
     pid: int
+    generation: int | None = None
 
 
-def switch_target(pid, launched, since, config_home, session=None):
+def switch_target(pid, launched, since, config_home, session=None, *, advanced=False, generation=None):
     """Identify the owned child and committed switch before offering a handoff."""
-    if type(since) not in (int, float) or not launched < since <= time.time():
+    if (type(since) not in (int, float) or not math.isfinite(since)
+            or not advanced and not launched < since <= time.time()):
         return None
     if session is None:
         session = read_json(config_home / 'sessions' / f'{pid}.json')
     if (session.get('pid') != pid or session.get('kind') != 'interactive'
-            or not int(launched * 1000) <= session.get('startedAt', 0) < since * 1000):
+            or session.get('startedAt', 0) < int(launched * 1000)
+            or not advanced and session['startedAt'] >= since * 1000):
         return None
     sid = str(UUID(session['sessionId']))
     directory = Path(session['cwd'])
@@ -163,7 +178,7 @@ def switch_target(pid, launched, since, config_home, session=None):
     background = background_work(session, process_children(subprocess.run), projects,
                                  time.time(), check_completion=True)
     return Handoff(sid, directory, status != 'idle' or not completed(entry) or background,
-                   entry.get('uuid'), since, background, pid)
+                   entry.get('uuid'), since, background, pid, generation)
 
 
 def run_session(binary, args, options, state, config_home, interval=2):
@@ -194,9 +209,11 @@ def run_session(binary, args, options, state, config_home, interval=2):
             # A fresh process already reads the current login, even if the wall clock
             # moved backwards relative to the switch recorded before this launch.
             try:
-                initial_switch = state.load('session_refresh').get('since')
+                initial_marker = state.load('session_refresh')
+                initial_switch = initial_marker.get('since')
+                initial_generation = initial_marker.get('generation', 0)
             except (OSError, ValueError, SwitcherError):
-                initial_switch = None
+                initial_switch, initial_generation = None, 0
             launched = time.time()
             receipt = None
 
@@ -217,7 +234,7 @@ def run_session(binary, args, options, state, config_home, interval=2):
                 return process
 
             if continuation:
-                child = claim_continuation(state, *continuation, launch=launch, projects=projects)
+                child = claim_continuation(state, *continuation[:2], generation=continuation[2], launch=launch, projects=projects)
                 continuation = None
             else:
                 child = launch(False)
@@ -241,13 +258,15 @@ def run_session(binary, args, options, state, config_home, interval=2):
                         warned_shutdown = True
                     continue
                 try:
-                    since = state.load('session_refresh').get('since')
+                    marker = state.load('session_refresh')
+                    since = marker.get('since')
+                    advanced = marker.get('generation', 0) > initial_generation
                     registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
                     if restart and registry.get('sessionId') != restart.sid:
                         restart = None
-                    if since is None or since in (initial_switch, handled_switch) or (restart and since == restart.since):
+                    if since is None or (not advanced and since in (initial_switch, handled_switch)) or (restart and (since, marker.get('generation')) == (restart.since, restart.generation)):
                         continue
-                    target = switch_target(child.pid, launched, since, config_home, registry)
+                    target = switch_target(child.pid, launched, since, config_home, registry, advanced=advanced, generation=marker.get('generation'))
                     if target and os.access(binary, os.X_OK) and child.poll() is None:
                         if restart is None:
                             notice(f'계정이 전환되었습니다. 초안을 보내거나 보관한 뒤 /exit 하면 같은 대화를 새 계정으로 엽니다. '
@@ -258,22 +277,24 @@ def run_session(binary, args, options, state, config_home, interval=2):
                     continue
             if stopping is None and code == 0:
                 try:
-                    since = state.load('session_refresh').get('since')
+                    marker = state.load('session_refresh')
+                    since = marker.get('since')
+                    advanced = marker.get('generation', 0) > initial_generation
                     try:
                         registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
                     except FileNotFoundError:
                         pass
                     if restart and (not registry or registry.get('sessionId') != restart.sid):
                         restart = None
-                    if (registry and since is not None and since not in (initial_switch, handled_switch)
-                            and (restart is None or restart.since != since) and os.access(binary, os.X_OK)):
-                        restart = switch_target(child.pid, launched, since, config_home, registry)
+                    if (registry and since is not None and (advanced or since not in (initial_switch, handled_switch))
+                            and (restart is None or (since, marker.get('generation')) != (restart.since, restart.generation)) and os.access(binary, os.X_OK)):
+                        restart = switch_target(child.pid, launched, since, config_home, registry, advanced=advanced, generation=marker.get('generation'))
                 except (OSError, KeyError, TypeError, ValueError, SwitcherError, subprocess.SubprocessError):
                     restart = None
             child = None
             if receipt:
                 try:
-                    finish_receipt(state, *receipt, projects, clean_exit=code == 0)
+                    finish_receipt(state, *receipt[:2], projects, clean_exit=code == 0, generation=receipt[2])
                 except (OSError, ValueError, SwitcherError):
                     notice(f'대화 {sid}의 복구 접수를 확인하지 못했습니다. 마지막 입력을 확인해 주세요.')
             if stopping is not None or restart is None or code != 0:
@@ -292,7 +313,7 @@ def run_session(binary, args, options, state, config_home, interval=2):
             except (OSError, KeyError, ValueError, SwitcherError, subprocess.SubprocessError):
                 unfinished = True
             args = [*options, '--resume', sid]
-            continuation = (sid, handled_switch) if unfinished else None
+            continuation = (sid, handled_switch, restart.generation) if unfinished else None
             env['CLAUDE_CODE_RESUME_INTERRUPTED_TURN'] = '0'
         return 128 + stopping
     finally:

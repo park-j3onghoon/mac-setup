@@ -216,7 +216,8 @@ class Switcher:
                     raise SwitcherError('Login changed during enrollment recovery; retry later')
                 restore_journal = {'restore': previous, 'unexpected_account': account,
                                    'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
-                                   'switched_at': time.time()}
+                                   'switched_at': time.time(),
+                                   'generation': self.state.load('session_refresh').get('generation', 0) + 1}
                 self.vault.write('__transaction__', restore_journal)
                 self.finish_enrollment_restore(restore_journal, latest, current)
             return self.account_key(previous['account']['emailAddress'])
@@ -238,8 +239,8 @@ class Switcher:
         if 'switched_at' not in journal:
             journal['switched_at'] = time.time()
             self.vault.write('__transaction__', journal)
-        if self.state.load('session_refresh').get('since', 0) < journal['switched_at']:
-            record_switch(self.state, journal['switched_at'])
+        if journal.get('generation') or self.state.load('session_refresh').get('since', 0) < journal['switched_at']:
+            record_switch(self.state, journal['switched_at'], journal.get('generation'))
         self.vault.delete('__transaction__')
 
     def refresh_inactive(self, email, bundle, now, *, measurement=False):
@@ -379,7 +380,9 @@ class Switcher:
                 runtime['switched_at'] = journal.get('switched_at', time.time())
             self.state.save('runtime', runtime)
             if recovered_email == self.account_key(after['account']['emailAddress']):
-                record_switch(self.state, runtime['switched_at'])
+                marker = self.state.load('session_refresh')
+                if journal.get('generation') or marker.get('since', 0) < runtime['switched_at']:
+                    record_switch(self.state, runtime['switched_at'], journal.get('generation'))
             self.vault.delete('__transaction__')
 
     def switch_to(self, expected, target_email, now, reading=None, token_id=None, *, clock=None,
@@ -418,8 +421,9 @@ class Switcher:
                 raise SwitcherError('Target account no longer has verified capacity')
             if preference is not None and self.preference() != preference:
                 return False
+            generation = self.state.load('session_refresh').get('generation', 0) + 1
             self.vault.write('__transaction__', {'before': before, 'after': target,
-                                                'switched_at': committed_at})
+                                                'switched_at': committed_at, 'generation': generation})
             patched = dict(blob)
             patched['claudeAiOauth'] = target['oauth']
             try:
@@ -439,7 +443,7 @@ class Switcher:
             runtime.update(active=target_email, verified_active=target_email, switched_at=committed_at,
                            settle_until=clock() + self.config['settle_seconds'])
             self.state.save('runtime', runtime)
-            record_switch(self.state, committed_at)
+            record_switch(self.state, committed_at, generation)
             self.vault.delete('__transaction__')
             return True
 

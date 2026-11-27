@@ -54,9 +54,10 @@ class HookTests(unittest.TestCase):
         def first_lock(state, name, **options):
             with original(state, name):
                 yield
-            second = original(state, name)
-            second.__enter__()
-            holders.append(second)
+            if name == refresh_hook.helper_lock('--helper', 'fixture', 'surface'):
+                second = original(state, name)
+                second.__enter__()
+                holders.append(second)
 
         try:
             with patch.object(State, 'lock', first_lock), patch.object(refresh_hook, 'SelfRestart') as restart:
@@ -141,16 +142,14 @@ class HookTests(unittest.TestCase):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
 
-    def test_resume_helper_waits_its_turn_and_logs_what_it_did(self):
-        """이어하기 도우미는 같은 세션의 앞선 이어하기 도우미가 끝나기를 기다렸다가 결과를 기록한다."""
+    def test_resume_helper_acquires_without_waiting_and_logs_result(self):
+        """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""
         with patch.object(refresh_hook, 'SelfRestart') as restart, \
                 patch.object(State, 'lock', wraps=State(self.state_dir).lock) as lock:
             restart.return_value.receipt = 'handoff-0123'
             restart.return_value.resume.return_value = 'resumed'
             refresh_hook.helper('fixture', 'surface', '--resume')
-        self.assertEqual((lock.call_args.args[-1], lock.call_args.kwargs),
-                         (refresh_hook.helper_lock('--resume', 'fixture', 'surface'),
-                          {'blocking': True}))
+        lock.assert_any_call(refresh_hook.helper_lock('--resume', 'fixture', 'surface'))
         restart.return_value.run.assert_not_called()
         log = (self.state_dir / refresh_hook.LOG).read_text()
         self.assertEqual(json.loads(log)['outcome'], 'resumed')
@@ -169,6 +168,52 @@ class HookTests(unittest.TestCase):
         environment = popen.call_args.kwargs['env']
         self.assertEqual((environment['CLAUDE_SWITCHER_REGISTRY_PID'],
                           environment['ACCOUNT_SWITCHER_STATE_DIR']), ('4242', str(state.root)))
+
+    def test_failed_spawn_does_not_consume_sweep_interval(self):
+        state = State(self.state_dir)
+        with patch('subprocess.Popen', side_effect=[OSError('temporarily unavailable'), Mock()]) as spawn:
+            with self.assertRaises(OSError):
+                SWEEP_IF_DUE(state)
+            self.assertFalse(state.load('sweep'))
+            SWEEP_IF_DUE(state)
+            self.assertEqual(spawn.call_count, 2)
+            self.assertTrue(state.load('sweep'))
+
+    def test_repeated_failure_signals_one_owner_and_returns_immediately(self):
+        calls = []
+        def retry():
+            calls.append(True)
+            if len(calls) == 1:
+                for _ in range(3):
+                    refresh_hook.helper('fixture', 'surface', '--resume')
+            return 'resumed'
+        with patch.object(refresh_hook, 'SelfRestart') as worker:
+            worker.return_value.resume.side_effect = retry
+            refresh_hook.helper('fixture', 'surface', '--resume')
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(list(self.state_dir.glob('*-pending.json')))
+
+    def test_cleanup_preserves_live_sessions_and_active_helpers(self):
+        state = State(self.state_dir)
+        registry = state.root / 'sessions'
+        registry.mkdir()
+        (registry / '1.json').write_text(json.dumps({'sessionId': 'live', 'pid': 1}))
+        keys = [c * 32 for c in 'abc']
+        paths = [state.root / ('handoff-' + key + '.json') for key in keys]
+        for path, sid in zip(paths, ('live', 'gone', 'working')):
+            path.write_text(json.dumps({'session_id': sid}))
+            os.utime(path, (1, 1))
+        with state.lock('restart-' + keys[2]):
+            state.prune_handoffs(registry)
+        self.assertEqual([path.exists() for path in paths], [True, False, True])
+
+    def test_log_rotation_retains_one_previous_file(self):
+        state = State(self.state_dir)
+        with patch.object(refresh_hook, 'RESTART_LOG_BYTES', 1):
+            for value in ('first', 'second', 'third'):
+                refresh_hook.record_outcome(state, 'fixture', value)
+        self.assertEqual(json.loads((state.root / refresh_hook.LOG).read_text())['outcome'], 'third')
+        self.assertEqual(json.loads((state.root / (refresh_hook.LOG + '.1')).read_text())['outcome'], 'second')
 
     def test_turn_ends_start_a_sweep_at_most_once_a_minute(self):
         """어느 세션이든 턴이 끝나면 멈춘 세션 찾기를 띄우되 1분에 한 번만 띄운다."""

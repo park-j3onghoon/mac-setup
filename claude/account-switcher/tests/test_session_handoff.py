@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import unittest
@@ -15,6 +16,23 @@ class HandoffTests(unittest.TestCase):
         self.fixture = SessionFixture(tmp.name)
         self.runner = FakeRunner(self.fixture)
         self.restart = self.fixture.restart(self.runner)
+
+    def test_large_api_failure_is_classified_without_reading_the_entire_record(self):
+        class LimitedReader(io.BytesIO):
+            def read(self, size):
+                if not 0 <= size <= 32768:
+                    raise AssertionError('unbounded transcript read')
+                return super().read(size)
+        raw = json.dumps(limit_error('x' * 250000 + ' usage limit reached')).encode()
+        row = refresh.compact_record(LimitedReader(raw), 0, len(raw))
+        self.assertLess(len(row), 8192)
+        self.assertTrue(refresh.is_limit_error(json.loads(row)))
+        segmented = limit_error('x')
+        segmented['message']['content'] = [{'text': 'x' * 500} for _ in range(200)] + [{'text': 'hit your limit'}]
+        raw = json.dumps(segmented).encode()
+        row = refresh.compact_record(LimitedReader(raw), 0, len(raw))
+        self.assertLess(len(row), 8192)
+        self.assertTrue(refresh.is_limit_error(json.loads(row)))
 
     def test_duplicate_registrations_require_the_source_process(self):
         path = self.fixture.home / 'sessions' / '101.json'
