@@ -502,6 +502,16 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual(runner.typed, [])
 
+    def test_an_exited_child_nobody_reaped_is_not_background_work(self):
+        """끝났는데 거둬지지 않은 자식(<defunct>)은 일하지 않으므로 기다리지 않고 다시 띄운다(11-27 android 세션이 이것 때문에 12시간 멈춤)."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = FakeRunner(fixture, children='201 101 <defunct>\n')
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
     def test_waiting_background_work_backs_off_process_snapshots(self):
         """오래 도는 작업은 전체 ps를 매 3초 반복하지 않고 점차 30초까지 늦춘다."""
         fixture = self.fixture()

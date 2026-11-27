@@ -478,7 +478,9 @@ def background_work(session, children, projects_dir, now, runner=subprocess.run,
     servers, stack = [], [session['pid']]
     while stack:
         for child, name in children.get(stack.pop(), []):
-            if name == 'caffeinate':
+            # ps shows a child that exited but was never reaped as <defunct>: `/restart` execs in
+            # place, and a child of the image before it stayed so for a day (2026-11-27).
+            if name in ('caffeinate', '<defunct>'):
                 continue
             # Ordinary task shells remain busy. A shell that wraps an identifiable MCP server and
             # every other child must talk over stdio streams like Claude Code's own MCP servers
