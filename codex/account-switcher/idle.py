@@ -23,7 +23,7 @@ import uuid
 from policy import UsageUnavailable
 from runtime import peer_process
 from state import DRAIN_REPORT, save
-from unix_ws import UnixWebSocket, read_handshake
+from unix_ws import UnixWebSocket, read_handshake, wait_ready
 
 
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
@@ -479,6 +479,7 @@ class Proxy:
         self.client_requests = {}
         self.server_requests = {}
         self.request_sizes = {}
+        self.cancelled_requests = set()
         self.request_bytes = 0
         self.discoveries = {}
         self.wake_dirty = True
@@ -517,7 +518,7 @@ class Proxy:
         self.global_transitions = {key: until for key, until in self.global_transitions.items()
                                    if until > now}
         return (owner not in self.wakeups and owner not in self.wake_requests and owner not in self.resuming
-                and not self.events.blocks(owner) and not self.discoveries
+                and not self.events.blocks(owner) and owner not in self.discoveries
                 and not self.owner_counts[owner] and not self.global_transitions)
 
     def request(self, method, params):
@@ -617,20 +618,23 @@ class Proxy:
         self.events.put((side, payload, route))
 
     def run(self, owner_exited=None):
-        writers = []
-        for side, transport in (('client', self.client), ('server', self.upstream)):
-            outgoing = ForwardQueue(self.request_byte_limit // 2)
-            self.writers[side] = outgoing
-            writer = threading.Thread(target=self.write_messages, args=(outgoing, transport), daemon=True)
-            writer.start()
-            writers.append(writer)
-        readers = [threading.Thread(target=self.read, args=(side, transport), daemon=True)
-                   for side, transport in (("client", self.client), ("server", self.upstream))]
-        for reader in readers:
-            reader.start()
+        writers, readers = [], []
         next_check = time.monotonic() + 1
         next_owner_check = 0
         try:
+            try:
+                for side, transport in (('client', self.client), ('server', self.upstream)):
+                    outgoing = ForwardQueue(self.request_byte_limit // 2)
+                    self.writers[side] = outgoing
+                    writer = threading.Thread(target=self.write_messages, args=(outgoing, transport), daemon=True)
+                    writer.start()
+                    writers.append(writer)
+                for side, transport in (('client', self.client), ('server', self.upstream)):
+                    reader = threading.Thread(target=self.read, args=(side, transport), daemon=True)
+                    reader.start()
+                    readers.append(reader)
+            except RuntimeError as error:
+                raise OSError('Could not start proxy workers') from error
             while True:
                 if owner_exited is not None and time.monotonic() >= next_owner_check:
                     if owner_exited():
@@ -670,7 +674,7 @@ class Proxy:
                 self.close()
             for reader in readers:
                 reader.join(timeout=2)
-            for outgoing in self.writers.values():
+            for outgoing in list(self.writers.values())[:len(writers)]:
                 outgoing.put((None, None))
             for writer in writers:
                 writer.join(timeout=2)
@@ -841,17 +845,24 @@ class Proxy:
         self.next_wake_check = min(future, default=0)
 
     def inspect_threads(self, now):
-        for thread_id in list(self.discoveries):
+        for thread_id, retry_at in list(self.discoveries.items()):
+            if retry_at is not None and now < retry_at:
+                continue
+            self.discoveries.pop(thread_id)
+            self.discoveries[thread_id] = now + 5
             try:
                 thread = (yield 'thread/read', {'threadId': thread_id})['thread']
-            finally:
-                self.discoveries.pop(thread_id, None)
+            except (GeneratorExit, UsageUnavailable):
+                self.discoveries[thread_id] = time.monotonic() + 5
+                raise
+            self.discoveries.pop(thread_id, None)
             if thread.get('parentThreadId') and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
             elif not thread.get('parentThreadId'):
                 if len(self.external_roots) >= self.request_limit:
                     self.external_roots.pop(next(iter(self.external_roots)))
                 self.external_roots[thread_id] = time.monotonic() + 300
+            break
         yield from self.idle.inspect(now)
 
     def cancel_inspection(self, error=None):
@@ -904,6 +915,8 @@ class Proxy:
     def forward_client(self, message, payload):
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
+        if not method and self.discard_cancelled('server', message.get('id')):
+            return
         if method == "initialized":
             self.initialized = True
         if method and thread_id and method != 'thread/unarchive':
@@ -943,6 +956,10 @@ class Proxy:
     def forward_server(self, message, payload):
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
+        if not method and self.discard_cancelled('client', message.get('id')):
+            return
+        if method in ('thread/archived', 'thread/deleted') and thread_id:
+            self.cancel_thread_requests(thread_id)
         if method in ('thread/archived', 'thread/deleted') or (method == 'thread/closed' and thread_id not in self.idle.sleeping):
             self.external_roots.pop(thread_id, None)
             self.explicit_resumes.pop(thread_id, None)
@@ -1052,7 +1069,7 @@ class Proxy:
                 and self.external_roots.get(thread_id, 0) <= time.monotonic()):
             if len(self.discoveries) >= self.request_limit:
                 raise OSError('Too many undiscovered threads')
-            self.discoveries[thread_id] = None
+            self.discoveries.setdefault(thread_id, None)
         self.send('client', payload)
 
     def report_drain(self):
@@ -1082,9 +1099,28 @@ class Proxy:
                 self.idle.realtime.discard(owner)
             self.idle.touch(owner, time.monotonic())
 
+    def discard_cancelled(self, side, request_id):
+        key = (side, request_id)
+        if key in self.cancelled_requests:
+            self.cancelled_requests.remove(key)
+            return True
+        return False
+
+    def cancel_thread_requests(self, thread_id):
+        for (side, request_id), owner in list(self.request_owners.items()):
+            if owner != thread_id:
+                continue
+            if len(self.cancelled_requests) >= self.request_limit:
+                raise OSError('Reconnect to discard outstanding deleted-thread replies')
+            self.cancelled_requests.add((side, request_id))
+            (self.client_requests if side == 'client' else self.server_requests).pop(request_id, None)
+            self.release_request(side, request_id)
+            self.send(side, json.dumps({'id': request_id, 'error': {
+                'code': -32600, 'message': 'Thread no longer available'}}).encode())
+
     def retain_request(self, side, request_id, size, owner=None):
         key = (side, request_id)
-        if (key in self.request_sizes or len(self.request_sizes) >= self.request_limit
+        if (key in self.cancelled_requests or key in self.request_sizes or len(self.request_sizes) >= self.request_limit
                 or self.request_bytes + size > self.request_byte_limit):
             raise OSError('Too many pending proxy requests')
         self.request_sizes[key] = size
@@ -1120,7 +1156,7 @@ def start_proxy(upstream, delay):
         )
         os.close(write_fd)
         write_fd = None
-        if select.select([read_fd], [], [], 10)[0] and os.read(read_fd, 1) == b'1' and process.poll() is None:
+        if wait_ready([read_fd], timeout=10) and os.read(read_fd, 1) == b'1' and process.poll() is None:
             return endpoint
         raise UsageUnavailable("Idle resource proxy did not start")
     except BaseException:

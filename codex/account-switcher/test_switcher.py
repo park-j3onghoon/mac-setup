@@ -132,10 +132,12 @@ class LauncherTest(unittest.TestCase):
     def test_stopped_service_status_honors_saved_personal_preference(self):
         """서비스가 꺼져 있어도 다음 실행에서 선택할 개인 계정을 표시한다."""
         output = StringIO()
-        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}}
-                     for percent in (76, 0)]
+        ids = {name: name for name in ('company', 'personal')}
+        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}, "account_id": name}
+                     for name, percent in zip(ids, (76, 0))]
         with patch("service.running", return_value=False), \
              patch.object(launcher, "load", return_value={"preferred": "personal"}), \
+             patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
              patch.object(launcher, "read_snapshot", side_effect=snapshots), \
              redirect_stdout(output):
             launcher.show_status()

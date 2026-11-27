@@ -40,7 +40,7 @@ class WebSocketTest(unittest.TestCase):
             next(client.messages())
 
     def setUp(self):
-        ready = patch('unix_ws.select.select', side_effect=lambda read, write, *_: (read, write, []))
+        ready = patch('unix_ws.wait_ready', side_effect=lambda objects, **opts: objects)
         ready.start()
         self.addCleanup(ready.stop)
 

@@ -194,7 +194,8 @@ class ProxyTest(unittest.TestCase):
 
         self.proxy.inspect_idle()
 
-        self.assertEqual(list(self.proxy.discoveries), ['next'])
+        self.assertEqual(list(self.proxy.discoveries), ['next', 'first'])
+        self.assertGreater(self.proxy.discoveries['first'], 0)
         self.proxy.inspect_idle()
         request = json.loads(self.server.send.call_args.args[0])
         self.assertEqual(request['params'], {'threadId': 'next'})
@@ -238,6 +239,19 @@ class ProxyTest(unittest.TestCase):
         }}})
         self.proxy.inspect_idle()
         self.assertEqual(self.proxy.idle.threads['child']['parent'], 'thread')
+
+    def test_deleted_owner_settles_both_directions_and_discards_late_replies(self):
+        self.send_client({'id': 1, 'method': 'thread/read', 'params': {'threadId': 'old'}})
+        self.send_server({'id': 2, 'method': 'fixture/approval', 'params': {'threadId': 'old'}})
+        self.send_server({'method': 'thread/deleted', 'params': {'threadId': 'old'}})
+        self.assertEqual(self.proxy.request_bytes, 0)
+        self.assertEqual(self.proxy.owner_counts['old'], 0)
+        self.client.send.reset_mock()
+        self.server.send.reset_mock()
+        self.send_server({'id': 1, 'result': {}})
+        self.send_client({'id': 2, 'result': {}})
+        self.client.send.assert_not_called()
+        self.server.send.assert_not_called()
 
     def test_pending_request_limit_releases_capacity_after_responses(self):
         """양방향 요청이 상한에 닿으면 거절하고 응답 또는 승인 해결 뒤에는 용량을 돌려준다."""

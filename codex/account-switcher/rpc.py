@@ -100,7 +100,7 @@ class Rpc:
         self.reader_wakeup = None
         self.workers = set()
         self.cleanup_lock = threading.Lock()
-        self.timeouts = 0
+        self.timeouts = {}
         if socket_path:
             self.websocket = UnixWebSocket(socket_path)
         else:
@@ -212,15 +212,15 @@ class Rpc:
             except queue.Empty as error:
                 if method.endswith(('/read', '/list', '/get')):
                     with self.lock:
-                        self.timeouts += 1
-                        stalled = self.timeouts >= 2
+                        self.timeouts[method] = self.timeouts.get(method, 0) + 1
+                        stalled = self.timeouts[method] >= 2
                     if stalled:
                         self.close()
                 raise UsageUnavailable(f"Codex {method} timed out") from error
             if message.get('_connection_closed'):
                 raise UsageUnavailable('Codex connection ended')
             with self.lock:
-                self.timeouts = 0
+                self.timeouts.pop(method, None)
             if "error" in message:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
@@ -322,11 +322,12 @@ class Rpc:
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     return
+                search = len(buffered)
                 buffered.extend(chunk)
                 start = 0
-                while (end := buffered.find(b'\n', start)) != -1:
+                while (end := buffered.find(b'\n', search)) != -1:
                     yield buffered[start:end]
-                    start = end + 1
+                    start = search = end + 1
                 del buffered[:start]
 
     @staticmethod

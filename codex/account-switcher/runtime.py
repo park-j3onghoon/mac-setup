@@ -344,7 +344,7 @@ class Runtime:
         self.next_subscription_scan = 0
         self.new_subscriptions = set()
         self.release_retries = {}
-        self.release_progress = None
+        self.release_progress = {}
         self.settled_threads = {}
 
     def start(self, *, restore_account=None):
@@ -649,7 +649,7 @@ class Runtime:
             return False
         if self.client.closed:
             self.release_ids.clear()
-            self.release_progress = None
+            self.release_progress.clear()
             self.release_cursor = None
             return True
         deadline = time.monotonic() + 2
@@ -677,9 +677,10 @@ class Runtime:
             thread_id = self.release_ids[0]
             params = {'threadId': thread_id}
             stamp = (thread_id, self.client, self.activity_serial)
-            if self.release_progress is None or self.release_progress[0] != stamp:
-                self.release_progress = stamp, {}
-            completed = self.release_progress[1]
+            progress = self.release_progress.get(thread_id)
+            if progress is None or progress[0] != stamp:
+                self.release_progress[thread_id] = progress = stamp, {}
+            completed = progress[1]
 
             def inspect(method, arguments):
                 if method not in completed:
@@ -705,19 +706,18 @@ class Runtime:
             except RpcRejected as error:
                 if not error.thread_missing:
                     self.release_ids.popleft()
-                    self.release_progress = None
+                    self.release_progress.pop(thread_id, None)
                     self.release_retries[thread_id] = time.monotonic() + 5
                     raise
             except (UsageUnavailable, OSError):
-                if completed and time.monotonic() >= deadline:
-                    return False
                 self.release_ids.popleft()
-                self.release_progress = None
+                if time.monotonic() < deadline:
+                    self.release_progress.pop(thread_id, None)
                 self.release_retries[thread_id] = time.monotonic() + 5
                 raise
             self.release_retries.pop(thread_id, None)
             self.release_ids.popleft()
-            self.release_progress = None
+            self.release_progress.pop(thread_id, None)
         return not self.release_ids and not self.release_cursor and not self.release_retries
 
     def take_limit_failure(self):
@@ -951,7 +951,9 @@ class Runtime:
 
     def continue_thread(self, thread_id, client):
         if thread_id in self.invalid_receipts or self.followup_key(thread_id) in self.invalid_followups:
-            return
+            self.load_continuations()
+            if thread_id in self.invalid_receipts or self.followup_key(thread_id) in self.invalid_followups:
+                return
         with self.activity_lock:
             cached = self.settled_threads.get(thread_id)
             if cached and cached[0] is client and time.monotonic() < cached[1]:
@@ -1056,7 +1058,10 @@ class Runtime:
         self.uncertain_periods = {key: value for key, value in self.uncertain_periods.items()
                                   if key in self.uncertain_continuations}
         if self.continuation_path:
-            receipts = dict(self.invalid_receipts)
+            receipts = {}
+            if self.invalid_receipts:
+                latest = read_checkpoint(self.continuation_path)
+                receipts.update({key: latest[key] for key in self.invalid_receipts if key in latest})
             receipts.update({key: {'turn_id': turn, 'period': self.uncertain_periods[key]}
                              if key in self.uncertain_periods else turn
                              for key, turn in self.uncertain_continuations.items()})

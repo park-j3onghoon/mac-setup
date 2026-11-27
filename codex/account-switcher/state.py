@@ -75,6 +75,8 @@ def snapshot(result, observed_at=None):
 
 def record(previous, current):
     previous = previous or {}
+    if current.get('account_id') and previous.get('account_id') not in (None, current['account_id']):
+        previous = {}
     if previous.get('observed_at', 0) > current.get('observed_at', 0):
         previous, current = current, previous
     current = dict(current, windows={name: dict(w) for name, w in current['windows'].items()})

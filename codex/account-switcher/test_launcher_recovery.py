@@ -83,6 +83,25 @@ class DirectSelectionTests(unittest.TestCase):
             self.assertEqual(launcher.direct_usages({}, self.settings), {'company': 5})
         self.assertEqual([call.args[1] for call in read.call_args_list], [self.homes['company']])
 
+    def test_duplicate_status_fails_without_forecasting_a_profile(self):
+        login(self.homes['personal'], 'company')
+        with patch('service.running', return_value=False), patch.object(launcher, 'read_snapshot') as read:
+            self.assertEqual(launcher.show_status(self.settings), 1)
+            read.assert_not_called()
+
+    def test_nonfinite_idle_seconds_fails_before_contacting_supervisor(self):
+        for value in ('nan', 'inf', '-1'):
+            with patch.dict(launcher.os.environ, {'CODEX_IDLE_SECONDS': value}), patch('service.ensure') as ensure:
+                with self.assertRaises(UsageUnavailable):
+                    launcher.launch_automatic([])
+                ensure.assert_not_called()
+
+    def test_local_provider_does_not_require_shared_settings(self):
+        with patch.dict(launcher.os.environ, {}, clear=True), patch.object(launcher.os, 'execv', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                launcher.main(['--oss', '--local-provider=ollama'])
+            launcher.load_settings.assert_not_called()
+
     def test_known_duplicate_rejected_without_quota_call(self):
         login(self.homes['personal'], 'company')
         with patch.object(launcher, 'read_snapshot') as read, self.assertRaisesRegex(UsageUnavailable, 'duplicated'):

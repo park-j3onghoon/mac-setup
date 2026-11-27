@@ -5,7 +5,7 @@ import hashlib
 from contextlib import nullcontext
 from functools import lru_cache
 import os
-import select
+import selectors
 import socket
 import struct
 import threading
@@ -20,6 +20,14 @@ def xor_table(key):
     return bytes(value ^ key for value in range(256))
 
 
+def wait_ready(objects, *, writing=False, timeout=None):
+    event = selectors.EVENT_WRITE if writing else selectors.EVENT_READ
+    with selectors.DefaultSelector() as selector:
+        for item in objects:
+            selector.register(item, event)
+        return [key.fileobj for key, _ in selector.select(timeout)]
+
+
 def write_all(connection, parts, deadline, cancel=None, guard=None):
     written = 0
     try:
@@ -31,7 +39,7 @@ def write_all(connection, parts, deadline, cancel=None, guard=None):
                 timeout = deadline - time.monotonic()
                 if timeout <= 0 or cancel is not None and cancel.is_set():
                     raise TimeoutError('Codex transport write timed out')
-                if not select.select([], [connection], [], min(.05, timeout) if cancel is not None else timeout)[1]:
+                if not wait_ready([connection], writing=True, timeout=min(.05, timeout) if cancel is not None else timeout):
                     if cancel is not None:
                         continue
                     raise TimeoutError('Codex transport write timed out')
@@ -67,7 +75,7 @@ def read_handshake(connection, deadline=None, owner_watch=None):
         if remaining <= 0:
             raise TimeoutError("WebSocket handshake timed out")
         if owner_watch is not None:
-            ready, _, _ = select.select([connection, owner_watch], [], [], remaining)
+            ready = wait_ready([connection, owner_watch], timeout=remaining)
             if owner_watch in ready:
                 raise EOFError("Terminal exited during WebSocket handshake")
             if not ready:
@@ -173,7 +181,7 @@ class UnixWebSocket:
                 self._apply_deadline()
                 data = self.socket.recv(max(4096, min(65536, remaining)))
             except BlockingIOError:
-                select.select([self.socket], [], [])
+                wait_ready([self.socket], timeout=max(0, self.deadline - time.monotonic()) if self.deadline else None)
                 continue
             if not data:
                 raise EOFError("Codex socket closed")

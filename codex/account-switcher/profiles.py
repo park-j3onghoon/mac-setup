@@ -14,7 +14,7 @@ import time
 
 from policy import DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable
 from rpc import Rpc
-from state import RUNTIME, load, read_checkpoint, save, snapshot
+from state import RUNTIME, load, lock_before, read_checkpoint, save, snapshot
 from switchcore.choices import pick
 from switchcore.policy import POLICIES, SwitchPolicy
 
@@ -113,12 +113,12 @@ class RegistrationMismatch(UsageUnavailable):
     pass
 
 
-def registered_accounts(homes, runtime_dir, previous_state=None, *, registration=None):
+def registered_accounts(homes, runtime_dir, previous_state=None, *, registration=None, deadline=None, persist=True):
     directory = Path(runtime_dir)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / 'profile-bindings.json'
     with (directory / 'profile-bindings.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_before(lock, time.monotonic() + 20 if deadline is None else deadline)
         bindings = read_checkpoint(path)
         if not all(isinstance(value, str) and value for value in bindings.values()):
             raise UsageUnavailable('Invalid saved workspace registration')
@@ -149,7 +149,7 @@ def registered_accounts(homes, runtime_dir, previous_state=None, *, registration
                     bindings[name] = credentials(home)['chatgptAccountId']
                 except UsageUnavailable:
                     continue
-        if bindings != original:
+        if persist and bindings != original:
             save(bindings, path, durable=True)
         return bindings
 
@@ -217,10 +217,10 @@ class Profile:
             original = value['accessToken']
             backing_off = (self.failed_refresh and self.failed_refresh[0] == original
                            and time.monotonic() < self.failed_refresh[1])
-            if backing_off and value['expires'] <= time.time():
+            if backing_off and self.failed_refresh[2] and not force and value['expires'] <= time.time():
                 raise LoginExpired(f"The saved {self.name} login has expired")
             refresh = (generation == self.refresh_generation if force else
-                       value['expires'] < time.time() + 300 and not backing_off)
+                       value['expires'] < time.time() + 300 and (not backing_off or value['expires'] <= time.time()))
             if refresh:
                 try:
                     client = self._connect(cancel)
@@ -235,14 +235,14 @@ class Profile:
                     value = credentials(self.home)
                     if force or value['expires'] <= time.time():
                         raise
-                    self.failed_refresh = (original, time.monotonic() + 60)
+                    self.failed_refresh = (original, time.monotonic() + 60, False)
                 else:
                     value = credentials(self.home)
                     if force and value['accessToken'] == original:
                         raise RefreshUnconfirmed('Forced refresh returned the rejected credential')
                     self.failed_refresh = None
                 if value['expires'] <= time.time():
-                    self.failed_refresh = (value['accessToken'], time.monotonic() + 60)
+                    self.failed_refresh = (value['accessToken'], time.monotonic() + 60, True)
                     raise LoginExpired(f"The saved {self.name} login is still expired after refresh")
             if value["chatgptAccountId"] != self.account_id:
                 raise RegistrationMismatch(f"The saved {self.name} workspace changed")
