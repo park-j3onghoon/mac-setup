@@ -14,9 +14,11 @@ from storage import LockBusy, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
 from switchcore.policy import POLICIES, Decision, poll_interval
 from switchcore.quota import Usage, Window
+from weekly_policy import EarliestResetPolicy
 
 
 DEFAULT_POLICY_NAME = 'priority'
+CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 
 
 def matches_identity(account, actual):
@@ -56,7 +58,7 @@ def validate_config(config):
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or not low <= value <= high):
             raise SwitcherError(f'Invalid switcher setting: {key}')
-    for kind, choices, default in (('policy', POLICIES, DEFAULT_POLICY_NAME),
+    for kind, choices, default in (('policy', CLAUDE_POLICIES, DEFAULT_POLICY_NAME),
                                    ('terminal', TERMINALS, DEFAULT_TERMINAL)):
         try:
             pick(kind, config.get(kind, default), choices)
@@ -79,7 +81,7 @@ class Switcher:
         self.config, self.state, self.live = config, state, live
         self.vault, self.api = vault, api
         self.accounts = (config['primary'], config['fallback'])
-        self.policy = pick('policy', config.get('policy', DEFAULT_POLICY_NAME), POLICIES)(
+        self.policy = pick('policy', config.get('policy', DEFAULT_POLICY_NAME), CLAUDE_POLICIES)(
             config['threshold'], config['poll_seconds'])
 
         self._last_preference = None
@@ -87,15 +89,19 @@ class Switcher:
     def account_key(self, email):
         return next((e for e in self.accounts if email_key(email) == email_key(e)), email)
 
+    def valid_preference(self, value):
+        return isinstance(value, dict) and (not value or
+            ('preferred' in value and self.account_key(value['preferred']) in (*self.accounts, None)))
+
     def preference(self):
         try:
             value = self.state.load('preference')
-            if value and self.account_key(value.get('preferred')) not in self.accounts:
+            if not self.valid_preference(value):
                 raise SwitcherError('Preferred account is not configured')
         except (OSError, ValueError, SwitcherError):
             if self._last_preference is None:
                 saved = self.state.load('runtime').get('last_preference')
-                if saved == {} or (isinstance(saved, dict) and self.account_key(saved.get('preferred')) in self.accounts):
+                if self.valid_preference(saved):
                     self._last_preference = saved
             if self._last_preference is not None:
                 return self._last_preference
@@ -518,12 +524,11 @@ class Switcher:
             except KeychainError:
                 # Only the switcher's saved bundle is accessed in this per-candidate block.
                 errors[candidate] = 'saved_credential_unavailable'
-        preferred = self.account_key(preference.get('preferred', self.config['primary']))
-        if preferred not in self.accounts:
-            raise SwitcherError('Preferred account is not configured')
-        fallback = next(candidate for candidate in self.accounts if candidate != preferred)
+        preferred = self.account_key(preference.get('preferred'))
+        first = preferred or self.config['primary']
+        fallback = next(candidate for candidate in self.accounts if candidate != first)
         now = clock()
-        decision = self.policy.choose((preferred, fallback), email, readings, now)
+        decision = self.policy.choose((first, fallback), email, readings, now, pinned=preferred is not None)
         if active_error is not None:
             other = next(key for key in self.accounts if key != email)
             if (active_error.status == 401 and self.vault.read(email) == active and other in readings
@@ -552,11 +557,13 @@ class Switcher:
                 report['identity_changed'] = True
             runtime['verified_active'] = email
         runtime.update(active=email, sampled_at=now, usage=report['usage'], errors=errors,
+                       policy=self.config.get('policy', DEFAULT_POLICY_NAME),
                        preferred=preferred, last_preference=preference, target=decision.target,
                        error_stages=stages, oauth_errors=oauth_errors)
         if getattr(self, 'writer_daemon', False):
             runtime['observed_at'] = now
-        if email == preferred and decision.target == email:
+        acknowledge = decision.target is not None and preferred in (None, decision.target)
+        if acknowledge and decision.target == email:
             runtime['preference_at'] = preference.get('requested_at')
         self.state.save('runtime', runtime)
         if decision.target and decision.target != email:
@@ -569,7 +576,7 @@ class Switcher:
                 if not report['switched']:
                     report['reason'] = 'preference_replaced'
         self.state.save('last_report', report)
-        if report['switched'] and decision.target == preferred:
+        if report['switched'] and acknowledge:
             runtime = self.state.load('runtime')
             runtime['preference_at'] = preference.get('requested_at')
             self.state.save('runtime', runtime)

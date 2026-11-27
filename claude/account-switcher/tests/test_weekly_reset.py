@@ -1,0 +1,68 @@
+import tempfile
+import unittest
+
+from helpers import NOW, make_app
+from switchcore.quota import Usage, Window
+
+
+class WeeklyResetTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        app = make_app(folder.name)
+        self.app = type(app)(dict(app.config, policy='earliest-reset'), app.state, app.live, app.vault, app.api)
+        self.personal, self.work = self.app.accounts
+        self.readings = {
+            'token-personal': [Window('five_hour', 2, NOW + 500), Window('seven_day', 39, NOW + 8000)],
+            'token-work': [Window('seven_day', 53, NOW + 4000)],
+        }
+        self.app.api.usage = lambda oauth, now: Usage(now, tuple(self.readings[oauth['accessToken']]))
+
+    def test_earlier_week_then_reserve_then_release_then_short_window_reset(self):
+        for work, short, target in [(53, 2, self.work), (86.9, 40, self.work), (87, 40, self.personal),
+                                    (88, 95, self.work), (89, 0, self.personal), (95, 95, None)]:
+            with self.subTest(work=work, short=short):
+                self.readings['token-work'][0] = Window('seven_day', work, NOW + 4000)
+                self.readings['token-personal'][0] = Window('five_hour', short, NOW + 500)
+                self.assertEqual(self.app.tick(now=NOW)['target'], target)
+
+    def test_order_changes_after_the_weekly_reset_and_model_limit_still_binds(self):
+        self.readings['token-work'] = [Window('seven_day', 0, NOW + 12000)]
+        self.assertEqual(self.app.tick(now=NOW)['target'], self.personal)
+        self.readings['token-personal'].append(Window('model', 95, NOW + 20000))
+        self.assertEqual(self.app.tick(now=NOW)['target'], self.work)
+
+    def test_unknown_weekly_deadline_holds_current_account(self):
+        for incomplete in ([], [Window('seven_day', 10, None)], [Window('seven_day', 10, NOW - 1)]):
+            with self.subTest(windows=incomplete):
+                self.readings['token-work'] = incomplete
+                report = self.app.tick(apply=True, now=NOW)
+                self.assertFalse(report['switched'])
+                self.assertIsNone(report['target'])
+                self.assertEqual(self.app.state.load('runtime')['active'], self.personal)
+
+    def test_scoped_deadline_and_short_reset_do_not_change_weekly_priority(self):
+        self.readings['token-work'].append(Window('model', 0, NOW + 30000))
+        self.assertEqual(self.app.tick(now=NOW)['target'], self.work)
+        self.readings['token-work'][0] = Window('seven_day', 87, NOW + 4000)
+        self.readings['token-personal'][1] = Window('seven_day', 95, NOW + 8000)
+        self.assertEqual(self.app.tick(now=NOW)['target'], self.work)
+
+    def test_missing_reading_after_reapply_is_not_acknowledged(self):
+        self.app.state.save('preference', {'preferred': None, 'requested_at': NOW, 'immediate': True})
+        self.readings['token-work'] = []
+        self.app.tick(apply=True, now=NOW)
+        self.assertIsNone(self.app.state.load('runtime').get('preference_at'))
+
+    def test_manual_preference_survives_restart_and_reapply_acknowledges_the_actual_account(self):
+        self.app.state.save('preference', {'preferred': self.personal, 'requested_at': NOW, 'immediate': True})
+        self.assertEqual(self.app.tick(apply=True, now=NOW)['target'], self.personal)
+        request = {'preferred': None, 'requested_at': NOW + 1, 'immediate': True}
+        self.app.state.save('preference', request)
+        report = self.app.tick(apply=True, now=NOW + 1)
+        self.assertTrue(report['switched'])
+        runtime = self.app.state.load('runtime')
+        self.assertEqual((runtime['active'], runtime['preferred'], runtime['preference_at']),
+                         (self.work, None, NOW + 1))
+        restarted = type(self.app)(self.app.config, self.app.state, self.app.live, self.app.vault, self.app.api)
+        self.assertEqual(restarted.tick(now=NOW + 2)['target'], self.work)
