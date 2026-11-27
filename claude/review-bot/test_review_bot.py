@@ -205,7 +205,7 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
 
         allow = json.loads(self.run_claude.call_args.args[1].read_text())['permissions']['allow']
-        self.assertTrue({'Bash(sort -u)', 'Bash(grep -c .)', 'Bash(printf *)'} <= set(allow))
+        self.assertTrue({'Bash(sort -u)', 'Bash(grep -c .)'} <= set(allow))
 
     def test_request_after_my_review_is_reviewed_from_my_last_reviewed_commit(self):
         """내가 리뷰한 PR에 다시 요청이 오면 클론을 최신화한 뒤 내 마지막 리뷰 커밋부터의 증분으로 리뷰한다."""

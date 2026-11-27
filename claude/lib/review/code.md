@@ -1,6 +1,6 @@
 ## 1. 보안
 
-`~/.claude/lib/review/security-gate.md`를 Read하고 그 항목을 판정한다.
+보안 리뷰어를 따로 배정했으면 이 절의 판정과 출력은 그 리뷰어가 맡는다. 그 밖에는 코드 공통 리뷰어가 `~/.claude/lib/review/security-gate.md`를 Read하고 판정한다.
 
 ## 2. 정확성
 

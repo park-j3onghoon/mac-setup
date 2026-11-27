@@ -82,7 +82,7 @@ AskUserQuestion 한 번에 묻는 리뷰마다 질문 하나를 넣는다. 질�
 
    - 사내 AI 리뷰 봇: `~/.claude/lib/review-bots/index.md`의 지적 모으기 절대로 모은다.
 2. 확인: 지적마다 지금 HEAD의 해당 코드를 읽어 지적이 맞는지와 이미 처리됐는지 본다. 틀렸거나 이미 처리된 지적은 남김으로 두고 근거 파일:라인을 적는다.
-3. 반영: `~/.claude/lib/review/apply.md`를 Read하고 남김이 아닌 지적에 수행한다. 반영한 수정은 커밋 전 검증을 통과시킨 뒤 `~/.claude/lib/pr-rules.md`의 커밋 규칙대로 새 커밋으로 남긴다.
+3. 반영: `~/.claude/lib/review/apply.md`를 Read하고 남김이 아닌 지적에 수행한다. 보류한 커밋이나 미검증 수정이 있으면 남은 작업을 알리고 멈춘다.
 4. push: 새 커밋이 있으면 `~/.claude/lib/push.md`의 push 절과 PR 갱신 절을 수행한다. PR 작성자는 `gh pr view {번호} --json author --jq .author.login`으로 정한다. 사용자가 push하기로 했으면 push 출력이 대화에 들어온 뒤 다음으로 간다.
 5. 답글: 지적마다 결과를 `~/.claude/lib/pr-rules.md` 리뷰 대응 절대로 답한다. 줄 코멘트는 그 스레드에 답하고, 줄 코멘트가 아닌 지적은 리뷰어마다 PR 코멘트 하나에 모아 답한다. 답글은 파일로 써서 넘긴다.
 

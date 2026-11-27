@@ -1,6 +1,6 @@
 모든 발견에 조치한다: 고치거나, 묻거나, 남기는 이유를 적는다. 편집과 명령은 부른 쪽이 정한 작업 디렉토리에서 한다.
 
-`~/.claude/lib/coding/tests.md`와 `~/.claude/lib/pr-rules.md`를 Read하고 버그 수정은 테스트 예외에 해당하지 않는 한 먼저 red를 확인한 뒤 고친다. 구조 변경과 동작 변경을 함께 반영할 때는 `~/.claude/lib/coding/process.md`의 Two hats대로 나누고, 각 묶음을 검증 후 새 커밋으로 남긴 뒤 다음 묶음을 반영한다.
+`~/.claude/lib/coding/tests.md`를 Read하고 버그 수정은 테스트 예외에 해당하지 않는 한 먼저 red를 확인한다. 구조 변경은 Refactoring equivalence로 검증하고 동작 변경과 별도 묶음으로 반영한다. 수정 묶음마다 `~/.claude/lib/pr-rules.md`의 커밋 전 검증을 통과시킨 뒤 새 커밋으로 남기고 호출자에게 검증 결과와 커밋 해시를 넘긴다. 사용자가 커밋을 미뤘거나 검증이 끝나지 않았으면 작업 트리에 수정분을 두고 그 상태를 넘긴다.
 
 1. 기존 패턴 확인: `~/.claude/lib/coding/process.md`를 Read하고 Existing patterns first를 발견에 적용한다.
 2. 분류: AUTO-FIX = 작업 레포의 관례나 `~/.claude/lib/coding/index.md` 규칙으로 답이 정해지는 코드 레벨 수정(import 정리, 오타, 누락 필드, 모듈 안 구조·이름·오류 처리). ASK = 시스템·데이터 레벨 결정이 필요한 것(`~/.claude/lib/work-style.md`의 묻는 것과 정하는 것 절). 새로 넣자는 방어 코드(assert, 중복 `updated_count` 검사, 손으로 넣는 `updated_at`)는 그 경우가 실제로 생기는 근거(계약·코드 경로·데이터)가 있으면 원인을 고치는 수정으로, 없으면 남김으로 분류하고, 어느 쪽이든 DB 스키마(`ON UPDATE CURRENT_TIMESTAMP`)나 프레임워크(Django `auto_now`)가 이미 처리하는지 확인한 결과를 적는다. 남김 = 고치지 않을 INFO 또는 적용 규칙·승인된 판단과 대조해 위반이 아닌 것으로 확인한 발견. 남김은 적용 규칙이나 승인 출처 등 이유를 한 줄로 적는다. 이 대조는 발견의 출처나 출처 수와 관계없이 모두 적용한다.
