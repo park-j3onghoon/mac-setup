@@ -231,7 +231,9 @@ Claude에게 이전 결과를 확인하고 살아 있는 프로세스는 기다�
 - 작업 판정: 셸 자식(Bash 작업, Monitor)과 실행 중인 하위 에이전트를 작업으로 본다. 다른 자식은
   fd 0과 1이 모두 파이프나 유닉스 소켓일 때만 stdio 서버(MCP 등)로 보고 작업에서 뺀다. Bash와
   Monitor 작업은 그 자리에 `/dev/null`이나 작업 출력 파일이 있다(2026-11-23 plugin `uv run` MCP
-  서버를 이름으로 못 알아봐 모든 세션이 막혔다).
+  서버를 이름으로 못 알아봐 모든 세션이 막혔다). `caffeinate`와 끝났는데 거둬지지 않은 자식
+  (`<defunct>`)은 작업이 아니다. `/restart`는 같은 pid에서 exec하므로 그 전 이미지의 자식은 끝나도
+  거두는 쪽이 없다(2026-11-27 한도에 멈춘 세션이 이것 때문에 하루 동안 기다렸다).
 - 하위 에이전트: 대화 폴더의 `subagents/agent-<id>.meta.json`에 `finished: true`가 없고 세션
   프로세스가 시작된 뒤에 기록됐으면 실행 중이다. Claude Code는 끝나거나 실패하거나 멈춘 에이전트에
   이 표시를 남기고, `SendMessage`로 다시 깨우면 표시를 지운다. 하위 에이전트는 Claude 프로세스
@@ -239,7 +241,18 @@ Claude에게 이전 결과를 확인하고 살아 있는 프로세스는 기다�
 - 한도 멈춤 판정: 마지막 대화 항목이 한도 오류이거나, 정리 답 뒤 시스템 안내
   「Usage limit reached · …」이면 한도에 멈춘 것이다.
 - 빈 입력창 판정: 테두리 사이의 빈 `❯` 줄 아래 화면 마지막 줄이 모드 표시줄이면 빈 입력창이다.
-  그 사이에 붙는 작업 공간 이름과 한도 안내는 문구와 줄 수에 관계없이 본다.
+  그 사이에 붙는 작업 공간 이름과 한도 안내는 문구와 줄 수에 관계없이 본다. 모드 뒤에 붙는 상태
+  항목(에이전트 수, 브랜치 PR, 백그라운드 셸 수)은 무엇이든 받고, 응답 중 표시(`esc to interrupt`)가
+  있으면 빈 입력창으로 보지 않는다(2026-11-27 PR 브랜치 세션이 「· PR #번호」 때문에 멈췄다).
+- `/restart` 거부: Claude Code 2.1.331부터 `/restart`는 프로세스가 새로 받은 feature flag를 들고
+  있을 때만 열린다. 한도에 멈춘 세션은 그 값을 잃어 「Unknown command: /restart」로 거부했다
+  (2026-11-26~27 세션 3개에서 30번). 거부 기록이 대화 기록에 새로 생기면 `/exit`로 나가고, 세션을
+  띄운 셸이 창을 되찾은 뒤 그 프로세스의 argv(sysctl `KERN_PROCARGS2`)로 `--resume` 명령을 넣는다.
+  cmux가 붙인 인라인 `--settings` JSON은 그대로 넘긴다. 셸에서 뜬 세션이 아니거나 새 프로세스로
+  옮길 수 없는 옵션이 있으면 `restart_refused`로 남긴다.
+- 백그라운드 세션(`/background`나 `claude --bg`로 띄운 세션, 등록 `kind: bg`)은 다루지 않는다.
+  `/restart`가 없고, 유일한 재시작인 `claude respawn <id>`는 그 세션을 보던 창을 셸이나 세션 목록으로
+  떨어뜨린다. 한도에 멈추면 `claude respawn <id>`로 다시 띄운 뒤 세션을 열어 이어서 입력한다.
 - 입력: 마지막으로 빈 입력창을 확인한 뒤 cmux `terminal.paste` 한 요청으로 문자와 Enter를 보낸다
   (cmux 0.64.22). 확인과 전송 사이(약 0.01~0.02초)에 친 글은 섞일 수 있어서 이어하기 지시 끝에
   「직전 프롬프트가 부족하거나 이상하면 질문하고 이어서 해」를 붙인다. 다시 뜬 세션을 한도 선택창이
@@ -261,7 +274,7 @@ Claude에게 이전 결과를 확인하고 살아 있는 프로세스는 기다�
 훅이 띄운다. 모든 세션이 쉬는 동안에는 찾지 않고, 어느 세션이든 다음 턴이 끝나면 찾는다.
 `session-restarts.log`에서 `restarted`, `restarted_and_continued`, `restarted_continuation_deferred`,
 `continued_after_window`, `continuation_deferred`, `continuation_already_tried`,
-`restart_unconfirmed`, `not_ready`, `no_switch`, `session_ended` 결과를 확인할 수 있다.
+`restart_unconfirmed`, `restart_refused`, `not_ready`, `no_switch`, `session_ended` 결과를 확인할 수 있다.
 
 각 대화 맥락은 그대로 남는다. 별도 `CLAUDE_CONFIG_DIR`,
 환경변수 토큰, API 키, 외부 모델 제공자 설정이 있는 실행은 지원하지 않는다.
@@ -290,7 +303,10 @@ python3 -m unittest discover -s tests -v
 교체 대기·`no_switch`, 한도 멈춤 세션의 긴 백그라운드 작업 대기, 한도 선택창은 사용자에게 둠,
 재시작 미확인 보고, stdio MCP 서버 자식 제외, `finished` 표시와 프로세스 시작 시각으로 본 하위
 에이전트, 정리 답 뒤 한도 안내, 입력창 아래 한도 안내, 대기 기록을 이어받은 한도 멈춤 세션의 긴
-대기)을 포함한다. 2026-11-26 기준 270개 중 269개를 통과했고 Keychain 상호 운용 테스트 1개는 생략했다.
+대기, 모드 뒤 상태 항목, `<defunct>` 자식, `/restart` 거부 뒤 `/exit`와 `--resume`, 다른 프로세스
+argv 읽기)을 포함한다. 2026-11-27 기준 275개 중 274개를 통과했고 Keychain 상호 운용 테스트 1개는 생략했다.
+2026-11-27 시험 세션(cmux 작업 공간, 시험 상태 폴더)에서 `/exit` 뒤 `--resume`이 6.2초 만에 새
+pid로 떴고 `--settings` JSON과 `--model`, `--effort`, `--permission-mode`가 같았다.
 
 2026-11-13 16:04 시험 세션에서 턴이 끝난 뒤 훅이 `/restart`를 넣었고, 다시 뜬 세션이
 앞선 대화를 기억했으며 다음 턴에는 재시작하지 않았다. 실행 중 세션도 바뀐
