@@ -126,17 +126,25 @@ class Switcher:
     def read_usage(self, email, oauth, now):
         return self.request_metadata(email, 'usage', now, self.api.usage, oauth, now)
 
+    def ownership_record(self, bundle):
+        account = bundle['account']
+        role = self.accounts.index(self.account_key(account['emailAddress']))
+        identity = [account.get(k) for k in ('emailAddress', 'accountUuid', 'organizationUuid')]
+        generation = [bundle['oauth'].get(k) for k in ('accessToken', 'refreshToken')]
+        return 'verified-owner-' + str(role), oauth_generation([identity, generation])
+
     def verify_identity(self, bundle, now=None):
         account = bundle['account']
         cache = getattr(self, '_verified_identities', {})
-        identity = (fingerprint(bundle['oauth']), account.get('emailAddress'),
-                    account.get('accountUuid'), account.get('organizationUuid'))
+        record, identity = self.ownership_record(bundle)
         if cache.get(account.get('emailAddress')) == identity:
             return
         actual = self.request_metadata(self.account_key(account.get('emailAddress')),
                                        'profile', now, self.api.profile, bundle['oauth'])
         if not matches_identity(account, actual):
             raise SwitcherError('OAuth token ownership does not match the saved account')
+        if self.state.load(record).get('generation') != identity:
+            self.state.save(record, {'generation': identity})
         cache[account['emailAddress']] = identity
         self._verified_identities = cache
 
@@ -243,6 +251,9 @@ class Switcher:
         except ApiError as exc:
             if exc.status != 401:
                 raise
+            record, identity = self.ownership_record(bundle)
+            if self.state.load(record).get('generation') != identity:
+                raise ApiError('profile', 401, 0, 'owner_unverified') from None
         # The native login can change independently of the switcher's operation lock.
         # Reading metadata under Claude's locks also works for the no-UI measurement path.
         with self.live.locked():
@@ -339,8 +350,13 @@ class Switcher:
             if not allow_network:
                 return
             # A native refresh can replace the token between the credential and metadata writes.
-            actual = self.request_metadata(self.account_key(account['emailAddress']), 'profile', None,
-                                           self.api.profile, oauth)
+            limits = self.state.load('api_backoff')
+            now = time.time()
+            owners = {self.account_key(entry['emailAddress']) for entry in allowed}
+            deadline = max(limits.get(owner, {}).get('profile', 0) for owner in owners)
+            if deadline > now:
+                raise ApiError('profile', 429, deadline - now)
+            actual = self.request_metadata('pending-recovery', 'profile', now, self.api.profile, oauth)
             recovered = next((entry for entry in (account, *allowed) if matches_identity(entry, actual)), None)
             if recovered is None:
                 raise SwitcherError('Pending swap found a renewed login; manual recovery required')
@@ -567,7 +583,7 @@ class Switcher:
                 decision = Decision(None, 'active_authentication_unverified')
         if apply and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
             raise SwitcherError('Fallback account ownership could not be verified')
-        reauth = [name for name, error in oauth_errors.items() if error in ('invalid_grant', 'rotation_uncertain')]
+        reauth = [name for name, error in oauth_errors.items() if error in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')]
         report = {'observed_at': now, 'active': email, 'target': decision.target,
                   'reauthentication_required': reauth,
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,

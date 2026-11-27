@@ -3,6 +3,7 @@
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+import errno
 import json
 import math
 import socket
@@ -144,7 +145,8 @@ class Anthropic:
             raise ApiError(operation, exc.code, retry, oauth_error) from None
         except URLError as exc:
             error = ApiError(operation)
-            error.not_sent = isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
+            error.not_sent = (isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
+                              or getattr(exc.reason, 'errno', None) in (errno.ENETUNREACH, errno.EHOSTUNREACH))
             raise error from None
         except (TimeoutError, OSError, ValueError, HTTPException):
             raise ApiError(operation) from None

@@ -388,6 +388,10 @@ def install_service(app):
     if set(report['errors'].values()) == {'inactive_token_needs_refresh'}:
         with app.writer_operation():
             app.ensure_writer_enabled()
+            if writer_status(app) == 'different_writer':
+                raise SwitcherError('Another configuration owns the active account writer')
+            if app.state.load('runtime').get('settle_until', 0) > time.time():
+                raise SwitcherError('Login is settling; retry service installation after the credential cache settles')
             for email in report['errors']:
                 saved = app.vault.read(email)
                 if saved is None:

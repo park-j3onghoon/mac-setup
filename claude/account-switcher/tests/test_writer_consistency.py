@@ -124,6 +124,24 @@ class WriterConsistencyTests(unittest.TestCase):
             switcher.run_app_command(args, self.app.state, self.app)
         self.assertEqual(self.app.state.load('halt')['error_type'], 'KeychainError')
 
+    def test_rejected_unbound_identity_never_rotates(self):
+        saved = self.app.vault.read(self.standby)
+        with patch.object(self.app.api, 'profile', side_effect=ApiError('profile', 401)):
+            with self.assertRaises(ApiError) as failure:
+                self.app.refresh_inactive(self.standby, saved, NOW)
+        self.assertEqual(failure.exception.oauth_error, 'owner_unverified')
+        self.assertEqual(self.app.api.refreshes, 0)
+
+    def test_recovery_obeys_backoff_for_both_possible_owners(self):
+        saved = self.app.vault.read(self.primary)
+        after = self.app.vault.read(self.standby)
+        self.app.vault.active['claudeAiOauth']['accessToken'] = 'unknown-generation'
+        self.app.state.save('api_backoff', {self.standby: {'profile': NOW + 900}})
+        with patch('service.time.time', return_value=NOW), patch.object(self.app.api, 'profile') as profile:
+            with self.assertRaises(ApiError):
+                self.app.recover_journal({'before': saved, 'after': after})
+        profile.assert_not_called()
+
     def test_install_refreshes_only_expired_backup_without_switching_live(self):
         saved = self.app.vault.read(self.standby)
         saved['oauth']['expiresAt'] = 1

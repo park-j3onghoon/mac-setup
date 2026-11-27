@@ -96,7 +96,8 @@ class StrictPriorityPolicy(PriorityPolicy):
     def choose(self, order, active, readings, now):
         for name in order:
             reading = readings.get(name)
-            if reading is None:
+            if (reading is None or not self.verified(reading, now)
+                    or any(w.resets_at is not None and w.resets_at <= now for w in reading.windows)):
                 return Decision(None, 'unverified')
             if self.available(reading, now):
                 return Decision(name, 'available')
