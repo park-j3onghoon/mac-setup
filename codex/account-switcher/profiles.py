@@ -94,7 +94,19 @@ def credentials(home):
         return {"accessToken": token, "chatgptAccountId": account,
                 "chatgptPlanType": auth["chatgpt_plan_type"], "expires": expires}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
-        raise UsageUnavailable("Saved ChatGPT login cannot be read") from error
+        raise LoginUnreadable("Saved ChatGPT login cannot be read") from error
+
+
+class LoginUnreadable(UsageUnavailable):
+    pass
+
+
+class LoginExpired(UsageUnavailable):
+    pass
+
+
+class RefreshUnconfirmed(UsageUnavailable):
+    pass
 
 
 class RegistrationMismatch(UsageUnavailable):
@@ -201,11 +213,14 @@ class Profile:
                 self.account_id = (value['chatgptAccountId'] if self.bindings_dir is None else
                                    registered_accounts({self.name: self.home}, self.bindings_dir).get(self.name))
             if value["chatgptAccountId"] != self.account_id:
-                raise UsageUnavailable(f"The saved {self.name} workspace changed")
-            if (self.failed_refresh and self.failed_refresh[0] == value['expires']
-                    and value['expires'] <= time.time() and time.monotonic() < self.failed_refresh[1]):
-                raise UsageUnavailable(f"The saved {self.name} login has expired")
-            refresh = (force and generation == self.refresh_generation) or value['expires'] < time.time() + 300
+                raise RegistrationMismatch(f"The saved {self.name} workspace changed")
+            original = value['accessToken']
+            backing_off = (self.failed_refresh and self.failed_refresh[0] == original
+                           and time.monotonic() < self.failed_refresh[1])
+            if backing_off and value['expires'] <= time.time():
+                raise LoginExpired(f"The saved {self.name} login has expired")
+            refresh = (generation == self.refresh_generation if force else
+                       value['expires'] < time.time() + 300 and not backing_off)
             if refresh:
                 try:
                     client = self._connect(cancel)
@@ -213,18 +228,25 @@ class Profile:
                         client.request("account/read", {"refreshToken": True}, timeout=8)
                     else:
                         client.request("account/read", {"refreshToken": True}, timeout=8, cancel=cancel)
-                except UsageUnavailable:
-                    if cancel is None or not cancel.is_set():
-                        self._disconnect()
-                    raise
-                value = credentials(self.home)
+                except (OSError, UsageUnavailable):
+                    if cancel is not None and cancel.is_set():
+                        raise
+                    self._disconnect()
+                    value = credentials(self.home)
+                    if force or value['expires'] <= time.time():
+                        raise
+                    self.failed_refresh = (original, time.monotonic() + 60)
+                else:
+                    value = credentials(self.home)
+                    if force and value['accessToken'] == original:
+                        raise RefreshUnconfirmed('Forced refresh returned the rejected credential')
+                    self.failed_refresh = None
                 if value['expires'] <= time.time():
-                    self.failed_refresh = (value['expires'], time.monotonic() + 60)
-                    raise UsageUnavailable(f"The saved {self.name} login is still expired after refresh")
-                self.failed_refresh = None
+                    self.failed_refresh = (value['accessToken'], time.monotonic() + 60)
+                    raise LoginExpired(f"The saved {self.name} login is still expired after refresh")
             if value["chatgptAccountId"] != self.account_id:
-                raise UsageUnavailable(f"The saved {self.name} workspace changed")
-            if refresh:
+                raise RegistrationMismatch(f"The saved {self.name} workspace changed")
+            if refresh and value['accessToken'] != original:
                 self.refresh_generation += 1
             value.pop("expires")
             return value
@@ -237,7 +259,7 @@ class Profile:
             result = client.request("account/rateLimits/read", timeout=20)
             with self.lock:
                 if self.client is not client or self.account_id != account_id or result.get("accountId") != account_id:
-                    raise UsageUnavailable(f"The {self.name} usage belongs to another workspace")
+                    raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
             return snapshot(result)
         except Exception:
             with self.lock:

@@ -18,6 +18,18 @@ DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 _cache = {}
 
 
+def lock_before(stream, deadline):
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UsageUnavailable('Timed out waiting for the local switcher lock')
+            time.sleep(min(.05, remaining))
+
+
 def changed_file(path):
     try:
         info = path.stat()

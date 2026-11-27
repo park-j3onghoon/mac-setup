@@ -272,6 +272,31 @@ class RuntimeStabilityTest(unittest.TestCase):
         runtime.preserve_server_package(release / 'bin/codex', self.home)
         self.assertEqual((cached / 'voice').read_bytes(), b'voice')
 
+    def test_quiet_discovery_and_slow_subscription_checks_resume_at_next_phase(self):
+        clock = [1000.]
+        methods = []
+        def answer(method, *args, **kwargs):
+            methods.append(method)
+            clock[0] += .65
+            return {'thread': {'status': {'type': 'idle'}}, 'goal': None, 'data': []}
+        self.rt.client.request.side_effect = answer
+        self.rt.next_subscription_scan = 2000
+        self.rt.activity('thread/status/changed', {'threadId': 'work', 'status': {'type': 'idle'}})
+        with patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertFalse(self.rt.release_subscriptions())
+            self.assertTrue(self.rt.release_subscriptions())
+        self.assertEqual(methods.count('thread/read'), 1)
+        self.assertEqual(methods.count('thread/unsubscribe'), 1)
+
+    def test_bad_entry_survives_other_threads_receipt_writes(self):
+        state.save({'broken': 12, 'good': 'earlier'}, self.rt.continuation_path)
+        self.rt.load_continuations()
+        self.rt.continue_thread('broken', self.rt.client)
+        self.rt.client.request.assert_not_called()
+        self.assertEqual(self.rt.uncertain_continuations, {'good': 'earlier'})
+        self.rt.store_continuations()
+        self.assertEqual(state.load(self.rt.continuation_path)['broken'], 12)
+
     def test_unsubscribe_retry_precedes_next_periodic_scan(self):
         client = self.rt.client
         client.request.side_effect = [{'data': ['work']}, {'thread': {'status': {'type': 'idle'}}},

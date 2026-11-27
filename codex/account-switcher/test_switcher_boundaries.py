@@ -185,7 +185,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.rt.continue_thread('t', client)
         self.rt.continue_thread('t', client)
         self.assertEqual(turn, ['original-next'])
-        self.assertEqual(state.load(self.home / 'continuation-followups.json')['t'][0], turn[0])
+        self.rt.load_continuations()
+        self.assertEqual(self.rt.followups['t'][0], turn[0])
         self.rt.quota_periods['company'] = 1002
         self.rt.continue_thread('t', client)
         self.assertEqual(turn, ['original-next-next'])
@@ -329,7 +330,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
 
     def test_refresh_can_complete_during_a_slow_quota_read(self):
         entered, release, refreshed = threading.Event(), threading.Event(), threading.Event()
-        auth = lambda _: {'chatgptAccountId': 'a', 'expires': 1e12, 'accessToken': 'fixture'}
+        auth = lambda _: {'chatgptAccountId': 'a', 'expires': 1e12,
+                          'accessToken': 'replacement' if refreshed.is_set() else 'fixture'}
         with patch.object(profiles, 'credentials', side_effect=auth):
             profile = profiles.Profile('company', self.home)
             profile.client = Mock(closed=False)

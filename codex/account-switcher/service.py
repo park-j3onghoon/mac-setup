@@ -16,7 +16,7 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, peer_process, prepare_home, process_start
-from state import RUNTIME, load
+from state import RUNTIME, load, lock_before
 
 
 LABEL = 'local.codex-account-switcher'
@@ -100,11 +100,12 @@ def finish_pending_reload():
             time.sleep(2)
 
 
-def install_service(*, watch=True):
+def install_service(*, watch=True, deadline=None):
+    deadline = time.monotonic() + 60 if deadline is None else deadline
     destination = service_plist()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.with_suffix('.install-lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_before(lock, deadline)
         install_registration(destination, watch)
 
 
@@ -194,10 +195,10 @@ def install_registration(destination, watch):
 
 
 def ensure(settings):
-    prepare_home(config=settings.server_config)
-    install_service()
     started_at = time.time()
     deadline = time.monotonic() + 60
+    prepare_home(config=settings.server_config)
+    install_service(deadline=deadline)
     while time.monotonic() < deadline:
         state = load()
         if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):

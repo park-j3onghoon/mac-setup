@@ -32,6 +32,10 @@ QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
 
 
+class CleanupBudgetReached(Exception):
+    pass
+
+
 class ActivityChanged(RpcNotSent):
     """New local activity invalidated the check before the write."""
 
@@ -304,6 +308,8 @@ class Runtime:
         self.workspace_handoffs = {}
         self.continued = {}
         self.followups = {}
+        self.invalid_receipts = {}
+        self.invalid_followups = set()
         self.quota_periods = {}
         self.limit_failure = False
         self.continuation_seen = set()
@@ -338,6 +344,7 @@ class Runtime:
         self.next_subscription_scan = 0
         self.new_subscriptions = set()
         self.release_retries = {}
+        self.release_progress = None
         self.settled_threads = {}
 
     def start(self, *, restore_account=None):
@@ -642,6 +649,7 @@ class Runtime:
             return False
         if self.client.closed:
             self.release_ids.clear()
+            self.release_progress = None
             self.release_cursor = None
             return True
         deadline = time.monotonic() + 2
@@ -649,12 +657,12 @@ class Runtime:
         def request(method, params):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise UsageUnavailable('Subscription cleanup budget exhausted')
+                raise CleanupBudgetReached
             return self.client.request(method, params, timeout=remaining)
 
         if not self.release_ids:
             if self.release_cursor or time.monotonic() >= self.next_subscription_scan:
-                page = request('thread/loaded/list', {'cursor': self.release_cursor})
+                page = self.client.request('thread/loaded/list', {'cursor': self.release_cursor}, timeout=2)
                 self.release_ids.extend(page.get('data', []))
                 self.release_cursor = page.get('nextCursor')
                 if not self.release_cursor:
@@ -668,24 +676,48 @@ class Runtime:
         if self.release_ids:
             thread_id = self.release_ids[0]
             params = {'threadId': thread_id}
+            stamp = (thread_id, self.client, self.activity_serial)
+            if self.release_progress is None or self.release_progress[0] != stamp:
+                self.release_progress = stamp, {}
+            completed = self.release_progress[1]
+
+            def inspect(method, arguments):
+                if method not in completed:
+                    completed[method] = request(method, arguments)
+                return completed[method]
+
             try:
-                thread = request('thread/read', {**params, 'includeTurns': False}).get('thread', {})
-                if quiet(thread) and not request('thread/backgroundTerminals/list', params)['data']:
-                    goal = request('thread/goal/get', params)['goal']
-                    if (not goal or goal.get('status') == 'complete') and not request('thread/queue/list', params)['data']:
-                        request('thread/unsubscribe', params)
+                thread = inspect('thread/read', {**params, 'includeTurns': False}).get('thread', {})
+                if quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
+                    goal = inspect('thread/goal/get', params)['goal']
+                    if (not goal or goal.get('status') == 'complete') and not inspect('thread/queue/list', params)['data']:
+                        @contextmanager
+                        def unchanged():
+                            with self.activity_lock:
+                                if self.activity_serial != stamp[2]:
+                                    raise ActivityChanged('Activity during subscription cleanup')
+                                yield
+                        if self.activity_serial == stamp[2]:
+                            with guard_request('thread/unsubscribe', unchanged):
+                                request('thread/unsubscribe', params)
+            except CleanupBudgetReached:
+                return False
             except RpcRejected as error:
                 if not error.thread_missing:
+                    self.release_ids.popleft()
+                    self.release_progress = None
                     self.release_retries[thread_id] = time.monotonic() + 5
                     raise
-                self.release_retries.pop(thread_id, None)
             except (UsageUnavailable, OSError):
+                if completed and time.monotonic() >= deadline:
+                    return False
+                self.release_ids.popleft()
+                self.release_progress = None
                 self.release_retries[thread_id] = time.monotonic() + 5
                 raise
-            else:
-                self.release_retries.pop(thread_id, None)
-            finally:
-                self.release_ids.popleft()
+            self.release_retries.pop(thread_id, None)
+            self.release_ids.popleft()
+            self.release_progress = None
         return not self.release_ids and not self.release_cursor and not self.release_retries
 
     def take_limit_failure(self):
@@ -700,6 +732,9 @@ class Runtime:
             if method == 'turn/completed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
                 self.limit_failure = True
             if owner:
+                if method in ('thread/started', 'turn/completed') or (method == 'thread/status/changed'
+                        and params.get('status', {}).get('type') in QUIET):
+                    self.new_subscriptions.add(owner)
                 self.settled_threads.pop(owner, None)
             else:
                 self.settled_threads.clear()
@@ -708,8 +743,6 @@ class Runtime:
                 and params.get('status', {}).get('type') not in QUIET):
             with self.activity_lock:
                 self.activity_serial += 1
-                if owner and method == 'thread/started':
-                    self.new_subscriptions.add(owner)
                 if self.continuing_thread and owner in (None, self.continuing_thread):
                     self.continuation_changed = True
 
@@ -881,14 +914,14 @@ class Runtime:
                                 latest = newest_turn(client, gone)
                                 if latest and (latest['id'] != self.followups[gone][0] or latest['status'] == 'completed'):
                                     self.followups.pop(gone)
-                                    self.store_followups()
+                                    self.store_followups(gone)
                         except RpcRejected as error:
                             if error.thread_missing:
                                 self.uncertain_continuations.pop(gone, None)
                                 self.continued.pop(gone, None)
                                 self.store_continuations()
                                 if self.followups.pop(gone, None):
-                                    self.store_followups()
+                                    self.store_followups(gone)
                         except UsageUnavailable:
                             pass
                         continue
@@ -917,6 +950,8 @@ class Runtime:
         return False
 
     def continue_thread(self, thread_id, client):
+        if thread_id in self.invalid_receipts or self.followup_key(thread_id) in self.invalid_followups:
+            return
         with self.activity_lock:
             cached = self.settled_threads.get(thread_id)
             if cached and cached[0] is client and time.monotonic() < cached[1]:
@@ -944,13 +979,13 @@ class Runtime:
                 return
             if prior[0] != turn['id'] or turn['status'] == 'completed':
                 self.followups.pop(thread_id)
-                self.store_followups()
+                self.store_followups(thread_id)
         uncertain = self.uncertain_continuations.get(thread_id)
         if uncertain and turn and turn['id'] != uncertain:
             submitted_period = self.uncertain_periods.get(thread_id)
             if turn['status'] == 'failed' and (submitted_period is None or submitted_period == period):
                 self.followups[thread_id] = [turn['id'], *period]
-                self.store_followups()
+                self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
             if self.followups.get(thread_id) == [turn['id'], *period]:
@@ -1004,26 +1039,33 @@ class Runtime:
             if not isinstance(started, str) or not started:
                 raise UsageUnavailable('Continuation acknowledgement did not identify the new turn')
             self.followups[thread_id] = [started, *period]
-            self.store_followups()
+            self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
 
-    def store_followups(self):
+    @staticmethod
+    def followup_key(thread_id):
+        return hashlib.sha256(thread_id.encode()).hexdigest()
+
+    def store_followups(self, thread_id):
         if self.continuation_path:
-            save(self.followups, self.home / 'continuation-followups.json', durable=True)
+            path = self.home / 'continuation-followups' / (self.followup_key(thread_id) + '.json')
+            save({'thread_id': thread_id, 'value': self.followups.get(thread_id)}, path, durable=True)
 
     def store_continuations(self):
         self.uncertain_periods = {key: value for key, value in self.uncertain_periods.items()
                                   if key in self.uncertain_continuations}
         if self.continuation_path:
-            save({key: {'turn_id': turn, 'period': self.uncertain_periods[key]}
-                  if key in self.uncertain_periods else turn
-                  for key, turn in self.uncertain_continuations.items()}, self.continuation_path, durable=True)
+            receipts = dict(self.invalid_receipts)
+            receipts.update({key: {'turn_id': turn, 'period': self.uncertain_periods[key]}
+                             if key in self.uncertain_periods else turn
+                             for key, turn in self.uncertain_continuations.items()})
+            save(receipts, self.continuation_path, durable=True)
 
     def load_continuations(self):
         receipts = read_checkpoint(self.continuation_path)
         followups = read_checkpoint(self.home / 'continuation-followups.json')
-        turns, periods = {}, {}
+        turns, periods, invalid_receipts, invalid_followups = {}, {}, {}, set()
         for key, value in receipts.items():
             if isinstance(value, str) and value:
                 turns[key] = value
@@ -1031,10 +1073,37 @@ class Runtime:
                   and isinstance(value.get('period'), list) and len(value['period']) == 2):
                 turns[key], periods[key] = value['turn_id'], value['period']
             else:
-                raise UsageUnavailable('Invalid continuation receipt')
-        if any(not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str)
-               for value in followups.values()):
-            raise UsageUnavailable('Invalid continuation followup')
+                invalid_receipts[key] = value
+        directory = self.home / 'continuation-followups'
+        if directory.is_symlink():
+            raise UsageUnavailable('Invalid continuation checkpoint directory')
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            paths = []
+        except OSError as error:
+            raise UsageUnavailable('Cannot read continuation checkpoint directory') from error
+        for path in paths:
+            if path.suffix != '.json':
+                continue
+            try:
+                if path.is_symlink():
+                    raise ValueError
+                checkpoint = read_checkpoint(path)
+                key = checkpoint.get('thread_id')
+                if not isinstance(key, str) or self.followup_key(key) != path.stem or 'value' not in checkpoint:
+                    raise ValueError
+                if checkpoint['value'] is None:
+                    followups.pop(key, None)
+                else:
+                    followups[key] = checkpoint['value']
+            except (UsageUnavailable, ValueError):
+                invalid_followups.add(path.stem)
+        for key, value in list(followups.items()):
+            if not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str):
+                invalid_followups.add(self.followup_key(key))
+                del followups[key]
+        self.invalid_receipts, self.invalid_followups = invalid_receipts, invalid_followups
         self.uncertain_continuations, self.uncertain_periods, self.followups = turns, periods, followups
         self.continued.update(turns)
 

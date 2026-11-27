@@ -322,6 +322,8 @@ def monitor(runtime, profiles, stop, state):
             state['continuation_error'] = runtime.continuation_error
         else:
             state.pop('continuation_error', None)
+        if isinstance(runtime.invalid_receipts, dict):
+            state['invalid_continuation_count'] = len(runtime.invalid_receipts) + len(runtime.invalid_followups)
         uncertain = getattr(runtime, 'uncertain_continuations', {})
         if isinstance(uncertain, dict) and uncertain:
             state['uncertain_continuation_count'] = len(uncertain)

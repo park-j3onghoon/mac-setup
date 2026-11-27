@@ -85,6 +85,10 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"waiting for active work to finish: {state['desired']}")
     if state.get("errors") or state.get("runtime_error") or state.get("account_error"):
         print("Some checks failed; recorded usage may be stale.")
+    for name, reason in state.get('errors', {}).items():
+        print(f"{name}: {reason}")
+    if state.get('invalid_continuation_count'):
+        print(f"Continuations with unreadable checkpoints: {state['invalid_continuation_count']}")
     if state.get('uncertain_continuation_count'):
         print(f"Continuations awaiting confirmation: {state['uncertain_continuation_count']}")
     if state.get('continuation_error'):
