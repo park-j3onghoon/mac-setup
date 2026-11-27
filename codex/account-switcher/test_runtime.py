@@ -332,6 +332,8 @@ with socket.socket(socket.AF_UNIX) as server:
 
         restarted = self.start_server()
         self.assertEqual(self.call_tool(restarted), "0.170.0")
+        self.assertTrue((self.home / 'app-server-packages/0.169.0').exists())
+        restarted.finish_package_cleanup()
         self.assertEqual([p.name for p in (self.home / "app-server-packages").iterdir()], ["0.170.0"])
 
     def test_missing_host_can_be_repaired_before_retrying_start(self):
@@ -361,8 +363,12 @@ with socket.socket(socket.AF_UNIX) as server:
                     raise InterruptedError("interrupted cleanup")
             return rmtree(path, *args, **kwargs)
 
-        with patch("shutil.rmtree", side_effect=interrupt_cleanup), self.assertRaises(InterruptedError):
-            self.start_server()
+        restarted = self.start_server()
+        with patch("shutil.rmtree", side_effect=interrupt_cleanup):
+            restarted.finish_package_cleanup()
+        self.assertEqual(restarted.package_cleanup_error, 'InterruptedError')
+        self.assertEqual(self.call_tool(restarted), "0.170.0")
+        restarted.stop()
         self.binary.unlink()
         self.binary.symlink_to(previous / "bin" / "codex")
 
@@ -735,7 +741,7 @@ class SwitchingTest(unittest.TestCase):
 
     def test_idle_switch_is_verified(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {"type": "chatgptAuthTokens"}, {"accountId": "personal"},
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
         ]
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
@@ -756,10 +762,12 @@ class SwitchingTest(unittest.TestCase):
                 return {"data": ["working"]}
             if method == "thread/read":
                 return {"thread": {"status": {"type": "active"}}}
+            if method == "account/read":
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
             if method == "account/login/start":
                 return {"type": "chatgptAuthTokens"}
             if method == "account/rateLimits/read":
-                return {"accountId": "personal"}
+                return {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}}
             raise AssertionError(method)
         self.runtime.client.request.side_effect = request
 
@@ -771,10 +779,12 @@ class SwitchingTest(unittest.TestCase):
     def test_the_configured_threshold_decides_the_last_check_before_login(self):
         """로그인 직전 마지막 사용량 확인도 설정한 기준을 쓴다: 92%는 기본 90에서 막고 기준 95에서는 바꾼다."""
         def request(method, params=None):
+            if method == "account/read":
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
             if method == "account/login/start":
                 return {"type": "chatgptAuthTokens"}
             if method == "account/rateLimits/read":
-                return {"accountId": "personal"}
+                return {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}}
             return {"data": []}
         self.profiles["personal"].usage.return_value = usage(92, 9999, 1000)
         configured = Runtime(self.profiles, policy=StrictPriorityPolicy(95, 60))
@@ -791,7 +801,7 @@ class SwitchingTest(unittest.TestCase):
     def test_failed_manual_switch_restores_the_previous_account(self):
         """수동 전환이 실패해도 서버 확인값이 이미 원래 계정이면 다시 로그인하지 않는다."""
         self.runtime.client.request.side_effect = [
-            {}, {"accountId": "unexpected"},
+            {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {"accountId": "unexpected"},
             {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "company"}},
         ]
 
@@ -820,7 +830,7 @@ class SwitchingTest(unittest.TestCase):
     def test_wrong_identity_rolls_back(self):
         account = lambda name: {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": name}}
         self.runtime.client.request.side_effect = [
-            {"data": []}, {}, {"accountId": "unexpected"}, account('personal'), account('personal'),
+            {"data": []}, account('company'), {}, {"accountId": "unexpected"}, account('personal'), account('personal'),
             {}, account('company'),
         ]
         with self.assertRaises(UsageUnavailable):
@@ -830,7 +840,7 @@ class SwitchingTest(unittest.TestCase):
 
     def test_failed_rollback_does_not_claim_an_unverified_active_account(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
         ]
         with self.assertRaises(UsageUnavailable):
             self.runtime.select("personal")

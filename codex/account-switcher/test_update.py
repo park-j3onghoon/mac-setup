@@ -34,6 +34,7 @@ class UpdateTest(unittest.TestCase):
         self.peer = stack.enter_context(patch("runtime.peer_process", return_value=(321, "original")))
         self.threads = stack.enter_context(patch("runtime.loaded_threads", return_value=[]))
         self.signal = stack.enter_context(patch("runtime.os.kill"))
+        stack.enter_context(patch('runtime.verify_staged_login'))
         self.stage = stack.enter_context(patch("runtime.preserve_server_package"))
         self.state = {"runtime_version": "0.169.0"}
 

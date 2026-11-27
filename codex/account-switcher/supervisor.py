@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 import signal
+import subprocess
 import threading
 import time
 
@@ -85,10 +86,22 @@ def monitor(runtime, profiles, stop, state):
     next_limit_check = 0
     while not stop.is_set():
         if not runtime.running():
-            if state.get("upgrade_status") in DRAIN_STATUSES:
+            if state.get("upgrade_status") in DRAIN_STATUSES or state.get('socket_recovery'):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()
+        if runtime.recover_missing_socket() is True:
+            state.update(socket_recovery=True, restore_account=runtime.active, active=None,
+                         status='waiting_for_socket', updated_at=now)
+            if now - saved_at >= 30 or not saved_at:
+                save(state, runtime.home / STATE_FILE.name, durable=True)
+                saved_at = now
+            stop.wait(2)
+            continue
+        if isinstance(runtime.package_cleanup_error, str):
+            state['package_cleanup_error'] = runtime.package_cleanup_error
+        else:
+            state.pop('package_cleanup_error', None)
         if state.get('pid') == os.getpid() and not state.get('pid_start'):
             state['pid_start'] = process_start(os.getpid())
         if now < previous_wall:
@@ -106,7 +119,7 @@ def monitor(runtime, profiles, stop, state):
             try:
                 check_upgrade(runtime, state)
                 state.pop("upgrade_error", None)
-            except (OSError, KeyError, ValueError) as error:
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
                 state["upgrade_error"] = type(error).__name__
                 state['upgrade_checked_at'] = now
             next_upgrade = time.time() + (2 if runtime.upgrade_inspection else 15)
@@ -319,6 +332,12 @@ def monitor(runtime, profiles, stop, state):
 def run_runtimes(profiles, stop, state, settings):
     while not stop.is_set():
         runtime = Runtime(profiles, policy=settings.policy, server_config=settings.server_config)
+        pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
+        if started and not runtime.socket.exists() and process_start(pid) == started:
+            state.update(status='waiting_for_socket', active=None, updated_at=time.time())
+            save(state, runtime.home / STATE_FILE.name)
+            stop.wait(2)
+            continue
         runtime.workspace_handoffs = dict(state.get('workspace_handoffs', {}))
         try:
             runtime.start(restore_account=state.get("restore_account"))
@@ -331,6 +350,8 @@ def run_runtimes(profiles, stop, state, settings):
                 state.pop("upgrade_status", None)
                 state.pop("upgrade_target", None)
                 state.pop("restore_account", None)
+            if not same_runtime:
+                state.pop('socket_recovery', None)
             state.update(runtime_pid=runtime.pid, runtime_pid_start=runtime.pid_start,
                          runtime_version=runtime.client.version)
             if not monitor(runtime, profiles, stop, state):

@@ -2,6 +2,7 @@
 
 import os
 import hashlib
+import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from policy import DEFAULT_POLICY, UsageUnavailable, to_usage
+from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS
 from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
@@ -204,6 +205,21 @@ def prune_server_packages(server_binary, home, keep=()):
                 previous.rename(staging / previous.name)
 
 
+def verify_staged_login(binary, home):
+    output = Path(home) / 'schema'
+    subprocess.run([str(binary), 'app-server', 'generate-json-schema', '--experimental', '--out', str(output)],
+                   env=dict(os.environ, CODEX_HOME=str(home)), stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=True)
+    schema = json.loads((output / 'v2/LoginAccountParams.json').read_text())
+    for variant in schema.get('oneOf', []):
+        properties = variant.get('properties', {})
+        if ('chatgptAuthTokens' in properties.get('type', {}).get('enum', ())
+                and {'type', 'accessToken', 'chatgptAccountId'} <= properties.keys()
+                and set(variant.get('required', ())) <= {'type', 'accessToken', 'chatgptAccountId', 'chatgptPlanType'}):
+            return
+    raise UsageUnavailable('Staged server does not support the registered workspace login interface')
+
+
 def scan_request(client, method, params, deadline=None):
     if deadline is None:
         return client.request(method, params)
@@ -296,6 +312,10 @@ class Runtime:
         self.uncertain_periods = {}
         self.continuation_error = None
         self.restore_error = None
+        self.package_cleanup_error = None
+        self.server_binary = None
+        self.socket_connected = False
+        self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
         self.initial_threshold_account = None
@@ -336,6 +356,7 @@ class Runtime:
                 self.socket.unlink(missing_ok=True)
             else:
                 self.pid, self.pid_start = peer_process(probe)
+                self.socket_connected = True
                 self.observe_account()
                 if restore_account and self.active is None:
                     self.try_restore_account(restore_account)
@@ -371,12 +392,34 @@ class Runtime:
                     except (ConnectionRefusedError, FileNotFoundError):
                         pass
                 time.sleep(0.1)
+            self.socket_connected = True
+            self.server_binary = server_binary
             if restore_account:
                 self.try_restore_account(restore_account)
-            prune_server_packages(server_binary, self.home)
+                if self.active == restore_account and not self.restore_error:
+                    self.finish_package_cleanup()
         except BaseException:
             self.stop()
             raise
+
+    def finish_package_cleanup(self):
+        if self.server_binary is not None:
+            try:
+                prune_server_packages(self.server_binary, self.home)
+            except OSError as error:
+                self.package_cleanup_error = type(error).__name__
+            else:
+                self.package_cleanup_error = None
+                self.server_binary = None
+
+    def recover_missing_socket(self):
+        if not self.socket_connected or self.socket.exists() or self.recovering_socket:
+            return self.recovering_socket
+        if not self.pid_start or process_start(self.pid) != self.pid_start:
+            raise UsageUnavailable('Missing socket belongs to an unverified runtime')
+        os.kill(self.pid, signal.SIGHUP)
+        self.recovering_socket = True
+        return True
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.
@@ -459,13 +502,17 @@ class Runtime:
                 config = self.home / "config.toml"
                 if config.exists():
                     (Path(probe) / "config.toml").symlink_to(config)
+                verify_staged_login(candidate, probe)
                 with closing(Rpc(candidate, probe)) as client:
                     if client.version != installed.parent.parent.name:
                         raise UsageUnavailable("The staged Codex server reported a different version")
             self.prepared_upgrade = installed
             self.upgrade_inspection = None
             if isinstance(self.client.version, str):
-                prune_server_packages(candidate, self.home, keep=(self.client.version,))
+                try:
+                    prune_server_packages(candidate, self.home, keep=(self.client.version,))
+                except OSError as error:
+                    self.package_cleanup_error = type(error).__name__
         if self.client.closed:
             self.observe_account()
         if self.idle_pending or (self.continuation_future and not self.continuation_future.done()):
@@ -724,6 +771,13 @@ class Runtime:
         if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')
         tokens = profile.tokens()
+        old, old_id = self.active, self.observed_account_id
+        with self.activity_lock:
+            if not force and serial != self.activity_serial:
+                return False
+        self.observe_account()
+        if self.active != old or old_id is not None and self.observed_account_id != old_id:
+            return False
         with self.activity_lock:
             if not force and serial != self.activity_serial:
                 return False
@@ -738,7 +792,6 @@ class Runtime:
                 if not force and serial != self.activity_serial:
                     raise ActivityChanged('New activity before account switch')
                 yield
-        old = self.active
         login_sent = False
         try:
             with guard_request('account/login/start', idle_at_send):
@@ -747,7 +800,10 @@ class Runtime:
             verified = self.client.request("account/rateLimits/read")
             if verified.get("accountId") != profile.account_id:
                 raise UsageUnavailable("Runtime account verification did not match")
-            self.active = name
+            if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
+                raise UsageUnavailable('Runtime rejected the target workspace capacity')
+            self.active, self.observed_account_id = name, profile.account_id
+            self.finish_package_cleanup()
             return True
         except Exception as error:
             if isinstance(error, ActivityChanged):
@@ -763,7 +819,17 @@ class Runtime:
                         rollback_tokens = self.profiles[old].tokens()
                         self.observe_account()
                         if self.active == name:
-                            self.login(rollback_tokens)
+                            @contextmanager
+                            def rollback_guard():
+                                with self.activity_lock:
+                                    if serial != self.activity_serial:
+                                        raise ActivityChanged('Activity started before rollback')
+                                    yield
+                            with self.activity_lock:
+                                if serial != self.activity_serial:
+                                    raise ActivityChanged('Activity started before rollback')
+                            with guard_request('account/login/start', rollback_guard):
+                                self.login(rollback_tokens)
                             self.observe_account()
                 except (UsageUnavailable, OSError):
                     self.active = None

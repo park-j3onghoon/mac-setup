@@ -61,15 +61,15 @@ class RuntimeStabilityTest(unittest.TestCase):
                              {'company': 'registered'})
 
     def test_rejected_login_does_not_restart_previous_account(self):
-        self.rt.client.request.side_effect = rpc.RpcRejected('login refused')
+        self.rt.client.request.side_effect = [{'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, rpc.RpcRejected('login refused')]
         with self.assertRaises(rpc.RpcRejected):
             self.rt.select('personal', force=True)
         self.assertEqual(self.rt.active, 'company')
-        self.assertEqual(self.rt.client.request.call_count, 1)
+        self.assertEqual(self.rt.client.request.call_count, 2)
 
     def test_external_account_survives_verification_failure_and_later_retry(self):
         external = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'external'}}
-        self.rt.client.request.side_effect = [{}, {'accountId': 'external'}, external, external]
+        self.rt.client.request.side_effect = [{'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {'accountId': 'external'}, external, external]
         for _ in range(2):
             with self.assertRaises(UsageUnavailable):
                 self.rt.select('personal', force=True)
@@ -89,9 +89,47 @@ class RuntimeStabilityTest(unittest.TestCase):
 
     def test_new_activity_at_transport_write_cancels_login(self):
         self.rt.idle_ready = Mock(return_value=True)
+        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
         self.rt.login = lambda _: self.send_after_activity('account/login/start')
         self.assertFalse(self.rt.select('personal'))
         self.assertEqual(self.rt.active, 'company')
+
+    def test_explicit_server_denial_after_login_is_not_reported_as_ready(self):
+        observed = lambda name: {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': name}}
+        self.rt.client.request.side_effect = [observed('company'), {}, {'accountId': 'personal',
+            'ordinaryUsageAllowed': False}, observed('personal'), observed('personal'), {}, observed('company')]
+        with self.assertRaises(UsageUnavailable):
+            self.rt.select('personal', force=True)
+        self.assertEqual(self.rt.active, 'company')
+
+    def test_new_activity_during_failed_login_suppresses_rollback(self):
+        observed = lambda name: {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': name}}
+        def reply(method, params=None):
+            if method == 'account/read':
+                return observed('personal' if self.rt.client.request.call_count > 1 else 'company')
+            if method == 'account/rateLimits/read':
+                self.rt.activity('turn/started', {'threadId': 'work'})
+                return {'accountId': 'personal', 'ordinaryUsageAllowed': False}
+            return {}
+        self.rt.client.request.side_effect = reply
+        with self.assertRaises(UsageUnavailable):
+            self.rt.select('personal', force=True)
+        self.assertEqual([c.args[0] for c in self.rt.client.request.call_args_list].count('account/login/start'), 1)
+
+    def test_cleanup_failure_preserves_new_server_and_last_known_package(self):
+        self.rt.server_binary = self.home / 'server'
+        with patch('runtime.prune_server_packages', side_effect=PermissionError), patch.object(self.rt, 'stop') as stop:
+            self.rt.finish_package_cleanup()
+            stop.assert_not_called()
+        self.assertEqual(self.rt.package_cleanup_error, 'PermissionError')
+        self.assertIsNotNone(self.rt.server_binary)
+
+    def test_missing_owned_socket_requests_only_one_graceful_drain(self):
+        self.rt.pid, self.rt.pid_start, self.rt.socket_connected = 12345, 'fixture', True
+        with patch('runtime.process_start', return_value='fixture'), patch('runtime.os.kill') as signal:
+            self.assertTrue(self.rt.recover_missing_socket())
+            self.assertTrue(self.rt.recover_missing_socket())
+        signal.assert_called_once()
 
     def test_unloaded_and_deleted_threads_have_distinct_rpc_results(self):
         client, wire = connect()
