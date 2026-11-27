@@ -87,6 +87,7 @@ def routing(message, side):
         if message.get('method') == 'thread/settings/updated':
             settings = params.get('threadSettings') or {}
             route['params']['threadSettings'] = {k: settings[k] for k in RESUME_FIELDS if k in settings}
+            route['params']['permissionsChanged'] = any(k in settings for k in ('sandboxPolicy', 'activePermissionProfile', 'permissions', 'sandbox'))
         if message.get('method') in ('thread/environment/connected', 'thread/environment/disconnected'):
             route['params']['environmentId'] = params.get('environmentId')
     if side == 'server' and message.get('method') in ('execCommandApproval', 'applyPatchApproval'):
@@ -106,6 +107,8 @@ def routing(message, side):
         if thread:
             route['result']['thread'] = {key: thread[key] for key in
                                         ('id', 'parentThreadId', 'ephemeral') if key in thread}
+            if thread.get('environments'):
+                route['result']['thread']['environments'] = True
     return route
 
 
@@ -140,6 +143,8 @@ class IdleThreads:
         blocked = (thread["ephemeral"] or params.get('environments') is not None or any(params.get(key) for key in
                    ("dynamicTools", "selectedCapabilityRoots", "environments", "history")))
         owner = thread['id']
+        if thread.get('environments'):
+            self.environments[owner].add(None)
         saved = self.threads.get(owner, {})
         params = {**saved.get('params', {}), **params}
         if saved.get('parent'):
@@ -563,6 +568,9 @@ class Proxy:
         target = self.pending.get(request_id)
         if side == 'server' and 'method' not in message and (
                 target is not None or isinstance(request_id, str) and request_id.startswith(self.prefix)):
+            data = (message.get('error') or {}).get('data')
+            if isinstance(data, dict) and data.get('reason') == 'serverShuttingDown' and not self.drain_reported:
+                self.report_drain()
             with self.unsubscribe_lock:
                 owner = self.uncertain_unsubscribes.pop(request_id, None)
                 if owner is not None:
@@ -703,6 +711,7 @@ class Proxy:
             elif now >= deadline:
                 self.unsubscribe_waiters.pop(owner)
                 self.flush_deferred(owner, failed=True)
+                raise OSError('Subscription order is unknown; reconnect to resume the thread')
         if self.wakeups or self.wake_requests:
             self.advance_wakes(now)
         if self.checks is None:
@@ -984,19 +993,27 @@ class Proxy:
                         # 기존 runtime의 evicted ephemeral 자식 상태는 RPC로 열거할 수 없다.
                         self.idle.preserve(message["result"]["thread"]["id"])
                 if request and request[0] == "thread/unsubscribe" and "result" in message:
-                    self.idle.forget(request[1].get("threadId"))
+                    owner = request[1].get('threadId')
+                    if owner in self.unsubscribe_waiters and owner in self.idle.threads:
+                        self.idle.sleeping.add(owner)
+                    else:
+                        self.idle.forget(owner)
                 if request and request[0] == "thread/resume":
                     owner = request[1].get("threadId")
                     self.resuming.discard(owner)
                     self.explicit_resumes.pop(owner, None)
                     self.flush_deferred(owner, failed="result" not in message)
-        if method in ('thread/environment/connected', 'thread/environment/disconnected') and thread_id in self.idle.threads:
+        if method in ('thread/environment/connected', 'thread/environment/disconnected') and thread_id:
+            if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
+                raise OSError('Too many undiscovered environments')
             connected = self.idle.environments[thread_id]
             environment = params.get('environmentId')
             if method.endswith('/connected'):
                 connected.add(environment)
             else:
                 connected.discard(environment)
+                if not connected:
+                    self.idle.environments.pop(thread_id, None)
             self.idle.touch(thread_id, time.monotonic())
         if method in ('thread/realtime/started', 'thread/realtime/closed'):
             self.realtime_changed(thread_id, method.endswith('/started'))
@@ -1011,6 +1028,13 @@ class Proxy:
             self.idle.preserve(thread_id)
             if thread_id in self.idle.sleeping:
                 overrides = self.idle.threads[thread_id]['params']
+                if params.get('permissionsChanged'):
+                    for key in ('sandbox', 'permissions'):
+                        overrides.pop(key, None)
+                    if 'config' in overrides:
+                        overrides['config'] = {key: value for key, value in overrides['config'].items()
+                                               if key not in ('sandbox_mode', 'permissions', 'approval_policy')
+                                               and not key.startswith('sandbox_')}
                 for key, value in params.get('threadSettings', {}).items():
                     if value is None:
                         overrides.pop(key, None)
