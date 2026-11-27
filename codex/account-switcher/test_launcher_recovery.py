@@ -85,7 +85,8 @@ class DirectSelectionTests(unittest.TestCase):
 
     def test_duplicate_status_fails_without_forecasting_a_profile(self):
         login(self.homes['personal'], 'company')
-        with patch('service.running', return_value=False), patch.object(launcher, 'read_snapshot') as read:
+        with patch('service.running', return_value=False), patch.object(launcher, 'load', return_value={}), \
+                patch.object(launcher, 'read_snapshot') as read:
             self.assertEqual(launcher.show_status(self.settings), 1)
             read.assert_not_called()
 
@@ -101,6 +102,14 @@ class DirectSelectionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 launcher.main(['--oss', '--local-provider=ollama'])
             launcher.load_settings.assert_not_called()
+
+    def test_local_provider_keeps_explicit_company_history_without_login(self):
+        (self.homes['company'] / 'auth.json').unlink()
+        with patch.dict(launcher.os.environ, {'CODEX_ACCOUNT': 'company'}, clear=True), \
+                patch.object(launcher.os, 'execve', side_effect=SystemExit) as run:
+            with self.assertRaises(SystemExit):
+                launcher.main(['resume', '--oss', '--last'])
+            self.assertEqual(run.call_args.args[2]['CODEX_HOME'], str(self.homes['company']))
 
     def test_known_duplicate_rejected_without_quota_call(self):
         login(self.homes['personal'], 'company')

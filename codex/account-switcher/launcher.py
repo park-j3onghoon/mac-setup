@@ -52,6 +52,8 @@ def show_status(settings=DEFAULT_SETTINGS):
                         or bindings.get(name) != identities[name]):
                     raise RegistrationMismatch('Saved login needs registration')
             except (UsageUnavailable, OSError) as error:
+                if isinstance(error, RegistrationMismatch):
+                    state.get('accounts', {}).pop(name, None)
                 state['errors'][name] = type(error).__name__
                 print(f'{name}: usage unavailable')
                 continue
@@ -364,8 +366,10 @@ def main(arguments):
     if os.environ.get("CODEX_HOME"):
         os.execv(str(BINARY), [str(BINARY), *arguments])
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
-    if any(arg in ("--help", "-h", "--version", "-V", "--remote", "--oss", "--local-provider")
-           or arg.startswith(("--remote=", "--local-provider=")) for arg in options):
+    local_provider = any(arg in ('--oss', '--local-provider') or arg.startswith('--local-provider=') for arg in options)
+    if (local_provider and os.environ.get('CODEX_ACCOUNT', 'auto') == 'auto'
+            or any(arg in ("--help", "-h", "--version", "-V", "--remote") or arg.startswith("--remote=")
+                   for arg in options)):
         os.execv(str(BINARY), [str(BINARY), *arguments])
     settings = load_settings()
     explicit = os.environ.get("CODEX_ACCOUNT", "auto")
@@ -419,7 +423,7 @@ def main(arguments):
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
-    if command_name(arguments) not in MANAGEMENT and not (home / "auth.json").is_file():
+    if not local_provider and command_name(arguments) not in MANAGEMENT and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")
     environment = dict(os.environ, CODEX_HOME=str(home))
     os.execve(str(BINARY), [str(BINARY), *arguments], environment)

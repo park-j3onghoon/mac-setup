@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from threading import Event
 import time
 
@@ -222,7 +223,7 @@ def tick_once(app, apply, last_outcome):
     return report, delay, outcome
 
 
-def measure_and_review(app, measurement, report, delay):
+def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped=False):
     """Return the next delay. Measurement uses no-UI reads and encrypted saved bundles."""
     error, retry_at = measurement_deadline(app.state)
     remaining = max(app.state.load('runtime').get('retry_after', 0),
@@ -250,6 +251,8 @@ def measure_and_review(app, measurement, report, delay):
                 'retry_after_seconds': getattr(exc, 'retry_after', None)})
     if report is not None:
         try:
+            if overlap is not None:
+                report = dict(report, measurement_overlap=overlap, measurement_gap=skipped)
             if (measurement.record(report) is not None and error
                     and error.get('retry_at', 0) <= time.time()):
                 save_measurement_error(app.state, {})
@@ -340,6 +343,8 @@ def run(app, apply):
     with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()), \
             ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor:
         measuring = None
+        overlap = None
+        skipped = False
         app.writer_daemon = apply
         if apply:
             with os.fdopen(os.dup(locked), 'w') as stream:
@@ -366,6 +371,9 @@ def run(app, apply):
             except SwitcherError:
                 requested = None
             ticked_at = time.time()
+            if measuring is not None and not measuring.done():
+                overlap.set()
+                skipped = True
             report, delay, last_outcome = tick_once(app, apply, last_outcome)
             if apply and (measuring is None or measuring.done()):
                 if measuring is not None:
@@ -373,7 +381,10 @@ def run(app, apply):
                         measuring.result()
                     except (OSError, ValueError, SwitcherError) as error:
                         print(json.dumps({'measurement_error': type(error).__name__}), flush=True)
-                measuring = monitor.submit(measure_and_review, app, measurement, report, delay)
+                overlap = threading.Event()
+                measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
+                                           overlap=overlap, skipped=skipped)
+                skipped = False
             deadline = time.monotonic() + delay
             while not stopping.is_set() and time.monotonic() < deadline:
                 try:

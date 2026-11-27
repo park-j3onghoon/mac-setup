@@ -89,6 +89,26 @@ class TokenTailTests(unittest.TestCase):
         self.assertEqual(sum(s['by_model'].get('claude-opus-5-5', {}).get('requests', 0)
                              for s in samples), 3)
 
+    def test_budgeted_scan_finishes_one_pass_over_multiple_files(self):
+        self.tail.sample(self.now)
+        for i in range(4):
+            self.append(str(i) + '.jsonl', [event(str(i), self.now + 1)], self.now + 1)
+        with patch('measurement.SAMPLE_BYTES', 1):
+            scans = [self.tail.sample(self.now + 1 + i) for i in range(4)]
+        self.assertEqual([scan['scan_deferred'] for scan in scans], [True, True, True, False])
+        self.assertEqual(sum(scan['by_model']['claude-opus-5-5']['requests'] for scan in scans), 4)
+
+    def test_file_changed_after_its_batch_is_found_on_the_following_scan(self):
+        self.tail.sample(self.now)
+        paths = [self.append(str(i) + '.jsonl', [event(str(i), self.now + 1)], self.now + 1) for i in range(3)]
+        with patch.object(self.tail, 'discover', return_value=(paths, 0)), patch('measurement.SAMPLE_BYTES', 1):
+            self.tail.sample(self.now + 5)
+            self.append('0.jsonl', [event('later', self.now + 10)], self.now + 10)
+            self.tail.sample(self.now + 20)
+            self.tail.sample(self.now + 40)
+            following = self.tail.sample(self.now + 60)
+        self.assertEqual(following['by_model']['claude-opus-5-5']['requests'], 1)
+
     def test_partial_json_line_is_retried_without_losing_tokens(self):
         p = self.append('a.jsonl', [], self.now)
         self.tail.sample(self.now)
@@ -201,6 +221,12 @@ class MeasurementTests(unittest.TestCase):
         row = self.meter.record(snapshot(NOW + 60, 70, errors={'personal@example.com': 'http_429'}), NOW + 60)
         self.assertEqual(row['usage'], {})
         self.assertEqual(row['quota_deltas'], [])
+
+    def test_skipped_observations_prevent_attribution_to_same_endpoint_account(self):
+        self.meter.record(snapshot(NOW, 10), NOW)
+        row = self.meter.record(snapshot(NOW + 60, 15, measurement_gap=True), NOW + 60)
+        self.assertIsNone(row['token_account_estimate'])
+        self.assertTrue(row['measurement_gap'])
 
     def test_long_gap_is_not_reported_as_one_minute_peak(self):
         self.meter.record(snapshot(NOW, 70), NOW)

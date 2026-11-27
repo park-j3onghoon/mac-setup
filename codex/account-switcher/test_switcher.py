@@ -1,5 +1,6 @@
 from contextlib import ExitStack, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,13 @@ class PolicyTest(unittest.TestCase):
     def test_workspace_spend_control_blocks_usage(self):
         self.assertEqual(utilization({"rateLimits": {"spendControlReached": True}}), 100)
         self.assertEqual(utilization({"ordinaryUsageAllowed": False}), 100)
+
+    def test_reverse_request_with_usage_id_is_not_a_usage_response(self):
+        process = SimpleNamespace(stdin=BytesIO())
+        self.assertIsNone(handle_message(process, b'{"id":2,"method":"server/question","params":{}}'))
+        reply = json.loads(process.stdin.getvalue())
+        self.assertEqual((reply['id'], reply['error']['code']), (2, -32601))
+        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), {'quota': 1})
 
     def test_server_errors_do_not_echo_secrets(self):
         with self.assertRaises(UsageUnavailable) as error:

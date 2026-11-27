@@ -181,7 +181,9 @@ class UnixWebSocket:
                 self._apply_deadline()
                 data = self.socket.recv(max(4096, min(65536, remaining)))
             except BlockingIOError:
-                wait_ready([self.socket], timeout=max(0, self.deadline - time.monotonic()) if self.deadline else None)
+                # Closing a descriptor in another thread can remove its kqueue registration.
+                timeout = min(1, max(0, self.deadline - time.monotonic())) if self.deadline else 1
+                wait_ready([self.socket], timeout=timeout)
                 continue
             if not data:
                 raise EOFError("Codex socket closed")

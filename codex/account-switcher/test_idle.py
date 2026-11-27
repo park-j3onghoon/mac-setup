@@ -240,6 +240,14 @@ class ProxyTest(unittest.TestCase):
         self.proxy.inspect_idle()
         self.assertEqual(self.proxy.idle.threads['child']['parent'], 'thread')
 
+    def test_archive_or_delete_confirmation_can_arrive_before_request_response(self):
+        for operation, notice in [('archive', 'archived'), ('delete', 'deleted')]:
+            self.send_client({'id': 1, 'method': 'thread/' + operation, 'params': {'threadId': 'old'}})
+            self.send_server({'method': 'thread/' + notice, 'params': {'threadId': 'old'}})
+            self.send_server({'id': 1, 'result': {}})
+            self.assertEqual(json.loads(self.client.send.call_args.args[0]), {'id': 1, 'result': {}})
+            self.assertFalse(self.proxy.request_sizes)
+
     def test_deleted_owner_settles_both_directions_and_discards_late_replies(self):
         self.send_client({'id': 1, 'method': 'thread/read', 'params': {'threadId': 'old'}})
         self.send_server({'id': 2, 'method': 'fixture/approval', 'params': {'threadId': 'old'}})

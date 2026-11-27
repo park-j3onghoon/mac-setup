@@ -13,7 +13,7 @@ import threading
 import time
 
 from policy import DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable
-from rpc import Rpc
+from rpc import Rpc, RpcRejected
 from state import RUNTIME, load, lock_before, read_checkpoint, save, snapshot
 from switchcore.choices import pick
 from switchcore.policy import POLICIES, SwitchPolicy
@@ -228,12 +228,12 @@ class Profile:
                         client.request("account/read", {"refreshToken": True}, timeout=8)
                     else:
                         client.request("account/read", {"refreshToken": True}, timeout=8, cancel=cancel)
-                except (OSError, UsageUnavailable):
+                except (OSError, UsageUnavailable) as error:
                     if cancel is not None and cancel.is_set():
                         raise
                     self._disconnect()
                     value = credentials(self.home)
-                    if force or value['expires'] <= time.time():
+                    if force or isinstance(error, RpcRejected) or value['expires'] <= time.time():
                         raise
                     self.failed_refresh = (original, time.monotonic() + 60, False)
                 else:

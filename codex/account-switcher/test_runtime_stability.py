@@ -16,6 +16,7 @@ import rpc
 import runtime
 import state
 import supervisor
+from unix_ws import wait_ready, write_all
 from policy import UsageUnavailable
 from test_rpc import connect
 
@@ -338,6 +339,12 @@ class RuntimeStabilityTest(unittest.TestCase):
             source = client.stdio_lines()
             stack.callback(source.close)
             self.assertEqual(next(source), b'fixture')
+            os.write(writer, b'x')
+            self.assertEqual(wait_ready([high], timeout=.5), [high])
+            os.read(high, 1)
+            os.dup2(writer, high)
+            write_all(high, [b'y'], runtime.time.monotonic() + 1)
+            self.assertEqual(os.read(reader, 1), b'y')
 
     def test_bad_thread_metadata_does_not_strand_other_threads(self):
         client = Mock()

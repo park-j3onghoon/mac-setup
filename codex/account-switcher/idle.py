@@ -107,15 +107,18 @@ def routing(message, side):
         if thread:
             route['result']['thread'] = {key: thread[key] for key in
                                         ('id', 'parentThreadId', 'ephemeral') if key in thread}
-            if thread.get('environments'):
-                route['result']['thread']['environments'] = True
+            if 'environments' in thread and isinstance(thread['environments'], list):
+                route['result']['thread']['environments'] = [
+                    item.get('environmentId', item.get('id')) if isinstance(item, dict) else
+                    item if isinstance(item, str) else None for item in thread['environments']]
     return route
 
 
 class IdleThreads:
-    def __init__(self, request, delay, can_park=lambda: True):
+    def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0):
         self.request, self.delay = request, delay
         self.can_park = can_park
+        self.discovery_revision = discovery_revision
         self.threads = {}
         self.sleeping = set()
         self.realtime = set()
@@ -143,8 +146,9 @@ class IdleThreads:
         blocked = (thread["ephemeral"] or params.get('environments') is not None or any(params.get(key) for key in
                    ("dynamicTools", "selectedCapabilityRoots", "environments", "history")))
         owner = thread['id']
-        if thread.get('environments'):
-            self.environments[owner].add(None)
+        if isinstance(thread.get('environments'), list):
+            self.environments[owner] = {item.get('environmentId', item.get('id')) if isinstance(item, dict) else item
+                                        for item in thread['environments']}
         saved = self.threads.get(owner, {})
         params = {**saved.get('params', {}), **params}
         if saved.get('parent'):
@@ -258,6 +262,10 @@ class IdleThreads:
         started = time.monotonic()
         for thread_id, saved in candidates:
             activity = saved['last_activity']
+            revision = self.discovery_revision()
+            if cache.get('revision') != revision:
+                cache.clear()
+                cache['revision'] = revision
             was_sleeping = thread_id in self.sleeping
             if (saved["blocked"] or self.environments.get(thread_id) or (was_sleeping and not saved["parent"])
                     or now - saved["last_activity"] < self.delay):
@@ -332,7 +340,7 @@ class IdleThreads:
             if not turns["data"]:
                 self.touch(thread_id, now + (time.monotonic() - started))
                 continue
-            if not self.can_park():
+            if not self.can_park() or revision != self.discovery_revision():
                 self.schedule(thread_id, now + 1, earlier=True)
                 continue
             if (self.threads.get(thread_id) is not saved or saved['blocked'] or self.environments.get(thread_id) or thread_id in self.realtime
@@ -482,6 +490,7 @@ class Proxy:
         self.cancelled_requests = set()
         self.request_bytes = 0
         self.discoveries = {}
+        self.discovery_revision = 0
         self.wake_dirty = True
         self.wakeups = WakeSchedule(self.wake_changed)
         self.next_wake_check = 0
@@ -503,7 +512,7 @@ class Proxy:
         self.check_params = {}
         self.writers = {}
         self.stopped = threading.Event()
-        self.idle = IdleThreads(self.request, delay, self.can_park)
+        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision)
         self.initialized = False
         self.drain_reported = False
         self.prefix = "idle-" + uuid.uuid4().hex + "-"
@@ -959,7 +968,7 @@ class Proxy:
         if not method and self.discard_cancelled('client', message.get('id')):
             return
         if method in ('thread/archived', 'thread/deleted') and thread_id:
-            self.cancel_thread_requests(thread_id)
+            self.cancel_thread_requests(thread_id, method)
         if method in ('thread/archived', 'thread/deleted') or (method == 'thread/closed' and thread_id not in self.idle.sleeping):
             self.external_roots.pop(thread_id, None)
             self.explicit_resumes.pop(thread_id, None)
@@ -1048,7 +1057,7 @@ class Proxy:
                 if params.get('permissionsChanged'):
                     for key in ('sandbox', 'permissions'):
                         overrides.pop(key, None)
-                    if 'config' in overrides:
+                    if isinstance(overrides.get('config'), dict):
                         overrides['config'] = {key: value for key, value in overrides['config'].items()
                                                if key not in ('sandbox_mode', 'permissions', 'approval_policy')
                                                and not key.startswith('sandbox_')}
@@ -1069,7 +1078,9 @@ class Proxy:
                 and self.external_roots.get(thread_id, 0) <= time.monotonic()):
             if len(self.discoveries) >= self.request_limit:
                 raise OSError('Too many undiscovered threads')
-            self.discoveries.setdefault(thread_id, None)
+            if thread_id not in self.discoveries:
+                self.discovery_revision += 1
+                self.discoveries[thread_id] = None
         self.send('client', payload)
 
     def report_drain(self):
@@ -1106,9 +1117,12 @@ class Proxy:
             return True
         return False
 
-    def cancel_thread_requests(self, thread_id):
+    def cancel_thread_requests(self, thread_id, notification):
         for (side, request_id), owner in list(self.request_owners.items()):
             if owner != thread_id:
+                continue
+            operation = self.client_requests.get(request_id, (None,))[0] if side == 'client' else None
+            if (operation, notification) in (('thread/archive', 'thread/archived'), ('thread/delete', 'thread/deleted')):
                 continue
             if len(self.cancelled_requests) >= self.request_limit:
                 raise OSError('Reconnect to discard outstanding deleted-thread replies')

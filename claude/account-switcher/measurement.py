@@ -38,7 +38,8 @@ class TokenTail:
         self.directories = {}
         self.next_discovery = 0
         self.retry_files = set()
-        self.resume_path = None
+        self.pending_paths = []
+        self.pass_started = None
         self.cold = {}
 
     def discover(self, now):
@@ -88,15 +89,17 @@ class TokenTail:
             self.cold = {path: value for path, value in self.cold.items() if path in present}
         scan_started = time.monotonic()
         remaining = SAMPLE_BYTES
-        backlog = self.resume_path is not None
-        if self.resume_path in paths:
-            cursor = paths.index(self.resume_path)
-            paths = paths[cursor:] + paths[:cursor]
-        self.resume_path = None
+        if not self.pending_paths:
+            self.pass_started = now
+        else:
+            existing = set(paths)
+            self.retry_files.update(existing - self.files.keys() - self.cold.keys())
+            paths = [path for path in self.pending_paths if path in existing]
+        self.pending_paths = []
         deferred = False
         for position, path in enumerate(paths):
             if position and (remaining <= 0 or time.monotonic() - scan_started >= SAMPLE_SECONDS):
-                self.resume_path = self.resume_path or path
+                self.pending_paths.extend(paths[position:])
                 self.retry_files.update(paths[position:])
                 deferred = True
                 break
@@ -235,7 +238,7 @@ class TokenTail:
                 self.files[path] = (identity, offset, discarding, anchor)
                 self.cold.pop(path, None)
                 if delayed_path:
-                    self.resume_path = path
+                    self.pending_paths.append(path)
                     self.retry_files.add(path)
                     deferred = True
                 elif not line or not line.endswith(b'\n'):
@@ -246,9 +249,10 @@ class TokenTail:
         if self.oldest_event is not None and self.oldest_event < cutoff:
             self.seen = {key: value for key, value in self.seen.items() if value[0] >= cutoff}
             self.oldest_event = min((value[0] for value in self.seen.values()), default=None)
-        self.last_scan = now
+        if not deferred:
+            self.last_scan = self.pass_started
         return {'baseline': baseline, 'by_model': {} if baseline else dict(counts),
-                'read_errors': errors + int(deferred or backlog), 'scan_deferred': deferred,
+                'read_errors': errors, 'scan_deferred': deferred,
                 'basis': 'newly_observed_cumulative_counter_increments'}
 
 
@@ -423,7 +427,7 @@ class Measurement:
             return
         self.tokens.reset(started)
         baseline = self.tokens.sample(previous, prefixes=prefixes)
-        if baseline['read_errors'] or len(self.tokens.files) != len(prefixes):
+        if baseline['read_errors'] or baseline.get('scan_deferred') or len(self.tokens.files) != len(prefixes):
             self.tokens.reset(now)
 
     def save_manual_interval(self, row):
@@ -448,7 +452,9 @@ class Measurement:
                 {k: w.get(k) for k in ('name', 'percent', 'resets_at', 'blocked')}
                 for w in reading['windows']]}
         tokens = self.tokens.sample(now)
-        changed = bool(report.get('switched') or report.get('identity_changed'))
+        overlap = report.get('measurement_overlap')
+        gap = bool(report.get('measurement_gap') or overlap is not None and overlap.is_set())
+        changed = bool(gap or report.get('switched') or report.get('identity_changed'))
         if self.pending:
             carried, prior_active, prior_changed = self.pending
             changed |= prior_changed or prior_active != report.get('active')
@@ -459,9 +465,13 @@ class Measurement:
             tokens['read_errors'] += carried['read_errors']
             tokens['baseline'] |= carried['baseline']
         self.pending = (tokens, report.get('active'), changed)
+        if tokens.get('scan_deferred'):
+            return None
+        if tokens['baseline']:
+            tokens['by_model'] = {}
         previous = self.previous
         stable = bool(previous and previous.get('active') == report.get('active')
-                      and not changed and not previous.get('switched')
+                      and not changed and not previous.get('switched') and not previous.get('measurement_gap')
                       and not report.get('identity_changed') and not previous.get('identity_changed')
                       and not tokens['baseline'] and not tokens['read_errors']
                       and not previous.get('tokens', {}).get('read_errors')
@@ -470,7 +480,7 @@ class Measurement:
                'poll_started_at': report['observed_at'], 'switch_threshold': report.get('switch_threshold'),
                'source': report.get('source', 'switcher_poll'),
                'active': report.get('active'), 'switched': bool(report.get('switched')),
-               'identity_changed': bool(report.get('identity_changed')),
+               'identity_changed': bool(report.get('identity_changed')), 'measurement_gap': gap,
                'usage': usage, 'errors': report.get('errors', {}), 'tokens': tokens,
                'token_interval_seconds': now - previous['captured_at'] if previous else None,
                'token_account_estimate': report.get('active') if stable else None,
