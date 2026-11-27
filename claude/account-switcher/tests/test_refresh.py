@@ -265,12 +265,22 @@ class InputReadyTests(unittest.TestCase):
 
             self.assertTrue(ready, wait)
 
-    def test_agent_view_hint_in_the_footer_does_not_block(self):
-        """상태줄의 「← 2 agents」는 새 세션에도 뜨는 안내라서 입력창 판정에 쓰지 않는다."""
-        # when
-        ready = input_ready(screen(footer='  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents'))
-        # then
-        self.assertTrue(ready)
+    def test_status_items_after_the_mode_do_not_block(self):
+        """모드 뒤에 붙는 상태 항목(에이전트 수, 브랜치 PR, 백그라운드 셸)은 입력창 판정에 쓰지 않는다(2026-11-27 PR 브랜치의 세션이 이 줄 때문에 멈춤)."""
+        for footer in ('  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents',
+                       '  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent · PR #947',
+                       '  ⏵⏵ auto mode on · 1 shell · ← 2 agents · ↓ to manage'):
+            ready = input_ready(screen(footer=footer))
+
+            self.assertTrue(ready, footer)
+
+    def test_a_session_still_answering_is_not_an_empty_input_box(self):
+        """응답 중인 세션은 상태줄에 「esc to interrupt」가 붙으므로 입력창이 비어 있어도 넣지 않는다."""
+        for footer in ('  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents',
+                       '  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent · PR #947 · esc to interrupt'):
+            ready = input_ready(screen(footer=footer))
+
+            self.assertFalse(ready, footer)
 
 
 class LimitErrorTests(unittest.TestCase):
