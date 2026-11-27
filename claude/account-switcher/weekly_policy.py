@@ -3,14 +3,25 @@
 from switchcore.policy import Decision, PriorityPolicy
 
 
+class PinnedAccountPolicy(PriorityPolicy):
+    """Keep the chosen login. Claude itself enforces its subscription limits."""
+
+    def choose(self, order, active, readings, now):
+        pinned = order[0]
+        reading = readings.get(pinned)
+        if reading is not None and self.available(reading, now):
+            return Decision(pinned, 'account_pinned')
+        return Decision(None, 'pinned_account_unverified')
+
+    def available(self, usage, now):
+        return self.verified(usage, now)
+
+
 class EarliestResetPolicy(PriorityPolicy):
     # One measured five-hour allowance is about eight points of the weekly-only plan.
     reserve_points = 8
 
-    def choose(self, order, active, readings, now, *, pinned=False):
-        if pinned:
-            return super().choose(order, active, readings, now)
-
+    def choose(self, order, active, readings, now):
         weekly = {}
         for account in order:
             usage = readings.get(account)

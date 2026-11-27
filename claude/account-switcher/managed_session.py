@@ -11,8 +11,9 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from launch_options import resume_options
-from refresh import CONTINUE_PROMPT, background_work, completed, latest_message, process_children, transcript_lines
-from refresh_hook import state_dir
+from refresh import CONTINUE_PROMPT, SelfRestart, SessionEnded, background_work, completed, latest_message, process_children, transcript_lines
+from refresh_hook import configured_terminal, state_dir
+from switchcore.choices import TERMINALS, pick
 from storage import State, SwitcherError, read_json
 from switcher import check_environment
 
@@ -188,6 +189,8 @@ def run_session(binary, args, options, state, config_home, interval=2):
     sid = None
     continuation = None
     handled_switch = None
+    terminal = pick('terminal', configured_terminal(state), TERMINALS)()
+    pane = terminal.pane_in(env) if not (env.get('TMUX') or env.get('STY')) else None
     try:
         while stopping is None:
             # A fresh process already reads the current login, even if the wall clock
@@ -223,6 +226,7 @@ def run_session(binary, args, options, state, config_home, interval=2):
             if stopping is not None:
                 child.send_signal(stopping)
             restart = None
+            exit_requested = False
             shutdown_deadline = None
             warned_shutdown = False
             while True:
@@ -240,15 +244,23 @@ def run_session(binary, args, options, state, config_home, interval=2):
                     continue
                 try:
                     since = state.load('session_refresh').get('since')
-                    if since is None or since in (initial_switch, handled_switch) or (restart and since == restart.since):
+                    if since is None or since in (initial_switch, handled_switch):
                         continue
-                    target = switch_target(child.pid, launched, since, config_home)
-                    if target and os.access(binary, os.X_OK) and child.poll() is None:
-                        if restart is None:
-                            notice(f'계정이 전환되었습니다. 초안을 보내거나 보관한 뒤 /exit 하면 같은 대화를 새 계정으로 엽니다. '
-                                   f'종료가 지연되면 현재 Claude PID {child.pid}의 작업 상태를 먼저 확인해 주세요.')
+                    if restart is None or restart.since != since:
+                        target = switch_target(child.pid, launched, since, config_home)
+                        if not target or not os.access(binary, os.X_OK) or child.poll() is not None:
+                            continue
                         restart = target
-                except (OSError, KeyError, TypeError, ValueError, SwitcherError, subprocess.SubprocessError):
+                        notice('계정이 바뀌었습니다. 작업과 초안을 마치면 같은 대화를 이어갑니다. '
+                               '직접 준비를 마쳤다면 /exit 해도 됩니다.')
+                    if pane and not exit_requested:
+                        handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
+                        handoff.registry_hint = {'pid': child.pid}
+                        if handoff.ready() and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
+                            exit_requested = True
+                            if not handoff.type('/exit'):
+                                exit_requested = False
+                except (OSError, KeyError, TypeError, ValueError, SessionEnded, SwitcherError, subprocess.SubprocessError):
                     # The registry and first transcript may still be publishing.
                     continue
             child = None
@@ -265,11 +277,11 @@ def run_session(binary, args, options, state, config_home, interval=2):
             handled_switch = restart.since
             try:
                 last = latest_message(projects, sid)
-                if last and last.get('uuid') and last['uuid'] != restart.last_id:
+                if last and last.get('uuid') and (exit_requested or last['uuid'] != restart.last_id):
                     remaining = background_work({'pid': restart.pid, 'sessionId': sid},
                                                 process_children(subprocess.run), projects,
                                                 time.time(), check_completion=True)
-                    unfinished = not completed(last) or restart.background or remaining
+                    unfinished = not completed(last) or remaining or (restart.background and not exit_requested)
             except (OSError, KeyError, ValueError, SwitcherError, subprocess.SubprocessError):
                 unfinished = True
             args = [*options, '--resume', sid]

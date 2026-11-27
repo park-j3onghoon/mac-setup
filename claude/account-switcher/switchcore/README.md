@@ -15,7 +15,7 @@
 
 ### 전환 규칙 `SwitchPolicy`
 
-- `choose(order, active, readings, now, *, pinned=False)`: 지금 쓸 계정. `order`는 우선 계정이 앞에 온 계정 이름 목록이고, `readings`는 이번 주기에 읽은 계정의 `quota.Usage`다. `pinned=True`이면 수동 선택 순서를 따른다. `Decision.target`이 None이면 바꾸지 않는다. Claude 전용 `earliest-reset`은 전체 주간 초기화 순서와 예비분을 판단하므로 Claude 서비스에서만 등록한다.
+- `choose(order, active, readings, now)`: 지금 쓸 계정. `order`는 우선 계정이 앞에 온 계정 이름 목록이고, `readings`는 이번 주기에 읽은 계정의 `quota.Usage`다. `Decision.target`이 None이면 바꾸지 않는다. Claude 서비스에서 수동 고정과 주간 자동 선택(`earliest-reset`)을 구분한다.
 - `available(usage, now)`: 그 계정으로 바꿔도 되는지. 두 전환기는 로그인을 바꾸기 직전에 이것으로 한 번 더 묻는다.
 - `poll_seconds(usage)`: 다음 사용량 조회까지의 초. 전환기는 `poll_interval(policy, usage)`로 물어 `LONGEST_POLL_SECONDS`(540초)를 넘지 않게 한다. 작업 대시보드가 상태 파일을 믿는 10분과 Claude 재시작 도우미가 전환을 기다리는 15분보다 짧아야 하기 때문이다.
 

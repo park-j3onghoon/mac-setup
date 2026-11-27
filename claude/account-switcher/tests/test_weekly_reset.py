@@ -66,3 +66,25 @@ class WeeklyResetTests(unittest.TestCase):
                          (self.work, None, NOW + 1))
         restarted = type(self.app)(self.app.config, self.app.state, self.app.live, self.app.vault, self.app.api)
         self.assertEqual(restarted.tick(now=NOW + 2)['target'], self.work)
+
+    def test_pin_can_select_the_weekly_account_at_95_and_reapply_allows_fallback(self):
+        self.readings['token-work'][0] = Window('seven_day', 95, NOW + 4000)
+        self.app.state.save('preference', {'preferred': self.work, 'requested_at': NOW, 'immediate': True})
+        self.assertTrue(self.app.tick(apply=True, now=NOW)['switched'])
+        self.assertEqual(self.app.state.load('runtime')['active'], self.work)
+        self.assertEqual(self.app.tick(apply=True, now=NOW + 1)['target'], self.work)
+        self.app.state.save('preference', {'preferred': None, 'requested_at': NOW + 2, 'immediate': True})
+        self.assertTrue(self.app.tick(apply=True, now=NOW + 2)['switched'])
+        self.assertEqual(self.app.state.load('runtime')['active'], self.personal)
+
+    def test_a_pinned_account_authentication_error_does_not_select_the_other_account(self):
+        from api import ApiError
+        from unittest.mock import patch
+        self.app.state.save('preference', {'preferred': self.personal, 'requested_at': NOW})
+        profile = self.app.api.profile
+        def reject_personal(oauth):
+            if oauth['accessToken'] == 'token-personal':
+                raise ApiError('profile', 401)
+            return profile(oauth)
+        with patch.object(self.app.api, 'profile', side_effect=reject_personal):
+            self.assertFalse(self.app.tick(apply=True, now=NOW)['switched'])

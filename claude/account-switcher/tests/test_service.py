@@ -150,8 +150,8 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(report['switched'])
         self.assertEqual(app.state.load('runtime')['active'], 'work@example.com')
 
-    def test_dashboard_personal_preference_uses_existing_capacity_checks(self):
-        """개인 ID를 선택하면 여유가 있을 때 유지하고, 한도에 닿으면 회사로 전환한다."""
+    def test_dashboard_pin_holds_the_selected_account_at_its_limit(self):
+        """개인 ID 고정은 한도에 닿아도 다른 계정을 선택하지 않는다."""
         app = self.app
         app.state.save('preference', {'preferred': 'personal@example.com', 'requested_at': NOW})
         app.api.percent['token-personal'] = 10
@@ -163,8 +163,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(app.state.load('runtime')['preference_at'], NOW)
         app.api.percent['token-personal'] = 95
         report = app.tick(apply=True, now=NOW + 1)
-        self.assertEqual(report['target'], 'work@example.com')
-        self.assertTrue(report['switched'])
+        self.assertEqual(report['target'], 'personal@example.com')
+        self.assertFalse(report['switched'])
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

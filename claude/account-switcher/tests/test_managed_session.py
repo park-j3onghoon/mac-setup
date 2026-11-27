@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from managed_session import (claim_continuation, finish_receipt, recovery_message, run_session,
+from managed_session import (Handoff, claim_continuation, finish_receipt, recovery_message, run_session,
                              resume_options, switch_target)
 from storage import State
 
@@ -122,6 +122,38 @@ class ManagedSessionTests(unittest.TestCase):
                 self.assertEqual(run_session('fixture', [], [], state, root, .1), 0)
             target.assert_not_called()
             launch.assert_called_once()
+
+    def test_cmux_handoff_waits_for_input_then_reopens_the_same_session_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            child, resumed = Mock(pid=4242), Mock(pid=4224)
+            child.poll.return_value = None
+            resumed.wait.return_value = 0
+            steps = iter(['draft', 'ready', 'exiting', 'exit'])
+            def wait(timeout):
+                step = next(steps)
+                if step == 'draft':
+                    state.save('session_refresh', {'since': 120})
+                if step == 'exit':
+                    return 0
+                raise subprocess.TimeoutExpired('fixture', timeout)
+            child.wait.side_effect = wait
+            handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid)
+            ui = Mock()
+            ui.ready.side_effect = [None, True]
+            with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+                 patch('managed_session.subprocess.Popen', side_effect=[child, resumed]) as launch, \
+                 patch('managed_session.switch_target', return_value=handoff), \
+                 patch('managed_session.latest_message', return_value={'type': 'assistant', 'uuid': 'done',
+                       'message': {'stop_reason': 'end_turn'}}), \
+                 patch('managed_session.process_children', return_value={}), \
+                 patch('managed_session.background_work', return_value=False), \
+                 patch('managed_session.SelfRestart', return_value=ui), \
+                 patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
+                self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
+            ui.type.assert_called_once_with('/exit')
+            self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
     def test_slow_explicit_shutdown_reports_the_owned_pid_and_does_not_start_a_second_child(self):
         with tempfile.TemporaryDirectory() as directory:

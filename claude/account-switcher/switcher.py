@@ -25,7 +25,7 @@ from compatibility import IncompatibleLayout
 from macos import Keychain, KeychainError, SavedCredentialError, TransientKeychainError, Vault, system_awake
 from measurement import Measurement, observe, summarize
 from monitoring import review_if_due, start as start_monitoring
-from refresh import record_switch
+from refresh import ALTERNATE_PROFILE_ENV, record_switch
 from service import Switcher, refresh_generation
 from storage import LiveClaude, LockBusy, State, SwitcherError, email_key, fingerprint, read_json
 
@@ -63,11 +63,7 @@ def parser():
 
 
 def check_environment():
-    names = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
-             'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
-             'ANTHROPIC_PROFILE', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
-             'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
-    present = [name for name in names if os.environ.get(name)]
+    present = [name for name in ALTERNATE_PROFILE_ENV if os.environ.get(name)]
     if present:
         raise SwitcherError('Default subscription profile required; unset: ' + ', '.join(present))
 

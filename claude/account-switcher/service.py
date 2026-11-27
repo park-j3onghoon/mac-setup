@@ -14,7 +14,7 @@ from storage import LockBusy, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
 from switchcore.policy import POLICIES, Decision, poll_interval
 from switchcore.quota import Usage, Window
-from weekly_policy import EarliestResetPolicy
+from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
 
 DEFAULT_POLICY_NAME = 'priority'
@@ -83,6 +83,7 @@ class Switcher:
         self.accounts = (config['primary'], config['fallback'])
         self.policy = pick('policy', config.get('policy', DEFAULT_POLICY_NAME), CLAUDE_POLICIES)(
             config['threshold'], config['poll_seconds'])
+        self.pinned_policy = PinnedAccountPolicy(config['threshold'], config['poll_seconds'])
 
         self._last_preference = None
 
@@ -368,7 +369,8 @@ class Switcher:
             reading = self.read_usage(target_email, target['oauth'], now)
         elif fingerprint(target['oauth']) != token_id:
             raise SwitcherError('Target credential changed after the quota reading; retry later')
-        if not self.policy.available(reading, clock()):
+        policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
+        if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked():
             blob, account = self.live.read()
@@ -380,7 +382,7 @@ class Switcher:
             if self.vault.read(outgoing) != before:
                 self.vault.write(outgoing, before)
             committed_at = clock()
-            if not self.policy.available(reading, committed_at):
+            if not policy.available(reading, committed_at):
                 raise SwitcherError('Target account no longer has verified capacity')
             if preference is not None and self.preference() != preference:
                 return False
@@ -528,15 +530,16 @@ class Switcher:
         first = preferred or self.config['primary']
         fallback = next(candidate for candidate in self.accounts if candidate != first)
         now = clock()
-        decision = self.policy.choose((first, fallback), email, readings, now, pinned=preferred is not None)
+        policy = self.pinned_policy if preferred else self.policy
+        decision = policy.choose((first, fallback), email, readings, now)
         if active_error is not None:
             other = next(key for key in self.accounts if key != email)
-            if (active_error.status == 401 and self.vault.read(email) == active and other in readings
-                    and self.policy.available(readings[other], now)):
+            if (active_error.status == 401 and preferred in (None, other) and self.vault.read(email) == active
+                    and other in readings and policy.available(readings[other], now)):
                 decision = Decision(other, 'active_reauthentication_required')
             else:
                 decision = Decision(None, 'active_authentication_unverified')
-        if apply and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
+        if apply and not preferred and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
             raise SwitcherError('Fallback account ownership could not be verified')
         report = {'observed_at': now, 'active': email, 'target': decision.target,
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,

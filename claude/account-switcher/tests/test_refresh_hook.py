@@ -170,6 +170,17 @@ class HookTests(unittest.TestCase):
         self.assertEqual((environment['CLAUDE_SWITCHER_REGISTRY_PID'],
                           environment['ACCOUNT_SWITCHER_STATE_DIR']), ('4242', str(state.root)))
 
+    def test_only_a_new_committed_switch_dispatches_sessions_once(self):
+        state = State(self.state_dir)
+        with patch.object(refresh_hook.time, 'time', return_value=100), patch.object(refresh_hook, 'sweep') as scan:
+            state.save('session_refresh', {'since': 50})
+            refresh_hook.dispatch_switch(state)
+            scan.assert_not_called()
+            state.save('session_refresh', {'since': 95, 'notify_sessions': True})
+            refresh_hook.dispatch_switch(state)
+            refresh_hook.dispatch_switch(state)
+            scan.assert_called_once_with(state, switched_at=95)
+
     def test_turn_ends_start_a_sweep_at_most_once_a_minute(self):
         """어느 세션이든 턴이 끝나면 멈춘 세션 찾기를 띄우되 1분에 한 번만 띄운다."""
         state = State(self.state_dir)

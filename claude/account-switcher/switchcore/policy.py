@@ -26,7 +26,7 @@ class SwitchPolicy(Protocol):
     switcher builds it as cls(threshold, shortest_poll)."""
 
     def choose(self, order: Sequence[str], active: str | None, readings: Mapping[str, Usage],
-               now: float, *, pinned: bool = False) -> Decision:
+               now: float) -> Decision:
         """The account to use now. order lists the account names with the preferred one first;
         readings holds the accounts read in this cycle."""
 
@@ -55,7 +55,7 @@ class PriorityPolicy:
     def __init__(self, threshold, shortest_poll):
         self.threshold, self.shortest_poll = threshold, shortest_poll
 
-    def choose(self, order, active, readings, now, *, pinned=False):
+    def choose(self, order, active, readings, now):
         primary, *fallbacks = order
         reading = readings.get(primary)
         known_block = (reading is not None and 0 <= now - reading.checked_at <= self.max_age and
@@ -96,7 +96,7 @@ class StrictPriorityPolicy:
     def __init__(self, threshold, shortest_poll):
         self.threshold, self.shortest_poll = threshold, shortest_poll
 
-    def choose(self, order, active, readings, now, *, pinned=False):
+    def choose(self, order, active, readings, now):
         for name in order:
             reading = readings.get(name)
             if reading is None:

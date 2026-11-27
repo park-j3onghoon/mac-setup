@@ -490,6 +490,24 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
 
+    def test_unfinished_tool_turn_continues_once_in_the_same_conversation(self):
+        fixture = self.fixture()
+        fixture.transcript({'uuid': 'last-tool', 'type': 'assistant', 'message': {'stop_reason': 'tool_use'}})
+        runner = FakeRunner(fixture)
+        self.assertEqual(fixture.restart(runner).run(), 'restarted_and_continued')
+        self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
+
+    def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
+        from concurrent.futures import ThreadPoolExecutor
+        fixture = self.fixture()
+        runner = FakeRunner(fixture)
+        def continue_turn(prompt):
+            return fixture.restart(runner).type(prompt, once_for='interrupted-turn')
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(continue_turn, (RESUME_PROMPT, CONTINUE_PROMPT)))
+        self.assertCountEqual(outcomes, [True, False])
+        self.assertEqual(len(runner.typed), 1)
+
     def test_a_terminal_other_than_cmux_restarts_the_session_the_same_way(self):
         """cmux가 아닌 터미널도 창 읽기와 한 번에 넣기를 구현하면 같은 흐름으로 세션을 다시 띄운다."""
         # given
@@ -911,6 +929,27 @@ class StuckSessionTests(unittest.TestCase):
         now = SWITCHED_AT + (60 if window_open else REFRESH_WINDOW_SECONDS + 60)
         with patch('refresh.time.time', return_value=now):
             return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+
+    def test_switch_scans_every_old_interactive_session_on_its_own_surface(self):
+        fixture = SessionFixture(self.tmp.name)
+        fixture.transcript(user_text('running'))
+        sessions = fixture.home / 'sessions'
+        project = fixture.home / 'projects' / '-Users-test'
+        original = json.loads((sessions / '101.json').read_text())
+        for pid, name, kind, started in [(102, 'second', 'interactive', SWITCHED_AT - 1),
+                                         (103, 'new', 'interactive', SWITCHED_AT + 1),
+                                         (104, 'shell', 'bg', SWITCHED_AT - 1),
+                                         (105, 'other-profile', 'interactive', SWITCHED_AT - 1)]:
+            (sessions / f'{pid}.json').write_text(json.dumps(dict(original, pid=pid, sessionId=name,
+                                                        kind=kind, startedAt=started * 1000)))
+            (project / f'{name}.jsonl').write_text(json.dumps(user_text('work')))
+        def runner(args, **_):
+            pid = args[args.index('-p') + 1]
+            extra = ' CLAUDE_CONFIG_DIR=/custom' if pid == '105' else ''
+            return Mock(returncode=0, stdout=f'claude CMUX_SURFACE_ID=pane-{pid}{extra}')
+        results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner, switched_at=SWITCHED_AT)
+        self.assertCountEqual(results, [(SESSION, 'pane-101', 101, '--switch-helper'),
+                                        ('second', 'pane-102', 102, '--switch-helper')])
 
     def test_a_limit_stop_or_a_cut_turn_in_a_cmux_surface_is_found(self):
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error()),

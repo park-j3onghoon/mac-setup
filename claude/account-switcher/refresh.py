@@ -8,6 +8,7 @@ A turn an interruption cut gets RESUME_PROMPT once the Mac is fully awake; the t
 from the transcript itself, so a turn that ends normally starts the count again.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -22,6 +23,10 @@ from macos import process_arguments, system_awake
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
+ALTERNATE_PROFILE_ENV = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
+                         'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+                         'ANTHROPIC_PROFILE', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
+                         'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
 # managed_session.py sets these on the sessions it reopens itself after a switch.
 MANAGED_ENVIRONMENT = ('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID', 'MAC_SETUP_MANAGED_CLAUDE_PID')
 # What to check before going on, after a restart or an interruption.
@@ -76,7 +81,7 @@ RULE_MIN_DASHES = 10
 
 
 def record_switch(state, switched_at):
-    state.save(STATE, {'since': switched_at})
+    state.save(STATE, {'since': switched_at, 'notify_sessions': True})
 
 
 def receipt_name(session_id, pane):
@@ -399,7 +404,7 @@ def live_session(config_home, session_id, runner=subprocess.run, prior=None, anc
     return matches[0] if matches else None
 
 
-def stuck_sessions(config_home, state, terminal, runner=subprocess.run):
+def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
     """(session id, terminal pane, pid, helper mode) of each live session whose last turn stopped
     at a limit or an interruption and that a helper can still continue. A turn end starts that
     helper; this finds a session that stayed stopped after its helper ended (2026-11-25: ai봇
@@ -415,9 +420,14 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run):
             last = last_entry(transcript)
         except (OSError, ValueError, KeyError, TypeError):  # gone, being written, or no transcript
             continue
-        if entry.get('kind') != 'interactive' or type(pid) is not int:
+        if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
             continue
-        if is_interruption(last):
+        started = entry.get('startedAt')
+        if switched_at is not None and type(started) in (int, float) and 0 < started < switched_at * 1000:
+            mode = '--helper'
+        elif switched_at is not None:
+            continue
+        elif is_interruption(last):
             attempts, total = prompt_counts(transcript, RESUME_PROMPT)
             mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
         elif is_limit_error(last):
@@ -430,11 +440,13 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run):
         if not mode:
             continue
         environment = process_environment(pid, runner)
-        if any(key in environment for key in MANAGED_ENVIRONMENT):
+        if any(environment.get(key) for key in (*MANAGED_ENVIRONMENT, *ALTERNATE_PROFILE_ENV)):
+            continue
+        if switched_at and (environment.get('TMUX') or environment.get('STY')):
             continue
         pane = terminal.pane_in(environment)
         if pane:
-            found.append((session_id, pane, pid, mode))
+            found.append((session_id, pane, pid, '--switch-helper' if switched_at else mode))
     return found
 
 
@@ -709,6 +721,10 @@ class SelfRestart:
                 # came back.
                 return self.continue_after_window() if self.limited() else 'not_ready'
             refusals = self.refusals()
+            unfinished = self.unfinished_id()
+            if unfinished:
+                pending['unfinished'] = unfinished
+                self.state.save(self.receipt, pending)
 
             def answered():
                 return restarted() or self.refusals() > refusals
@@ -719,15 +735,25 @@ class SelfRestart:
                 return 'restart_unconfirmed' if typed else 'not_ready'
             if not restarted() and not self.relaunch():
                 return 'restart_refused'
-        if not self.limited():
+        def needs_continuation():
+            return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
+
+        if not needs_continuation():
             outcome = 'restarted'
         elif (self.wait(self.ready, RESTART_TIMEOUT_SECONDS)
-              and self.type(CONTINUE_PROMPT, only_if=self.limited)):
+              and self.type(CONTINUE_PROMPT, only_if=needs_continuation, once_for=pending.get('unfinished'))):
             outcome = 'restarted_and_continued'
         else:
             outcome = 'restarted_continuation_deferred'
         self.state.save(self.receipt, {'phase': outcome, 'since': pending['since']})
         return outcome
+
+    def unfinished_id(self):
+        entry = last_message(self.projects, self.session_id, self.transcript) or {}
+        if (is_interruption(entry) or entry.get('type') == 'user' and not is_generated(entry)
+                or (entry.get('message') or {}).get('stop_reason') == 'tool_use'):
+            return entry.get('uuid')
+        return None
 
     def refusals(self):
         """Claude Code's refusals of `/restart` so far; none before the session has a transcript."""
@@ -793,7 +819,7 @@ class SelfRestart:
             # The user may continue meanwhile or start a draft after the last look.
             return last_message(self.projects, self.session_id, self.transcript_path()) == result
 
-        return 'resumed' if self.type(RESUME_PROMPT, only_if=still_cut) else 'resume_not_ready'
+        return 'resumed' if self.type(RESUME_PROMPT, only_if=still_cut, once_for=result.get('uuid')) else 'resume_not_ready'
 
     def transcript_path(self):
         """The hook's transcript, else the newest one of this session."""
@@ -824,7 +850,7 @@ class SelfRestart:
         try:
             session = self.wait(ready_while_pending,
                                 min(READY_TIMEOUT_SECONDS, max(0, expires - self.clock())))
-            if session is None and self.limited():
+            if session is None and (getattr(self, 'require_foreground', False) or self.limited()):
                 session = self.wait(ready_while_pending, max(0, expires - self.clock()),
                                     LIMIT_WAIT_STEP_SECONDS)
         except WindowPassed:
@@ -844,14 +870,25 @@ class SelfRestart:
             return 'continued_after_window'
         return 'continuation_deferred'
 
-    def type(self, text, only_if=None):
+    def type(self, text, only_if=None, *, once_for=None):
         """Type text with Enter in one request when a last look finds the input box empty."""
-        if only_if and not only_if():
-            return False
-        if not self.input_empty():
-            return False
-        self.terminal.submit(self.pane, text)
-        return True
+        key = 'continue-' + hashlib.sha256(self.session_id.encode()).hexdigest()[:32] if once_for else None
+        with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
+            if key and self.state.load(key).get('entry') == once_for:
+                return False
+            if only_if and not only_if():
+                return False
+            if getattr(self, 'require_foreground', False):
+                session = self.session()
+                if not session or '+' not in process_state(session['pid'], self.runner)[0]:
+                    return False
+            if not self.input_empty():
+                return False
+            if key:
+                # A terminal submission may succeed before its reply or transcript is visible.
+                self.state.save(key, {'entry': once_for})
+            self.terminal.submit(self.pane, text)
+            return True
 
     def wait(self, check, timeout, step=WAIT_STEP_SECONDS):
         """Check immediately, then back off to 30 seconds; every check reads fresh state."""

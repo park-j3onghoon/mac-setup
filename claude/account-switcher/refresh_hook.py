@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from refresh import (DEFAULT_TERMINAL, LIMIT_ERROR, SelfRestart, SessionEnded,  # noqa: E402
+from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
                      SessionUnavailable, hook_ancestors, receipt_name, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
@@ -56,7 +56,9 @@ def hook():
             record_outcome(state, payload.get('session_id'), 'config_error:terminal')
             return 0
         session_id, pane = payload.get('session_id'), terminal.pane_in(os.environ)
-        if not isinstance(session_id, str) or not session_id.replace('-', '').isalnum() or not pane:
+        if (not isinstance(session_id, str) or not session_id.replace('-', '').isalnum() or not pane
+                or os.environ.get('TMUX') or os.environ.get('STY')
+                or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
             return 0
         sweep_if_due(state)
         if session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID'):
@@ -151,17 +153,36 @@ def run_sweep():
     try:
         with state.lock('sweep'):
             sweep(state)
+        watch_switches(state)
     except (LockBusy, SwitcherError, OSError, ValueError, subprocess.SubprocessError):
         pass  # the next turn end tries again
     return 0
 
 
-def sweep(state):
+def dispatch_switch(state):
+    change = state.load('session_refresh')
+    since = change.get('since')
+    if (not change.get('notify_sessions') or type(since) not in (int, float)
+            or not 0 <= time.time() - since <= REFRESH_WINDOW_SECONDS or state.load('session_scan').get('since') == since):
+        return
+    sweep(state, switched_at=since)
+    state.save('session_scan', {'since': since})
+
+
+def watch_switches(state):
+    # One helper inherits cmux access from its own terminal. launchd cannot drive cmux.
+    with state.lock('switch-watch'):
+        while True:
+            dispatch_switch(state)
+            time.sleep(3)
+
+
+def sweep(state, *, switched_at=None):
     """Start a helper for each stopped session that none handles now. The helpers inherit this
     process's terminal access and type into the stopped session's own pane."""
     terminal_name = configured_terminal(state)
     terminal = pick('terminal', terminal_name, TERMINALS)()
-    for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal):
+    for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
         try:
             with state.lock(helper_lock(mode, session_id, pane)):
                 pass  # free: no helper holds this session
@@ -185,6 +206,7 @@ def helper(session_id, pane, mode='--helper'):
         terminal = pick('terminal', name, TERMINALS)()
         restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
         with state.lock(helper_lock(mode, session_id, pane), blocking=resume):
+            restart.require_foreground = mode == '--switch-helper'
             chain = os.environ.get('CLAUDE_SWITCHER_ANCESTORS')
             if chain is not None:
                 restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
@@ -202,7 +224,13 @@ def helper(session_id, pane, mode='--helper'):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 4 and sys.argv[1] in ('--helper', '--resume'):
+    if sys.argv[1:] == ['--watch-switches']:
+        try:
+            watch_switches(State(state_dir()))
+        except LockBusy:
+            pass
+        sys.exit(0)
+    if len(sys.argv) == 4 and sys.argv[1] in ('--helper', '--switch-helper', '--resume'):
         sys.exit(helper(sys.argv[2], sys.argv[3], sys.argv[1]))
     if sys.argv[1:] == ['--sweep']:
         sys.exit(run_sweep())
