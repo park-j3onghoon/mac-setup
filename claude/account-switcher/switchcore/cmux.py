@@ -37,5 +37,10 @@ class CmuxTerminal:
         if json.loads(result.stdout).get('submitted') is not True:
             raise OSError('cmux accepted the paste without confirming submission')
 
+    def press_enter(self, pane):
+        result = self._run('send-key', '--surface', pane, 'enter')
+        if result.returncode:
+            raise OSError(f'cmux send-key failed: status={result.returncode}')
+
     def _run(self, *args):
         return self.runner([self.path, *args], capture_output=True, text=True, timeout=10, check=False)

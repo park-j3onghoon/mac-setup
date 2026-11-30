@@ -34,6 +34,7 @@
 - `pane_in(environment)`: 그 환경 변수를 가진 프로세스가 떠 있는 창. 이 터미널 밖이면 None이다. 훅은 자기 환경으로, 멈춘 세션 찾기는 다른 Claude 프로세스의 환경으로 부른다.
 - `read_screen(pane, lines)`: 창의 마지막 줄들. 지금 못 읽으면 `TerminalUnavailable`을 낸다. 도우미는 기다리는 동안에는 이것을 「아직 준비 안 됨」으로 보고 다시 본다.
 - `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
+- `press_enter(pane)`: Enter만 누른다. 도우미는 `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때만 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
 
 도우미는 입력창이 비었는지 마지막으로 확인한 직후에 `submit`을 부른다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남는다. 넣는 글은 코드 상수(`/restart`와 이어하기 지시)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다.
 
@@ -82,7 +83,7 @@ Codex 감독을 다시 띄워도 공유 서버와 열린 대화는 그대로다(
 3. 로컬 설정에 그 이름을 쓴다.
 4. `tests/`에 테스트를 더하고 아래 명령으로 확인한다.
 
-예를 들어 tmux 터미널은 이런 모양이 된다. 두 메서드의 tmux 명령은 직접 정하고 시험해야 한다.
+예를 들어 tmux 터미널은 이런 모양이 된다. 세 메서드의 tmux 명령은 직접 정하고 시험해야 한다.
 
 ```python
 # switchcore/tmux.py
@@ -95,6 +96,9 @@ class TmuxTerminal:
 
     def submit(self, pane, text):
         ...  # 글자와 Enter를 한 요청으로. 제출을 확인하지 못하면 OSError
+
+    def press_enter(self, pane):
+        ...  # Enter 하나. 키를 넣지 못하면 OSError
 
 # switchcore/choices.py
 TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}

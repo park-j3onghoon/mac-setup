@@ -24,3 +24,7 @@ class Terminal(Protocol):
         code constants go in, and a session's own quoted command line once its shell holds the
         pane; never text from settings or transcripts, since a Claude Code prompt runs a line that
         starts with ! as a shell command."""
+
+    def press_enter(self, pane: str) -> None:
+        """Press Enter alone, to take the choice a Claude Code question has selected. OSError when
+        the terminal does not take the key."""

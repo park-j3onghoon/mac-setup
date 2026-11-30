@@ -9,6 +9,7 @@ from the transcript itself, so a turn that ends normally starts the count again.
 """
 
 import contextlib
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -59,9 +60,12 @@ READY_TIMEOUT_SECONDS = 600
 RESTART_TIMEOUT_SECONDS = 120
 WAIT_STEP_SECONDS = 3
 # A session stopped at a limit ends no later turn to retry from (Claude Code waits for the reset
-# itself), so past READY_TIMEOUT_SECONDS its helper waits out background work, such as a
-# 14-minute timer on 2026-11-16 15:06~15:13, for the restart window, checking less often.
+# itself), so past READY_TIMEOUT_SECONDS its helper goes on looking for the restart window, less often.
 LIMIT_WAIT_STEP_SECONDS = 30
+# How long background work of a session stopped at a limit may run on before the helper stops it: an
+# emulator or a dev server never ends (2026-11-30), and the session does nothing more on the old
+# account. The user chose 10 minutes over waiting for the work (2026-11-30).
+TASK_GRACE_SECONDS = 600
 WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
@@ -69,6 +73,9 @@ LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
 # (`tengu_fancy_wand`, `hasFreshFeatures`), and sessions stopped at a usage limit had lost them:
 # 30 refusals in 3 sessions on 2026-11-26~27.
 RESTART_REFUSED = 'Unknown command: /restart'
+# Claude Code 2.1.332 refuses `/restart` while background work runs (「Can't restart while work is
+# running in the background」) and asks on `/exit` whether to stop it, this choice selected (2026-11-30).
+STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
 # limit stop (2026-11-16 11:08~11:09), so they do not mean the user asked to go on.
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
@@ -127,6 +134,13 @@ def input_ready(screen):
     return not footer or bool(re.fullmatch(
         r'(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
         r'(?: \(shift\+tab to cycle\))?(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
+
+
+def offers_stop_tasks(screen):
+    """True while the `/exit` question about background work ends the screen with its
+    「Enter to confirm」 hint and 「Exit and stop tasks」 selected."""
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    return STOP_TASKS_CHOICE in lines and lines[-1].startswith('Enter to confirm')
 
 
 def notification_text(entry):
@@ -715,7 +729,8 @@ class SelfRestart:
                     and current['startedAt'] >= pending['since'] * 1000)
 
         if not restarted():
-            if not self.ready_before(pending['since']):
+            session = self.ready_before(pending['since'])
+            if not session:
                 # 2026-11-25 02:46: subagents kept the session busy until the window passed in
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
@@ -729,10 +744,11 @@ class SelfRestart:
             def answered():
                 return restarted() or self.refusals() > refusals
 
-            # The user may restart meanwhile or start a draft after the last look.
-            typed = self.type('/restart', only_if=lambda: not restarted())
-            if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
-                return 'restart_unconfirmed' if typed else 'not_ready'
+            if not session.get('stop_tasks'):
+                # The user may restart meanwhile or start a draft after the last look.
+                typed = self.type('/restart', only_if=lambda: not restarted())
+                if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
+                    return 'restart_unconfirmed' if typed else 'not_ready'
             if not restarted() and not self.relaunch():
                 return 'restart_refused'
         def needs_continuation():
@@ -763,14 +779,23 @@ class SelfRestart:
             return 0
 
     def relaunch(self):
-        """Exit the session refusing `/restart` and start it again from its shell with the
-        command line of its process; True once the new process registers."""
+        """Exit the session and start it again from its shell with the command line of its process;
+        True once the new process registers. A session exited here is quiet or stalled at a limit, so
+        the `/exit` question about its background work gets 「Exit and stop tasks」."""
         pid = self.last_session['pid']
         command = relaunch_command(process_arguments(pid), self.session_id)
         shell = parent_shell(pid, self.runner)
         if not (command and shell and self.type('/exit')):
             return False
-        if not self.wait(lambda: '+' in process_state(shell, self.runner)[0], RESTART_TIMEOUT_SECONDS):
+
+        def exited():
+            if '+' in process_state(shell, self.runner)[0]:
+                return True
+            if offers_stop_tasks(self.screen()):
+                self.terminal.press_enter(self.pane)
+            return False
+
+        if not self.wait(exited, RESTART_TIMEOUT_SECONDS):
             return False
         self.terminal.submit(self.pane, command)
         session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
@@ -841,11 +866,11 @@ class SelfRestart:
         return session if self.input_empty() else None
 
     def ready_before(self, since):
-        """The quiet session with an empty input box while the switch is pending, else None."""
+        """The session ready or stalled while the switch is pending, else None."""
         def ready_while_pending():
             if switch_pending(self.state, self.clock()) is None:
                 raise WindowPassed
-            return self.ready()
+            return self.ready() or self.stalled()
         expires = since + REFRESH_WINDOW_SECONDS
         try:
             session = self.wait(ready_while_pending,
@@ -865,7 +890,7 @@ class SelfRestart:
         too cannot loop through the hook."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        if (self.wait(self.ready, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        if (self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
                 and self.type(CONTINUE_PROMPT, only_if=self.limited)):
             return 'continued_after_window'
         return 'continuation_deferred'
@@ -912,9 +937,26 @@ class SelfRestart:
         session = self.quiet_session()
         return session if session and self.input_empty() else None
 
-    def input_empty(self):
+    def stalled(self):
+        """The session marked `stop_tasks` once it has stood at a limit for TASK_GRACE_SECONDS with
+        an empty input box, whatever background work still runs, else None."""
         try:
-            return input_ready(self.terminal.read_screen(self.pane, 12))
+            entry = last_entry(self.transcript_path())
+        except FileNotFoundError:
+            self.transcript = None
+            raise SessionUnavailable('Session transcript is being replaced') from None
+        if not is_limit_error(entry):
+            return None
+        stopped_at = datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
+        session = self.session() if self.clock() - stopped_at >= TASK_GRACE_SECONDS else None
+        return dict(session, stop_tasks=True) if session and self.input_empty() else None
+
+    def input_empty(self):
+        return input_ready(self.screen())
+
+    def screen(self):
+        try:
+            return self.terminal.read_screen(self.pane, 12)
         except TerminalUnavailable as error:
             raise SessionUnavailable('Could not read the terminal screen') from error
 

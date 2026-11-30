@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from refresh import (CONTINUE_PROMPT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
-                     RESUME_GAP_SECONDS, RESUME_PROMPT, SelfRestart, ended_with_limit_error,
-                     input_ready, is_interruption, live_session, record_switch, stuck_sessions,
-                     switch_pending)
+                     RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
+                     ended_with_limit_error, input_ready, is_interruption, live_session,
+                     record_switch, stuck_sessions, switch_pending)
 from storage import State
 from switchcore.cmux import CmuxTerminal
 
@@ -39,14 +40,28 @@ def limit_choices():
                       '   Enter to confirm · Esc to cancel'])
 
 
-def limit_error(text="You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)"):
-    return {'type': 'assistant', 'isApiErrorMessage': True,
+def stop_tasks_question():
+    """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40)."""
+    return '\n'.join(['▔' * 40, '  Background work is running', '  The following will stop when you exit:',
+                      '', '  shell · Run the Android 14 emulator in the background', '',
+                      '  ❯ 1. Exit and stop tasks', '    2. Move to background and exit', '    3. Stay', '',
+                      '  Enter to confirm · Esc to cancel'])
+
+
+def iso(at):
+    """A transcript `timestamp` as Claude Code writes it (2026-11-30: 「2026-11-30T05:17:22.328Z」)."""
+    return datetime.fromtimestamp(at, timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def limit_error(text="You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)", at=SWITCHED_AT + 60):
+    return {'type': 'assistant', 'isApiErrorMessage': True, 'timestamp': iso(at),
             'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': text}]}}
 
 
 def limit_notice(text='Usage limit reached · continuing automatically at 3pm · esc to cancel'):
     """The system note Claude Code 2.1.330 writes when a turn stops at a limit after a wrap-up answer."""
-    return {'type': 'system', 'subtype': 'informational', 'isMeta': False, 'content': text}
+    return {'type': 'system', 'subtype': 'informational', 'isMeta': False, 'content': text,
+            'timestamp': iso(SWITCHED_AT + 60)}
 
 
 def interruption(kind='computer_slept', uuid='e0'):
@@ -113,8 +128,8 @@ class SessionFixture:
             'pid': pid, 'sessionId': SESSION, 'kind': 'interactive', 'procStart': STARTED,
             'status': status, 'startedAt': int(started_at * 1000)}))
 
-    def started_at(self):
-        return json.loads((self.home / 'sessions' / '101.json').read_text())['startedAt'] / 1000
+    def started_at(self, pid=101):
+        return json.loads((self.home / 'sessions' / f'{pid}.json').read_text())['startedAt'] / 1000
 
     def transcript(self, *entries):
         path = self.home / 'projects' / '-Users-test' / f'{SESSION}.jsonl'
@@ -188,11 +203,37 @@ class RefusingRunner(FakeRunner):
             self.fixture.note({'type': 'system', 'subtype': 'informational',
                                'content': 'Unknown command: /restart'})
         elif text == '/exit':
-            (self.fixture.home / 'sessions' / '101.json').unlink()
-            self.foreground = True
+            self.exit()
         elif text and ' --resume ' in text:
             self.fixture.register('idle', self.fixture.clock() + 1, pid=102)
         return result
+
+    def exit(self):
+        (self.fixture.home / 'sessions' / '101.json').unlink()
+        self.foreground = True
+
+
+class TaskStoppingRunner(RefusingRunner):
+    """Claude Code 2.1.332 with background work running: `/exit` first asks whether to stop it, and
+    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40)."""
+
+    def __init__(self, fixture, children):
+        super().__init__(fixture)
+        self.children, self.pressed = children, []
+
+    def __call__(self, argv, **kwargs):
+        if argv[1:2] == ['send-key']:
+            self.pressed.append(argv[-1])
+            if self.screen_text == stop_tasks_question():
+                self.children, self.screen_text = '', screen()
+                self.exit()
+            return Mock(returncode=0, stdout='OK\n')
+        text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
+        if text == '/exit' and self.children:
+            self.typed.append(text)
+            self.screen_text = stop_tasks_question()
+            return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
+        return super().__call__(argv, **kwargs)
 
 
 class FakeTerminal:
@@ -212,6 +253,9 @@ class FakeTerminal:
         self.typed.append((pane, text))
         if text == '/restart':
             self.fixture.register('idle', self.fixture.clock() + 1)
+
+    def press_enter(self, pane):
+        self.typed.append((pane, 'Enter'))
 
 
 class InputReadyTests(unittest.TestCase):
@@ -577,62 +621,64 @@ class SelfRestartTests(unittest.TestCase):
         snapshots = [call for call in runner.call_args_list if '-ax' in call.args[0]]
         self.assertLessEqual(len(snapshots), 30)
 
-    def test_limit_stopped_session_waits_out_long_background_work(self):
-        """한도에 멈춘 세션은 다시 시도할 턴 끝이 없으므로, 백그라운드 셸이 10분 넘게 돌아도 끝날 때까지 기다렸다가 다시 띄우고 이어서 넣는다."""
-        # given
+    def test_limit_stopped_session_waits_for_background_work_that_ends_within_ten_minutes(self):
+        """한도에 멈춘 뒤 10분 안에 끝나는 백그라운드 셸은 기다렸다가 `/restart`로 다시 띄우고 이어서 넣는다."""
         fixture = self.fixture(status='waiting')
-        fixture.transcript(user_text('작업해 줘'), limit_error())
+        fixture.transcript(user_text('작업해 줘'), limit_error(at=fixture.clock()))
         runner = FakeRunner(fixture, children='201 101 /bin/zsh\n')
-        shell_ends = fixture.clock() + 20 * 60
+        shell_ends = fixture.clock() + 7 * 60
         fixture.clock.at(shell_ends, lambda: setattr(runner, 'children', ''))
-        # when
+
         fixture.restart(runner).run()
-        # then
+
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
         self.assertGreater(fixture.started_at(), shell_ends)
 
-    def test_receipt_of_a_limit_stopped_session_waits_out_long_background_work(self):
-        """앞선 도우미의 대기 기록을 이어받은 한도 멈춤 세션도 백그라운드 셸이 10분 넘게 돌면 끝날 때까지 기다렸다가 다시 띄우고 이어서 넣는다."""
-        fixture = self.fixture(status='waiting')
-        fixture.transcript(user_text('작업해 줘'), limit_error())
-        runner = FakeRunner(fixture, children='201 101 /bin/zsh\n')
+    def test_limit_stopped_session_with_endless_background_work_stops_it_and_resumes(self):
+        """11-30 에뮬레이터 세션: 한도에 멈추고 10분이 지나도 백그라운드 셸이 돌면, 작업 중에는 거부되는 `/restart` 대신 `/exit`에서 그 작업을 멈추고 셸에서 같은 명령으로 다시 띄운 뒤 이어서 넣는다."""
+        fixture = self.fixture(status='shell')
+        stopped_at = fixture.clock()
+        fixture.transcript(user_text('폰 써'), limit_error(at=stopped_at))
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n')
+
+        with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        relaunch = shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS])
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restarted_and_continued', ['/exit', relaunch, CONTINUE_PROMPT], ['enter']))
+        self.assertGreaterEqual(fixture.started_at(pid=102), stopped_at + TASK_GRACE_SECONDS)
+        self.assertLess(fixture.started_at(pid=102), stopped_at + 2 * TASK_GRACE_SECONDS)
+
+    def test_receipt_of_a_limit_stopped_session_stops_endless_background_work_the_same_way(self):
+        """앞선 도우미의 대기 기록을 이어받은 한도 멈춤 세션도 멈추고 10분이 지나도 백그라운드 셸이 돌면 그 작업을 멈추고 다시 띄워 이어서 넣는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('작업해 줘'), limit_error(at=fixture.clock()))
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n')
         restart = fixture.restart(runner)
         fixture.state.save(restart.receipt, {'phase': 'waiting', 'pid': 101, 'procStart': STARTED,
                                              'startedAt': int(fixture.started_at() * 1000),
                                              'since': SWITCHED_AT})
-        shell_ends = fixture.clock() + 20 * 60
-        fixture.clock.at(shell_ends, lambda: setattr(runner, 'children', ''))
 
-        outcome = restart.run()
+        with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = restart.run()
 
-        self.assertEqual((outcome, runner.typed),
-                         ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
-
-    def test_limit_stopped_session_with_endless_background_work_is_left_alone(self):
-        """한도에 멈춘 세션이라도 백그라운드 셸이 재시작 기간(8시간)과 그 뒤 이어하기 대기(8시간) 내내 돌면 아무것도 넣지 않는다."""
-        # given
-        fixture = self.fixture(status='waiting')
-        fixture.transcript(user_text('작업해 줘'), limit_error())
-        runner = FakeRunner(fixture, children='201 101 /bin/zsh\n')
-        # when
-        outcome = fixture.restart(runner).run()
-        # then
-        self.assertEqual((outcome, runner.typed), ('continuation_deferred', []))
-        self.assertEqual(fixture.clock(), SWITCHED_AT + 2 * REFRESH_WINDOW_SECONDS)
+        self.assertEqual((outcome, runner.typed[0], runner.pressed),
+                         ('restarted_and_continued', '/exit', ['enter']))
 
     def test_work_that_outlasts_the_window_ends_in_a_continue_without_a_restart(self):
-        """11-25 ai봇: 하위 작업이 재시작 기간을 넘겨 돌았으면, 끝난 뒤 재시작 없이 이어하기만 넣는다.
-        그때는 세션 토큰이 만료돼 다음 요청에서 바뀐 로그인을 읽는다."""
+        """재시작 기간이 끝나기 5분 전에 한도에 멈춘 세션은 기간이 지나도 백그라운드 셸이 돌면, 멈추고 10분 뒤 재시작 없이 이어하기만 넣는다.
+        그때는 세션 토큰이 만료돼 다음 요청에서 바뀐 로그인을 읽고(11-25 ai봇), 넣은 글은 작업을 멈추지 않는다."""
         fixture = self.fixture()
-        fixture.transcript(user_text('리뷰해 줘'), limit_error())
+        stopped_at = SWITCHED_AT + REFRESH_WINDOW_SECONDS - 300
+        fixture.clock.now = stopped_at
+        fixture.transcript(user_text('리뷰해 줘'), limit_error(at=stopped_at))
         runner = FakeRunner(fixture, children='201 101 /bin/zsh\n')
-        work_ends = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 2 * 3600
-        fixture.clock.at(work_ends, lambda: setattr(runner, 'children', ''))
 
         outcome = fixture.restart(runner).run()
 
         self.assertEqual((outcome, runner.typed), ('continued_after_window', [CONTINUE_PROMPT]))
-        self.assertGreaterEqual(fixture.clock(), work_ends)
+        self.assertGreaterEqual(fixture.clock(), stopped_at + TASK_GRACE_SECONDS)
 
     def test_a_limit_stop_found_after_the_window_is_continued_once(self):
         """재시작 기간이 지난 뒤 한도 멈춤을 처음 보면 이어하기만 넣고, 그 뒤 또 멈춘 것에는 다시 넣지 않는다."""
