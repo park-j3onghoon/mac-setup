@@ -5,3 +5,5 @@ Codex에서는 작업 전에 `~/.claude/lib/codex.md`와 이 파일의 `@` 줄�
 @~/.claude/lib/work-style.md
 @~/.claude/lib/answer-style.md
 @~/.claude/instructions/company.md
+
+구현 계획을 세우거나 수정할 때마다 `~/.claude/skills/plan-decisions/SKILL.md`를 Read하고 수행한다. 대화로 세우는 계획에도 적용한다. 계획을 생략하고 바로 구현하면 첫 변경 전에 수행한다. 구현 중 새 사용자 결정이 생기면 그 선택에 의존하는 변경 전에 다시 수행한다.
