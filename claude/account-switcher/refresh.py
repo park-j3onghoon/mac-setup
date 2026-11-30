@@ -670,9 +670,13 @@ class SelfRestart:
         return is_interruption(last_message(self.projects, self.session_id, self.transcript))
 
     def pending(self):
+        """This pane's receipt while it waits for the latest switch. A helper that dies while waiting
+        leaves its receipt behind, and its gone process ended every helper of the next switch
+        (2026-11-30 15:00)."""
         receipt = self.state.load(self.receipt)
         since = receipt.get('since')
         return receipt if (receipt.get('phase') == 'waiting' and type(since) in (int, float)
+                           and since == last_switch(self.state)
                            and 0 <= self.clock() - since <= REFRESH_WINDOW_SECONDS) else {}
 
     def needed(self):

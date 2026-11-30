@@ -666,6 +666,21 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed[0], runner.pressed),
                          ('restarted_and_continued', '/exit', ['enter']))
 
+    def test_a_receipt_of_an_earlier_switch_does_not_hold_back_the_next_one(self):
+        """11-30: 12:21 전환을 기다리던 도우미가 죽어 대기 기록에 옛 pid가 남아도, 15:00 전환의 도우미는 그 기록을 따르지 않고 지금 프로세스를 다시 띄운다."""
+        fixture = self.fixture(started_at=SWITCHED_AT + 1800)
+        restart = fixture.restart(FakeRunner(fixture))
+        fixture.state.save(restart.receipt, {'phase': 'waiting', 'pid': 99, 'procStart': STARTED,
+                                             'startedAt': int((SWITCHED_AT - 600) * 1000), 'since': SWITCHED_AT})
+        record_switch(fixture.state, SWITCHED_AT + 3600)
+        fixture.clock.now = SWITCHED_AT + 3600 + 60
+        runner = FakeRunner(fixture)
+
+        with patch('refresh.os.kill', side_effect=ProcessLookupError):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
     def test_work_that_outlasts_the_window_ends_in_a_continue_without_a_restart(self):
         """재시작 기간이 끝나기 5분 전에 한도에 멈춘 세션은 기간이 지나도 백그라운드 셸이 돌면, 멈추고 10분 뒤 재시작 없이 이어하기만 넣는다.
         그때는 세션 토큰이 만료돼 다음 요청에서 바뀐 로그인을 읽고(11-25 ai봇), 넣은 글은 작업을 멈추지 않는다."""
