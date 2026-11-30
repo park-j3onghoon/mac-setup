@@ -590,11 +590,11 @@ def try_verify_submission(key, entry, login, state_dir):
         return False
 
 
-def verify_submission(key, entry, login):
+def verify_submission(key, entry, login, expected_plan=None):
     """Read back a submitted review and all its inline comments before taking it off the dashboard."""
     run = Path(entry['runDir'])
     selection = run / 'submission.json'
-    draft = read_draft(run, 'submission.json' if selection.exists() else 'review.json')
+    draft = expected_plan or read_draft(run, 'submission.json' if selection.exists() else 'review.json')
     expected = comment_positions(draft['comments'])
     receipt = read_json(run / 'posted.json')
     repo, number = key.rsplit('#', 1)
@@ -619,9 +619,13 @@ def verify_submission(key, entry, login):
                                    and not c.get('in_reply_to_id'))
         same = body == draft['body'].replace('\r\n', '\n') and actual == expected
         # A person can also approve directly on GitHub without a locally saved selection.
-        manual_approval = not selection.exists() and not pinned and state == 'APPROVED' and not body and not actual
+        manual_approval = (expected_plan is None and not selection.exists() and not pinned and state == 'APPROVED'
+                           and not body and not actual)
         if same or manual_approval:
-            entry.update(status=Status.POSTED.value, reviewUrl=review['html_url'], verifiedAt=now_utc(),
+            if expected_plan is not None and not selection.exists():
+                write_json(selection, expected_plan)
+            append_url_log(review['html_url'])
+            entry.update(status=Status.POSTED.value, event=draft['event'], reviewUrl=review['html_url'], verifiedAt=now_utc(),
                          submittedAt=review['submitted_at'])
             return True
     return False
@@ -775,8 +779,11 @@ def log(state_dir, message):
 
 
 def append_url_log(url):
-    with URL_LOG.open('a') as stream:
-        stream.write(url + '\n')
+    with URL_LOG.open('a+') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        if all(line.rstrip('\n') != url for line in stream):
+            stream.write(url + '\n')
 
 
 def fetch_review_request_pages():

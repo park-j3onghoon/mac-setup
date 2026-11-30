@@ -676,6 +676,18 @@ class ReviewBotTest(unittest.TestCase):
         self.assertTrue(self.entry()['verifiedAt'])
         self.assertEqual(self.sent, [])
 
+    def test_poll_records_the_event_actually_posted_and_logs_its_url_once(self):
+        self.run_bot()
+        run = Path(self.entry()['runDir'])
+        plan = {**review_bot.read_draft(run), 'event': 'COMMENT', 'body': '확인 부탁드립니다.', 'comments': []}
+        review_bot.write_json(run / 'submission.json', plan)
+        self.remote_reviews = [{'id': 11, 'html_url': REVIEW_URL, 'commit_id': HEAD, 'user': {'login': 'me'},
+                                'state': 'COMMENTED', 'submitted_at': review_bot.now_utc(), 'body': plan['body']}]
+        self.run_bot()
+        self.assertEqual(self.entry()['event'], 'COMMENT')
+        self.bot('verify', '--repo', REPO, '--run-dir', str(run), '7')
+        self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
+
     def test_first_install_skips_waiting_requests_and_reinstall_keeps_records(self):
         """처음 설치할 때 기다리던 요청은 리뷰하지 않고, 다시 설치하면 그사이 온 요청도 그대로 리뷰한다."""
         self.bot('install', '--requester', 'alice')
