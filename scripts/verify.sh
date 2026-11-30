@@ -73,15 +73,32 @@ done < <(grep -rnE '§|「|」|①|②|③|④|⑤|ⓐ|ⓑ|ⓒ' "${rules[@]}" --
            | grep -v '/lib/skill-writing\.md:')
 [ "$dec" -eq 0 ] && note "없음"
 
-echo "== 2e. 공개 스킬 README 등록"
-reg=0
-for f in "$HOME"/git/mac-setup/claude/skills/*/*/SKILL.md; do
-  rel="${f#$HOME/git/mac-setup/}"; skill_dir="$(dirname "$f")"
-  grep -qF "($rel)" "$HOME/git/mac-setup/README.md" || { note "최상위 README.md 표에 없음: $rel"; reg=$((reg+1)); fail=1; }
-  grep -qF "(./$(basename "$skill_dir")/SKILL.md)" "$(dirname "$skill_dir")/README.md" \
-    || { note "버킷 README.md에 없음: $rel"; reg=$((reg+1)); fail=1; }
-done
-[ "$reg" -eq 0 ] && note "모두 등록"
+echo "== 2e. 공개 스킬 README 링크와 설명"
+ruby -ryaml - "$HOME/git/mac-setup" <<'RUBY' || fail=1
+Dir.chdir(ARGV.fetch(0))
+skills = Dir.glob("claude/skills/*/*/SKILL.md")
+abort "공개 SKILL.md를 찾을 수 없습니다" if skills.empty?
+
+errors = []
+skills.each do |skill|
+  frontmatter = File.read(skill)[/\A---\r?\n(.*?)^---[ \t]*\r?$/m, 1]
+  description = YAML.safe_load(frontmatter).fetch("description").strip
+  directory = File.dirname(skill)
+  bucket = File.join(File.dirname(directory), "README.md")
+  bucket_link = "./#{File.basename(directory)}/SKILL.md"
+
+  table_row = /^\s*\|\s*\[[^\]]+\]\(#{Regexp.escape(skill)}\)\s*\|\s*(.*?)\s*\|\s*$/
+  list_item = /^\s*-\s+\[[^\]]+\]\(#{Regexp.escape(bucket_link)}\):\s*(.*?)\s*$/
+  table_description = description.gsub("|") { "\\|" }
+  [["README.md", table_row, table_description], [bucket, list_item, description]].each do |path, entry, expected|
+    actual = File.readlines(path).map { |line| line[entry, 1] }.compact
+    errors << "#{path}: #{skill} 링크와 description을 확인하세요" unless actual == [expected]
+  end
+end
+
+abort errors.join("\n") unless errors.empty?
+puts "  공개 스킬 #{skills.size}개 README 링크와 설명 일치"
+RUBY
 
 echo "== 3. 포인터 경로 해소 (백틱 안의 ~/ · /Users 경로)"
 missing=0

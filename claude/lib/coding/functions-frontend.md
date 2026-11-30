@@ -1,1 +1,1 @@
-- Set-equality utils: state "inputs contain no duplicates" in the function comment of `hasSameMembers` and friends (`[A,A,B]` and `[A,B,B]` compare equal); when duplicates must count, compare sorted copies or count maps.
+- For set equality, accept sets (`ReadonlySet<T>` in TypeScript). If callers depend on an array API, convert both inputs to sets inside the function before comparing members. When duplicate counts matter, compare the arrays using sorted copies or frequency maps.

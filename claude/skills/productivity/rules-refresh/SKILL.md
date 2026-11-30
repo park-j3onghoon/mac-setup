@@ -42,8 +42,8 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 - 대조표 `~/plans/ai-rules-refresh/notes/mapping.md`의 기준 항목마다 적힌 규칙 위치가 지금도 같은 뜻으로 있는지 본다. 위치가 없으면 빠진 항목, 뜻이 기준과 반대면 부딪히는 규칙이다.
 - Simple Design의 두 기준을 규칙 파일에도 쓴다: 같은 규칙이 두 곳 이상이면 한 곳에 두고 나머지는 포인터로 바꾸며, 지워도 행동이 안 바뀌는 파일·절·규칙은 지운다.
-- `~/.claude/lib/skill-writing.md`를 Read하고 대상 줄을 그 규칙에 댄다. 스킬마다 최상위 README.md 표와 버킷 README.md 줄이 그 SKILL.md를 가리키고 설명이 description과 같은지도 본다.
-- 지적마다 같은 뜻의 규칙을 Grep으로 찾는다. 없으면 규칙으로 옮긴다. 있는데 같은 지적이 다시 나왔으면 문장을 세게 쓰는 대신 그 규칙이 왜 안 읽혔는지(로드 경로·위치)를 고친다.
+- `~/.claude/lib/skill-writing.md`를 Read하고 대상 줄을 그 규칙에 댄다.
+- 문서에 남길 판단만 같은 뜻의 규칙을 Grep으로 찾는다. 없으면 추가하고, 이미 있는데 지적이 반복되면 그 규칙이 읽히는 경로와 위치를 확인해 고친다.
 
 후보마다 아래에서 처음 맞는 분류 하나와 근거(file:line, 기준 문장)를 붙인다.
 
@@ -117,4 +117,4 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## PR 대조
 
-인자가 PR이거나, 주기인데 state.json의 `pr_eval.month`가 지난달보다 앞서거나 없으면 `~/.claude/skills/rules-refresh/pr-eval.md`를 Read하고 수행한다. PR 대조는 규칙 파일을 고치지 않으므로 리포트만 남기는 실행에서도 한다. 주기 실행이면 그 리포트 경로를 7절 리포트의 질문 절 끝에 적는다.
+인자가 PR이거나, 주기인데 state.json의 `pr_eval.month`가 지난달보다 앞서거나 없으면 `~/.claude/skills/rules-refresh/pr-eval.md`를 Read하고 수행한다. 리뷰 기준 추가를 제안하기 전에는 `~/.claude/lib/work-style.md`의 코드 작업 절을 Read하고 API나 자동 검사로 막을 수 있는지 본다. PR 대조는 규칙 파일을 고치지 않으므로 리포트만 남기는 실행에서도 한다. 주기 실행이면 그 리포트 경로를 7절 리포트의 질문 절 끝에 적는다.
