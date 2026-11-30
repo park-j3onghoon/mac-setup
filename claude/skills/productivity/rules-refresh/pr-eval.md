@@ -43,6 +43,7 @@ PR마다 서브에이전트 하나에 사례 파일 경로와 이 파일의 2·3
  "excluded_commits": [{"oid": "", "reason": ""}],
  "groups": {"mine": {"caught": 0, "missed": 0, "false_positive": 0}, "bot": {}, "human": {}},
  "my_misses": [{"change": "{file}:{line}", "class": "맥락 밖 | 찾고 버림 | 지식 공백 | 탐지 공백", "pattern": "", "severity": "CRITICAL | INFO", "domain": "돈 | 보안 | 그 밖"}],
+ "my_opportunities": {"{리뷰 기준 파일}:{항목}": "{당시 diff에서 적용 조건을 확인한 파일:줄}"},
  "my_caught": [{"finding": "", "criterion": "{리뷰 기준 파일}:{항목}"}]}
 ```
 
@@ -59,10 +60,12 @@ PR마다 서브에이전트 하나에 사례 파일 경로와 이 파일의 2·3
 
 잡은 것마다 그 지적을 낸 리뷰 기준(`~/.claude/lib/review/` 아래 파일과 항목)을 적는다.
 
+내 리뷰가 있는 PR에서 당시 diff에 적용할 수 있었던 결함 탐지 기준만 `my_opportunities`에 적는다. 잡은 기준도 포함한다. 예를 들어 Vue 변경이 있을 때 Vue 기준의 적용 위치를 적는다. 출력 형식과 리뷰 진행 절차는 집계에서 뺀다.
+
 ## 5. 질문
 
 - 리뷰 기준을 더하자는 질문은 탐지 공백에서만 낸다. 같은 꼴이 PR 2개 이상(돈·보안 CRITICAL은 1개)에서 나와야 올린다. 규칙 문장에는 PR 고유 이름(레포·파일·함수·필드)을 쓰지 않는다.
-- 리뷰 기준 항목은 `~/.claude/lib/review/` 아래 파일의 절 하나이고, 목록은 그 폴더를 Grep으로 `^## `을 찾아 뽑는다. 내 리뷰가 있는 PR을 판정한 달마다, 잡은 것이 0인 항목은 state.json `pr_eval.zero_streak`의 그 항목 값을 1 올리고 잡은 항목은 0으로 둔다. 3이 된 항목은 삭제 후보로 질문에 올린다.
+- `python3 ~/.claude/skills/rules-refresh/refresh.py pr-streaks ~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}`의 `deletion_candidates` 중 현재도 있는 기준만 삭제 후보로 묻는다. 적용 기회가 있었지만 잡은 것이 없는 달만 한 번 세고 잡은 달은 0으로 돌린다. 이번 달에 3회가 된 항목이 후보다. 과거 판정에 적용 근거가 없으면 그 달은 건너뛴다.
 - 리뷰 규칙을 바꾸자는 질문마다 6절 재생으로 근거 PR과 회귀용 PR을 지금 규칙과 바꾼 규칙으로 돌려, 잡은 것과 잃은 것을 숫자로 붙인다.
 
 ## 6. 재생
@@ -82,7 +85,7 @@ PR마다 서브에이전트 하나에 사례 파일 경로와 이 파일의 2·3
 
 ## 7. 리포트
 
-`python3 ~/.claude/skills/rules-refresh/refresh.py pr-tally ~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}`의 합계로 `~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}/report.md`를 한 페이지로 쓰고 state.json `pr_eval.month`를 그 달로 고친다.
+`python3 ~/.claude/skills/rules-refresh/refresh.py pr-tally ~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}`의 합계로 `~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}/report.md`를 한 페이지로 쓰고 그 달이 `pr_eval.month`와 같거나 더 최근이면(첫 집계 포함) `state.json`의 `pr_eval`에 해당 월, 리포트 경로, `pr-streaks`가 계산한 `zero_streak`를 함께 기록한다.
 
 ```
 # PR 대조 {YYYY-MM} · PR {n}개

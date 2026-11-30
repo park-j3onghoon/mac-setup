@@ -95,7 +95,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('metrics', help='Count rule files, sections, rules, lines and duplicate lines')
     inputs = commands.add_parser('inputs', help='Print criteria hashes, git status and everything changed since SINCE')
-    inputs.add_argument('since', help='ISO time')
+    inputs.add_argument('since', nargs='?', help='ISO time (default: last successful weekly or unscoped run)')
     diff = commands.add_parser('diff', help='Write the git diff of PATHS plus backup diffs of DAY to OUT')
     diff.add_argument('out', type=Path)
     diff.add_argument('day', help='YYYY-MM-DD backup folder')
@@ -107,6 +107,8 @@ def main():
     collect.add_argument('out', type=Path)
     tally = commands.add_parser('pr-tally', help='Sum the judged files of a month folder')
     tally.add_argument('folder', type=Path)
+    streaks = commands.add_parser('pr-streaks', help='Count eligible review months through the given month folder')
+    streaks.add_argument('folder', type=Path)
     replay = commands.add_parser('replay', help="Replay my review at the case's first external review commit")
     replay.add_argument('case', type=Path)
     replay.add_argument('out', type=Path)
@@ -117,7 +119,7 @@ def main():
     if args.command == 'metrics':
         print(json.dumps(measure_rules(REPO), ensure_ascii=False, indent=2))
     elif args.command == 'inputs':
-        print(periodic_inputs(args.since))
+        print(periodic_inputs(args.since or weekly_since()))
     elif args.command == 'diff':
         notes_path(args.out).write_text(run_diff(NOTES / 'backups' / args.day, args.paths))
         print(args.out)
@@ -128,6 +130,8 @@ def main():
         collect_cases(args.month, notes_path(args.out))
     elif args.command == 'pr-tally':
         print(tally_judged([json.loads(p.read_text()) for p in sorted((args.folder / 'judged').glob('*.json'))]))
+    elif args.command == 'pr-streaks':
+        print(json.dumps(pr_streaks(args.folder), ensure_ascii=False, indent=2))
     elif args.command == 'replay':
         print(json.dumps(replay_review(json.loads(args.case.read_text()), notes_path(args.out), args.rules),
                          ensure_ascii=False, indent=2))
@@ -195,6 +199,15 @@ def rule_lines(text):
             yield 'section', line
         elif LIST_ITEM.match(line) or not line[0].isspace():
             yield 'rule', line
+
+
+def weekly_since():
+    path = NOTES / 'state.json'
+    if path.is_file():
+        checkpoint = json.loads(path.read_text()).get('last_success', {}).get('at')
+        if checkpoint:
+            return checkpoint
+    return (datetime.datetime.now().astimezone() - datetime.timedelta(days=7)).isoformat()
 
 
 def periodic_inputs(since):
@@ -455,6 +468,25 @@ def before_next_request(chain, oids, at, requests):
     end = min((request for request in requests if request > at), default=None)
     made = {commit['oid']: commit['at'] for commit in chain}
     return [oid for oid in oids if end is None or made[oid] < end]
+
+
+def pr_streaks(folder):
+    streaks = Counter()
+    candidates = []
+    for month in sorted(folder.parent.glob('????-??')):
+        if month.name > folder.name:
+            break
+        opportunities, caught = set(), set()
+        for path in (month / 'judged').glob('*.json'):
+            row = json.loads(path.read_text())
+            if row['groups'].get('mine'):
+                opportunities.update(rule for rule, evidence in row.get('my_opportunities', {}).items() if evidence)
+                caught.update(item['criterion'] for item in row.get('my_caught', []))
+        for rule in opportunities:
+            streaks[rule] = 0 if rule in caught else streaks[rule] + 1
+            if month.name == folder.name and streaks[rule] == 3:
+                candidates.append(rule)
+    return {'zero_streak': dict(sorted(streaks.items())), 'deletion_candidates': sorted(candidates)}
 
 
 def tally_judged(judged):

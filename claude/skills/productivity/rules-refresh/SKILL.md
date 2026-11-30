@@ -21,9 +21,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 1. 준비
 
-1. `~/plans/ai-rules-refresh/notes/state.json`을 Read한다. `last_run`이 없으면 첫 실행이다.
-2. 기준 시각은 `last_success.at`이다. 그것이 없으면 `last_run.at`, 그것도 없으면 7일 전이다.
-3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs '{기준 시각}'`을 실행한다. 출력의 기준 sha256이 state의 `last_run.criteria_sha256`과 다르거나 첫 실행이면 대조표 전체를 다시 보고, 작업 중 경로(git status)는 건너뛸 파일이다.
+1. 실행 시작 시각을 시간대와 함께 기록하고 `~/plans/ai-rules-refresh/notes/state.json`이 있으면 Read한다.
+2. `전체 {스킬 이름 | 경로}`는 범위 점검이다. 리포트와 검증 diff의 파일명에는 `{YYYY-MM-DD-HHMMSS}-범위`를 쓴다. 다른 실행은 `{YYYY-MM-DD}-{전체 | 주기}`를 쓴다.
+3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다.
 5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력을 전 수치로 남긴다.
 
@@ -31,7 +31,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 2. 입력
 
-- 전체: 대상 파일 전부(인자 범위가 있으면 그 범위)와 대조표 전체 행.
+- 전체: 대상 파일과 대조표 행을 본다. 범위 점검에서는 지정한 범위에 해당하는 파일과 행만 본다.
 - 주기: 1절 `inputs` 출력의 다른 세션이 고친 규칙, git 밖 private 변경, 바뀐 피드백 메모리, Codex 사용자 메시지. 1절에서 대조표 전체를 다시 보기로 했으면 대조표 전체 행도 넣는다.
 
 → 완료: 볼 파일과 지적이 출처(파일·커밋·시각)와 함께 모였다.
@@ -74,9 +74,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    bash ~/git/mac-setup/scripts/check-pair.sh
    ```
 
-2. 대조표의 기준 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.
+2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.
 3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력을 후 수치로 남긴다. 전체는 파일·절·규칙 수와 중복이 모두 전보다 줄어야 끝난다. 주기는 늘지 않아야 하고, 지적을 옮겨 늘었으면 같은 실행에서 합치거나 지울 곳을 찾고, 못 찾으면 늘어난 곳마다 질문에 올린다.
-4. 다른 AI 적대 검증: `python3 ~/.claude/skills/rules-refresh/refresh.py diff ~/plans/ai-rules-refresh/notes/reports/{YYYY-MM-DD}-{모드}.diff {YYYY-MM-DD} {이번에 고친 mac-setup 경로}`로 diff 파일을 쓴다. 리포트만 남기는 실행이면 대상은 리포트 초안이다. `~/.claude/lib/cross-check.md`를 Read하고 지금 에이전트에 맞는 절대로 부르되, Claude에서는 `node "$CODEX_SCRIPT"` 자리에 `python3 ~/.claude/skills/rules-refresh/refresh.py codex`를 쓰고 `status --wait`는 `run_in_background` 없이 Bash timeout 600000으로 돌린다. 작업 지시에 기준 두 파일 경로와 아래 두 줄을 넣는다.
+4. 다른 AI 적대 검증: `python3 ~/.claude/skills/rules-refresh/refresh.py diff ~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.diff {YYYY-MM-DD} {이번에 고친 mac-setup 경로}`로 diff 파일을 쓴다. 반영한 변경이 없으면 diff 명령을 생략하고 리포트 초안을 검증한다. `~/.claude/lib/cross-check.md`를 Read하고 지금 에이전트에 맞는 절대로 부르되, Claude에서는 `node "$CODEX_SCRIPT"` 자리에 `python3 ~/.claude/skills/rules-refresh/refresh.py codex`를 쓰고 `status --wait`는 `run_in_background` 없이 Bash timeout 600000으로 돌린다. 작업 지시에 기준 두 파일 경로와 아래 두 줄을 넣는다.
    - 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, 빠진 기준 항목이 있는지.
    - 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 레포의 `.env`는 읽지 않는다.
 5. 발견마다 반영하거나, 반영하지 않으면 두 판단을 리포트에 같이 적는다.
@@ -85,13 +85,13 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 6. 커밋
 
-`git -C ~/git/mac-setup add -- {이번에 고친 경로}`로 경로를 지정해 커밋한다. 메시지는 `~/.claude/lib/pr-rules.md` 브랜치·커밋 절과 skill-writing.md 규칙 23을 따르고, 끝에 `Rules-Refresh: {모드} {YYYY-MM-DD}` 줄을 붙인다. push는 하지 않는다.
+변경이 없으면 현재 HEAD를 기록하고 7절로 간다. 변경이 있으면 `git -C ~/git/mac-setup add -- {이번에 고친 경로}`로 경로를 지정해 커밋한다. 메시지는 `~/.claude/lib/pr-rules.md` 브랜치·커밋 절과 skill-writing.md 규칙 23을 따르고, 끝에 `Rules-Refresh: {모드} {YYYY-MM-DD}` 줄을 붙인다. push는 하지 않는다.
 
-→ 완료: 이번 변경만 담은 커밋이 있고 해시를 적었다.
+→ 완료: 변경을 담은 커밋이나 변경이 없는 실행의 HEAD를 기록했다.
 
 ## 7. 리포트와 상태
 
-1. 리포트를 `~/plans/ai-rules-refresh/notes/reports/{YYYY-MM-DD}-{전체 | 주기}.md`에 한 페이지로 쓴다. 첫 줄은 알림 문구로 쓰인다.
+1. 리포트를 `~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.md`에 한 페이지로 쓴다. 첫 줄은 알림 문구로 쓰인다.
 
    ```
    # 규칙 갱신 {YYYY-MM-DD} {모드} · 부딪힘 {n} · 바꾼 것 {n} · 질문 {n}
@@ -111,9 +111,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    - {발견} → {반영 | 두 판단}
    ```
 
-2. state.json의 `last_run`(`at`, `mode`, `criteria_sha256`, `report`)은 항상 고친다. `last_success`(`at`, `commit`)는 반영하는 실행이 5·6절까지 마쳤을 때만 쓴다.
+2. 범위 점검은 리포트를 쓰면 끝난다. 공용 `state.json`은 그대로 둔다. 범위 없는 전체와 주기는 `last_run`(`at`, `mode`, `criteria_sha256`, `report`)을 기록한다. 반영하는 실행이 검증과 커밋 절을 마치면 `last_success`에 입력을 수집하기 전의 실행 시작 시각(`at`), 확인한 `commit`, 1절의 `criteria_sha256`을 기록한다.
 
-→ 완료: 리포트가 있고 state.json의 `last_run.report`가 그 리포트를 가리킨다.
+→ 완료: 범위 점검은 별도 리포트가 있고, 범위 없는 전체와 주기는 `last_run.report`가 이번 리포트를 가리킨다.
 
 ## PR 대조
 

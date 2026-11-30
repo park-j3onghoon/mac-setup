@@ -35,6 +35,53 @@ class RefreshTest(unittest.TestCase):
         path.write_text(text)
         return path
 
+    def test_weekly_inputs_start_at_the_last_full_coverage_even_after_a_scoped_report(self):
+        checkpoint = '2026-11-16T08:00:00+09:00'
+        self.write('state.json', json.dumps({'last_success': {'at': checkpoint},
+                                             'last_run': {'at': '2026-11-20T10:00:00+09:00'}}))
+        with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh.sys, 'argv', ['refresh', 'inputs']), \
+                mock.patch.object(refresh, 'periodic_inputs', side_effect=lambda since: since), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            refresh.main()
+        self.assertEqual(output.getvalue().strip(), checkpoint)
+
+    def test_first_weekly_inputs_use_seven_days_even_after_a_report_only_run(self):
+        self.write('state.json', '{"last_run":{"at":"2020-01-01T00:00:00+09:00"}}')
+        before = refresh.datetime.datetime.now().astimezone() - refresh.datetime.timedelta(days=7)
+        with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh.sys, 'argv', ['refresh', 'inputs']), \
+                mock.patch.object(refresh, 'periodic_inputs', side_effect=lambda since: since), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            refresh.main()
+        after = refresh.datetime.datetime.now().astimezone() - refresh.datetime.timedelta(days=7)
+        self.assertTrue(before <= refresh.datetime.datetime.fromisoformat(output.getvalue().strip()) <= after)
+
+    def test_pr_streaks_count_only_reviewed_opportunities_once_per_month(self):
+        vue, api = 'language/frontend.md:Vue', 'code.md:계약 일관성'
+
+        def judge(month, pr, opportunities=None, caught=(), reviewed=True):
+            row = {'groups': {'mine': {'caught': len(caught)} if reviewed else {}},
+                   'my_caught': [{'criterion': rule} for rule in caught]}
+            if opportunities is not None:
+                row['my_opportunities'] = {rule: 'sample:12' for rule in opportunities}
+            self.write(f'{month}/judged/{pr}.json', json.dumps(row))
+
+        judge('2026-05', 'legacy')
+        judge('2026-06', 'one', [vue, api])
+        judge('2026-06', 'two', [vue])
+        judge('2026-07', 'three', [api], [api])
+        judge('2026-07', 'external', [vue], reviewed=False)
+        judge('2026-08', 'four', [vue, api])
+        judge('2026-09', 'five', [vue, api])
+        judge('2026-10', 'six', [vue], [vue])
+        expected = {'zero_streak': {vue: 3, api: 2}, 'deletion_candidates': [vue]}
+        with mock.patch.object(refresh.sys, 'argv', ['refresh', 'pr-streaks', str(self.root / '2026-09')]):
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    refresh.main()
+                self.assertEqual(json.loads(output.getvalue()), expected)
+        self.assertEqual(refresh.pr_streaks(self.root / '2026-10'),
+                         {'zero_streak': {vue: 0, api: 2}, 'deletion_candidates': []})
+
     def test_case_keeps_reviews_and_answers_on_the_branch_own_commits(self):
         pr = {
             'number': 7, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
