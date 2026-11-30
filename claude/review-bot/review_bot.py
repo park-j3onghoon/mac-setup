@@ -14,20 +14,24 @@ launchd가 10분마다 `run`을 부른다.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass
 import datetime
 import enum
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
 import subprocess
+import threading
 import time
 import uuid
+from typing import Callable
 
 HOME = Path.home()
 CLAUDE = HOME / '.local/bin/claude'
@@ -43,6 +47,10 @@ PLIST = HOME / 'Library/LaunchAgents' / f'{LABEL}.plist'
 # 사람은 리뷰 요청을 몇 시간 안에 보므로 10분 지연은 짧고, 요청 직후 이어지는 push는 한 번에 리뷰한다.
 INTERVAL_SECONDS = 600
 MAX_ATTEMPTS = 2
+MAX_CONCURRENT_REVIEWS = 2
+STATE_LOCK = threading.Lock()
+QUOTA_LOCK = threading.Lock()
+CLONE_LOCK = threading.Lock()
 # 요청이 끝난 뒤 게시를 확인한 기록의 보존 기간.
 RECORD_DAYS = 7
 # 주간 사용량이 이 % 이상인 계정은 찼다. 모든 계정이 차면 사용자 작업에 남은 한도를 봇이 쓰지 않게 리뷰를 미룬다.
@@ -212,13 +220,25 @@ def poll(requesters, auto_repos, state_dir):
             if entry['status'] in (Status.DRAFT, Status.POSTED) and not entry.get('verifiedAt'):
                 if try_verify_submission(key, entry, login, state_dir):
                     save_state(state_dir, state)
-        jobs = []
-        for request in requests:
-            if request['request'] is None:
-                log(state_dir, f'{request["key"]} 마지막 100개 리뷰 요청에 나에게 온 것이 없어 건너뜀')
-            elif request['requester'] in requesters:
-                jobs.append(handle(request, mode_of(request, auto_repos), state, state_dir, login))
-        review_in_turn([job for job in jobs if job is not None], state, state_dir)
+        seen = set()
+
+        def discover(refresh=False):
+            if refresh:
+                requests[:] = parse_review_requests(fetch_review_request_pages(), login)
+            jobs = []
+            for request in requests:
+                if request['key'] in seen:
+                    continue
+                if request['request'] is None:
+                    log(state_dir, f'{request["key"]} 마지막 100개 리뷰 요청에 나에게 온 것이 없어 건너뜀')
+                elif request['requester'] in requesters:
+                    job = handle(request, mode_of(request, auto_repos), state, state_dir, login)
+                    if job is not None:
+                        jobs.append(job)
+                    seen.add(request['key'])
+            return jobs
+
+        review_requests(discover(), partial(discover, refresh=True), state, state_dir)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         detail = failure_detail(error)
         state['poll_failures'] += 1
@@ -235,17 +255,17 @@ def poll(requesters, auto_repos, state_dir):
 
 
 def handle(request, mode, state, state_dir, login):
-    """요청 하나를 처리하고, 리뷰할 요청이면 review()에 넘길 (request, mode, attempt, since)를 돌려준다.
-    같은 요청은 한 번만 리뷰하고, 그 요청에 새 커밋만 오면 head만 갱신한다."""
+    """같은 요청은 한 번만 리뷰하고, 그 요청에 새 커밋만 오면 head만 갱신한다."""
     key = request['key']
     entry = state['prs'].get(key)
     if entry is not None and entry['request'] == request['request']:
-        entry['head'] = request['head']
+        with STATE_LOCK:
+            entry['head'] = request['head']
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
-            start_running(state, state_dir, key, Path(entry['runDir']), entry['session'])
-            finish(key, deliver(request, entry, state, state_dir), state, state_dir)
+            return ReviewJob(key, partial(resume_delivery, request, entry), needs_quota=False)
         elif entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
-            return request, mode, entry['attempts'] + 1, last_review_commit(request['repo'], request['number'], login)
+            since = last_review_commit(request['repo'], request['number'], login)
+            return ReviewJob(key, partial(review, request, mode, entry['attempts'] + 1, since))
         return None
     if request['fork']:
         finish(key, record(request, mode, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
@@ -254,18 +274,60 @@ def handle(request, mode, state, state_dir, login):
     if since == request['head']:
         finish(key, record(request, mode, note='같은 커밋으로 리뷰를 다시 요청받았습니다. 직접 확인해 주세요.'), state, state_dir)
         return None
-    return request, mode, 1, since
+    return ReviewJob(key, partial(review, request, mode, 1, since))
 
 
-def review_in_turn(jobs, state, state_dir):
-    """리뷰를 하나씩 돌린다. 시작하기 직전마다 한도를 확인하고, 막히면 남은 리뷰를 다음 실행으로 미룬다."""
-    for job in jobs:
+@dataclass(frozen=True)
+class ReviewJob:
+    key: str
+    run: Callable
+    needs_quota: bool = True
+
+
+def resume_delivery(request, entry, state, state_dir):
+    key = request['key']
+    start_running(state, state_dir, key, Path(entry['runDir']), entry['session'])
+    finish(key, deliver(request, entry, state, state_dir), state, state_dir)
+
+
+def review_requests(jobs, discover, state, state_dir):
+    """Check quota only when there is a free slot. The process lock covers the entire pool."""
+    pending = deque()
+    active = set()
+    next_poll = time.monotonic() + INTERVAL_SECONDS
+    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REVIEWS) as pool:
+        while jobs or pending or active:
+            if jobs:
+                pending = deque(sorted([*pending, *jobs], key=lambda job: job.needs_quota))
+                with STATE_LOCK:
+                    state['queued'].extend(job.key for job in jobs)
+                    save_state(state_dir, state)
+                jobs = []
+            while pending and len(active) < MAX_CONCURRENT_REVIEWS:
+                job = pending.popleft()
+                if job.needs_quota and not quota_allows_review(state, state_dir):
+                    for task in active:
+                        task.result()
+                    return
+                active.add(pool.submit(job.run, state, state_dir))
+            done, active = wait(active, timeout=max(0, next_poll - time.monotonic()), return_when=FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if active and time.monotonic() >= next_poll:
+                jobs = discover()
+                next_poll = time.monotonic() + INTERVAL_SECONDS
+
+
+def quota_allows_review(state, state_dir):
+    with QUOTA_LOCK:
         blocked = check_quota()
-        if blocked:
-            hold(state, state_dir, *blocked)
-            return
-        state['quota'] = None
-        review(*job, state, state_dir)
+        with STATE_LOCK:
+            if blocked:
+                hold(state, state_dir, *blocked)
+            else:
+                state['quota'] = None
+            save_state(state_dir, state)
+        return not blocked
 
 
 def check_quota():
@@ -355,9 +417,14 @@ def prune(state, requests):
 def recover(state, login, state_dir):
     """앞 실행이 리뷰나 게시 중에 죽어 남은 running을 GitHub와 맞춘 뒤 지운다. 게시가 받아들여지면 GitHub가
     요청을 지워 그 PR이 다시 검색되지 않으므로, 이것이 그 리뷰를 posted로 적을 유일한 단서다."""
-    running = state['running']
-    if running is None:
-        return
+    for running in state['running'].copy():
+        recover_run(state, running, login, state_dir)
+        state['running'].remove(running)
+        save_state(state_dir, state)
+    state['queued'] = []
+
+
+def recover_run(state, running, login, state_dir):
     end_codex_session(Path(running['worktree']), running['session'], state_dir)
     entry = state['prs'].get(running['key'])
     if entry is not None and entry['status'] == Status.DRAFT:
@@ -367,8 +434,6 @@ def recover(state, login, state_dir):
             state['prs'][running['key']] = {**entry, 'status': Status.POSTED.value, 'reviewUrl': url,
                                             'note': '앞 실행이 올린 뒤 멈춰 다음 실행이 기록함', 'at': now_utc()}
             append_url_log(url)
-    state['running'] = None
-    save_state(state_dir, state)
 
 
 def review_now(repo, number, state_dir):
@@ -434,17 +499,19 @@ def draft_review(request, mode, attempt, since, state, state_dir):
     settings.write_text(json.dumps(sandbox_settings(repo, number, run_dir, codex), ensure_ascii=False, indent=1))
     start_running(state, state_dir, key, run_dir, session)
     try:
-        since = prepare_clone(repo, since, head)
+        with CLONE_LOCK:
+            since = prepare_clone(repo, since, head)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         result, denied = failure(f'클론 준비 실패: {failure_detail(error)}'), ()
     else:
-        run = run_claude(review_prompt(request['url'], since, run_dir, codex), settings, run_dir, session)
+        run = run_claude(review_prompt(request['url'], head, since, run_dir, codex), settings, run_dir, session)
         end_codex_session(review_worktree(repo, number), session, state_dir)
-        result, denied = judge(run, run_dir), run.denied
+        result, denied = judge(run, run_dir, head), run.denied
     entry = record(request, mode, since=since, runDir=str(run_dir), session=session, attempts=attempt, **result)
     log(state_dir, f'{key} {head[:8]} {entry["status"]} {entry["note"]} · 거부 {len(denied)}개 · {run_dir}')
-    state['prs'][key] = entry
-    save_state(state_dir, state)
+    with STATE_LOCK:
+        state['prs'][key] = entry
+        save_state(state_dir, state)
     return entry
 
 
@@ -472,7 +539,7 @@ def record(request, mode, **fields):
             'session': None, 'reviewUrl': None, 'attempts': 0, 'note': '', **fields, 'at': now_utc()}
 
 
-def judge(run, run_dir):
+def judge(run, run_dir, head):
     """마지막 줄이 결과 줄이고 review.json이 같은 event의 올바른 초안이면 초안, 아니면 실패 이유."""
     lines = run.final_text.strip().splitlines()
     line = DRAFT_LINE.fullmatch(lines[-1].strip(' `')) if lines else None
@@ -486,6 +553,8 @@ def judge(run, run_dir):
         return failure(str(error))
     if draft['event'] != line.group(1):
         return failure(f'결과 줄 event {line.group(1)}와 review.json event {draft["event"]}가 다름')
+    if draft['commit_id'] != head:
+        return failure('초안의 커밋이 이 리뷰에 지정한 커밋과 다름')
     return {'status': Status.DRAFT.value, 'sha': draft['commit_id'], 'event': draft['event'],
             'critical': int(line.group(2)), 'info': int(line.group(3)), 'note': line.group(0)}
 
@@ -518,9 +587,7 @@ def deliver(request, entry, state, state_dir):
     """자동 레포 초안을 올린다. 올리기 직전에 head가 바뀌었으면 새 head로 한 번 다시 리뷰한다(ai-review 3단계 5번)."""
     entry = post(request, entry)
     if is_moved(entry):
-        blocked = check_quota()
-        if blocked:  # 다시 리뷰도 모델을 쓰므로 한도부터 본다. head가 바뀐 자동 초안으로 두면 다음 실행이 다시 시도한다.
-            hold(state, state_dir, *blocked)
+        if not quota_allows_review(state, state_dir):
             return {**entry, 'note': '올리기 직전에 새 커밋이 왔고 한도 때문에 다시 리뷰를 다음 실행으로 미룸'}
         moved = {**request, 'head': entry['head']}
         entry = post(request, draft_review(moved, Mode.AUTO, entry['attempts'], entry['since'], state, state_dir))
@@ -633,17 +700,25 @@ def verify_submission(key, entry, login, expected_plan=None):
 
 def start_running(state, state_dir, key, run_dir, session):
     repo, number = key.rsplit('#', 1)
-    state['running'] = {'pid': os.getpid(), 'key': key, 'runDir': str(run_dir),
-                        'worktree': str(review_worktree(repo, number)), 'session': session, 'startedAt': now_utc()}
-    save_state(state_dir, state)
+    run = {'pid': os.getpid(), 'key': key, 'runDir': str(run_dir),
+           'worktree': str(review_worktree(repo, number)), 'session': session, 'startedAt': now_utc()}
+    with STATE_LOCK:
+        state['running'] = [r for r in state['running'] if r['key'] != key] + [run]
+        if key in state['queued']:
+            state['queued'].remove(key)
+        save_state(state_dir, state)
 
 
 def finish(key, entry, state, state_dir):
-    state['prs'][key] = {**entry, 'at': now_utc()}
-    state['running'] = None
-    save_state(state_dir, state)
-    if entry['status'] == Status.POSTED and try_verify_submission(key, state['prs'][key], None, state_dir):
+    completed = {**entry, 'at': now_utc()}
+    with STATE_LOCK:
+        state['prs'][key] = completed.copy()
+        state['running'] = [r for r in state['running'] if r['key'] != key]
         save_state(state_dir, state)
+    if entry['status'] == Status.POSTED and try_verify_submission(key, completed, None, state_dir):
+        with STATE_LOCK:
+            state['prs'][key] = completed
+            save_state(state_dir, state)
     log(state_dir, f'{key} 끝 {entry["status"]} {entry["note"]}')
     notify(f'{short_name(key)} {NOTICES[entry["status"]].format(**entry, max_attempts=MAX_ATTEMPTS)}')
 
@@ -664,12 +739,13 @@ def parse_utc(text):
     return datetime.datetime.strptime(text, '%Y-%m-%dT%H:%M:%S%z')
 
 
-def review_prompt(url, since, run_dir, codex):
+def review_prompt(url, head, since, run_dir, codex):
     arguments = f'{url} --draft' + (f' --since {since}' if since else '')
     lines = [
         '리뷰 봇 실행이다. 이 실행은 리뷰 초안만 만들고 GitHub에 올리지 않으며, 질문에 답할 사람이 없다.',
         '1. `~/.claude/CLAUDE.md`와 그 파일의 `@` 줄이 가리키는 파일을 Read하고 따른다.',
         f'2. `~/.claude/skills/ai-review/SKILL.md`를 Read하고 인자 `{arguments}`로 수행한다. `{{스크래치}}`는 `{run_dir}`이다.',
+        f'메인 클론은 봇이 fetch했다. fetch를 생략하고 이 PR 전용 worktree에 {head}를 detach checkout해서 리뷰한다.',
         '실행 환경: Bash는 허용한 꼴만 돈다. 경로는 따옴표 없는 절대경로로 쓰고, `cd` 대신 `git -C {경로}`를 쓴다.',
         '셸 변수는 앞 명령에서 얻은 경로와 해시로 치환해 `~/.claude/lib/review/diff.md`의 Git 명령을 각각 실행한다.',
     ]
@@ -766,7 +842,10 @@ def pause(seconds):
 def load_state(state_dir):
     path = state_dir / 'state.json'
     saved = json.loads(path.read_text()) if path.exists() else {}
-    return {'prs': {}, 'running': None, 'quota': None, 'installedAt': None, 'polledAt': None, 'poll_failures': 0, **saved}
+    running = saved.get('running')
+    return {'prs': {}, 'quota': None, 'installedAt': None, 'polledAt': None, 'poll_failures': 0, 'queued': [],
+            **saved, 'running': ([running] if isinstance(running, dict) else running or []),
+            'maxConcurrent': MAX_CONCURRENT_REVIEWS}
 
 
 def save_state(state_dir, state):
@@ -794,18 +873,19 @@ def fetch_review_request_pages():
 
 def parse_review_requests(pages, login):
     """PR마다 나에게 온 마지막 리뷰 요청. 마지막 100개 요청 기록에 나에게 온 것이 없으면 request가 None이다."""
-    requests = []
+    requests = {}
     for page in pages:
         for node in page['data']['search']['nodes']:
             mine = [event for event in node['timelineItems']['nodes']
                     if (event['requestedReviewer'] or {}).get('login') == login]
             last = mine[-1] if mine else {}
             repo = node['repository']['nameWithOwner']
-            requests.append({'key': f'{repo}#{node["number"]}', 'repo': repo, 'number': node['number'],
+            key = f'{repo}#{node["number"]}'
+            requests[key] = {'key': key, 'repo': repo, 'number': node['number'],
                              'title': node['title'], 'url': node['url'], 'head': node['headRefOid'],
                              'fork': node['isCrossRepository'], 'request': last.get('createdAt'),
-                             'requester': (last.get('actor') or {}).get('login')})
-    return requests
+                             'requester': (last.get('actor') or {}).get('login')}
+    return list(requests.values())
 
 
 def view_pull_request(repo, number):

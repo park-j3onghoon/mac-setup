@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import threading
 from unittest import mock
 
 
@@ -176,7 +177,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((entry['status'], entry['mode'], entry['sha'], entry['event'], entry['critical'], entry['info']),
                          ('draft', 'draft', HEAD, 'APPROVE', 0, 1))
         self.assertEqual(entry['session'], session)
-        self.assertIsNone(self.state()['running'])
+        self.assertEqual(self.state()['running'], [])
         self.assertIn('세션으로 가기', self.notify.call_args.args[0])
 
     def test_auto_repo_request_is_posted_once_after_checks(self):
@@ -382,8 +383,8 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
 
         worktree = str(self.clone / '.claude/worktrees/review-7')
-        self.assertEqual([running['worktree'] for running in seen], [worktree, worktree])
-        self.assertIsNone(self.state()['running'])
+        self.assertEqual([run['worktree'] for group in seen for run in group], [worktree, worktree])
+        self.assertEqual(self.state()['running'], [])
         self.assertEqual([call.args[0] for call in self.end_codex.call_args_list], [Path(worktree), Path(worktree)])
 
     def test_closed_pull_request_is_recorded_without_posting(self):
@@ -490,7 +491,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual((entry['status'], entry['reviewUrl']), ('posted', REVIEW_URL))
         self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
-        self.assertIsNone(self.state()['running'])
+        self.assertEqual(self.state()['running'], [])
         self.assertEqual(self.end_codex.call_count, 2)
 
     def test_auto_draft_left_before_posting_is_posted_by_the_next_run_without_reviewing_again(self):
@@ -587,6 +588,88 @@ class ReviewBotTest(unittest.TestCase):
 
         self.assertEqual(self.run_claude.call_count, 2)
         self.assertEqual(sorted(self.state()['prs']), [f'{REPO}#7', f'{REPO}#8'])
+
+    def test_same_request_on_two_search_pages_is_reviewed_and_posted_once(self):
+        self.fetch_pages.side_effect = lambda: self.search_pages() * 2
+        self.run_bot(auto=True)
+        self.assertEqual(len(self.sent), 1)
+        self.run_claude.assert_called_once()
+
+    def test_draft_for_a_different_commit_is_not_posted(self):
+        self.draft['commit_id'] = NEW_HEAD
+        self.run_bot(auto=True)
+        self.assertEqual(self.entry()['status'], 'failed')
+        self.assertFalse(self.sent)
+
+    def test_recovery_cleans_each_interrupted_session_and_accepts_the_old_single_run(self):
+        self.state_dir.mkdir(exist_ok=True)
+        self.requests.clear()
+        first = {'key': f'{REPO}#7', 'session': 'first', 'worktree': str(self.clone / '7')}
+        second = {'key': f'{REPO}#8', 'session': 'second', 'worktree': str(self.clone / '8')}
+        for saved, sessions in [(first, ['first']), ([first, second], ['first', 'second'])]:
+            with self.subTest(sessions=sessions):
+                self.end_codex.reset_mock()
+                (self.state_dir / 'state.json').write_text(json.dumps({'running': saved}))
+                self.run_bot()
+                self.assertEqual([c.args[1] for c in self.end_codex.call_args_list], sessions)
+                self.assertEqual(self.state()['running'], [])
+
+    def test_saturated_quota_keeps_the_remaining_requests_queued(self):
+        for number in (8, 9):
+            self.pulls[number] = pull_request(number)
+            self.requests[number] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
+        self.patch('check_quota', mock.Mock(side_effect=[None, ('full', 'quota')]))
+        self.run_bot()
+        self.run_claude.assert_called_once()
+        self.assertEqual(self.state()['queued'], [f'{REPO}#8', f'{REPO}#9'])
+        self.assertEqual(self.state()['quota']['kind'], 'full')
+
+    def test_two_reviews_run_together_and_the_third_uses_the_first_free_slot(self):
+        for number in (8, 9):
+            self.pulls[number] = pull_request(number)
+            self.requests[number] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
+        first, paired, third = threading.Event(), threading.Event(), threading.Event()
+        snapshots = {}
+
+        def run(prompt, settings, folder, session):
+            number = int(folder.name.split('-')[1])
+            if number == 7:
+                first.set()
+                if not paired.wait(3):
+                    raise AssertionError('the second review did not start')
+            elif number == 8:
+                self.assertTrue(first.wait(3))
+                snapshots['first'] = self.state()['running']
+                paired.set()
+                if not third.wait(3):
+                    raise AssertionError('the third review did not start in the free slot')
+            else:
+                snapshots['next'] = self.state()['running']
+                third.set()
+            return review_bot.ClaudeRun(1, '', ())
+
+        self.run_claude.side_effect = run
+        self.run_bot()
+        self.assertEqual({r['key'] for r in snapshots['first']}, {f'{REPO}#7', f'{REPO}#8'})
+        self.assertEqual({r['key'] for r in snapshots['next']}, {f'{REPO}#8', f'{REPO}#9'})
+        self.assertEqual(len(self.state()['prs']), 3)
+        self.assertFalse(self.state()['running'])
+
+    def test_new_request_discovered_while_a_long_review_runs_uses_the_free_slot(self):
+        self.patch('INTERVAL_SECONDS', 0.05)
+        wait_for_second = threading.Event()
+        def run(prompt, settings, folder, session):
+            if folder.name.startswith('widgets-7-'):
+                self.pulls[8] = pull_request(8)
+                self.requests[8] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
+                self.assertTrue(wait_for_second.wait(2), 'new request waited for the first review to end')
+            else:
+                wait_for_second.set()
+            return review_bot.ClaudeRun(1, '', ())
+
+        self.run_claude.side_effect = run
+        self.run_bot()
+        self.assertEqual(set(self.state()['prs']), {f'{REPO}#7', f'{REPO}#8'})
 
     def test_failed_request_lookup_leaves_the_records_unchanged(self):
         """요청 조회가 실패하면(응답의 errors 포함) 그 실행은 기록을 바꾸거나 지우지 않는다."""
