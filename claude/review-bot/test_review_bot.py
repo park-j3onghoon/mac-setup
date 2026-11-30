@@ -80,6 +80,9 @@ class ReviewBotTest(unittest.TestCase):
         self.writes_draft = True
         self.heads_after_review = []
         self.my_reviews = {}
+        self.remote_reviews = []
+        self.remote_comments = []
+        self.patch('github_review_rows', lambda endpoint: self.remote_comments if endpoint.endswith('/comments') else self.remote_reviews)
         self.send_failures = []
         self.crashes_after_post = False
         self.sent = []
@@ -599,7 +602,10 @@ class ReviewBotTest(unittest.TestCase):
 
     def test_records_gone_from_the_request_list_for_seven_days_are_removed(self):
         """요청 목록에 없고 마지막 기록이 7일 지난 기록은 지우고, 7일이 안 된 기록은 둔다."""
-        self.run_bot()
+        self.run_bot(auto=True)
+        state = self.state()
+        state['prs'][f'{REPO}#7']['verifiedAt'] = review_bot.now_utc()
+        review_bot.save_state(self.state_dir, state)
         self.now = NOW + datetime.timedelta(days=3)
         self.pulls[8] = pull_request(8)
         self.requests = {8: {'requester': 'bob', 'requested_at': REQUESTED_AT}}
@@ -610,6 +616,65 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
 
         self.assertEqual(list(self.state()['prs']), [f'{REPO}#8'])
+
+    def test_review_remains_until_github_confirms_the_exact_selected_comments(self):
+        self.run_bot()
+        run = Path(self.entry()['runDir'])
+        plan = json.loads((run / 'review.json').read_text())
+        (run / 'submission.json').write_text(json.dumps(plan))
+        self.requests = {}
+        self.remote_reviews = [{'id': 11, 'html_url': REVIEW_URL, 'commit_id': HEAD, 'user': {'login': 'me'},
+                                'state': 'APPROVED', 'submitted_at': review_bot.now_utc(), 'body': 'LGTM!'}]
+        self.now += datetime.timedelta(days=9)
+
+        self.run_bot()
+        self.assertFalse(self.entry().get('verifiedAt'))
+        self.remote_comments = [{**plan['comments'][0], 'pull_request_review_id': 11, 'line': 4},
+                                {**plan['comments'][0], 'pull_request_review_id': 12}]
+        self.run_bot()
+        self.assertFalse(self.entry().get('verifiedAt'))
+        self.remote_comments = [{**plan['comments'][0], 'pull_request_review_id': 11, 'line': 6, 'original_line': 3}]
+        self.run_bot()
+        self.assertTrue(self.entry()['verifiedAt'])
+        self.assertEqual(self.entry()['reviewUrl'], REVIEW_URL)
+
+    def test_approve_only_requires_a_submitted_approval_by_me_on_the_selected_commit(self):
+        self.run_bot()
+        run = Path(self.entry()['runDir'])
+        plan = json.loads((run / 'review.json').read_text())
+        (run / 'submission.json').write_text(json.dumps({**plan, 'comments': [], 'body': ''}))
+        approved = {'id': 11, 'html_url': REVIEW_URL, 'commit_id': HEAD, 'user': {'login': 'me'},
+                    'state': 'APPROVED', 'submitted_at': review_bot.now_utc(), 'body': ''}
+        for change in ({'user': {'login': 'other'}}, {'state': 'PENDING'}, {'commit_id': NEW_HEAD},
+                       {'submitted_at': None}, {'submitted_at': '2020-01-01T00:00:00Z'}):
+            self.remote_reviews = [{**approved, **change}]
+            self.run_bot()
+            self.assertFalse(self.entry().get('verifiedAt'))
+        self.remote_reviews = [approved]
+        self.run_bot()
+        self.assertTrue(self.entry()['verifiedAt'])
+        self.assertEqual(len(json.loads((run / 'review.json').read_text())['comments']), 1)
+
+    def test_verify_command_checks_only_the_chosen_comment_and_the_returned_review_id(self):
+        self.run_bot()
+        run = Path(self.entry()['runDir'])
+        plan = json.loads((run / 'review.json').read_text())
+        original = plan['comments'][0]
+        selected = {**original, 'line': 5, 'body': '선택한 의견'}
+        (run / 'review.json').write_text(json.dumps({**plan, 'comments': [original, selected]}))
+        (run / 'submission.json').write_text(json.dumps({**plan, 'comments': [selected]}))
+        (run / 'posted.json').write_text(json.dumps({'id': 11, 'html_url': REVIEW_URL}))
+        review = {'id': 12, 'html_url': REVIEW_URL + '2', 'commit_id': HEAD, 'user': {'login': 'me'},
+                  'state': 'APPROVED', 'submitted_at': review_bot.now_utc(), 'body': 'LGTM!'}
+        self.remote_reviews = [review]
+        self.remote_comments = [{**selected, 'pull_request_review_id': 12}]
+        command = ('verify', '--repo', REPO, '--run-dir', str(run), '7')
+        self.assertEqual(self.bot(*command), 1)
+        self.remote_reviews.append({**review, 'id': 11, 'html_url': REVIEW_URL})
+        self.remote_comments.append({**selected, 'pull_request_review_id': 11})
+        self.assertEqual(self.bot(*command), 0)
+        self.assertTrue(self.entry()['verifiedAt'])
+        self.assertEqual(self.sent, [])
 
     def test_first_install_skips_waiting_requests_and_reinstall_keeps_records(self):
         """처음 설치할 때 기다리던 요청은 리뷰하지 않고, 다시 설치하면 그사이 온 요청도 그대로 리뷰한다."""

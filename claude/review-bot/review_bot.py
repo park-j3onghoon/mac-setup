@@ -14,6 +14,7 @@ launchd가 10분마다 `run`을 부른다.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 from dataclasses import dataclass
 import datetime
@@ -42,7 +43,7 @@ PLIST = HOME / 'Library/LaunchAgents' / f'{LABEL}.plist'
 # 사람은 리뷰 요청을 몇 시간 안에 보므로 10분 지연은 짧고, 요청 직후 이어지는 push는 한 번에 리뷰한다.
 INTERVAL_SECONDS = 600
 MAX_ATTEMPTS = 2
-# 대시보드 「봇이 올린 리뷰」가 7일을 보인다.
+# 요청이 끝난 뒤 게시를 확인한 기록의 보존 기간.
 RECORD_DAYS = 7
 # 주간 사용량이 이 % 이상인 계정은 찼다. 모든 계정이 차면 사용자 작업에 남은 한도를 봇이 쓰지 않게 리뷰를 미룬다.
 QUOTA_LIMIT = 90
@@ -140,6 +141,28 @@ def main(argv=None):
     with hold_lock(state_dir) as locked:
         if not locked:
             print('다른 리뷰 봇 실행이 돌고 있어 끝낸다')
+            if args.command == 'verify':
+                return 1
+        elif args.command == 'verify':
+            state = load_state(state_dir)
+            key = f'{args.repo}#{args.number}'
+            entry = state['prs'].get(key)
+            run_dir = Path(args.run_dir).resolve()
+            tracked = entry and entry.get('runDir') == str(run_dir)
+            if not tracked:
+                entry = {'runDir': str(run_dir)}
+                if not read_json(run_dir / 'posted.json').get('id'):
+                    plan = run_dir / 'submission.json'
+                    if not plan.is_file():
+                        print('확인할 게시 요청이 없습니다.')
+                        return 1
+                    entry['at'] = datetime.datetime.fromtimestamp(plan.stat().st_mtime, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            if not try_verify_submission(key, entry, None, state_dir):
+                print('GitHub에서 선택한 리뷰와 코멘트를 아직 확인하지 못했습니다.')
+                return 1
+            if tracked:
+                save_state(state_dir, state)
+            print(entry['reviewUrl'])
         elif args.command == 'run':
             poll(set(args.requester), set(args.auto_repo), state_dir)
         elif args.command == 'review':
@@ -160,6 +183,10 @@ def parse_args(argv):
     review = commands.add_parser('review')
     review.add_argument('--repo', required=True)
     review.add_argument('number', type=int)
+    verify = commands.add_parser('verify', help='GitHub에서 게시 결과를 읽어 대조한다')
+    verify.add_argument('--repo', required=True)
+    verify.add_argument('--run-dir', required=True)
+    verify.add_argument('number', type=int)
     return parser.parse_args(argv)
 
 
@@ -181,6 +208,10 @@ def poll(requesters, auto_repos, state_dir):
         login = current_login()
         requests = parse_review_requests(fetch_review_request_pages(), login)
         recover(state, login, state_dir)
+        for key, entry in state['prs'].items():
+            if entry['status'] in (Status.DRAFT, Status.POSTED) and not entry.get('verifiedAt'):
+                if try_verify_submission(key, entry, login, state_dir):
+                    save_state(state_dir, state)
         jobs = []
         for request in requests:
             if request['request'] is None:
@@ -313,10 +344,12 @@ def mode_of(request, auto_repos):
 
 
 def prune(state, requests):
-    """요청 목록에 없고 마지막 기록이 RECORD_DAYS 지난 기록을 지운다. 리뷰 폴더와 세션 파일은 남긴다."""
+    """요청이 끝난 기록을 정리하고 게시 확인을 기다리는 초안은 보존한다."""
     listed = {request['key'] for request in requests}
     cutoff = now() - datetime.timedelta(days=RECORD_DAYS)
-    state['prs'] = {key: entry for key, entry in state['prs'].items() if key in listed or parse_utc(entry['at']) > cutoff}
+    state['prs'] = {key: entry for key, entry in state['prs'].items()
+                    if key in listed or parse_utc(entry.get('verifiedAt') or entry['at']) > cutoff
+                    or (entry['status'] in (Status.DRAFT, Status.POSTED) and not entry.get('verifiedAt'))}
 
 
 def recover(state, login, state_dir):
@@ -461,16 +494,16 @@ def failure(note):
     return {'status': Status.FAILED.value, 'sha': None, 'event': None, 'critical': None, 'info': None, 'note': note}
 
 
-def read_draft(run_dir):
+def read_draft(run_dir, filename='review.json'):
     """리뷰 폴더의 review.json. ai-review 3단계 6번의 꼴이 아니면 ValueError."""
     try:
-        draft = json.loads((run_dir / 'review.json').read_text())
+        draft = json.loads((run_dir / filename).read_text())
         valid = (draft['event'] in EVENTS and re.fullmatch(r'[0-9a-f]{40}', draft['commit_id'])
                  and isinstance(draft['body'], str) and all(is_line_comment(comment) for comment in draft['comments']))
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ValueError(f'review.json을 읽지 못함({error})') from error
+        raise ValueError(f'{filename}을 읽지 못함({error})') from error
     if not valid:
-        raise ValueError('review.json 꼴이 ai-review 3단계 6번과 다름')
+        raise ValueError(f'{filename} 꼴이 ai-review 3단계 6번과 다름')
     return draft
 
 
@@ -516,7 +549,7 @@ def post(request, entry):
     if any(SECRET_PATTERN.search(text) for text in (draft['body'], *(comment['body'] for comment in draft['comments']))):
         return {**entry, **failure('초안에 비밀값 꼴 문자열이 있어 올리지 않음')}
     try:
-        url = submit_review(request['repo'], request['number'], draft)
+        url = submit_review(request['repo'], request['number'], draft, Path(entry['runDir']))
     except ReviewRejected as error:
         return {**entry, **failure(f'게시 거절 {error}')}
     append_url_log(url)
@@ -524,15 +557,74 @@ def post(request, entry):
             'note': f'{entry["event"]} 올림 · CRITICAL {entry["critical"]} · INFO {entry["info"]}'}
 
 
-def submit_review(repo, number, draft):
+def submit_review(repo, number, draft, run_dir):
     """리뷰를 올려 그 주소를 돌려준다. 줄을 찾지 못했다는 422면 줄 코멘트를 본문 끝으로 옮겨 한 번 더 보낸다."""
     try:
+        write_json(run_dir / 'submission.json', draft)
         return send_review(repo, number, draft)
     except ReviewRejected as error:
         if error.status != 422 or 'line' not in str(error).lower():
             raise
     moved = '\n'.join(f'- `{comment["path"]}:{comment["line"]}` {comment["body"]}' for comment in draft['comments'])
-    return send_review(repo, number, {**draft, 'body': f'{draft["body"]}\n\n{moved}', 'comments': []})
+    revised = {**draft, 'body': f'{draft["body"]}\n\n{moved}', 'comments': []}
+    write_json(run_dir / 'submission.json', revised)
+    return send_review(repo, number, revised)
+
+
+def github_review_rows(endpoint):
+    pages = json.loads(gh('api', endpoint, '--paginate', '--slurp'))
+    return [row for page in pages for row in page]
+
+
+def comment_positions(comments):
+    # GitHub can move the displayed line after a push. Original positions belong to the reviewed commit.
+    return Counter((c['path'], c.get('original_line') or c.get('line'), c.get('original_start_line') or c.get('start_line'),
+                    c.get('side', 'RIGHT'), (c['body'] or '').replace('\r\n', '\n')) for c in comments)
+
+
+def try_verify_submission(key, entry, login, state_dir):
+    try:
+        return verify_submission(key, entry, login or current_login())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        log(state_dir, f'{key} 게시 확인 대기: {type(error).__name__}')
+        return False
+
+
+def verify_submission(key, entry, login):
+    """Read back a submitted review and all its inline comments before taking it off the dashboard."""
+    run = Path(entry['runDir'])
+    selection = run / 'submission.json'
+    draft = read_draft(run, 'submission.json' if selection.exists() else 'review.json')
+    expected = comment_positions(draft['comments'])
+    receipt = read_json(run / 'posted.json')
+    repo, number = key.rsplit('#', 1)
+    endpoint = f'repos/{repo}/pulls/{number}/reviews'
+    state = {'APPROVE': 'APPROVED', 'COMMENT': 'COMMENTED'}[draft['event']]
+    pinned = entry.get('reviewUrl') or receipt.get('html_url')
+    comments = None
+    for review in reversed(github_review_rows(endpoint)):
+        if (review['user']['login'].casefold() != login.casefold() or review['state'] != state
+                or not review.get('submitted_at') or review['commit_id'] != draft['commit_id']
+                or (pinned and review['html_url'] != pinned)
+                or (receipt.get('id') and review['id'] != receipt['id'])):
+            continue
+        since = entry.get('request') if pinned else entry.get('at')
+        if review['submitted_at'] < (since or ''):
+            continue
+        body = (review.get('body') or '').replace('\r\n', '\n')
+        # The review-specific comments endpoint omits line and side. The PR endpoint includes both and the review ID.
+        if comments is None:
+            comments = github_review_rows(f'repos/{repo}/pulls/{number}/comments')
+        actual = comment_positions(c for c in comments if c.get('pull_request_review_id') == review['id']
+                                   and not c.get('in_reply_to_id'))
+        same = body == draft['body'].replace('\r\n', '\n') and actual == expected
+        # A person can also approve directly on GitHub without a locally saved selection.
+        manual_approval = not selection.exists() and not pinned and state == 'APPROVED' and not body and not actual
+        if same or manual_approval:
+            entry.update(status=Status.POSTED.value, reviewUrl=review['html_url'], verifiedAt=now_utc(),
+                         submittedAt=review['submitted_at'])
+            return True
+    return False
 
 
 def start_running(state, state_dir, key, run_dir, session):
@@ -546,6 +638,8 @@ def finish(key, entry, state, state_dir):
     state['prs'][key] = {**entry, 'at': now_utc()}
     state['running'] = None
     save_state(state_dir, state)
+    if entry['status'] == Status.POSTED and try_verify_submission(key, state['prs'][key], None, state_dir):
+        save_state(state_dir, state)
     log(state_dir, f'{key} 끝 {entry["status"]} {entry["note"]}')
     notify(f'{short_name(key)} {NOTICES[entry["status"]].format(**entry, max_attempts=MAX_ATTEMPTS)}')
 
@@ -723,7 +817,7 @@ def last_review_commit(repo, number, login):
 
 def my_reviews(repo, number, login):
     """내가 그 PR에 단 리뷰들의 (커밋, 주소). 단 순서대로다."""
-    query = f'.[] | select(.user.login == "{login}") | [.commit_id, .html_url] | @tsv'
+    query = f'.[] | select(.user.login == "{login}" and .submitted_at != null and .state != "PENDING") | [.commit_id, .html_url] | @tsv'
     lines = gh('api', f'repos/{repo}/pulls/{number}/reviews', '--paginate', '--jq', query).splitlines()
     return [tuple(line.split('\t')) for line in lines if line]
 
