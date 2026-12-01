@@ -50,6 +50,19 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(UsageUnavailable):
             utilization({})
 
+    def test_member_spending_limit_and_other_limit_buckets_count_toward_the_threshold(self):
+        """구성원 지출 한도(100 − 남은 비율)와 codex 밖 한도 버킷도 사용률에 넣어 기준에 닿기 전에 넘긴다."""
+        codex = {"primary": {"usedPercent": 6}}
+        other = {"limitId": "model_alias", "normalModelSlug": "fixture-model"}
+        cases = (
+            ({"codex": dict(codex, individualLimit={"remainingPercent": 5})}, 95),
+            ({"codex": codex, "model_alias": dict(other, primary={"usedPercent": 92})}, 92),
+            ({"codex": codex, "model_alias": dict(other, rateLimitReachedType="workspace")}, 100),
+        )
+        for buckets, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(utilization({"rateLimitsByLimitId": buckets}), expected)
+
     def test_workspace_spend_control_blocks_usage(self):
         self.assertEqual(utilization({"rateLimits": {"spendControlReached": True}}), 100)
         self.assertEqual(utilization({"ordinaryUsageAllowed": False}), 100)

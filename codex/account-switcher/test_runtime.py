@@ -35,6 +35,21 @@ def isolate_supervisor(test):
 
 
 class StateTest(unittest.TestCase):
+    def test_other_limits_are_kept_as_windows_with_their_resets(self):
+        """구성원 지출 한도와 codex 밖 한도 버킷도 창으로 남겨 상태 파일에 보이고 그 초기화 직후 다시 조회한다."""
+        result = {"rateLimitsByLimitId": {
+            "codex": {"primary": {"usedPercent": 6, "resetsAt": 5000, "windowDurationMins": 300},
+                      "individualLimit": {"remainingPercent": 40, "resetsAt": 9000}},
+            "model_alias": {"limitId": "model_alias", "primary": {"usedPercent": 30, "resetsAt": 7000}}}}
+
+        sample = snapshot(result, observed_at=1000)
+
+        self.assertEqual({name: (window["used_percent"], window["resets_at"])
+                          for name, window in sample["windows"].items()},
+                         {"primary": (6, 5000), "individual": (60, 9000), "model_alias.primary": (30, 7000)})
+        self.assertEqual(sample["used_percent"], 60)
+        self.assertEqual(poll_delay({"company": sample}, "company", now=6800), 201)
+
     def test_reset_time_and_observation_are_preserved(self):
         value = usage(91, 200, 100)
         self.assertEqual(value["observed_at"], 100)

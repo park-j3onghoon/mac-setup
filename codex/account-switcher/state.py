@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from policy import DEFAULT_POLICY, UsageUnavailable, account_usage, utilization
+from policy import DEFAULT_POLICY, UsageUnavailable, account_usage, limit_buckets, limit_windows, utilization
 from switchcore.policy import poll_interval
 
 
@@ -53,20 +53,18 @@ def preference():
 def snapshot(result, observed_at=None):
     observed_at = time.time() if observed_at is None else observed_at
     used = utilization(result)
-    limits = (result.get("rateLimitsByLimitId") or {}).get("codex")
-    limits = limits or result.get("rateLimits") or {}
+    buckets = limit_buckets(result)
     windows = {}
-    for name in ("primary", "secondary"):
-        window = limits.get(name)
-        if not window:
-            continue
-        resets = window.get("resetsAt")
-        if isinstance(resets, bool) or not isinstance(resets, (int, float)) or not math.isfinite(resets):
-            resets = None
-        windows[name] = {
-            "used_percent": window["usedPercent"], "resets_at": resets,
-            "window_minutes": window.get("windowDurationMins"),
-        }
+    for limit_id, bucket in buckets:
+        for name, window in limit_windows(bucket).items():
+            resets = window.get("resetsAt")
+            if isinstance(resets, bool) or not isinstance(resets, (int, float)) or not math.isfinite(resets):
+                resets = None
+            windows[name if limit_id == "codex" else f"{limit_id}.{name}"] = {
+                "used_percent": window["usedPercent"], "resets_at": resets,
+                "window_minutes": window.get("windowDurationMins"),
+            }
+    limits = buckets[0][1]
     return {"observed_at": observed_at, "used_percent": used, "account_id": result.get('accountId'),
             "ordinary_usage_allowed": result.get("ordinaryUsageAllowed"),
             "spend_control_reached": limits.get("spendControlReached"),

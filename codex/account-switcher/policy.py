@@ -17,35 +17,53 @@ class UsageUnavailable(ValueError):
     pass
 
 
-def utilization(result):
-    if result.get("ordinaryUsageAllowed") is False:
-        return 100.0
+def limit_buckets(result):
+    """(limit id, bucket) for the Codex plan bucket first and then every other bucket the account reports."""
     by_id = result.get("rateLimitsByLimitId") or {}
     if not isinstance(by_id, dict):
         raise UsageUnavailable("The usage response has an invalid limit map")
-    limits = by_id.get("codex")
-    limits = limits or result.get("rateLimits") or {}
-    if not isinstance(limits, dict):
+    limits = by_id.get("codex") or result.get("rateLimits") or {}
+    buckets = [("codex", limits), *((limit_id, bucket) for limit_id, bucket in by_id.items() if limit_id != "codex")]
+    if not all(isinstance(bucket, dict) for _, bucket in buckets):
         raise UsageUnavailable("The usage response has invalid limits")
     if limits.get('limitId') not in (None, 'codex'):
         raise UsageUnavailable("No Codex plan limits were reported")
-    if limits.get("spendControlReached") or limits.get("rateLimitReachedType"):
+    return buckets
+
+
+def limit_windows(bucket):
+    """A bucket's windows by name; a member spending limit is the window 'individual' with
+    usedPercent = 100 − remainingPercent (SpendControlLimitSnapshot in the 0.172.0 schema)."""
+    windows = {key: bucket[key] for key in ("primary", "secondary") if bucket.get(key) is not None}
+    individual = bucket.get("individualLimit")
+    if individual is not None:
+        individual = individual if isinstance(individual, dict) else {}
+        remaining = individual.get("remainingPercent")
+        used = 100 - remaining if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) else None
+        windows["individual"] = {"usedPercent": used, "resetsAt": individual.get("resetsAt")}
+    return windows
+
+
+def utilization(result):
+    """The highest used percentage over every window of every limit bucket; 100 while ordinary usage
+    is not allowed or any bucket reached its limit."""
+    if result.get("ordinaryUsageAllowed") is False:
         return 100.0
     values = []
-    for key in ("primary", "secondary"):
-        window = limits.get(key)
-        if window is None:
-            continue
-        if not isinstance(window, dict):
-            raise UsageUnavailable("The usage window is invalid")
-        value = window.get("usedPercent")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise UsageUnavailable("Usage percentage is missing or invalid")
-        if not math.isfinite(value) or not 0 <= value <= 100:
-            raise UsageUnavailable("Usage percentage is outside 0–100")
-        values.append(float(value))
-    if not values:
-        raise UsageUnavailable("No included plan usage window was reported")
+    for limit_id, bucket in limit_buckets(result):
+        if bucket.get("spendControlReached") or bucket.get("rateLimitReachedType"):
+            return 100.0
+        for window in limit_windows(bucket).values():
+            if not isinstance(window, dict):
+                raise UsageUnavailable("The usage window is invalid")
+            value = window.get("usedPercent")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise UsageUnavailable("Usage percentage is missing or invalid")
+            if not math.isfinite(value) or not 0 <= value <= 100:
+                raise UsageUnavailable("Usage percentage is outside 0–100")
+            values.append(float(value))
+        if limit_id == "codex" and not values:
+            raise UsageUnavailable("No included plan usage window was reported")
     return max(values)
 
 
