@@ -70,8 +70,24 @@ def monitor(runtime, profiles, stop, state):
     def usable(account):
         return is_available(account, policy, time.time())
 
+    def observe_runtime_account():
+        try:
+            previous = state.setdefault('last_observed_active', state.get('active', runtime.active))
+            runtime.observe_account()
+            state['last_observed_active'] = runtime.active
+            state["account_observed_at"] = time.time()
+            state.pop("account_error", None)
+            if previous is not None and previous != runtime.active:
+                state["last_external_change"] = {
+                    "from": previous, "to": runtime.active,
+                    "observed_at": state["account_observed_at"],
+                }
+        except Exception as error:
+            state["account_error"] = type(error).__name__
+
     state.setdefault("preferred", "company")
     next_poll = 0
+    next_account_check = 0
     next_release = 0
     next_upgrade = 0
     next_interrupt = 0
@@ -243,19 +259,8 @@ def monitor(runtime, profiles, stop, state):
                                  preferred=state["preferred"], policy=policy)
             except UsageUnavailable:
                 desired = None
-            try:
-                previous = state.setdefault('last_observed_active', state.get('active', runtime.active))
-                runtime.observe_account()
-                state['last_observed_active'] = runtime.active
-                state["account_observed_at"] = time.time()
-                state.pop("account_error", None)
-                if previous is not None and previous != runtime.active:
-                    state["last_external_change"] = {
-                        "from": previous, "to": runtime.active,
-                        "observed_at": state["account_observed_at"],
-                    }
-            except Exception as error:
-                state["account_error"] = type(error).__name__
+            observe_runtime_account()
+            next_account_check = time.time() + 60
             if isinstance(runtime.restore_error, str) and runtime.active is None and 'account_error' not in state:
                 for name in (state['preferred'], *profiles):
                     if name in fresh and usable(fresh[name]):
@@ -272,13 +277,18 @@ def monitor(runtime, profiles, stop, state):
                 state.pop('preference_immediate', None)
             if desired != previous_desired:
                 retry_switch_at, idle_retry_delay = 0, 2
-            next_poll = time.time() + poll_delay(fresh, runtime.active, history=state.get('accounts', {}),
+            # 서버 계정을 모르는 동안(account_error, 등록 밖 workspace)은 전환할 계정의 사용률로 간격을 정한다.
+            next_poll = time.time() + poll_delay(fresh, runtime.active or desired, history=state.get('accounts', {}),
                                                  policy=policy)
             state["next_check_at"] = next_poll
             runtime.quota_periods = {name: max((window.get('last_reset_confirmed_at', 0)
                                       for window in known_windows(value)), default=0)
                                      for name, value in state['accounts'].items()}
             check_limited = True
+        elif 'account_error' in state and (now >= next_account_check or runtime.must_observe_account is True):
+            # 계정을 바로잡으면 다음 사용량 조회를 기다리지 않도록 계정만 짧게 다시 확인한다.
+            observe_runtime_account()
+            next_account_check = time.time() + 60
         state["desired"] = desired
         if (desired is not None and time.time() >= retry_switch_at
                 and "account_error" not in state):

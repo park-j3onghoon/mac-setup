@@ -127,6 +127,25 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(saved['last_external_change']['from'], 'company')
         self.assertEqual(saved['last_external_change']['to'], 'personal')
 
+    def test_unknown_server_account_rechecks_only_the_account_between_usage_polls(self):
+        """서버 계정을 모르는 동안 사용량은 우선 계정 기준 간격(10% → 540초)으로 조회하고, 계정만 60초마다 다시 확인한다."""
+        rt = self.monitor_runtime()
+
+        def observe():
+            rt.active = None
+            if self.now < 1200:
+                raise UsageUnavailable('Existing runtime account is outside the saved profiles')
+            rt.active = 'company'
+
+        rt.observe_account.side_effect = observe
+        saved = {}
+
+        polls = self.monitor(rt, saved, {}, 150)
+
+        self.assertEqual((polls, rt.observe_account.call_count), (1, 5))
+        self.assertNotIn('account_error', saved)
+        self.assertEqual(saved['active'], 'company')
+
     def test_limit_notification_triggers_fresh_poll(self):
         rt = self.monitor_runtime()
 
