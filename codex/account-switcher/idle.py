@@ -29,8 +29,10 @@ from unix_ws import UnixWebSocket, read_handshake, wait_ready
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
                  "approvalPolicy", "approvalsReviewer", "sandbox", "permissions", "config",
                  "baseInstructions", "developerInstructions", "personality"}
+# Requests that only read a thread or mark it read (0.172.0 schema) neither wake nor keep it loaded.
 READ_METHODS = {"thread/read", "thread/turns/list", "thread/items/list", "thread/goal/get",
-                "thread/queue/list", "thread/attachment/list", "thread/backgroundTerminals/list"}
+                "thread/queue/list", "thread/attachment/list", "thread/backgroundTerminals/list",
+                "thread/readState/update", "thread/timeline/list", "thread/items/read", "thread/realtime/list"}
 # Cold resume restores the model and reasoning settings from the thread's persisted history.
 MODEL_OVERRIDES = {"model", "model_provider", "model_reasoning_effort"}
 GLOBAL_TRANSITIONS = {"account/login/start", "account/logout"}

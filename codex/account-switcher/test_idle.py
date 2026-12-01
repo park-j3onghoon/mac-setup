@@ -582,6 +582,20 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(json.loads(self.server.send.call_args.args[0])['method'], 'thread/attachment/list')
         self.assertFalse(self.proxy.wakeups)
 
+    def test_read_marks_and_timeline_reads_neither_wake_nor_extend_a_thread(self):
+        """0.172.0 TUI의 읽음 표시와 기록 조회는 회수한 대화를 깨우지 않고 유휴 타이머도 늘리지 않는다."""
+        requests = (('thread/readState/update', {'operation': {'type': 'read'}, 'expectedRevision': 'r1'}),
+                    ('thread/timeline/list', {}), ('thread/items/read', {'turnId': 't', 'itemIds': []}),
+                    ('thread/realtime/list', {}))
+        self.proxy.idle.sleeping.add('thread')
+        for request_id, (method, params) in enumerate(requests):
+            with self.subTest(method=method):
+                self.send_client({'id': request_id, 'method': method, 'params': {'threadId': 'thread', **params}})
+
+                self.assertEqual(json.loads(self.server.send.call_args.args[0])['method'], method)
+                self.assertFalse(self.proxy.wakeups)
+                self.assertEqual(self.proxy.idle.threads['thread']['last_activity'], 0)
+
     def test_transient_resume_retains_original_input_for_bounded_retry(self):
         self.proxy.idle.sleeping.add('thread')
         self.send_client({'id': 41, 'method':'turn/start', 'params':{'threadId':'thread'}})
