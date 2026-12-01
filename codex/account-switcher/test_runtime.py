@@ -1134,7 +1134,7 @@ class MonitorTest(unittest.TestCase):
                 self.assertEqual((switched, state['desired'], state['status']), ([], 'personal', 'ready'))
 
     def test_failed_candidate_check_backs_off_for_that_version(self):
-        """새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 30분까지 간격을 늘려 다시 본다."""
+        """새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 30분까지 간격을 늘려 다시 보고, 상태에 실패 이유를 남긴다."""
         clock, checked = [1000], []
         stop = Mock()
         stop.is_set.side_effect = lambda: clock[0] > 1300
@@ -1150,9 +1150,11 @@ class MonitorTest(unittest.TestCase):
              patch('supervisor.check_upgrade', side_effect=check_upgrade), \
              patch('supervisor.collect', return_value=({'company': usage(10, 9999, 1000)}, {})), \
              patch('supervisor.save'), patch('supervisor.preference', return_value={}):
-            monitor(runtime, {}, stop, {'runtime_version': '0.169.0', 'upgrade_target': '0.170.0'})
+            state = {'runtime_version': '0.169.0', 'upgrade_target': '0.170.0'}
+            monitor(runtime, {}, stop, state)
 
         self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
+        self.assertEqual(state['upgrade_error'], 'UsageUnavailable: The staged Codex server reported a different version')
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""

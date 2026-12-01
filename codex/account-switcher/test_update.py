@@ -222,6 +222,16 @@ class UpdateTest(unittest.TestCase):
 
         replacement.start.assert_called_once_with(restore_account="personal")
 
+    def test_failed_recovery_of_the_previous_login_keeps_the_reason(self):
+        """새 서버에 직전 계정을 되살리지 못하면 상태 명령에 보일 이유를 예외 이름과 함께 남긴다."""
+        runtime = Runtime({"company": Mock()})
+        runtime.restore_account = Mock(side_effect=UsageUnavailable("Updated runtime account did not match the previous account"))
+
+        runtime.try_restore_account("company")
+
+        self.assertEqual(runtime.restore_error,
+                         "UsageUnavailable: Updated runtime account did not match the previous account")
+
     def test_replacement_restores_the_previous_login_without_a_new_account_selection(self):
         runtime = Runtime({"personal": Mock(account_id="same")})
         runtime.profiles["personal"].tokens.return_value = {}

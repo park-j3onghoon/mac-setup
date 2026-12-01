@@ -649,7 +649,7 @@ class Runtime:
         try:
             self.restore_account(name)
         except (UsageUnavailable, OSError) as error:
-            self.restore_error = type(error).__name__
+            self.restore_error = f'{type(error).__name__}: {error}'
 
     def refresh(self, method, params, *, cancel=None):
         if method != "account/chatgptAuthTokens/refresh":

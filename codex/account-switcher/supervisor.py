@@ -157,7 +157,7 @@ def monitor(runtime, profiles, stop, state):
                 state.pop("upgrade_error", None)
                 upgrade_failures.pop(state.get('upgrade_target'), None)
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
-                state["upgrade_error"] = type(error).__name__
+                state["upgrade_error"] = f'{type(error).__name__}: {error}'
                 state['upgrade_checked_at'] = now
                 upgrade_failures[state.get('upgrade_target')] = upgrade_failures.get(state.get('upgrade_target'), 0) + 1
             retry = min(15 * 2 ** max(upgrade_failures.get(state.get('upgrade_target'), 0) - 1, 0), UPGRADE_RETRY_LIMIT)
@@ -178,7 +178,7 @@ def monitor(runtime, profiles, stop, state):
             try:
                 interrupted = runtime.interrupt_running_turns()
             except Exception as error:
-                state['upgrade_error'] = type(error).__name__
+                state['upgrade_error'] = f'{type(error).__name__}: {error}'
             else:
                 if isinstance(runtime.drain_errors, dict):
                     state['drain_thread_errors'] = runtime.drain_errors
