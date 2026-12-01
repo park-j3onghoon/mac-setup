@@ -50,6 +50,12 @@ DIFF_END = re.compile(br'\s*\}\s*\}\s*\Z')
 DIFF_VALUE = re.compile(br'"diff"\s*:\s*"')
 # A routed diff message ends within this many bytes of its diff's closing quote.
 DIFF_TAIL = 8192
+# Other large server messages are routed from their first fields: events that need only their thread, and
+# replies to the terminal's numbered requests.
+LARGE_EVENT = re.compile(br'\s*\{\s*"method"\s*:\s*"(turn/started|turn/completed|item/started|item/completed)"'
+                         br'\s*,\s*"params"\s*:\s*\{\s*"threadId"\s*:\s*"([\w.-]{1,128})"')
+LARGE_RESULT = re.compile(br'\s*\{\s*"id"\s*:\s*(\d{1,18})\s*,\s*"result"\s*:\s*\{'
+                          br'(?:\s*"thread"\s*:\s*\{\s*"id"\s*:\s*"([\w.-]{1,128})")?')
 
 
 def diff_route(payload):
@@ -154,7 +160,9 @@ class IdleThreads:
 
     def track(self, result, params, now):
         thread = result["thread"]
-        blocked = (thread["ephemeral"] or params.get('environments') is not None or any(params.get(key) for key in
+        # A large reply is routed from its first fields without ephemeral; such a thread is kept loaded.
+        ephemeral = thread.get("ephemeral", True)
+        blocked = (ephemeral or params.get('environments') is not None or any(params.get(key) for key in
                    ("dynamicTools", "selectedCapabilityRoots", "environments", "history")))
         owner = thread['id']
         if isinstance(thread.get('environments'), list):
@@ -169,7 +177,7 @@ class IdleThreads:
         self.scheduled.pop(owner, None)
         self.sleeping.discard(owner)
         self.threads[thread["id"]] = {
-            "ephemeral": thread["ephemeral"],
+            "ephemeral": ephemeral,
             "params": {key: value for key, value in params.items() if key in RESUME_FIELDS},
             "last_activity": now, "blocked": blocked or saved.get("blocked", False),
             "parent": thread.get("parentThreadId"),
@@ -585,9 +593,9 @@ class Proxy:
 
     def receive(self, side, payload):
         if side == 'server' and len(payload) >= 65536:
-            route = diff_route(payload)
+            route = diff_route(payload) or self.large_route(payload)
             if route:
-                self.events.put((side, payload, route))
+                self.events.put((side, payload, self.with_owner(route, side)))
                 return
         message = json.loads(payload)
         request_id = message.get('id')
@@ -637,12 +645,30 @@ class Proxy:
                     # runtime cannot own background processes.
                     message = {'id': request_id, 'result': {'data': [], 'nextCursor': None}}
                     route, payload = routing(message, side), json.dumps(message).encode()
-        if 'method' not in message and 'id' in message:
-            other = 'client' if side == 'server' else 'server'
-            owner = self.request_owners.get((other, message['id']))
+        self.events.put((side, payload, self.with_owner(route, side)))
+
+    def with_owner(self, route, side):
+        """A reply carries the thread of the request it answers."""
+        if 'method' not in route and 'id' in route:
+            owner = self.request_owners.get(('client' if side == 'server' else 'server', route['id']))
             if owner:
                 route['params']['threadId'] = owner
-        self.events.put((side, payload, route))
+        return route
+
+    def large_route(self, payload):
+        event = LARGE_EVENT.match(payload)
+        if event:
+            return {'method': event[1].decode(), 'params': {'threadId': event[2].decode()}}
+        reply = LARGE_RESULT.match(payload)
+        if not reply:
+            return None
+        request = self.client_requests.get(int(reply[1]))
+        if not reply[2] and request and request[0] in ('thread/start', 'thread/resume', 'thread/fork'):
+            return None
+        route = {'id': int(reply[1]), 'params': {}, 'result': {}}
+        if reply[2]:
+            route['result']['thread'] = {'id': reply[2].decode()}
+        return route
 
     def run(self, owner_exited=None):
         writers, readers = [], []
