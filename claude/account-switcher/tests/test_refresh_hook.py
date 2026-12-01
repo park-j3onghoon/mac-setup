@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext, suppress
 import json
 import os
 from pathlib import Path
+import socket
 import select
 import subprocess
 import sys
@@ -42,6 +43,50 @@ def turn_ended_with(entry):
 
 
 class HookTests(unittest.TestCase):
+    def test_a_cleanup_request_gets_the_reaped_helpers_without_stopping_the_watcher(self):
+        """대시보드 개발환경 정리가 감시자 소켓에 붙으면 감시자가 끝난 도우미를 회수하고 그 pid를 한 줄로 돌려준다."""
+        finished = Mock(pid=123)
+        finished.poll.return_value = 1
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, \
+                refresh_hook.reap_listener(Path(directory)) as listener, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            client.connect(str(Path(directory) / refresh_hook.REAP_SOCKET))
+
+            running = refresh_hook.reap_helpers([finished], listener)
+
+            with client.makefile('rb') as stream:
+                self.assertEqual(json.loads(stream.readline()), [123])
+        self.assertEqual(running, [])
+
+    def test_a_cleanup_request_wakes_the_waiting_watcher(self):
+        """감시자가 상태 폴더 변화를 기다리는 동안 정리 요청이 붙으면 1분 점검을 기다리지 않고 바로 깬다."""
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, \
+                refresh_hook.reap_listener(Path(directory)) as listener, \
+                refresh_hook.folder_changes(Path(directory), listener) as wait, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(Path(directory) / refresh_hook.REAP_SOCKET))
+            started = time.monotonic()
+
+            events = wait(5)
+
+        self.assertTrue(events)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_without_the_cleanup_socket_the_watcher_still_reaps(self):
+        """소켓을 만들거나 받지 못해도 감시자는 끝난 도우미를 회수하고 도는 도우미는 그대로 둔다."""
+        finished, running = Mock(), Mock()
+        finished.poll.return_value = 7
+        running.poll.return_value = None
+        listener = Mock()
+        listener.accept.side_effect = OSError('socket unavailable')
+
+        self.assertEqual(refresh_hook.reap_helpers([finished, running], listener), [running])
+        running.terminate.assert_not_called()
+        with patch('socket.socket', side_effect=OSError('socket unavailable')), \
+                refresh_hook.reap_listener(Path('/unused')) as unavailable:
+            self.assertIsNone(unavailable)
+
     def test_the_hook_loads_no_network_or_service_modules(self):
         """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드, 저장과 키체인에서만 쓰는 모듈, OpenSSL을 싣는 hashlib, 인터페이스 선언에만 쓰는 typing을 불러오지 않는다."""
         unused = ('http.client', 'ssl', 'service', 'tempfile', 'ctypes', 'macos', '_hashlib', 'typing')
@@ -561,7 +606,7 @@ class WatcherTests(unittest.TestCase):
             waits.append(timeout)
             if len(waits) == wakes:
                 self.state.save(refresh_hook.WATCH, {'pid': os.getpid() + 1})
-        with patch.object(refresh_hook, 'folder_changes', lambda folder: nullcontext(wait)):
+        with patch.object(refresh_hook, 'folder_changes', lambda folder, listener=None: nullcontext(wait)):
             refresh_hook.watch_switches(self.state)
 
     def hold_watch(self, record):

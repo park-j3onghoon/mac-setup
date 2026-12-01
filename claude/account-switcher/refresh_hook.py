@@ -36,6 +36,8 @@ LOG = 'session-restarts.log'
 # watcher, and the helpers it starts inherit that access.
 SWEEP_SECONDS = 60
 WATCH = 'switch_watch'
+# The local dashboard's development cleanup asks the watcher here to reap the helpers it started.
+REAP_SOCKET = 'reap-helpers.sock'
 # A later turn end replaces a watcher this old or one whose code changed: the watcher started 2026-11-27
 # 15:34 still ran on 12-01 the code from before three commits, with the cmux access of a pane closed since.
 WATCH_REPLACE_SECONDS = 3600
@@ -297,12 +299,13 @@ def watch_switches(state):
     again on the next wake."""
     with ExitStack() as watch:
         take_watch(state, watch)
-        wait = watch.enter_context(folder_changes(state.root))
+        listener = watch.enter_context(reap_listener(state.root))
+        wait = watch.enter_context(folder_changes(state.root, listener))
         helpers, due, failure = [], 0.0, None
         while state.load_record(WATCH).get('pid', os.getpid()) == os.getpid():
             # Popen only reaps finished children when it starts another: 15 helpers stayed <defunct> for
             # a day (2026-12-01).
-            helpers = [helper for helper in helpers if helper.poll() is None]
+            helpers = reap_helpers(helpers, listener)
             try:
                 helpers += dispatch_switch(state)
                 if time.monotonic() >= due:
@@ -317,6 +320,54 @@ def watch_switches(state):
                     record_outcome(state, 'watch', f'watch_error:{type(error).__name__}')
                 failure = type(error).__name__
             wait(max(0, due - time.monotonic()))
+
+
+@contextmanager
+def reap_listener(directory):
+    """The private socket the local dashboard's development cleanup connects to so that the watcher, which
+    alone can wait for its helpers, reaps them (main 59fb01c); None when it cannot be bound. Only the watcher
+    holding switch-watch.lock binds or replaces it."""
+    import socket
+    path = directory / REAP_SOCKET
+    try:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        yield None
+        return
+    with listener:
+        try:
+            if path.is_socket() and not path.is_symlink():
+                path.unlink()
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen(1)
+            listener.setblocking(False)
+        except OSError:
+            yield None
+            return
+        try:
+            yield listener
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def reap_helpers(helpers, listener=None):
+    """The helpers still running; the finished ones are reaped, and a waiting cleanup request gets their pids
+    as one JSON line. Only helpers this watcher started are polled, so other processes keep their exit status."""
+    running = [helper for helper in helpers if helper.poll() is None]
+    reaped = [helper.pid for helper in helpers if helper not in running]
+    while listener is not None:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            break  # no request waits
+        with client:
+            try:
+                client.settimeout(0.5)
+                client.sendall(json.dumps(reaped).encode() + b'\n')
+            except OSError:
+                pass  # A caller that timed out still checks the process table.
+    return running
 
 
 def take_watch(state, watch):
@@ -337,14 +388,18 @@ def take_watch(state, watch):
 
 
 @contextmanager
-def folder_changes(folder):
+def folder_changes(folder, listener=None):
     """A wait(timeout) that returns once a file in folder is created, replaced or removed, as every
-    State.save does, or after timeout seconds; a switch is seen at once without waking every few seconds."""
+    State.save does, once listener has a connection to accept, or after timeout seconds; a switch is seen at
+    once without waking every few seconds."""
     descriptor = os.open(folder, os.O_RDONLY | os.O_EVTONLY)
     queue = select.kqueue()
     try:
-        queue.control([select.kevent(descriptor, select.KQ_FILTER_VNODE,
-                                     select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+        events = [select.kevent(descriptor, select.KQ_FILTER_VNODE,
+                                select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)]
+        if listener is not None:
+            events.append(select.kevent(listener.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD))
+        queue.control(events, 0)
         yield lambda timeout: queue.control(None, 1, timeout)
     finally:
         queue.close()
