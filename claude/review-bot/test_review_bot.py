@@ -274,6 +274,17 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((entry['requester'], entry['mode'], entry['status'], entry['since']), ('bob', 'draft', 'draft', None))
         self.assertTrue((Path(entry['runDir']) / 'review.json').is_file())
 
+    def test_recovery_keeps_a_dashboard_rerequest_after_an_older_approval_on_the_same_commit(self):
+        self.bot('run', '--draft-requester', 'bob')
+        self.requests[7] = {'requester': 'bob', 'requested_at': REQUESTED_AGAIN_AT}
+        with mock.patch.object(review_bot, 'finish', side_effect=Crash()), self.assertRaises(Crash):
+            self.bot('run', '--draft-requester', 'bob')
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual((self.entry()['requester'], self.entry()['status']), ('bob', 'draft'))
+
     def test_approval_with_a_critical_finding_is_withheld(self):
         self.result_line = '초안 · APPROVE · CRITICAL 1 · INFO 0'
 
@@ -302,6 +313,17 @@ class ReviewBotTest(unittest.TestCase):
         self.bot('run', '--draft-requester', 'bob')
 
         self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_sender_change_on_the_page_containing_the_reviewer_stops_submission(self):
+        first = self.pull_review_pages(REPO, 7)[0]
+        second = self.pull_review_pages(REPO, 7)[0]
+        first['data']['repository']['pullRequest']['reviewRequests']['nodes'] = [{'requestedReviewer': {}}]
+        second['data']['repository']['pullRequest']['timelineItems']['nodes'][-1]['actor']['login'] = 'bob'
+        self.patch('fetch_pull_review_pages', lambda repo, number: [first, second])
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertFalse(self.sent)
 
     def test_review_session_writes_only_its_run_folder_and_has_no_github_write_command(self):
         """모델 세션은 정한 경로만 읽고, 리뷰 폴더 아래에만 쓰고, GitHub에 쓰는 명령을 받지 못한다."""

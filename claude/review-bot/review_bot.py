@@ -463,7 +463,8 @@ def recover(state, login, state_dir):
 def recover_run(state, running, login, state_dir):
     end_codex_session(Path(running['worktree']), running['session'], state_dir)
     entry = state['prs'].get(running['key'])
-    if entry is not None and entry['status'] == Status.DRAFT:
+    if (entry is not None and entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO
+            and entry.get('session') == running['session'] and (Path(entry['runDir']) / 'submission.json').is_file()):
         repo, number = running['key'].rsplit('#', 1)
         url = next((url for sha, url in my_reviews(repo, int(number), login) if sha == entry['sha']), None)
         if url:
@@ -945,8 +946,9 @@ def fetch_pull_review_pages(repo, number):
 
 def view_pull_review_request(repo, number):
     pages = fetch_pull_review_pages(repo, number)
-    login = pages[0]['data']['viewer']['login']
-    pull = pages[0]['data']['repository']['pullRequest']
+    latest = pages[-1]['data']
+    login = latest['viewer']['login']
+    pull = latest['repository']['pullRequest']
     if pull['state'] == 'OPEN' and not pull['isDraft']:
         for page in pages:
             requests = page['data']['repository']['pullRequest']['reviewRequests']['nodes']
