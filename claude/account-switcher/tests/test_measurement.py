@@ -199,6 +199,22 @@ class MeasurementTests(unittest.TestCase):
         self.meter = Measurement(self.state, self.projects)
         self.meter.tokens = TokenTail(self.projects, NOW)
 
+    def test_next_process_resumes_from_the_last_complete_row_without_a_second_file(self):
+        """측정 행은 날짜 파일에만 한 번 쓰고(fsync 한 번), 다음 프로세스는 그 파일의 마지막 완성 줄에서 이어 간다."""
+        self.meter.record(snapshot(NOW, 70), NOW)
+        with patch('measurement.os.fsync', wraps=os.fsync) as synced:
+            row = self.meter.record(snapshot(NOW + 60, 73), NOW + 60)
+        path = next((self.state.root / 'measurements').glob('*.jsonl'))
+        with path.open('a') as stream:
+            stream.write('{"captured_at": 1')
+
+        resumed = Measurement(self.state, self.projects)
+
+        self.assertEqual(synced.call_count, 1)
+        self.assertFalse((self.state.root / 'measurement_latest.json').exists())
+        self.assertEqual(resumed.previous, row)
+        self.assertEqual(summarize(self.state)['latest'], row)
+
     def test_nothing_is_measured_without_a_monitoring_plan(self):
         """관측 계획이 없으면(monitor-start 전, monitoring.json 삭제) 대화 기록을 훑지 않고 측정 행도 쓰지 않는다."""
         (self.state.root / 'monitoring.json').unlink()

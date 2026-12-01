@@ -23,6 +23,7 @@ MAX_LINE_BYTES = 1 << 20
 MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
 SAMPLE_BYTES = 8 << 20
 SAMPLE_SECONDS = .25
+LATEST_ROW_BYTES = 1 << 16  # a row holds counters and readings only, a few KB
 
 
 class TokenTail:
@@ -353,11 +354,26 @@ def quota_deltas(previous, current):
 
 
 def latest_sample(state):
-    try:
-        latest = state.load('measurement_latest')
-        return latest if isinstance(latest.get('captured_at'), (float, int)) else {}
-    except (SwitcherError, OSError, ValueError):
+    """The last complete row of the newest measurement file; a crash can leave its final line torn."""
+    days = sorted(path for path in (state.root / 'measurements').glob('????-??-??.jsonl')
+                  if not path.is_symlink())
+    if not days:
         return {}
+    try:
+        with days[-1].open('rb') as stream:
+            end = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, end - LATEST_ROW_BYTES))
+            lines = stream.read().split(b'\n')[:-1]
+    except OSError:  # measurement history must never keep the service from starting
+        return {}
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and type(row.get('captured_at')) in (float, int):
+            return row
+    return {}
 
 
 class Measurement:
@@ -504,7 +520,6 @@ class Measurement:
         self.appended = None
         self.pending = None
         self.previous = row
-        self.state.save('measurement_latest', row)
         return row
 
     def prune(self, now):
