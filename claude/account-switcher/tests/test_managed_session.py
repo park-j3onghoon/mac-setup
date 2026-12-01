@@ -350,6 +350,24 @@ class ManagedSessionTests(unittest.TestCase):
 
             self.assertEqual(target.call_count, 2)
 
+    def test_a_failed_exit_send_is_tried_again(self):
+        """/exit 전송이 cmux 오류로 끝나면 다음 확인에서 다시 보내 그 전환의 인계를 마친다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            since = time.time()
+            switch = lambda: state.save('session_refresh', {'since': since})
+            ui = Mock()
+            ui.ready.return_value = {'pid': 4242}
+            ui.type.side_effect = [OSError('cmux accepted the paste without confirming submission'), True]
+            handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
+
+            self.run_handoff(root, state, [switch, Mock(), Mock(), Mock()], sys.executable,
+                             switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
+
+            self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
+
     def test_a_session_not_ready_for_the_handoff_is_checked_less_often(self):
         """인계 준비가 안 된 세션(초안, 백그라운드 작업)은 확인 간격을 3초에서 30초까지 늘린다."""
         with tempfile.TemporaryDirectory() as directory:

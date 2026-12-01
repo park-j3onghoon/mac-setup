@@ -328,9 +328,9 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                     if handoff and not exit_requested and time.monotonic() >= check_at:
                         check_at, step = time.monotonic() + step, min(step * 2, LIMIT_WAIT_STEP_SECONDS)
                         if handoff.ready() and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
-                            exit_requested = True
-                            if not handoff.type('/exit'):
-                                exit_requested = False
+                            # A send cmux did not confirm is tried again: the next check types only into an
+                            # empty input box, which a /exit still there or being run does not leave.
+                            exit_requested = handoff.type('/exit')
                 except (OSError, KeyError, TypeError, ValueError, SessionEnded, SwitcherError, subprocess.SubprocessError):
                     # The registry and first transcript may still be publishing.
                     continue
