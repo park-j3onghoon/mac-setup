@@ -244,10 +244,58 @@ class ServiceTest(unittest.TestCase):
 
                 drained = service.stop_service()
 
-            remaining = list(registration.parent.iterdir())
+            remaining = sorted(path.name for path in registration.parent.iterdir())
         self.assertEqual(drained, 4321)
         self.assertEqual([call.args[0] for call in launchctl.call_args_list], ['print', 'bootout'])
-        self.assertEqual(remaining, [])
+        # 등록을 바꾸는 쪽이 함께 쓰는 잠금 파일만 남는다. 기다리는 쪽이 있을 수 있어 지우지 않는다.
+        self.assertEqual(remaining, ['local.codex-account-switcher.install-lock'])
+
+    def test_stop_is_not_undone_by_a_reload_watcher_waiting_for_the_supervisor(self):
+        """재등록 감시가 감독 종료를 기다리는 동안 정지 명령을 내리면, 감독이 끝나 깨어난 감시는 다시 등록하지
+        않는다. launchd가 작업을 지우기 전에 종료가 보이는 순서도 같다."""
+        for job_outlives_process in (False, True):
+            with self.subTest(job_outlives_process=job_outlives_process), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                registration = self.installed(home)
+                supervisor = subprocess.Popen(['/bin/sleep', '30'])
+                self.addCleanup(supervisor.wait)
+                self.addCleanup(supervisor.kill)
+                loaded, commands, waiting = [True], [], threading.Event()
+
+                def run(arguments, **kwargs):
+                    command = arguments[1]
+                    commands.append(command)
+                    if command == 'print':
+                        waiting.set() if commands.count('print') >= 2 else None
+                        alive = f'state = running\npid = {supervisor.pid}\n' if supervisor.poll() is None else 'state = not running\n'
+                        return Mock(returncode=0 if loaded[0] else 113, stdout=alive + registration if loaded[0] else '',
+                                    stderr='')
+                    if command == 'bootout':
+                        supervisor.terminate()
+                        supervisor.wait()
+                        if job_outlives_process:
+                            waiting.wait(1)
+                            threading.Event().wait(.2)
+                        loaded[0] = False
+                    if command == 'bootstrap':
+                        loaded[0] = True
+                    return Mock(returncode=0, stdout='', stderr='')
+
+                pending = home / 'Library/LaunchAgents/local.codex-account-switcher.reload-pending'
+                pending.touch()
+                with patch('service.Path.home', return_value=home), patch('service.subprocess.run', side_effect=run), \
+                        patch('service.drain_shared_server', return_value=None), patch('service.time.sleep'):
+                    watcher = threading.Thread(target=service.finish_pending_reload, daemon=True)
+                    watcher.start()
+                    self.assertTrue(waiting.wait(5))
+
+                    service.stop_service()
+                    watcher.join(5)
+
+                    self.assertFalse(watcher.is_alive())
+                self.assertEqual([command for command in commands if command != 'print'], ['bootout'])
+                self.assertFalse(loaded[0])
+                self.assertEqual(list((home / 'Library/LaunchAgents').glob('*.plist')), [])
 
     def running_registration(self, home, arguments):
         """arguments로 등록돼 실행 중인 감독(지금 구성의 plist와 그 등록을 보이는 launchctl print)을 만든다."""

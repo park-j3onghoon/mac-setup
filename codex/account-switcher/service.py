@@ -1,6 +1,6 @@
 """Start the user-owned supervisor only when an automatic session is requested."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -110,10 +110,14 @@ def finish_pending_reload():
                     # Recheck the job after registering so a recycled PID cannot strand this watcher.
                     if job_pid(job_status(target).stdout) == pid:
                         watcher.control([], 1, None)
-                if job_pid(job_status(target).stdout) not in (None, pid):
+            with registration_lock(time.monotonic() + 60) as destination:
+                # 감독이 끝나기를 기다리는 동안 정지 명령(stop_service)이 대기 표시를 지웠으면 다시 등록하지 않는다.
+                if not pending.exists():
+                    return
+                if pid and job_pid(job_status(target).stdout) not in (None, pid):
                     # launchd가 끝난 감독을 옛 구성으로 곧바로 다시 띄웠다. 그 감독을 또 기다리지 않고 지금 다시 등록한다.
                     launchctl('bootout', target)
-            install_service(watch=False)
+                install_registration(destination, False)
         except (OSError, subprocess.TimeoutExpired, UsageUnavailable) as error:
             failures += 1
             if pending.exists():
@@ -125,12 +129,18 @@ def finish_pending_reload():
 
 
 def install_service(*, watch=True, deadline=None):
-    deadline = time.monotonic() + 60 if deadline is None else deadline
+    with registration_lock(time.monotonic() + 60 if deadline is None else deadline) as destination:
+        install_registration(destination, watch)
+
+
+@contextmanager
+def registration_lock(deadline):
+    """감독 등록(plist와 launchd 작업)을 바꾸는 쪽(실행기의 등록, 재등록 감시, 정지 명령)이 한 번에 하나만 돌게 한다."""
     destination = service_plist()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.with_suffix('.install-lock').open('a') as lock:
         lock_before(lock, deadline)
-        install_registration(destination, watch)
+        yield destination
 
 
 def publish_registration(destination, data):
@@ -241,13 +251,13 @@ def refusal(result):
 def stop_service():
     """감독을 내리고 공유 서버를 drain하며 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
     target = f'gui/{os.getuid()}/{LABEL}'
-    registration = service_plist()
-    registration.with_suffix('.reload-pending').unlink(missing_ok=True)
-    if job_status(target).returncode == 0:
-        result = launchctl('bootout', target)
-        if result.returncode:
-            raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
-    registration.unlink(missing_ok=True)
+    with registration_lock(time.monotonic() + 60) as registration:
+        registration.with_suffix('.reload-pending').unlink(missing_ok=True)
+        if job_status(target).returncode == 0:
+            result = launchctl('bootout', target)
+            if result.returncode:
+                raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
+        registration.unlink(missing_ok=True)
     return drain_shared_server()
 
 
