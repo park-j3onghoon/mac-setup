@@ -1079,6 +1079,71 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed, runner.pressed),
                          ('not_ready:background_work', ['/restart', '/exit', '\x1b'], []))
 
+    def test_a_command_that_did_not_start_the_session_from_its_shell_is_typed_again(self):
+        """`/exit` 뒤 셸에 넣은 명령을 cmux가 거부하거나(아무것도 안 들어감) Claude Code가 뜨지 않고 셸이 다시 창을 잡으면, 같은 명령을 다시 넣어 세션을 띄운다."""
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        for failure in ('refused', 'not_started'):
+            with self.subTest(failure=failure):
+                fixture = SessionFixture(Path(self.tmp.name) / failure, status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = RefusingRunner(fixture)
+                commands = []
+
+                def flaky(argv, **kwargs):
+                    if argv[1:3] == ['rpc', 'terminal.input']:
+                        commands.append(argv)
+                        if len(commands) == 1 and failure == 'refused':
+                            return Mock(returncode=1, stdout='')
+                        if len(commands) == 1:  # Claude Code exits again at once and the shell holds the pane
+                            runner.typed.append(json.loads(argv[3])['text'])
+                            return Mock(returncode=0, stdout='{}')
+                    return runner(argv, **kwargs)
+
+                with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(flaky).run()
+
+                typed = ['/restart', '/exit', relaunch, CONTINUE_PROMPT]
+                if failure == 'not_started':
+                    typed.insert(2, relaunch)
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', typed))
+
+    def test_a_session_a_helper_exited_and_could_not_start_again_is_started_by_the_next_sweep(self):
+        """`/exit` 뒤 명령을 넣다가 도우미가 끝나면(cmux가 제출을 확인하지 않음) 대화가 꺼진 채 남았다. 넣을 명령을 기록해 두고, 다음 sweep이 셸이 창을 잡은 그 세션에 도우미를 띄워 다시 띄운 뒤 이어서 넣는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+
+        def unconfirmed(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.input']:
+                raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+            return runner(argv, **kwargs)
+
+        with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            with self.assertRaises(OSError):
+                fixture.restart(unconfirmed).run()
+        with patch('refresh.time.time', return_value=fixture.clock()):
+            due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual(due, [(SESSION, SURFACE, 100, '--helper')])
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_a_recorded_relaunch_of_a_session_that_runs_again_is_dropped(self):
+        """사용자가 직접 다시 띄운 세션의 다시 띄우기 기록은 지워, 나중에 사용자가 그 세션을 끝내도 다시 띄우지 않는다."""
+        fixture = self.fixture()
+        restart = fixture.restart(FakeRunner(fixture))
+        fixture.state.save(restart.relaunching, {'session_id': SESSION, 'pane': SURFACE, 'command': 'claude',
+                                                 'shell': 100, 'since': SWITCHED_AT, 'unfinished': None,
+                                                 'at': fixture.clock(), 'tries': 1})
+
+        with patch('refresh.time.time', return_value=fixture.clock()):
+            due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), RefusingRunner(fixture))
+
+        self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
+
     def test_refused_restart_leaves_the_terminal_input_untouched(self):
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())

@@ -69,6 +69,9 @@ REFRESH_WINDOW_SECONDS = 8 * 3600
 SWITCH_TIMEOUT_SECONDS = 900
 READY_TIMEOUT_SECONDS = 600
 RESTART_TIMEOUT_SECONDS = 120
+# How often the helper types a session's command into its shell after `/exit`: again when the shell holds
+# the pane once more, Claude Code not having started from it.
+RELAUNCH_TRIES = 3
 WAIT_STEP_SECONDS = 3
 # How long a single look or keystroke is tried again after a slow or refused ps or cmux call: the 16
 # helpers of the 2026-11-30 12:21 switch finished within 24 seconds, and one that gave up on a slow
@@ -547,11 +550,12 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
     helper; this finds a session that stayed stopped after its helper ended (2026-11-25: ai봇
     stayed at its limit after the restart window passed in its sleep, and an idle session has no
     next turn)."""
-    config_home, now, found = Path(config_home), time.time(), []
+    config_home, now, found, registered = Path(config_home), time.time(), [], set()
     for path in (config_home / 'sessions').glob('*.json'):
         try:
             entry = json.loads(path.read_text())
             session_id, pid = entry['sessionId'], entry['pid']
+            registered.add(session_id)
             transcript = max((config_home / 'projects').glob(f'*/{session_id}.jsonl'),
                              key=lambda item: item.stat().st_mtime_ns)
             last = last_entry(transcript)
@@ -593,6 +597,20 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             continue
         if pane:
             found.append((session_id, pane, pid, '--switch-helper' if switched_at else mode))
+    return found if switched_at else found + relaunches_due(state, registered, now, runner)
+
+
+def relaunches_due(state, registered, now, runner):
+    """(session id, pane, shell pid, '--helper') of each session a helper exited and could not start
+    again, while its shell holds the pane. A record whose session runs again, or that stayed for
+    REFRESH_WINDOW_SECONDS, is dropped: a session the user exits later must stay closed."""
+    found = []
+    for path in state.root.glob('relaunch-*.json'):
+        record = state.load(path.stem)
+        if record['session_id'] in registered or not 0 <= now - record['at'] <= REFRESH_WINDOW_SECONDS:
+            path.unlink(missing_ok=True)
+        elif '+' in process_state(record['shell'], runner)[0]:
+            found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
     return found
 
 
@@ -767,6 +785,7 @@ class SelfRestart:
         self.last_resumed = None
         self.last_failure = None
         self.receipt = receipt_name(session_id, pane)
+        self.relaunching = 'relaunch-' + self.receipt.removeprefix('handoff-')
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -834,6 +853,9 @@ class SelfRestart:
             return f'session_ended:{ended}'
 
     def _run(self):
+        relaunching = self.state.load(self.relaunching)
+        if relaunching:
+            return self.start_recorded(relaunching)
         pending = self.pending()
         if pending:
             return self.confirm(pending)
@@ -908,9 +930,13 @@ class SelfRestart:
                 if outcome:
                     return self.finish(pending, outcome)
             if not self.retry(restarted):
-                outcome = self.relaunch(stop_tasks=bool(session.get('stop_tasks')))
+                outcome = self.relaunch(pending, stop_tasks=bool(session.get('stop_tasks')))
                 if outcome:
                     return self.finish(pending, outcome)
+        return self.continue_restarted(pending)
+
+    def continue_restarted(self, pending):
+        """Continue a limit stop or an unfinished turn in the restarted session."""
         def needs_continuation():
             return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
 
@@ -955,12 +981,14 @@ class SelfRestart:
             return 'not_ready:background_work'
         return None if reason in ('unknown_command', 'unconfirmed') else f'restart_refused:{reason}'
 
-    def relaunch(self, *, stop_tasks):
+    def relaunch(self, pending, *, stop_tasks):
         """Exit the session and start it again from its shell with the command line of its process; None
         once the new process registers, else the outcome. The `/exit` question about background work
         gets 「Exit and stop tasks」 only when stop_tasks (a session stalled at a limit, the user's rule of
         2026-11-30) and it lists no scheduled task, which that choice ends for good since 2.1.333;
-        otherwise the helper declines it and the session stays."""
+        otherwise the helper declines it and the session stays. The command is recorded before `/exit`
+        until the session runs again, so the next sweep starts it from its shell when this helper cannot
+        (2026-11-29 22:06: cmux did not confirm a paste and the helper ended with an error)."""
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
@@ -969,7 +997,11 @@ class SelfRestart:
         shell = self.retry(lambda: parent_shell(pid, self.runner))
         if not (command and shell):
             return 'restart_refused:not_relaunchable'
+        self.state.save(self.relaunching, {
+            'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
+            'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0})
         if not self.type('/exit'):
+            self.drop_relaunch()
             return 'not_ready'
 
         def exited():
@@ -986,15 +1018,43 @@ class SelfRestart:
             return 'restart_refused:scheduled_tasks' if lists_scheduled_task(screen) else 'not_ready:background_work'
 
         result = self.wait(exited, RESTART_TIMEOUT_SECONDS)
-        if result is not True:
-            return result or 'restart_refused:not_exited'
-        self.retry(lambda: self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + command + '\r'))
-        session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
-                            RESTART_TIMEOUT_SECONDS)
+        if result is True:
+            return self.start_again()
+        if result:  # the helper declined the question and the session stays
+            self.drop_relaunch()
+        return result or 'relaunch_failed:not_exited'
+
+    def start_again(self):
+        """Type the recorded command into the session's shell whenever the shell holds the pane, at most
+        RELAUNCH_TRIES times in all; None once the session registers, else the outcome."""
+        def started():
+            session = live_session(self.config_home, self.session_id, self.runner)
+            if session:
+                return session
+            record = self.state.load(self.relaunching)
+            if record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]:
+                self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + record['command'] + '\r')
+                self.state.save(self.relaunching, dict(record, tries=record['tries'] + 1))
+            return None
+
+        session = self.wait(started, RESTART_TIMEOUT_SECONDS * RELAUNCH_TRIES)
+        if session is None and self.state.load(self.relaunching).get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES:
+            return 'relaunch_failed:not_registered'  # the next sweep tries again while the shell waits
+        self.drop_relaunch()
         if session is None:
-            return 'restart_refused:not_registered'
+            return 'relaunch_failed'
         self.last_session = session
         return None
+
+    def start_recorded(self, record):
+        """Start the session a helper exited and could not start again, then continue it."""
+        outcome = self.start_again()
+        if outcome:
+            return outcome
+        return self.continue_restarted({'since': record['since'], 'unfinished': record['unfinished']})
+
+    def drop_relaunch(self):
+        (self.state.root / f'{self.relaunching}.json').unlink(missing_ok=True)
 
     def resume(self):
         """Type RESUME_PROMPT into the empty input box of a turn an interruption cut,
