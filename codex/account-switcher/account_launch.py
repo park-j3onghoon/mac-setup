@@ -484,13 +484,18 @@ def launch(arguments, options, local_provider):
                   f"For personal: CODEX_ACCOUNT=personal codex {command}", file=sys.stderr)
     if explicit == "auto" and command in SESSION_STORE:
         return launch_session_store(arguments, settings)
-    automatic = explicit == "auto" and interactive(arguments) and "--no-daemon" not in options
-    unsupported = option_without_remote(options)
-    if automatic and unsupported:
-        print(f"[codex] The shared server does not accept {unsupported}; "
-              "this session stays on the account selected now.", file=sys.stderr)
-    elif automatic:
-        return launch_automatic(arguments, settings)
+    if explicit == "auto" and interactive(arguments):
+        unsupported = "--no-daemon" if "--no-daemon" in options else option_without_remote(options)
+        if not unsupported:
+            return launch_automatic(arguments, settings)
+        if command in ("resume", "fork"):
+            # Automatic sessions are kept only by the shared server; a selected account's home has none of them.
+            raise UsageUnavailable(f"Automatic sessions live on the shared server, which cannot {command} them "
+                                   f"with {unsupported}; run it without that option")
+        if unsupported != "--no-daemon":
+            print(f"[codex] The shared server does not accept {unsupported}; this session runs on the account "
+                  "selected below and is saved with that account's sessions, not the automatic ones.",
+                  file=sys.stderr)
     if explicit != "auto":
         selected = explicit
     else:

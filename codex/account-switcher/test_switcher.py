@@ -597,6 +597,21 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
                 self.assertIn("shared server", notice.getvalue())
 
+    def test_reopening_an_automatic_session_with_an_option_the_shared_server_rejects_stops_with_guidance(self):
+        """자동 세션 기록은 공유 서버에만 있으므로, 그 서버가 받지 않는 옵션이나 --no-daemon을 준 resume·fork는 그 기록이
+        없는 계정 홈으로 열지 않고 옵션을 알려 주며 멈춘다."""
+        for arguments in (["resume", "--add-dir", "/other", "my-session"], ["fork", "--no-daemon", "my-session"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(account_launch, "launch_automatic") as automatic, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(UsageUnavailable) as stopped:
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                run.assert_not_called()
+                self.assertIn(arguments[1], str(stopped.exception))
+
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(account_launch.interactive(["-c", "model=chosen", "login", "status"]))
         self.assertFalse(account_launch.interactive(["--cd=/project", "exec", "do work"]))
