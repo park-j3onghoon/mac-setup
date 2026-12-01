@@ -347,9 +347,24 @@ def direct_usages(state, settings, *, observed_ids=None):
     return usages
 
 
+def without_cmux_hooks(arguments):
+    # cmux 0.64.22's codex wrapper (cmux-codex-wrapper) takes a first argument it does not know as a
+    # session start and prepends these hook options to it.
+    rest = list(arguments)
+    while rest:
+        if rest[0] == "--dangerously-bypass-hook-trust":
+            del rest[0]
+        elif rest[:2] == ["--enable", "hooks"] or (rest[0] == "-c" and rest[1:2] and rest[1].startswith("hooks.")):
+            del rest[:2]
+        else:
+            break
+    return rest
+
+
 def main(arguments):
     raise_file_limit()
-    if arguments == ["update"]:
+    own = without_cmux_hooks(arguments)
+    if own == ["update"]:
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
         with (RUNTIME / "cli-update.lock").open("a") as lock:
             try:
@@ -358,11 +373,11 @@ def main(arguments):
                 print("[update] Another CLI update is running.", file=sys.stderr)
                 return 1
             return update_clis()
-    if arguments == ["--account-status"]:
+    if own == ["--account-status"]:
         return show_status(load_settings())
-    if len(arguments) == 2 and arguments[0] == '--account-register':
+    if len(own) == 2 and own[0] == '--account-register':
         homes = load_settings().homes
-        name = arguments[1]
+        name = own[1]
         if name not in homes:
             raise UsageUnavailable('Choose company or personal for registration')
         binding = {'profile': name, 'requested_at': time.time(),

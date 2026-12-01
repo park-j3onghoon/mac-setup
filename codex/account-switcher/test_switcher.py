@@ -155,6 +155,31 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("selected: unknown", output.getvalue())
         self.assertIn("next selection: personal", output.getvalue())
 
+    CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
+                  "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',
+                  "-c", 'hooks.Stop=[{hooks=[{type="command",command="cmux-hook"}]}]']
+
+    def test_status_through_the_cmux_wrapper_shows_status(self):
+        """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""
+        with patch.object(launcher, "show_status", return_value=0) as status, \
+             patch.object(launcher, "launch_automatic") as automatic:
+            self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-status"]), 0)
+
+        status.assert_called_once_with(DEFAULT_SETTINGS)
+        automatic.assert_not_called()
+
+    def test_registration_through_the_cmux_wrapper_records_the_login(self):
+        """cmux 래퍼를 거친 --account-register도 등록 요청으로 처리한다."""
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(launcher, "RUNTIME", Path(directory)), \
+             patch.object(launcher, "credentials", return_value={"chatgptAccountId": "workspace"}), \
+             patch.object(launcher, "launch_automatic") as automatic:
+            self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-register", "company"]), 0)
+            saved = json.loads((Path(directory) / "profile-registration-company.json").read_text())
+
+        self.assertEqual(saved["account_id"], "workspace")
+        automatic.assert_not_called()
+
     def test_explicit_home_is_preserved(self):
         with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
              patch.object(launcher.os, "execv", side_effect=SystemExit) as run:
