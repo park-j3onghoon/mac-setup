@@ -156,6 +156,21 @@ class HookTests(unittest.TestCase):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
 
+    def test_only_a_failure_a_resend_can_get_past_starts_the_resume_helper(self):
+        """실패한 턴은 연결 끊김, 잠자기, 로그인 만료, 분류 안 된 오류일 때만 이어하기 도우미를 띄우고, 다시 보내도 같은 요청 오류에는 띄우지 않는다."""
+        for error, modes in (('server_error', ['--resume']), ('authentication_failed', ['--resume']),
+                             ('unknown', ['--resume']), (None, ['--resume']), ('invalid_request', []),
+                             ('billing_error', []), ('max_output_tokens', [])):
+            payload = {'session_id': 'abc-123', 'hook_event_name': 'StopFailure', 'error': error,
+                       'last_assistant_message': 'API Error: 400 prompt is too long'}
+            if error is None:
+                del payload['error']
+            with self.subTest(error=error), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen') as popen, patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                refresh_hook.hook()
+
+                self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
+
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""
         with patch.object(refresh_hook, 'SelfRestart') as restart, \

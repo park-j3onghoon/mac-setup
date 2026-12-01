@@ -22,8 +22,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
-                     SessionUnavailable, hook_ancestors, is_interruption, is_limit_error, last_message, receipt_name,
+from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LOGIN_ENDED, REFRESH_WINDOW_SECONDS,  # noqa: E402
+                     SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors, is_interruption, is_limit_error, last_message, receipt_name,
                      stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
@@ -44,6 +44,10 @@ WATCH_HANDOVER_SECONDS = 60
 # once, and one timed out (2026-11-30 12:21: 16 helpers within 24 seconds, one TimeoutExpired).
 DISPATCH_GAP_SECONDS = 2
 RESTART_LOG_BYTES = 1 << 20
+# Claude Code 2.1.333 StopFailure `error` values a resend can get past, and `unknown`: sleep or a lost
+# connection is server_error. invalid_request (prompt_too_long, image_error), billing and model errors fail
+# the same way again: 19 of 25 resume helpers of 2026-11-25~30 found no error entry to continue.
+RESUMABLE_FAILURES = frozenset({'server_error', LOGIN_ENDED, 'unknown'})
 
 
 def state_dir():
@@ -113,7 +117,8 @@ def start_helpers(payload, state):
     try:
         entry = last_turn_entry(config_home / 'projects', session_id, hint)
         limited = isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry)
-        interrupted = not limited and (failed or is_interruption(entry))
+        interrupted = not limited and (payload.get('error', 'unknown') in RESUMABLE_FAILURES if failed
+                                       else is_interruption(entry))
         # The switch records come after the transcript: a torn one reads as no switch, and an
         # interruption is resumed all the same.
         switching = switch_pending(state, time.time())
