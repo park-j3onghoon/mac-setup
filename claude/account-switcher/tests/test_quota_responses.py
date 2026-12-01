@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
-from api import Anthropic, ApiError, parse_usage
+from api import Anthropic, ApiError, parse_usage, unrecognized_windows
 from switchcore.policy import PriorityPolicy
 from switchcore.quota import Usage, Window
 
@@ -16,6 +16,20 @@ class MetadataRegressionTests(unittest.TestCase):
         reading = parse_usage(response, 1000)
         self.assertFalse(PriorityPolicy(90, 60).available(reading, 1000))
         self.assertEqual(len({window.name for window in reading.windows}), 2)
+
+    def test_limits_this_code_does_not_know_yet_still_bind(self):
+        """새 seven_day_* 키나 모르는 limits kind도 사용률이 오면 창으로 넣고 locked_reason이면 막힘으로 보며, 그 이름을 따로 알린다."""
+        response = {'five_hour': {'utilization': 10}, 'seven_day': {'utilization': 40},
+                    'seven_day_newmodel': {'utilization': 100, 'locked_reason': 'quota_locked'},
+                    'seven_day_breakdown': {'as_of': '2033-05-18', 'rows': []},
+                    'limits': [{'kind': 'monthly_scoped', 'percent': 30, 'locked_reason': 'quota_locked',
+                                'scope': {'model': 'x'}}, {'kind': 'future_info', 'percent': None}]}
+
+        reading = parse_usage(response, 1000)
+
+        self.assertFalse(PriorityPolicy(95, 60).available(reading, 1000))
+        self.assertEqual(unrecognized_windows(reading),
+                         ['seven_day_newmodel', 'monthly_scoped:{"model": "x"}'])
 
     def test_server_backoff_is_a_lower_bound(self):
         api = Anthropic()

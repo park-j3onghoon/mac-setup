@@ -282,6 +282,25 @@ class ServiceTests(unittest.TestCase):
                                             'work@example.com': 'inactive_token_needs_refresh'})
         self.assertEqual(app.api.refreshes, 0)
 
+    def test_limits_this_code_does_not_know_are_named_in_runtime(self):
+        """사용량 응답에 처음 보는 한도가 있으면 계정별로 그 이름을 runtime.json에 남긴다."""
+        from switchcore.quota import Usage, Window
+        app = self.app
+        usage = app.api.usage
+
+        def with_new_limit(oauth, now):
+            reading = usage(oauth, now)
+            if oauth['accessToken'] == 'token-work':
+                return Usage(reading.checked_at, (*reading.windows, Window('monthly_scoped:{}', 10, None)))
+            return reading
+
+        app.api.usage = with_new_limit
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.state.load('runtime')['unrecognized_quota_windows'],
+                         {'work@example.com': ['monthly_scoped:{}']})
+
     def test_blocked_active_account_switches_to_the_other_one_past_the_threshold(self):
         """두 계정이 모두 기준 이상이어도 지금 계정이 100%로 막혔고 다른 계정은 막히지 않았으면 실제로 그 계정으로 바꾼다."""
         app = self.app

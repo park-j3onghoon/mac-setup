@@ -17,6 +17,12 @@ from storage import SwitcherError
 from switchcore.quota import Usage, Window
 
 
+MODEL_LIMITS = ('seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps',
+                'seven_day_cowork', 'seven_day_omelette')
+# The window each known limits kind fills; a weekly_scoped window is named by its scope.
+LIMIT_KINDS = {'session': 'five_hour', 'weekly_all': 'seven_day', 'weekly_scoped': None}
+
+
 class ApiError(SwitcherError):
     def __init__(self, operation, status=None, retry_after=60, oauth_error=None):
         super().__init__(f'Anthropic {operation} failed: status={status or "unavailable"}')
@@ -52,10 +58,13 @@ def parse_usage(data, now):
             raise ApiError('usage schema')
         windows.append(Window(name, window['utilization'], epoch(window.get('resets_at')),
                               window.get('locked_reason') not in (None, '')))
-    # Legacy model limits and the newer scoped weekly windows are both binding.
-    for name in ('seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps',
-                 'seven_day_cowork', 'seven_day_omelette'):
+    # Legacy model limits and the newer scoped weekly windows are both binding, and so is a
+    # seven_day_* limit this code does not know yet (seven_day_breakdown holds no utilization).
+    newer = [name for name in data if name.startswith('seven_day_') and name not in MODEL_LIMITS]
+    for name in (*MODEL_LIMITS, *newer):
         window = data.get(name)
+        if name in newer and not reported(window, 'utilization'):
+            continue
         if window is not None:
             if not isinstance(window, dict) or 'utilization' not in window:
                 raise ApiError('model quota schema')
@@ -68,14 +77,14 @@ def parse_usage(data, now):
         if not isinstance(limit, dict):
             raise ApiError('scoped quota schema')
         kind = limit.get('kind')
-        if kind in ('session', 'weekly_all', 'weekly_scoped'):
-            if 'percent' not in limit:
-                raise ApiError('scoped quota schema')
-            name = {'session': 'five_hour', 'weekly_all': 'seven_day'}.get(kind)
-            if name is None:
-                name = json.dumps(limit.get('scope', {}), sort_keys=True)
-            windows.append(Window(name, limit['percent'], epoch(limit.get('resets_at')),
-                                  limit.get('locked_reason') not in (None, '')))
+        if kind not in LIMIT_KINDS and not reported(limit, 'percent'):
+            continue
+        if 'percent' not in limit:
+            raise ApiError('scoped quota schema')
+        scope = json.dumps(limit.get('scope', {}), sort_keys=True)
+        name = LIMIT_KINDS.get(kind) or (scope if kind == 'weekly_scoped' else f'{kind}:{scope}')
+        windows.append(Window(name, limit['percent'], epoch(limit.get('resets_at')),
+                              limit.get('locked_reason') not in (None, '')))
     if not windows:
         raise ApiError('usage schema: no quota windows')
     combined = {}
@@ -90,6 +99,17 @@ def parse_usage(data, now):
     for required in ('five_hour', 'seven_day'):
         combined.setdefault(required, Window(required, None, None))
     return Usage(now, tuple(combined.values()))
+
+
+def reported(limit, key):
+    """Whether a limit this code does not know yet reports a percentage under `key`."""
+    return isinstance(limit, dict) and limit.get(key) is not None
+
+
+def unrecognized_windows(usage):
+    """Names of the windows parse_usage made from limits it does not know by name."""
+    return [w.name for w in usage.windows
+            if w.name not in ('five_hour', 'seven_day', *MODEL_LIMITS) and not w.name.startswith('{')]
 
 
 class Anthropic:

@@ -7,7 +7,7 @@ import json
 import math
 import time
 
-from api import ApiError
+from api import ApiError, unrecognized_windows
 from compatibility import check as check_compatibility
 from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
@@ -637,7 +637,9 @@ class Switcher:
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,
                   'switch_threshold': self.config['threshold'],
                   'oauth_errors': oauth_errors,
-                  'usage': {e: asdict(u) for e, u in readings.items()}, 'errors': errors}
+                  'usage': {e: asdict(u) for e, u in readings.items()}, 'errors': errors,
+                  'unrecognized_quota_windows': {e: names for e, u in readings.items()
+                                                 if (names := unrecognized_windows(u))}}
         previous = runtime.get('usage', {})
         for candidate in self.accounts:
             if candidate not in report['usage'] and candidate in previous:
@@ -660,7 +662,8 @@ class Switcher:
                        policy=self.config.get('policy', DEFAULT_POLICY_NAME),
                        reauthentication_required=reauth, reason=report['reason'], switched=False,
                        preferred=preferred, last_preference=preference, target=decision.target,
-                       error_stages=stages, oauth_errors=oauth_errors)
+                       error_stages=stages, oauth_errors=oauth_errors,
+                       unrecognized_quota_windows=report['unrecognized_quota_windows'])
         if getattr(self, 'writer_daemon', False):
             runtime['observed_at'] = now
         acknowledge = decision.target is not None and preferred in (None, decision.target)
