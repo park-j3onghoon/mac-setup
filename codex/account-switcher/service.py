@@ -146,7 +146,7 @@ def publish_registration(destination, data):
 
 
 def install_registration(destination, watch):
-    import plistlib  # 등록할 때만 쓴다. exec, 상태 명령, 감독 시작은 약 2.6ms를 아낀다.
+    import plistlib  # 등록할 때만 불러 exec, 상태 명령, 감독 시작이 그 비용을 내지 않는다.
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
     # Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
@@ -278,8 +278,8 @@ def serving(state):
 
 
 def unready_reason(state):
-    """준비되지 않은 감독의 상태, 마지막 실패나 설정 오류, 계정별 조회 실패를 한 줄로."""
-    failure = state.get('settings_error') or state.get('last_failure')
+    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 계정별 조회 실패를 한 줄로."""
+    failure = (state.get('settings_error') or state.get('last_failure')) if state.get('status') == 'failed' else None
     return '; '.join([f"status {state.get('status', 'not started')}", *([failure] if failure else []),
                       *(f'{name}: {error}' for name, error in state.get('errors', {}).items())])
 

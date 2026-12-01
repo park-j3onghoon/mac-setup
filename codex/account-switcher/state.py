@@ -188,22 +188,16 @@ def reading_waits(account, serving, policy, now):
     age = now - account['observed_at']
     if account.get('spend_control_reached') is True or account.get('ordinary_usage_allowed') is False:
         return age < SPENDING_BLOCK_RECHECK_SECONDS
-    if blocked_until(account, policy, now) is not None:
+    if blocked_by_window(account, policy, now):
         return True
     return serving is not None and age + poll_interval(policy, account_usage(serving)) <= LONGEST_POLL_SECONDS
 
 
-def blocked_until(account, policy, now):
-    """When every window at the threshold has reset; None when no window blocks or one has no known
-    future reset."""
-    ends = []
-    for window in known_windows(account):
-        if percent_available(window['used_percent'], policy, now):
-            continue
-        if not window.get('resets_at') or window['resets_at'] <= now:
-            return None
-        ends.append(window['resets_at'])
-    return max(ends, default=None)
+def blocked_by_window(account, policy, now):
+    """Whether windows at the threshold keep the account unavailable until their known future resets."""
+    blocking = [window for window in known_windows(account)
+                if not percent_available(window['used_percent'], policy, now)]
+    return bool(blocking) and all(window.get('resets_at') and window['resets_at'] > now for window in blocking)
 
 
 def load(path=STATE_FILE):

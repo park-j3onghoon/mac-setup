@@ -123,11 +123,12 @@ class ServiceTest(unittest.TestCase):
             self.assertGreater(load(root / 'usage-request.json')['requested_at'], 5)
 
     def test_service_that_cannot_serve_names_the_reason(self):
-        """준비되지 못한 감독을 기다리다 끝나면 상태와 계정별 조회 실패를 함께 알린다."""
-        waiting = {'status': 'degraded', 'active': None, 'errors': {'company': 'Timeout', 'personal': 'Timeout'}}
+        """준비되지 못한 감독을 기다리다 끝나면 상태와 계정별 조회 실패를 함께 알린다. 지난 실패는 지금 이유가 아니다."""
+        waiting = {'status': 'degraded', 'active': None, 'errors': {'company': 'Timeout', 'personal': 'Timeout'},
+                   'last_failure': 'OSError: an earlier start'}
         with tempfile.TemporaryDirectory() as directory, \
                 patch('service.time.monotonic', side_effect=[0, 0, 100]), \
-                self.assertRaisesRegex(service.UsageUnavailable, 'status degraded; company: Timeout; personal: Timeout'):
+                self.assertRaisesRegex(service.UsageUnavailable, r'\(status degraded; company: Timeout; personal: Timeout\)'):
             self.ensure(Path(directory), [waiting] * 3)
 
     def test_commands_that_do_not_register_the_service_skip_plistlib(self):
