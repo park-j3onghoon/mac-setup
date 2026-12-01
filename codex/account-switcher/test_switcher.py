@@ -530,7 +530,9 @@ class LauncherTest(unittest.TestCase):
 
     def test_session_store_commands_reach_the_automatic_sessions(self):
         """archive·delete·unarchive·queue는 자동 세션 기록을 가진 공유 서버로 보낸다."""
-        with patch("service.ensure", return_value={"active": "company"}) as ensure, \
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("runtime.SOCKET", Path(directory) / "auto.sock") as shared, \
+             patch("service.ensure", return_value={"active": "company"}) as ensure, \
              patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(StringIO()):
@@ -539,7 +541,7 @@ class LauncherTest(unittest.TestCase):
 
         ensure.assert_called_once()
         self.assertEqual(run.call_args.args[1][1:], [
-            "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
+            "-c", "model=chosen", "archive", "--remote", "unix://" + str(shared), "my-session"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(account_launch.RUNTIME))
 
     def test_session_store_command_waits_for_an_account_switch_to_finish(self):
@@ -604,6 +606,7 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(arguments=arguments), \
                  patch.dict(launcher.os.environ, {}, clear=True), \
                  patch.object(account_launch, "launch_automatic") as automatic, \
+                 patch.object(account_launch, "direct_usages", side_effect=AssertionError("chose an account")), \
                  patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
                 with self.assertRaises(UsageUnavailable) as stopped:
                     launcher.main(arguments)
