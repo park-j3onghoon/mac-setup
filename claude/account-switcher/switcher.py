@@ -329,11 +329,11 @@ def tick_once(app, apply, log):
         if outcome != log.outcome:
             log_line(error=type(exc).__name__, message=str(exc))
         log.outcome, log.health = outcome, None
+        log.halted = halt_on_writer_error(app, apply, exc)
         app.state.save(health, {
-            'observed_at': time.time(), 'state': 'blocked',
+            'observed_at': time.time(), 'state': 'halted' if log.halted else 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        log.halted = halt_on_writer_error(app, apply, exc)
         report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
         if isinstance(exc, UnreadableStateFile):
             set_aside(app.state, exc)

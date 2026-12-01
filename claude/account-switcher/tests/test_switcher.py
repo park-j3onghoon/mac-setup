@@ -154,6 +154,17 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.assertIn('status=51', self.app.state.load('halt').get('reason', ''))
         self.assertEqual(len(runs), polled)
 
+    def test_halting_poll_reports_halted_health(self):
+        """halt를 거는 주기도 switcher_health.json에 halted로 남겨, 다음 주기까지 halt.json과 어긋나지 않는다."""
+        self.app.tick = Mock(side_effect=KeychainError('Native Claude credential read failed: status=51'))
+
+        with patch('switcher.system_awake', return_value=True):
+            tick_once(self.app, True, None)
+
+        health = self.app.state.load('switcher_health')
+        self.assertEqual((health['state'], health['reason']),
+                         ('halted', self.app.state.load('halt')['reason']))
+
     def test_keychain_error_during_tick_saves_a_halt(self):
         """주기 실행 중 키체인 오류가 나면 halt를 남겨 다음 주기부터 로그인 정보를 읽지 않게 한다."""
         # given
