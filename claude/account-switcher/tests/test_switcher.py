@@ -1,5 +1,6 @@
 import contextlib
 import io
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from compatibility import FAILURE
 from helpers import NOW, make_app
-from macos import KeychainError, system_awake
+from macos import KeychainError, NativeKeychain, system_awake
 from storage import SwitcherError
 from refresh import switch_pending
 from switcher import (HALT_POLL_SECONDS, halts_keychain_work,
@@ -76,7 +77,8 @@ class KeychainHaltRuleTests(unittest.TestCase):
     def test_keychain_error_halts(self):
         """키체인 읽기·쓰기 실패는 모든 Claude 세션의 승인창으로 번질 수 있어 자동 재시도를 멈춘다."""
         # when
-        halted = halts_keychain_work(KeychainError('Native Claude credential read failed'))
+        halted = halts_keychain_work(KeychainError('Native Claude credential read failed'),
+                                     awake=lambda: True)
         # then
         self.assertTrue(halted)
 
@@ -116,6 +118,53 @@ class KeychainHaltRuleTests(unittest.TestCase):
         self.assertFalse(halted)
 
 
+class LoginReadFailureTests(unittest.TestCase):
+    def read_error(self, runner):
+        with self.assertRaises(KeychainError) as raised:
+            NativeKeychain(Mock(), 'fixture', runner).read()
+        return raised.exception
+
+    def test_missing_or_unparsable_login_item_retries_instead_of_halting(self):
+        """로그인 항목이 없거나(security 종료 코드 44) JSON 객체가 아니면 승인창과 무관하므로 halt하지 않고 다음 주기에 다시 읽는다."""
+        for result in (Mock(returncode=44, stdout=b''), Mock(returncode=0, stdout=b''),
+                       Mock(returncode=0, stdout=b'[]')):
+            with self.subTest(returncode=result.returncode, stdout=result.stdout):
+                error = self.read_error(Mock(return_value=result))
+
+                self.assertFalse(halts_keychain_work(error, awake=lambda: True))
+
+    def test_timeout_or_denial_halts_only_while_the_mac_is_fully_awake(self):
+        """시간 초과와 거부(종료 코드 51)는 깨어 있을 때 승인창일 수 있어 멈추고, 다크 웨이크에서는 다음 주기에 다시 읽는다."""
+        for runner in (Mock(side_effect=subprocess.TimeoutExpired('security', 5)),
+                       Mock(return_value=Mock(returncode=51, stdout=b''))):
+            with self.subTest(runner=runner):
+                error = self.read_error(runner)
+
+                self.assertEqual([halts_keychain_work(error, awake=lambda: True),
+                                  halts_keychain_work(error, awake=lambda: False)], [True, False])
+
+    def test_security_that_cannot_start_retries(self):
+        """security를 띄우지 못한 실패(BlockingIOError 등)는 승인창과 무관해 다음 주기에 다시 읽는다."""
+        error = self.read_error(Mock(side_effect=BlockingIOError('fork failed')))
+
+        self.assertFalse(halts_keychain_work(error, awake=lambda: True))
+
+    def test_service_continues_by_itself_when_the_login_item_returns(self):
+        """로그인 항목이 잠깐 사라진 주기는 halt 없이 blocked로 남고, 다시 로그인하면 resume 없이 다음 주기에 계정을 넘긴다."""
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            app = make_app(folder)
+            read_active = app.vault.read_active
+            app.vault.read_active = NativeKeychain(
+                Mock(), 'fixture', Mock(return_value=Mock(returncode=44, stdout=b''))).read
+            _, _, outcome = tick_once(app, True, None)
+            app.vault.read_active = read_active
+
+            report, _, _ = tick_once(app, True, outcome)
+
+            self.assertEqual(app.state.load('halt'), {})
+            self.assertTrue(report['switched'])
+
+
 class KeychainHaltServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -130,7 +179,8 @@ class KeychainHaltServiceTests(unittest.TestCase):
         # given
         self.app.tick = Mock(side_effect=KeychainError('Native Claude credential read failed'))
         # when
-        tick_once(self.app, True, None)
+        with patch('switcher.system_awake', return_value=True):
+            tick_once(self.app, True, None)
         # then
         self.assertEqual(self.app.state.load('halt')['error_type'], 'KeychainError')
 

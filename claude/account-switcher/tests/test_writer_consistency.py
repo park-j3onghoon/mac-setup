@@ -120,7 +120,7 @@ class WriterConsistencyTests(unittest.TestCase):
     def test_once_apply_records_native_keychain_halt(self):
         args = SimpleNamespace(command='once', apply=True)
         with patch.object(self.app.live, 'read', side_effect=KeychainError('native unavailable')), \
-                self.assertRaises(KeychainError):
+                patch('switcher.system_awake', return_value=True), self.assertRaises(KeychainError):
             switcher.run_app_command(args, self.app.state, self.app)
         self.assertEqual(self.app.state.load('halt')['error_type'], 'KeychainError')
 

@@ -24,7 +24,8 @@ import time
 from api import Anthropic, ApiError
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
-from macos import Keychain, KeychainError, SavedCredentialError, TransientKeychainError, Vault, system_awake
+from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
+                   UnusableLoginError, Vault, system_awake)
 from measurement import Measurement, observe, summarize
 from monitoring import review_if_due, start as start_monitoring
 from refresh import ALTERNATE_PROFILE_ENV, record_switch
@@ -146,19 +147,20 @@ def show_status(state):
 def halts_keychain_work(exc, awake=system_awake):
     """A failed Keychain read can mean a prompt in every Claude session; never retry it on a timer.
 
-    The compatibility check also fails when it runs in a dark wake: on 2026-11-14 14:37 the
-    first check of a freshly updated Claude Code ran one second into a lid-closed wake, with no
-    prompt (no SecurityAgent), and halted the service for a day. That case retries instead.
+    A dark wake shows no prompt: on 2026-11-14 14:37 the first compatibility check of a freshly
+    updated Claude Code ran one second into a lid-closed wake, with no prompt (no SecurityAgent),
+    and halted the service for a day. Failures there retry on the next poll instead, as do a
+    missing or unparsable login item, which `security` reports without a prompt.
     """
-    if isinstance(exc, (SavedCredentialError, TransientKeychainError)):
+    if isinstance(exc, (SavedCredentialError, TransientKeychainError, UnusableLoginError)):
         return False
-    if isinstance(exc, (KeychainError, IncompatibleLayout)):
+    if isinstance(exc, IncompatibleLayout):
         return True
-    return str(exc) == COMPATIBILITY_FAILURE and awake()
+    return (isinstance(exc, KeychainError) or str(exc) == COMPATIBILITY_FAILURE) and awake()
 
 
 def halt_on_writer_error(app, apply, exc):
-    if apply and halts_keychain_work(exc):
+    if apply and halts_keychain_work(exc, awake=system_awake):
         app.state.save('halt', {'observed_at': time.time(),
                                 'error_type': type(exc).__name__, 'reason': str(exc)})
         print(json.dumps({'halted': str(exc)}), flush=True)
