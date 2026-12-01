@@ -172,6 +172,17 @@ class HookTests(unittest.TestCase):
         self.assertEqual((environment['CLAUDE_SWITCHER_REGISTRY_PID'],
                           environment['ACCOUNT_SWITCHER_STATE_DIR']), ('4242', str(state.root)))
 
+    def test_a_switch_starts_its_helpers_one_after_another(self):
+        """전환 분배는 세션마다 도우미를 한꺼번에 띄우지 않고 DISPATCH_GAP_SECONDS 간격으로 차례로 띄운다."""
+        stuck = [(f'session-{n}', f'S-{n}', 4240 + n, '--switch-helper') for n in range(3)]
+        steps = Mock()
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), \
+                patch('subprocess.Popen', steps.launch), patch.object(refresh_hook.time, 'sleep', steps.sleep):
+            refresh_hook.sweep(State(self.state_dir), switched_at=95)
+
+        self.assertEqual([name for name, *_ in steps.mock_calls], ['launch', 'sleep', 'launch', 'sleep', 'launch'])
+        self.assertEqual(steps.sleep.call_args.args, (refresh_hook.DISPATCH_GAP_SECONDS,))
+
     def test_only_a_new_committed_switch_dispatches_sessions_once(self):
         state = State(self.state_dir)
         with patch.object(refresh_hook.time, 'time', return_value=100), patch.object(refresh_hook, 'sweep') as scan:

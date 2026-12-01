@@ -37,8 +37,11 @@ WATCH = 'switch_watch'
 # A later turn end replaces a watcher this old or one whose code changed: the watcher started 2026-11-27
 # 15:34 still ran on 12-01 the code from before three commits, with the cmux access of a pane closed since.
 WATCH_REPLACE_SECONDS = 3600
-# Longer than the watcher's longest step, a switch dispatch.
+# Longer than the watcher's longest step, a switch dispatch with its gaps between helpers.
 WATCH_HANDOVER_SECONDS = 60
+# A switch started a helper for each of 11~17 sessions within seconds, all running ps, lsof and cmux at
+# once, and one timed out (2026-11-30 12:21: 16 helpers within 24 seconds, one TimeoutExpired).
+DISPATCH_GAP_SECONDS = 2
 RESTART_LOG_BYTES = 1 << 20
 
 
@@ -279,8 +282,8 @@ def dispatch_switch(state):
 
 
 def sweep(state, *, switched_at=None):
-    """Start a helper for each stopped session that none handles now; returns them. The helpers inherit
-    this process's terminal access and type into the stopped session's own pane."""
+    """Start a helper for each stopped session that none handles now, DISPATCH_GAP_SECONDS apart; returns
+    them. The helpers inherit this process's terminal access and type into the stopped session's own pane."""
     terminal_name = configured_terminal(state)
     terminal = pick('terminal', terminal_name, TERMINALS)()
     state.prune_handoffs(Path.home() / '.claude/sessions')
@@ -291,6 +294,8 @@ def sweep(state, *, switched_at=None):
                 pass  # free: no helper holds this session
         except LockBusy:
             continue
+        if helpers:
+            time.sleep(DISPATCH_GAP_SECONDS)
         environment = os.environ.copy()
         environment.pop('CLAUDE_SWITCHER_ANCESTORS', None)
         environment.pop('CLAUDE_SWITCHER_TRANSCRIPT', None)
