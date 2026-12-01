@@ -95,7 +95,8 @@ def backoff_deadline(account_limits, operation, now):
 
 def request_pending(preference, runtime):
     """Whether a dashboard switch request (immediate) has not been carried out yet."""
-    return preference.get('immediate') is True and preference.get('requested_at') != runtime.get('preference_at')
+    return (preference.get('immediate') is True
+            and preference.get('requested_at') != runtime.get('preference_at'))
 
 
 def saved_usage(value):
@@ -348,8 +349,8 @@ class Switcher:
             known = self.vault.read(current_email)
             oauth = live.get('claudeAiOauth') if isinstance(live, dict) else None
             # An emptied login (EmptyLogin) holds no access token that could be this account's.
-            if (not isinstance(oauth, dict) or not known
-                    or (oauth.get('accessToken') and oauth['accessToken'] != known['oauth'].get('accessToken'))):
+            if (not isinstance(oauth, dict) or not known or (
+                    oauth.get('accessToken') and oauth['accessToken'] != known['oauth'].get('accessToken'))):
                 raise RetryLater('Live token generation changed before inactive refresh; retry later')
             current = self.vault.read(email)
             if current != bundle:
@@ -511,8 +512,9 @@ class Switcher:
             reading = self.read_usage(target_email, target['oauth'], clock)
         elif fingerprint(target['oauth']) != token_id:
             raise RetryLater('Target credential changed after the quota reading; retry later')
+        pinned = preference and self.account_key(preference.get('preferred')) == target_email
         if policy is None:
-            policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
+            policy = self.pinned_policy if pinned else self.policy
         if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked_for_write():
@@ -799,7 +801,8 @@ class Switcher:
         since, and no dashboard 지금 확인 (usage_request.json) came after it."""
         if not entry or entry.get('stale') or now - entry.get('checked_at', 0) >= LONGEST_POLL_SECONDS:
             return False
-        if any(isinstance(w.get('resets_at'), (int, float)) and w['resets_at'] <= now for w in entry['windows']):
+        if any(isinstance(w.get('resets_at'), (int, float)) and w['resets_at'] <= now
+               for w in entry['windows']):
             return False
         return self.state.load('usage_request').get('requested_at', 0) <= entry['checked_at']
 

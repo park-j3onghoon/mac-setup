@@ -307,8 +307,9 @@ def owned_directory_lock(path, timeout, owner_fd):
                 raise OSError(error, os.strerror(error))
             untouched = untouched_seconds(path)
             if untouched > ABANDONED_LOCK_SECONDS:
-                raise AbandonedLock(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: {path}. '
-                                    'A Claude session reclaims it when it next refreshes; remove it if none runs')
+                raise AbandonedLock(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: '
+                                    f'{path}. A Claude session reclaims it when it next refreshes; '
+                                    'remove it if none runs')
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)
@@ -353,7 +354,8 @@ class LiveClaude:
         self.parsed_config = (None, None)  # the last ~/.claude.json bytes read and their oauthAccount
 
     def locks(self):
-        return [self.home / '.oauth_refresh.lock', Path(str(self.home) + '.lock'), Path(str(self.config) + '.lock')]
+        return [self.home / '.oauth_refresh.lock', Path(str(self.home) + '.lock'),
+                Path(str(self.config) + '.lock')]
 
     @contextmanager
     def locked(self):

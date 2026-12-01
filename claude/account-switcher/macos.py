@@ -411,7 +411,8 @@ class NativeKeychain:
     def delete(self):
         try:
             self.require_unlocked()
-            result = self.runner([SECURITY, 'delete-generic-password', '-s', self.service, '-a', self.username],
+            result = self.runner([SECURITY, 'delete-generic-password',
+                                  '-s', self.service, '-a', self.username],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
                                  close_fds=False)
         except (OSError, subprocess.SubprocessError):
