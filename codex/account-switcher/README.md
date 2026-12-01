@@ -130,14 +130,13 @@ Codex 서버는 SIGHUP을 받으면 새 턴 접수를 닫고 실행 중인 턴�
 심링크를 따라 새 바이너리의 호환성을 확인한다. 두 명령의 zsh 연결은
 `mac/ai-cli-update.zsh`이며 Oh My Zsh custom 디렉터리에 심링크로 설치한다.
 
-launchd가 같은 업데이트를 매일 06:17에 한 번 시도한다(`daily_update.py`). 그 시각에 맥이
-잠들어 있었으면 깨어날 때 실행한다. 실패하면 다음 날 다시 시도한다. 이미 열린 Claude 세션은
-다음 재시작 때 새 버전을 쓴다.
+launchd가 매일 06:17에 `codex update`를 한 번 실행한다(`daily_update.py`). 그 시각에 맥이
+잠들어 있었으면 깨어날 때 실행한다. Claude는 네이티브 설치의 자동 업데이트가 따로 받는다.
 
 ```sh
-python3 ~/git/mac-setup/codex/account-switcher/daily_update.py   # 설치하거나 다시 설치한다 (로그: ~/Library/Logs/ai-cli-update.log)
-launchctl print gui/$(id -u)/local.ai-cli-update | grep -E 'runs|last exit code'   # 실행 횟수와 마지막 종료 코드
-launchctl bootout gui/$(id -u)/local.ai-cli-update && rm ~/Library/LaunchAgents/local.ai-cli-update.plist   # 제거
+python3 ~/git/mac-setup/codex/account-switcher/daily_update.py   # 설치하거나 다시 설치한다 (로그: ~/Library/Logs/codex-update.log)
+launchctl print gui/$(id -u)/local.codex-update | grep -E 'runs|last exit code'   # 실행 횟수와 마지막 종료 코드
+launchctl bootout gui/$(id -u)/local.codex-update && rm ~/Library/LaunchAgents/local.codex-update.plist   # 제거
 ```
 
 실행기와 새 공유 서버 시작 경로에서 열린 파일 soft limit을 4096까지 높인다.
