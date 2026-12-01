@@ -182,7 +182,7 @@ def directory_lock(path, timeout=5):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise SwitcherError(f'Claude is busy: lock={path.name}') from None
+                    raise RetryLater(f'Claude is busy: lock={path.name}') from None
                 time.sleep(0.1)
         try:
             recorded = json.loads(os.read(fd, 1024))
@@ -227,7 +227,7 @@ def owned_directory_lock(path, timeout, owner_fd):
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
             if time.monotonic() >= deadline:
-                raise SwitcherError(f'Claude is busy: lock={path.name}')
+                raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)
     finally:
         if staged.exists():

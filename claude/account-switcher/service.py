@@ -225,7 +225,7 @@ class Switcher:
             with self.live.locked():
                 latest, current = self.live.read()
                 if current != account or latest['claudeAiOauth'] != blob['claudeAiOauth']:
-                    raise SwitcherError('Login changed during enrollment recovery; retry later')
+                    raise RetryLater('Login changed during enrollment recovery; retry later')
                 restore_journal = {'restore': previous, 'unexpected_account': account,
                                    'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
                                    'switched_at': time.time(),
@@ -280,17 +280,17 @@ class Switcher:
             actual = read_json(self.live.config).get('oauthAccount', {})
             current_email = self.account_key(actual.get('emailAddress'))
             if current_email not in self.accounts or current_email == email:
-                raise SwitcherError('Login changed before inactive refresh; retry later')
+                raise RetryLater('Login changed before inactive refresh; retry later')
             live = (self.vault.read_active_for_measurement() if measurement else self.vault.read_active())
             known = self.vault.read(current_email)
             oauth = live.get('claudeAiOauth') if isinstance(live, dict) else None
             # An emptied login (EmptyLogin) holds no access token that could be this account's.
             if (not isinstance(oauth, dict) or not known
                     or (oauth.get('accessToken') and oauth['accessToken'] != known['oauth'].get('accessToken'))):
-                raise SwitcherError('Live token generation changed before inactive refresh; retry later')
+                raise RetryLater('Live token generation changed before inactive refresh; retry later')
             current = self.vault.read(email)
             if current != bundle:
-                raise SwitcherError('Saved token changed before inactive refresh; retry later')
+                raise RetryLater('Saved token changed before inactive refresh; retry later')
             if any(oauth.get(key) and oauth[key] == current['oauth'].get(key)
                    for key in ('accessToken', 'refreshToken')):
                 raise SwitcherError('Active and inactive credentials overlap; verify enrollment')
@@ -384,7 +384,7 @@ class Switcher:
         with self.live.locked():
             latest, latest_account = self.live.read()
             if latest['claudeAiOauth'] != oauth or latest_account != account:
-                raise SwitcherError('Claude login changed during recovery; retry later')
+                raise RetryLater('Claude login changed during recovery; retry later')
             if (self.account_key(account['emailAddress']) == self.account_key(recovered['emailAddress'])
                     and account.get('accountUuid') == recovered.get('accountUuid')
                     and account.get('organizationUuid') == recovered.get('organizationUuid')):
@@ -422,18 +422,18 @@ class Switcher:
         if reading is None:
             reading = self.read_usage(target_email, target['oauth'], now)
         elif fingerprint(target['oauth']) != token_id:
-            raise SwitcherError('Target credential changed after the quota reading; retry later')
+            raise RetryLater('Target credential changed after the quota reading; retry later')
         policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
         if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked():
             if self.vault.read(target_email) != target:
-                raise SwitcherError('Target credential changed before commit; retry on the next poll')
+                raise RetryLater('Target credential changed before commit; retry on the next poll')
             blob, account = self.live.read()
             if (any(account.get(key) != expected['account'].get(key)
                     for key in ('emailAddress', 'accountUuid', 'organizationUuid'))
                     or blob['claudeAiOauth'].get('accessToken') != expected['oauth'].get('accessToken')):
-                raise SwitcherError('Live login changed during preflight; retry on the next poll')
+                raise RetryLater('Live login changed during preflight; retry on the next poll')
             before = {'oauth': blob['claudeAiOauth'], 'account': account}
             outgoing = self.account_key(account['emailAddress'])
             self.backup_active(outgoing, before)
@@ -541,7 +541,7 @@ class Switcher:
             with self.live.locked():
                 latest, identity = self.live.read()
                 if identity != account or latest['claudeAiOauth'] != active['oauth']:
-                    raise SwitcherError('Claude renewed its login; retry on the next poll')
+                    raise RetryLater('Claude renewed its login; retry on the next poll')
                 self.backup_active(email, active)
         settle_until = runtime.get('settle_until', 0)
         preference = self.preference()

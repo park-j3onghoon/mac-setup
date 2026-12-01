@@ -225,6 +225,29 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
         self.assertIsNone(app.vault.read('__transaction__'))
 
+    def test_transient_refresh_conflict_is_not_reported_as_a_login_problem(self):
+        """Claude Code가 활성 토큰을 갱신해 둔 채 확인을 못 하면 비활성 계정 갱신은 다음 주기로 미룰 뿐, 재로그인이 필요한 오류로 남기지 않는다."""
+        from api import ApiError
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='token-native')
+        profile = app.api.profile
+
+        def offline_for_the_native_token(oauth):
+            if oauth['accessToken'] == 'token-native':
+                raise ApiError('profile')
+            return profile(oauth)
+
+        app.api.profile = offline_for_the_native_token
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['errors'], {'personal@example.com': 'metadata_unavailable',
+                                            'work@example.com': 'inactive_token_needs_refresh'})
+        self.assertEqual(app.api.refreshes, 0)
+
     def test_dark_wake_defers_the_inactive_token_refresh(self):
         """다크 웨이크에서는 갱신 요청이 응답 전에 끊겨 재로그인이 필요해질 수 있어, 만료된 비활성 계정 토큰을 완전히 깬 뒤에 갱신한다."""
         app = self.app
