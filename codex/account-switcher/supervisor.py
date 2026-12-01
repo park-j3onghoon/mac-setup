@@ -18,8 +18,8 @@ from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismat
                       registered_accounts)
 from runtime import Runtime, prepare_home, server_package_cache
 from service import process_start
-from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, load,
-                   poll_delay, preference, record, save, snapshot, usage_history)
+from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
+                   preference, record, recover_state, save, snapshot, usage_history)
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
@@ -486,14 +486,14 @@ def main():
             settings = load_settings()
         except UsageUnavailable as error:
             # launchd discards this process's output, so the status file carries the reason.
-            state = load()
+            state = recover_state(STATE_FILE)
             state.update(status="failed", runtime_error=type(error).__name__, settings_error=str(error),
                          updated_at=time.time())
             save(state)
             return
         prepare_home(config=settings.server_config)
         remove_orphan_temporaries(RUNTIME)
-        state = load()
+        state = recover_state(STATE_FILE)
         if 'active' in state:
             state.setdefault('last_observed_active', state['active'])
         state.update(status="starting", active=None, pid=os.getpid(),

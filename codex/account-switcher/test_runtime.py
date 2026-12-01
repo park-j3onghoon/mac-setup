@@ -1572,12 +1572,42 @@ class MonitorTest(unittest.TestCase):
 
             self.assertEqual({name: os.path.lexists(root / name) for name in names}, names)
 
+    def test_unreadable_state_is_kept_aside_before_the_supervisor_starts_over(self):
+        """상태 파일을 읽을 수 없으면 덮어쓰기 전에 .corrupt로 남기고 빈 상태로 시작한다."""
+        broken = '{"registration_requests": {"company": 1'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'account-switcher.json').write_text(broken)
+            saved = []
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda state, *_, **__: saved.append(dict(state))), \
+                    patch('supervisor.load_settings', side_effect=UsageUnavailable('fixture settings error')):
+                supervisor.main()
+
+            self.assertEqual((root / 'account-switcher.json.corrupt').read_text(), broken)
+        self.assertNotIn('registration_requests', saved[-1])
+
+    def test_old_immediate_request_after_state_loss_waits_for_idle_work(self):
+        """상태를 잃어 적용 기록이 없어도 오래된 대시보드 즉시 전환 요청은 실행 중인 턴을 끊지 않고 유휴를 기다린다."""
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = False
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        fresh = {'company': usage(20, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+        with patch('supervisor.time.time', return_value=1000), \
+             patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={'preferred': 'personal', 'requested_at': 1000 - 3600,
+                                                         'immediate': True}):
+            monitor(runtime, {}, stop, {})
+
+        runtime.select.assert_called_once_with('personal', force=False, reading=fresh['personal'])
+
     def test_invalid_settings_stop_the_supervisor_with_the_reason_in_its_status(self):
         """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다."""
         reason = "Invalid switcher setting: threshold (a number from 1 to 100)"
         saved = []
         with tempfile.TemporaryDirectory() as directory, \
-                patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.load", return_value={}), \
+                patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.recover_state", return_value={}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
                 patch("supervisor.prepare_home") as prepare:

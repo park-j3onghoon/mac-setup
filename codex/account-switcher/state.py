@@ -203,6 +203,15 @@ def load(path=STATE_FILE):
         return {}
 
 
+def recover_state(path):
+    """감독이 시작할 때 이어받는 상태. 읽을 수 없는 파일은 덮어쓰기 전에 <이름>.corrupt로 옮겨 두고 빈 상태로 시작한다."""
+    try:
+        return read_checkpoint(path)
+    except UsageUnavailable:
+        os.replace(path, Path(path).with_name(Path(path).name + '.corrupt'))
+        return {}
+
+
 def read_checkpoint(path):
     """A missing first-run checkpoint is empty. An unreadable existing checkpoint is uncertain."""
     try:
