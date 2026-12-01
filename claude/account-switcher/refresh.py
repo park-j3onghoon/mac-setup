@@ -596,7 +596,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
     restart window passed in its sleep, and an idle session has no next turn)."""
     from macos import process_environment
-    config_home, now, found, registered = Path(config_home), time.time(), [], set()
+    config_home, now, found, registered = Path(config_home), time.time(), [], {}
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
     switching = switch_pending(state, now) if switched_at is None else None
     for path in (config_home / 'sessions').glob('*.json'):
@@ -605,7 +605,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             session_id, pid = entry['sessionId'], entry['pid']
         except (OSError, ValueError, KeyError, TypeError):  # gone or being written
             continue
-        registered.add(session_id)
+        registered.setdefault(session_id, set()).add(pid)
         if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
             continue
         try:
@@ -728,15 +728,20 @@ def stop_counts(cache, counted, session_id, transcript, prompt):
 
 def relaunches_due(state, registered, now, runner):
     """(session id, pane, shell pid, '--helper') of each session a helper exited and could not start
-    again, while its shell holds the pane. A record whose session runs again, or that stayed for
-    REFRESH_WINDOW_SECONDS, is dropped: a session the user exits later must stay closed."""
+    again, while its shell holds the pane. While the process `/exit` went to still registers the session,
+    the record waits for it to end (a sweep between the record and `/exit` dropped it, and the session
+    stayed closed: 12-01 review 1). A record is dropped once another process registers the session, once
+    the exited process outlives RESTART_TIMEOUT_SECONDS (the exit did not end it), or after
+    REFRESH_WINDOW_SECONDS: a session the user exits later must stay closed."""
     found = []
     for path in state.root.glob('relaunch-*.json'):
         record = state.load_record(path.stem)
-        if (record.get('session_id') in registered or type(record.get('at')) not in (int, float)
-                or not 0 <= now - record['at'] <= REFRESH_WINDOW_SECONDS):
+        pids = registered.get(record.get('session_id'), set())
+        exiting = record.get('pid') in pids
+        age = now - record['at'] if type(record.get('at')) in (int, float) else -1
+        if pids - {record.get('pid')} or not 0 <= age <= (RESTART_TIMEOUT_SECONDS if exiting else REFRESH_WINDOW_SECONDS):
             path.unlink(missing_ok=True)
-        elif '+' in process_state(record['shell'], runner)[0]:
+        elif not exiting and '+' in process_state(record['shell'], runner)[0]:
             found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
     return found
 
@@ -1213,6 +1218,7 @@ class SelfRestart:
             return 'restart_refused:not_relaunchable'
         self.state.save(self.relaunching, {
             'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
+            'pid': pid, 'procStart': self.last_session['procStart'], 'startedAt': self.last_session['startedAt'],
             'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0})
         if not self.type('/exit'):
             self.drop_relaunch()

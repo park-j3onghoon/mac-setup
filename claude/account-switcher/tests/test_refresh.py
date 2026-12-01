@@ -1251,6 +1251,26 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
 
+    def test_a_sweep_while_the_session_exits_leaves_its_relaunch_record(self):
+        """12-01 재시작 검토 1: `/exit`를 넣는 사이 1분 점검이 돌면 옛 프로세스가 아직 등록돼 있어 다시 띄우기 기록을 지웠고, 도우미는 명령을 넣지 못해 세션이 꺼진 채 남았다. 기록은 그 세션을 다른 프로세스가 등록했을 때 지운다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+
+        def sweep_during_exit(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste'] and json.loads(argv[3])['text'] == '/exit':
+                with patch('refresh.time.time', return_value=fixture.clock()), \
+                        patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+                    stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(sweep_during_exit).run()
+
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed),
+                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
