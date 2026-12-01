@@ -959,7 +959,7 @@ class Runtime:
                 return
         with self.activity_lock:
             cached = self.settled_threads.get(thread_id)
-            if cached and cached[0] is client and time.monotonic() < cached[1]:
+            if cached and cached[0] is client and cached[1] == self.continuation_period():
                 return
             self.continuing_thread, self.continuation_changed = thread_id, False
         try:
@@ -976,8 +976,7 @@ class Runtime:
         if thread.get('parentThreadId') or not quiet(thread):
             return
         turn = newest_turn(client, thread_id)
-        workspace = getattr(self.profiles.get(self.active), 'account_id', None)
-        period = [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
+        period = self.continuation_period()
         prior = self.followups.get(thread_id)
         if prior and turn:
             if prior == [turn['id'], *period] and turn['status'] == 'failed':
@@ -1000,7 +999,7 @@ class Runtime:
             if turn and turn['status'] == 'completed' and not self.continuation_changed:
                 with self.activity_lock:
                     if not self.continuation_changed:
-                        self.settled_threads[thread_id] = (client, time.monotonic() + 300)
+                        self.settled_threads[thread_id] = (client, period)
             return
         if self.continuation_changed:
             return
@@ -1049,6 +1048,12 @@ class Runtime:
             self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+
+    def continuation_period(self):
+        """지금 계정의 워크스페이스와 그 사용 주기. 이어하기 기록과, 끝난 대화를 다시 읽지 않는 캐시의 키다.
+        계정이나 사용 주기가 바뀌기 전에는 끝난 대화를 이어 갈 일이 없다."""
+        workspace = getattr(self.profiles.get(self.active), 'account_id', None)
+        return [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
 
     @staticmethod
     def followup_key(thread_id):

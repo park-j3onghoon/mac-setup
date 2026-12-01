@@ -641,6 +641,26 @@ class ContinueTest(unittest.TestCase):
         return [call.args[1] for call in self.runtime.client.request.call_args_list
                 if call.args[0] == "turn/start"]
 
+    def test_completed_thread_is_not_read_again_until_the_account_or_quota_period_changes(self):
+        """마지막 턴이 끝난 대화는 5분이 지나도 다시 읽지 않고, 지금 계정의 사용 주기가 바뀌면 다시 읽는다."""
+        clock = [1000]
+        self.runtime.active = 'company'
+        self.answer({'t1': ('idle', {'data': [{'id': 'turn-1', 'status': 'completed'}]})})
+        client = self.runtime.client
+
+        def reads():
+            return [call.args[0] for call in client.request.call_args_list].count('thread/read')
+
+        with patch('runtime.time.monotonic', side_effect=lambda: clock[0]):
+            self.runtime.continue_thread('t1', client)
+            clock[0] += 600
+            self.runtime.continue_thread('t1', client)
+            after_five_minutes = reads()
+            self.runtime.quota_periods['company'] = 5000
+            self.runtime.continue_thread('t1', client)
+
+        self.assertEqual((after_five_minutes, reads()), (1, 2))
+
     def test_turn_stopped_by_the_usage_limit_is_continued_once(self):
         self.answer({"t1": ("idle", LIMITED)})
         self.runtime.continue_limited()
@@ -1196,6 +1216,26 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(polled_at, [1000, 1120])
         self.assertEqual(observed_at, polled_at)
+
+    def test_continuation_check_runs_only_after_a_switch_a_reset_or_a_limit_failure(self):
+        """평상시 조회마다 loaded 대화 전체를 다시 읽지 않고, 시작 직후, 전환, 초기화 확인, 한도 실패 감지 때만 이어하기를 점검한다."""
+        clock, checked = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1183
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        runtime.continue_limited.side_effect = lambda: checked.append(clock[0]) or True
+        runtime.take_limit_failure.side_effect = lambda: clock[0] == 1183
+        batches = [({'company': usage(10, resets, observed)}, {})
+                   for resets, observed in ((1100, 1000), (1100, 1061), (2000, 1122), (2000, 1183))]
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.poll_delay', return_value=60), \
+             patch('supervisor.collect', side_effect=batches), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(checked, [1000, 1122, 1183])
 
     def test_dashboard_preference_changes_the_running_monitor(self):
         """대시보드의 개인 계정 선택은 사용량을 다시 확인하고 기존 전환 경로를 쓴다."""

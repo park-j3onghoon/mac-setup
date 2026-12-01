@@ -105,7 +105,8 @@ def monitor(runtime, profiles, stop, state):
     idle_retry_delay = 2
     desired = None
     lookup, lookup_request, lookup_names = None, 0, set()
-    check_limited = False
+    # 한도로 멈춘 대화의 이어하기 점검은 시작 직후와 계정 전환, 초기화 확인, 한도 실패 감지 때만 한다.
+    check_limited = True
     saved_content = None
     saved_at = 0
     previous_wall = 0
@@ -250,6 +251,7 @@ def monitor(runtime, profiles, stop, state):
         if now >= next_limit_check and runtime.take_limit_failure() is True:
             next_poll = 0
             next_limit_check = now + 15
+            check_limited = True
         # 다크 웨이크에는 조회와 그 안의 선제 토큰 갱신, 전환을 미룬다. 응답 전에 다시 잠들면 갱신 결과를
         # 잃을 수 있다. 전원 상태를 모르면 깨어 있다고 보지 않는다(Claude 재시작 도우미와 같은 판정).
         dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
@@ -309,6 +311,7 @@ def monitor(runtime, profiles, stop, state):
                         "from": previous, "to": runtime.active,
                         "observed_at": state["account_observed_at"],
                     }
+                    check_limited = True
             except Exception as error:
                 state["account_error"] = type(error).__name__
             if isinstance(runtime.restore_error, str) and runtime.active is None and 'account_error' not in state:
@@ -333,10 +336,12 @@ def monitor(runtime, profiles, stop, state):
                 next_poll = time.time() + poll_delay(fresh, runtime.active, history=state.get('accounts', {}),
                                                      policy=policy)
             state["next_check_at"] = next_poll
-            runtime.quota_periods = {name: max((window.get('last_reset_confirmed_at', 0)
-                                      for window in known_windows(value)), default=0)
-                                     for name, value in state['accounts'].items()}
-            check_limited = True
+            periods = {name: max((window.get('last_reset_confirmed_at', 0) for window in known_windows(value)),
+                                 default=0)
+                       for name, value in state['accounts'].items()}
+            if periods != runtime.quota_periods:
+                runtime.quota_periods = periods
+                check_limited = True
         state["desired"] = desired
         if (desired is not None and time.time() >= retry_switch_at and not (dark and desired != runtime.active)
                 and "account_error" not in state):
@@ -358,7 +363,9 @@ def monitor(runtime, profiles, stop, state):
                     state['last_observed_active'] = runtime.active
                     state["last_switch_at"] = time.time()
                     state["switch_count"] = state.get("switch_count", 0) + 1
-                if changed and check_limited and usable(state["accounts"][runtime.active]):
+                    check_limited = True
+                # 한도 실패 뒤의 점검은 그 실패로 시작한 조회가 끝나 지금 계정에 여유가 있는지 본 다음에 한다.
+                if changed and check_limited and lookup is None and usable(state["accounts"][runtime.active]):
                     check_limited = runtime.continue_limited() is False
                 state["status"] = "ready" if changed else "waiting_for_idle"
                 if changed:
