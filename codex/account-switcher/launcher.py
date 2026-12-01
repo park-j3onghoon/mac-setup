@@ -167,6 +167,18 @@ def has_directory_option(arguments):
     return False
 
 
+def option_without_remote(options):
+    # Codex 0.172.0 refuses these with --remote: "--add-dir is not supported with --remote" and
+    # "sandbox_workspace_write.writable_roots overrides are not supported with --remote".
+    for index, option in enumerate(options):
+        if option == "--add-dir" or option.startswith("--add-dir="):
+            return "--add-dir"
+        value = options[index + 1] if option in ("-c", "--config") and index + 1 < len(options) else option
+        if value.removeprefix("--config=").startswith("sandbox_workspace_write.writable_roots"):
+            return "sandbox_workspace_write.writable_roots"
+    return None
+
+
 def interactive(arguments):
     command = command_name(arguments)
     return command not in SUBCOMMANDS or command in TERMINAL
@@ -434,7 +446,12 @@ def main(arguments):
                   "Other: CODEX_ACCOUNT=personal codex cloud", file=sys.stderr)
     if explicit == "auto" and command_name(arguments) in SESSION_STORE:
         return launch_session_store(arguments, settings)
-    if explicit == "auto" and interactive(arguments) and "--no-daemon" not in options:
+    automatic = explicit == "auto" and interactive(arguments) and "--no-daemon" not in options
+    unsupported = option_without_remote(options)
+    if automatic and unsupported:
+        print(f"[codex] The shared server does not accept {unsupported}; "
+              "this session stays on the account selected now.", file=sys.stderr)
+    elif automatic:
         return launch_automatic(arguments, settings)
     if explicit != "auto":
         selected = explicit

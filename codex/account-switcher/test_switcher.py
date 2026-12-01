@@ -379,6 +379,30 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["archive", "my-session"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
 
+    def test_options_the_shared_server_rejects_start_a_session_on_the_selected_account(self):
+        """--add-dir나 writable_roots 덮어쓰기는 공유 서버가 거부하므로 고른 계정의 일반 세션으로 연다."""
+        def sample(_state, _settings, *, observed_ids):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 5, 'personal': 5}
+        for arguments in (["--add-dir", "/other"], ["--add-dir=/other"],
+                          ["-c", 'sandbox_workspace_write.writable_roots=["/other"]']):
+            notice = StringIO()
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(Path, "is_file", return_value=True), \
+                 patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+                 patch.object(launcher, "direct_usages", side_effect=sample), \
+                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(notice):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+                self.assertIn("shared server", notice.getvalue())
+
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
         self.assertFalse(launcher.interactive(["--cd=/project", "exec", "do work"]))
