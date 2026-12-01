@@ -75,18 +75,15 @@ class ServiceTests(unittest.TestCase):
     def test_commit_rechecks_capacity_after_waiting_for_claude_lock(self):
         """정상 사용량을 읽었어도 잠금 대기 중 오래되면 인증 쓰기 전에 재검사한다."""
         clock = [NOW]
-        locked = self.app.live.locked
-        calls = [0]
+        locked = self.app.live.locked_for_write
 
         @contextmanager
         def delayed_lock():
-            calls[0] += 1
-            if calls[0] == 3:
-                clock[0] += 120
+            clock[0] += 120
             with locked():
                 yield
 
-        with patch.object(self.app.live, 'locked', delayed_lock), \
+        with patch.object(self.app.live, 'locked_for_write', delayed_lock), \
                 patch('service.time.time', side_effect=lambda: clock[0]):
             with self.assertRaisesRegex(SwitcherError, 'capacity'):
                 self.app.tick(apply=True)

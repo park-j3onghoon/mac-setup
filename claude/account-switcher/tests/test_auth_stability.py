@@ -378,6 +378,24 @@ class AuthStabilityTests(unittest.TestCase):
             'checked_at': NOW - 1, 'windows': [{'percent': 10, 'resets_at': NOW}]}}})
         self.assertLessEqual(self.app.next_delay(NOW), 60)
 
+    def test_busy_later_claude_lock_lets_the_earlier_ones_go_while_waiting(self):
+        """뒤 잠금이 잠깐 바쁘면 앞 잠금을 놓고 몇 ms 간격부터 늘려 가며 다시 잡아, 그동안 Claude가 앞 잠금을 기다리지 않게 한다."""
+        busy = Path(str(self.app.live.config) + '.lock')
+        busy.mkdir()
+        first = self.app.live.home / '.oauth_refresh.lock'
+        pauses, held = [], []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            held.append(first.exists())
+            if len(pauses) == 3:
+                busy.rmdir()
+
+        with patch('storage.time.sleep', side_effect=sleep), self.app.live.locked():
+            inside = first.is_dir()
+
+        self.assertEqual((pauses, held, inside), ([0.005, 0.01, 0.02], [False] * 3, True))
+
     def test_released_native_lock_acquired_in_same_call(self):
         path = self.root / '.native.lock'
         path.mkdir()

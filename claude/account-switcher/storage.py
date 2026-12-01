@@ -31,6 +31,10 @@ class RetryLater(SwitcherError):
     """A condition that clears by itself; a later poll tries the same step again."""
 
 
+class AbandonedLock(RetryLater):
+    """A Claude lock directory untouched for ABANDONED_LOCK_SECONDS; waiting a few seconds does not help."""
+
+
 def fingerprint(oauth):
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:
@@ -173,6 +177,31 @@ class State:
 
 
 @contextmanager
+def directory_locks(paths, timeout=5):
+    """Claude's directory locks in this order. While a later one is busy the earlier ones are let go, so a
+    Claude session waiting for them is not held up meanwhile; tries start 5 ms apart and double to 0.1 s."""
+    deadline, pause = time.monotonic() + timeout, 0.005
+    while True:
+        stack = ExitStack()
+        try:
+            for path in paths:
+                stack.enter_context(directory_lock(path, timeout=0))
+        except AbandonedLock:
+            stack.close()
+            raise
+        except RetryLater:
+            stack.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(pause)
+            pause = min(pause * 2, 0.1)
+            continue
+        with stack:
+            yield
+        return
+
+
+@contextmanager
 def directory_lock(path, timeout=5):
     """Reclaim only our recorded directory after its kernel-held owner lock is released."""
     path = Path(path)
@@ -239,8 +268,8 @@ def owned_directory_lock(path, timeout, owner_fd):
                 raise OSError(error, os.strerror(error))
             untouched = untouched_seconds(path)
             if untouched > ABANDONED_LOCK_SECONDS:
-                raise RetryLater(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: {path}. '
-                                 'A Claude session reclaims it when it next refreshes; remove it if none runs')
+                raise AbandonedLock(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: {path}. '
+                                    'A Claude session reclaims it when it next refreshes; remove it if none runs')
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)
@@ -283,20 +312,19 @@ class LiveClaude:
         self.config = Path(config_path).expanduser().resolve()
         self.vault = vault
 
+    def locks(self):
+        return [self.home / '.oauth_refresh.lock', Path(str(self.home) + '.lock'), Path(str(self.config) + '.lock')]
+
     @contextmanager
     def locked(self):
-        with ExitStack() as stack:
-            for path in (self.home / '.oauth_refresh.lock',
-                         Path(str(self.home) + '.lock'),
-                         Path(str(self.config) + '.lock')):
-                stack.enter_context(directory_lock(path))
+        with directory_locks(self.locks()):
             yield
 
     @contextmanager
     def locked_for_write(self):
         """locked(), plus the secure-storage lock Claude Code 2.1.333 alone holds for its own
         read-modify-write of the login item (MCP tokens, overflow slots): ~/.claude/.storage-write.lock."""
-        with self.locked(), directory_lock(self.home / '.storage-write.lock'):
+        with directory_locks([*self.locks(), self.home / '.storage-write.lock']):
             yield
 
     def read(self):
