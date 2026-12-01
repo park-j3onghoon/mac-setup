@@ -2,7 +2,6 @@
 """Launch Codex with company-first account selection at the usage threshold in the local settings."""
 
 from contextlib import closing
-from datetime import datetime
 import fcntl
 import json
 import math
@@ -12,9 +11,9 @@ import subprocess
 import sys
 import time
 
+from filelimit import raise_file_limit
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
-from runtime import raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
 from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record, save,
@@ -47,6 +46,7 @@ SECRET_MARKS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
 
 
 def show_status(settings=DEFAULT_SETTINGS):
+    from datetime import datetime
     from service import running
     state = load()
     is_running = running(state)
@@ -210,6 +210,7 @@ def terminal_command(socket_path, version=None):
             if cached.is_file() and os.access(cached, os.X_OK):
                 return [str(cached), '-c', 'check_for_update_on_startup=false']
         raise
+    from runtime import server_package_cache
     command = [str(installed)]
     cache = server_package_cache(installed, RUNTIME)
     if cache is None:

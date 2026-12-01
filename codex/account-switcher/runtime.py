@@ -7,7 +7,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from pathlib import Path
-import resource
 import select
 import shutil
 import signal
@@ -19,6 +18,7 @@ import tempfile
 import threading
 import time
 
+from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
 from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
@@ -63,14 +63,6 @@ def peer_process(connection):
     if uid != os.getuid() or not started:
         raise UsageUnavailable('Automatic runtime socket owner could not be verified')
     return pid, started
-
-
-def raise_file_limit():
-    """새 Codex 프로세스의 용량을 보완하며 hard limit은 유지한다."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
-    if soft != resource.RLIM_INFINITY and soft < target:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
 def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
