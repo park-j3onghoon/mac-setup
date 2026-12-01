@@ -22,9 +22,10 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LOGIN_ENDED, REFRESH_WINDOW_SECONDS,  # noqa: E402
-                     SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors, is_interruption, is_limit_error,
-                     last_message, receipt_name, stuck_sessions, switch_pending)
+from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, LOGIN_ENDED,  # noqa: E402
+                     REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors,
+                     is_interruption, is_limit_error, last_message, note_turn_end, receipt_name, stuck_sessions,
+                     switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -96,6 +97,11 @@ def start_helpers(payload, state):
         start_watcher_if_due(state)
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+    try:
+        # Claude Code lists the session's background tasks only in this payload (12-01 S-070).
+        note_turn_end(state, session_id, payload, time.time())
+    except (SwitcherError, OSError, ValueError) as failure:
+        record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
     managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
     managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
     if managed_pid.isdecimal():
@@ -110,13 +116,14 @@ def start_helpers(payload, state):
     # The transcript first: needed() runs ps, which timed out when many sessions stopped at a
     # limit at once (2026-11-16 11:08).
     # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
-    # transcript still ended with the prompt). Its own error text tells a limit stop, and any
+    # transcript still ended with the prompt). Its own error field or text tells a limit stop, and any
     # other failure starts the resume helper, which reads the transcript later.
     failed = payload.get('hook_event_name') == 'StopFailure'
     error = payload.get('last_assistant_message') if failed else None
     try:
         entry = last_turn_entry(config_home / 'projects', session_id, hint)
-        limited = isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry)
+        limited = (failed and payload.get('error') == LIMIT_FAILURE
+                   or isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry))
         interrupted = not limited and (payload.get('error', 'unknown') in RESUMABLE_FAILURES if failed
                                        else is_interruption(entry))
         # The switch records come after the transcript: a torn one reads as no switch, and an

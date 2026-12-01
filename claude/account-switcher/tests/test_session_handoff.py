@@ -1,9 +1,10 @@
 import hashlib
 import io
 import json
+from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import refresh
 from test_refresh import (SESSION, SURFACE, SWITCHED_AT, FakeRunner, SessionFixture,
@@ -35,6 +36,18 @@ class HandoffTests(unittest.TestCase):
         self.assertLess(len(row), 8192)
         self.assertTrue(refresh.is_limit_error(json.loads(row)))
 
+    def test_a_large_record_full_of_escapes_is_skimmed_without_the_tokenizer(self):
+        """코드나 JSON이 든 큰 레코드는 API 오류 레코드가 아니면 토크나이저를 거치지 않고, 이스케이프가 32KB 읽기 경계에 걸려도 구조와 앞부분을 그대로 남긴다."""
+        head = '<task-notification>'
+        body = head + 'x' * (32768 - 60) + '"\\' + 'y' * 70000 + 'code "a\\\\b"\n' * 9000
+        raw = json.dumps({'type': 'user', 'promptSource': 'system', 'message': {'content': body}}).encode()
+
+        with patch('refresh.project', side_effect=AssertionError('tokenized a record with no API error')):
+            row = refresh.compact_record(io.BytesIO(raw), 0, len(raw))
+
+        content = json.loads(row)['message']['content']
+        self.assertEqual((content, len(row) < 8192), (body[:4096].split('\\', 1)[0], True))
+
     def test_duplicate_registrations_require_the_source_process(self):
         path = self.fixture.home / 'sessions' / '101.json'
         twin = json.loads(path.read_text())
@@ -47,11 +60,10 @@ class HandoffTests(unittest.TestCase):
 
     def restart_outside_the_process_chain(self, pane):
         """A helper whose hook passed a process chain without the session process, which runs in pane."""
-        def runner(argv, **kwargs):
-            if argv[:2] == ['/bin/ps', '-E']:
-                return Mock(returncode=0, stdout=f'claude CMUX_SURFACE_ID={pane}\n')
-            return self.runner(argv, **kwargs)
-        self.restart.runner, self.restart.ancestors = runner, (999, 1)
+        environment = patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': pane})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.restart.ancestors = (999, 1)
         return self.restart
 
     def test_a_session_outside_the_hooks_process_chain_is_found_in_its_own_pane(self):
@@ -93,6 +105,21 @@ class HandoffTests(unittest.TestCase):
         self.fixture.transcript({'type': 'queue-operation', 'operation': 'enqueue', 'content': notice})
         self.fixture.subagent({'agentType': 'general-purpose'})
         self.assertTrue(self.agent_busy())
+
+    def test_agents_are_looked_up_beside_the_transcript_and_a_finished_mark_is_read_once(self):
+        """하위 에이전트는 세션 대화 기록 옆 폴더에서 찾고(다른 프로젝트 폴더를 훑지 않음), 끝난 표시는 meta 파일이 바뀔 때까지 다시 읽지 않는다."""
+        self.fixture.transcript(user_text('리뷰해 줘'))
+        self.fixture.subagent({'finished': True})
+        decoy = self.fixture.home / 'projects' / '-Users-elsewhere' / SESSION / 'subagents'
+        decoy.mkdir(parents=True)
+        (decoy / 'agent-old.jsonl').write_text('{}\n')
+        session = {'pid': 101, 'sessionId': SESSION, 'startedAt': 0, 'cwd': '/Users/test'}
+
+        with patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as reads:
+            busy = [refresh.background_work(session, {}, self.restart.projects, SWITCHED_AT, Mock()) for _ in range(2)]
+
+        self.assertEqual(busy, [False, False])
+        self.assertEqual(len([call for call in reads.call_args_list if call.args[0].name.endswith('.meta.json')]), 1)
 
     def test_agent_left_by_an_earlier_process_is_not_busy(self):
         self.fixture.subagent({}, written=SWITCHED_AT - 60)
@@ -139,10 +166,12 @@ class HandoffTests(unittest.TestCase):
         self.fixture.transcript(limit_error())
         refresh.record_switch(self.fixture.state, SWITCHED_AT)
         self.runner.restarts = False
-        self.assertEqual(self.restart.run(), 'restart_unconfirmed')
+        self.assertEqual(self.restart.run(), 'restart_refused:not_relaunchable')
 
         self.fixture.register('idle', self.fixture.clock())
-        outcomes = [self.fixture.restart(self.runner).run() for _ in range(2)]
+        outcomes = [self.fixture.restart(self.runner).run()]
+        self.fixture.note(user_text(refresh.CONTINUE_PROMPT))  # as Claude Code records the typed prompt
+        outcomes.append(self.fixture.restart(self.runner).run())
 
-        self.assertEqual(outcomes, ['restarted_and_continued', 'no_switch'])
+        self.assertEqual(outcomes, ['continued_after_restart', 'no_switch'])
         self.assertEqual(self.runner.typed, ['/restart', refresh.CONTINUE_PROMPT])

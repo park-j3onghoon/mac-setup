@@ -8,10 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from launch_options import relaunch_command
 from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
-                     ended_with_limit_error, input_ready, is_interruption, live_session,
+                     ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
                      record_switch, stuck_sessions, switch_pending)
+import refresh
 from storage import State
 from switchcore.cmux import CmuxTerminal
 
@@ -40,12 +42,25 @@ def limit_choices():
                       '   Enter to confirm · Esc to cancel'])
 
 
-def stop_tasks_question():
-    """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40)."""
+def stop_tasks_question(*items):
+    """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40);
+    2.1.333 lists scheduled tasks after the work."""
     return '\n'.join(['▔' * 40, '  Background work is running', '  The following will stop when you exit:',
-                      '', '  shell · Run the Android 14 emulator in the background', '',
+                      '', '  shell · Run the Android 14 emulator in the background', *items, '',
                       '  ❯ 1. Exit and stop tasks', '    2. Move to background and exit', '    3. Stay', '',
                       '  Enter to confirm · Esc to cancel'])
+
+
+def local_note(text):
+    """How Claude Code 2.1.333 records the output of a local command such as a refused `/restart`."""
+    return {'type': 'system', 'subtype': 'local_command', 'content': f'<local-command-stdout>{text}</local-command-stdout>'}
+
+
+UNKNOWN_COMMAND = {'type': 'system', 'subtype': 'informational', 'content': 'Unknown command: /restart'}
+BACKGROUND_WORK = local_note("Can't restart while work is running in the background. Wait for it to finish "
+                             'or stop it in /tasks, then try again.')
+REMOTE_CONTROL = local_note("Can't restart while Remote Control is connected. To use the installed version, "
+                            'exit and start Claude Code again, then run /resume.')
 
 
 def iso(at):
@@ -78,6 +93,21 @@ def login_expired(uuid='e0'):
     return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'authentication_failed',
             'message': {'model': '<synthetic>', 'stop_reason': 'stop_sequence',
                         'content': [{'type': 'text', 'text': 'Login expired · Please run /login'}]}}
+
+
+def login_unsaved(uuid='e0'):
+    """The error Claude Code 2.1.333 writes when the Keychain refuses its refreshed login."""
+    text = "Failed to refresh OAuth token: can't save to the Keychain. If locked, run `security unlock-keychain`."
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'invalid_request',
+            'apiError': 'oauth_refresh_store_refused', 'message': {
+                'model': '<synthetic>', 'stop_reason': 'stop_sequence', 'content': [{'type': 'text', 'text': text}]}}
+
+
+def timed_out(uuid='e0'):
+    """A request timeout the connection layer reports: Claude Code 2.1.333 gives it no apiError."""
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'server_error',
+            'message': {'model': '<synthetic>', 'stop_reason': 'stop_sequence',
+                        'content': [{'type': 'text', 'text': 'Request timed out'}]}}
 
 
 def stored_login(access_token):
@@ -118,6 +148,20 @@ def task_notification():
     text = '<task-notification>\n<status>failed</status>\n</task-notification>'
     return {'type': 'user', 'origin': {'kind': 'task-notification'}, 'promptSource': 'system',
             'message': {'role': 'user', 'content': text}}
+
+
+def compaction(uuid='c0'):
+    """What auto-compaction leaves at the end of an idle session's transcript: its boundary and the
+    summary as a user entry (2026-11-28 15:15)."""
+    text = 'This session is being continued from a previous conversation that ran out of context.'
+    return [{'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'},
+            {'type': 'user', 'uuid': uuid, 'isCompactSummary': True, 'isVisibleInTranscriptOnly': True,
+             'message': {'role': 'user', 'content': text}}]
+
+
+def user_stop(text='[Request interrupted by user]'):
+    """The note Claude Code writes when the user presses Esc during a turn."""
+    return {'type': 'user', 'uuid': 's0', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}}
 
 
 class Clock:
@@ -219,9 +263,9 @@ class RefusingRunner(FakeRunner):
     the transcript (2026-11-27), `/exit` gives the pane back to the shell the session runs from, and
     the command typed there starts the same session in process 102."""
 
-    def __init__(self, fixture, shell='-zsh'):
+    def __init__(self, fixture, shell='-zsh', note=UNKNOWN_COMMAND):
         super().__init__(fixture, restarts=False)
-        self.shell, self.foreground = shell, False
+        self.shell, self.foreground, self.note = shell, False, note
 
     def __call__(self, argv, **kwargs):
         if argv[:3] == ['/bin/ps', '-o', 'ppid=']:
@@ -231,9 +275,8 @@ class RefusingRunner(FakeRunner):
         result = super().__call__(argv, **kwargs)
         text = (json.loads(argv[3])['text'] if argv[1:3] in (['rpc', 'terminal.paste'], ['rpc', 'terminal.input'])
                 else None)
-        if text == '/restart':
-            self.fixture.note({'type': 'system', 'subtype': 'informational',
-                               'content': 'Unknown command: /restart'})
+        if text == '/restart' and self.note:
+            self.fixture.note(self.note)
         elif text == '/exit':
             self.exit()
         elif text and ' --resume ' in text:
@@ -247,23 +290,24 @@ class RefusingRunner(FakeRunner):
 
 class TaskStoppingRunner(RefusingRunner):
     """Claude Code 2.1.332 with background work running: `/exit` first asks whether to stop it, and
-    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40)."""
+    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40). Work ps
+    cannot see (2.1.333 MCP tasks) asks without children."""
 
-    def __init__(self, fixture, children):
-        super().__init__(fixture)
-        self.children, self.pressed = children, []
+    def __init__(self, fixture, children, question=stop_tasks_question(), note=UNKNOWN_COMMAND):
+        super().__init__(fixture, note=note)
+        self.children, self.question, self.pressed = children, question, []
 
     def __call__(self, argv, **kwargs):
         if argv[1:2] == ['send-key']:
             self.pressed.append(argv[-1])
-            if self.screen_text == stop_tasks_question():
+            if self.screen_text == self.question:
                 self.children, self.screen_text = '', screen()
                 self.exit()
             return Mock(returncode=0, stdout='OK\n')
         text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
-        if text == '/exit' and self.children:
+        if text == '/exit':
             self.typed.append(text)
-            self.screen_text = stop_tasks_question()
+            self.screen_text = self.question
             return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
         return super().__call__(argv, **kwargs)
 
@@ -389,6 +433,13 @@ class InputReadyTests(unittest.TestCase):
 
             self.assertTrue(ready, footer)
 
+    def test_the_default_mode_line_is_an_empty_input_box_too(self):
+        """기본 모드(shift+tab으로 돌리거나 다른 --permission-mode로 띄운 세션)는 모드 기호 대신 「? for shortcuts」를 쓴다. 이 줄도 빈 입력창으로 보고, 응답 중 표시가 붙으면 보지 않는다."""
+        for footer, ready in (('  ? for shortcuts', True), ('  ? for shortcuts · ← 2 agents', True),
+                              ('  ? for shortcuts · esc to interrupt', False)):
+            with self.subTest(footer=footer):
+                self.assertEqual(input_ready(screen(footer=footer)), ready)
+
     def test_a_session_still_answering_is_not_an_empty_input_box(self):
         """응답 중인 세션은 상태줄에 「esc to interrupt」가 붙으므로 입력창이 비어 있어도 넣지 않는다."""
         for footer in ('  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents',
@@ -409,6 +460,19 @@ class LimitErrorTests(unittest.TestCase):
             limited = ended_with_limit_error(fixture.home / 'projects', SESSION)
             # then
             self.assertTrue(limited)
+
+    def test_a_usage_limit_error_in_any_words_is_a_limit_stop(self):
+        """2.1.333은 크레딧이나 조직 사용량이 떨어져 멈춘 턴도 apiError usage_limit_reached로 남기지만 문구가 「hit your … limit」이 아니다. 문구와 관계없이 한도 멈춤으로 본다."""
+        for text in ("You're out of usage credits · resets 5pm", 'Your org is out of usage · add funds to continue',
+                     "You're out of extra usage · resets 5pm"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                fixture = SessionFixture(tmp)
+                fixture.transcript(user_text('작업해 줘'), dict(limit_error(text), apiError='usage_limit_reached',
+                                                              error='rate_limit'))
+
+                limited = ended_with_limit_error(fixture.home / 'projects', SESSION)
+
+                self.assertTrue(limited)
 
     def test_limit_notice_after_a_wrap_up_answer_is_a_limit_stop(self):
         """모델이 한도 유예 안에 정리 답을 끝내면 그 뒤의 「Usage limit reached」 시스템 안내로 한도에 걸려 멈춘 세션으로 본다."""
@@ -527,7 +591,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('os.kill', side_effect=ProcessLookupError):
             outcome = fixture.restart(runner).run()
 
-        self.assertEqual(outcome, 'session_ended')
+        self.assertEqual(outcome, 'session_ended:gone')
         self.assertLess(fixture.clock() - started, 60)
         self.assertEqual(normal.typed, [])
 
@@ -575,6 +639,40 @@ class SelfRestartTests(unittest.TestCase):
         runner = FakeRunner(fixture)
         self.assertEqual(fixture.restart(runner).run(), 'restarted_and_continued')
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
+
+    def test_a_cut_turn_or_a_waiting_request_continues_also_behind_a_compaction_summary(self):
+        """연결이 끊긴 턴과 답을 받지 못한 요청은 재시작 뒤 이어서 하라고 넣는다. 그 뒤에 압축 요약이 붙어도 요약 앞의 항목으로 판단한다."""
+        waiting = dict(user_text('작업해 줘'), uuid='u1')
+        for entries in ([user_text('작업해 줘'), interruption('connection_failed')], [waiting],
+                        [assistant_text('끝났습니다.'), waiting, *compaction()]):
+            with self.subTest(entries=entries):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_turn_that_ended_before_a_compaction_or_the_user_stopped_gets_no_continue(self):
+        """11-28~30 전환에서 이어하기를 받은 9개 중 8개는 끝난 턴 뒤 쉬는 동안 압축된 대화였고, 하나는 사용자가 Esc로 멈춘 대화였다. 둘 다 `/restart`만 넣는다."""
+        rejected = {'type': 'user', 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'content': "The user doesn't want to proceed with this tool use."}]}}
+        answering = {'type': 'assistant', 'message': {'role': 'assistant', 'stop_reason': None,
+                                                      'content': [{'type': 'text', 'text': '확인하겠습니다.'}]}}
+        for entries in ([user_text('작업해 줘'), assistant_text('끝났습니다.'), *compaction()],
+                        [user_text('작업해 줘'), tool_call(), rejected, user_stop('[Request interrupted by user for tool use]')],
+                        [user_text('작업해 줘'), answering, user_stop(), task_notification()]):
+            with self.subTest(entries=entries):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
 
     def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -656,6 +754,58 @@ class SelfRestartTests(unittest.TestCase):
         snapshots = [call for call in runner.call_args_list if '-ax' in call.args[0]]
         self.assertLessEqual(len(snapshots), 30)
 
+    def test_a_waiting_helper_asks_ps_for_its_process_start_once_in_ten_minutes(self):
+        """기다리는 도우미는 레지스트리가 같은 프로세스를 가리키는 동안 그 시작 시각을 30초마다 ps로 다시 묻지 않는다."""
+        fixture = self.fixture()
+        runner = Mock(wraps=FakeRunner(fixture, children='201 101 /bin/zsh\n'))
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual(outcome, 'not_ready')
+        starts = [call for call in runner.call_args_list if call.args[0][:3] == ['/bin/ps', '-o', 'lstart=']]
+        self.assertLessEqual(len(starts), 3)
+
+    def test_a_limit_stop_with_a_draft_reads_the_screen_once_a_poll(self):
+        """한도에 멈추고 10분이 지났는데 입력창에 초안이 있으면, 한 번의 확인에서 화면을 한 번만 읽는다(전에는 ready와 stalled가 같은 화면을 두 번 읽음)."""
+        fixture = self.fixture()
+        stopped_at = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 60
+        fixture.clock.now = stopped_at + TASK_GRACE_SECONDS + 1
+        fixture.transcript(user_text('작업해 줘'), limit_error(at=stopped_at))
+        runner = Mock(wraps=FakeRunner(fixture))
+        runner._mock_wraps.screen_text = screen('❯ 아직 쓰는 중')
+
+        outcome = fixture.restart(runner).run()
+
+        reads = [call for call in runner.call_args_list if call.args[0][1:2] == ['read-screen']]
+        polls = [call for call in runner.call_args_list if '-ax' in call.args[0]]
+        self.assertEqual((outcome, len(reads)), ('continuation_deferred', len(polls)))
+
+    def test_a_switch_or_a_turn_end_is_seen_within_seconds_while_the_helper_waits(self):
+        """기다리는 도우미는 비싼 확인을 30초까지 늦춰도, 전환 기록과 세션 레지스트리 파일은 3초마다 보고 바뀌면 바로 확인한다(전에는 전환과 턴 끝을 최대 29초 늦게 봤다)."""
+        for event in ('switch', 'turn_end'):
+            with self.subTest(event=event):
+                started = SWITCHED_AT + 30 if event == 'switch' else SWITCHED_AT - 600
+                fixture = SessionFixture(Path(self.tmp.name) / event, status='busy', started_at=started)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error() if event == 'switch' else user_text('정리해 줘'))
+                happens = fixture.clock() + (25 if event == 'switch' else 8) * 60 + 7
+                if event == 'switch':
+                    fixture.register('waiting', started)
+                    fixture.clock.at(happens, lambda: record_switch(fixture.state, happens))
+                else:
+                    fixture.clock.at(happens, lambda: fixture.register('idle', started))
+                normal, typed_at = FakeRunner(fixture), []
+
+                def runner(argv, **kwargs):
+                    if argv[1:3] == ['rpc', 'terminal.paste']:
+                        typed_at.append(fixture.clock())
+                    return normal(argv, **kwargs)
+
+                fixture.restart(runner).run()
+
+                self.assertEqual(normal.typed[0], '/restart')
+                self.assertLessEqual(typed_at[0] - happens, 3)
+
     def test_limit_stopped_session_waits_for_background_work_that_ends_within_ten_minutes(self):
         """한도에 멈춘 뒤 10분 안에 끝나는 백그라운드 셸은 기다렸다가 `/restart`로 다시 띄우고 이어서 넣는다."""
         fixture = self.fixture(status='waiting')
@@ -716,6 +866,50 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
 
+    def test_a_receipt_whose_process_is_gone_hands_over_to_the_process_started_since(self):
+        """11-27 7f8d991e: 앞선 도우미가 대기 기록(pid 101)을 남긴 채 끝나고 사용자가 세션을 새 프로세스(102)로 다시 띄우면, 다음 도우미는 끝난 101 대신 102를 보고 남은 한도 멈춤이나 끊긴 턴을 이어서 한다(전에는 턴마다 session_ended)."""
+        tool = {'uuid': 'last-tool', 'type': 'assistant', 'message': {'stop_reason': 'tool_use'}}
+        for entries, unfinished in (([user_text('작업해 줘'), limit_error()], None),
+                                    ([user_text('작업해 줘'), tool], 'last-tool')):
+            with self.subTest(unfinished=unfinished):
+                fixture = SessionFixture(Path(self.tmp.name) / str(unfinished), status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                normal = FakeRunner(fixture)
+
+                def runner(argv, **kwargs):
+                    if argv[:3] == ['/bin/ps', '-o', 'lstart='] and argv[-1] == '101':
+                        return Mock(returncode=1, stdout='')
+                    return normal(argv, **kwargs)
+
+                def kill(pid, signal):
+                    if pid == 101:
+                        raise ProcessLookupError(pid)
+
+                restart = fixture.restart(runner)
+                receipt = {'phase': 'waiting', 'pid': 101, 'procStart': STARTED, 'since': SWITCHED_AT,
+                           'startedAt': int(fixture.started_at() * 1000), 'session_id': SESSION}
+                fixture.state.save(restart.receipt, dict(receipt, unfinished=unfinished) if unfinished else receipt)
+                (fixture.home / 'sessions' / '101.json').unlink()
+                fixture.register('idle', SWITCHED_AT + 300, pid=102)
+                fixture.clock.now = SWITCHED_AT + 400
+
+                with patch('refresh.os.kill', side_effect=kill):
+                    outcome = restart.run()
+
+                self.assertEqual((outcome, normal.typed), ('restarted_and_continued', [CONTINUE_PROMPT]))
+
+    def test_a_limit_stop_the_user_continues_while_waiting_ends_the_helper_and_says_so(self):
+        """전환을 기다리던 한도 멈춤 세션에 사용자가 직접 이어서 입력하면 도우미는 끝나고, 결과에 그 이유(user_continued)를 남긴다."""
+        fixture = self.fixture(status='waiting', started_at=SWITCHED_AT + 30)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        fixture.clock.at(fixture.clock() + 60, lambda: fixture.note(user_text('계속해')))
+        runner = FakeRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('session_ended:user_continued', []))
+
     def test_work_that_outlasts_the_window_ends_in_a_continue_without_a_restart(self):
         """재시작 기간이 끝나기 5분 전에 한도에 멈춘 세션은 기간이 지나도 백그라운드 셸이 돌면, 멈추고 10분 뒤 재시작 없이 이어하기만 넣는다.
         그때는 세션 토큰이 만료돼 다음 요청에서 바뀐 로그인을 읽고(11-25 ai봇), 넣은 글은 작업을 멈추지 않는다."""
@@ -761,7 +955,7 @@ class SelfRestartTests(unittest.TestCase):
 
         outcome = fixture.restart(runner).run()
 
-        self.assertEqual(outcome, 'not_ready')
+        self.assertEqual(outcome, 'not_ready:CalledProcessError')
         self.assertEqual(normal.typed, [])
 
     def test_session_with_a_recently_written_subagent_is_not_restarted(self):
@@ -811,6 +1005,25 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
         self.assertGreater(fixture.started_at(), next_switch)
 
+    def test_a_limit_stop_from_before_the_process_started_after_the_switch_is_continued_now(self):
+        """전환 뒤 새 계정으로 다시 뜬 세션(재시작 뒤 이어하기가 미뤄졌거나, 사용자나 cmux가 다시 띄움)의 대화 기록이 그 전 프로세스의 한도 오류로 끝나 있으면, 새 전환을 기다리지 않고 이어하기를 한 번 넣는다. 2.1.333은 재시작 때 한도 해제 뒤 자체 이어하기도 취소한다."""
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                fixture = SessionFixture(Path(self.tmp.name) / str(refused), status='waiting',
+                                         started_at=SWITCHED_AT + 300)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error(at=SWITCHED_AT - 100))
+                fixture.clock.now = SWITCHED_AT + 400
+                runner = FakeRunner(fixture)
+                restart = fixture.restart(runner)
+                if refused:  # the helper before could not restart the old process; the user did
+                    fixture.state.save(restart.receipt, {'phase': 'restart_refused', 'since': SWITCHED_AT,
+                                                         'session_id': SESSION})
+
+                outcome = restart.run()
+
+                self.assertEqual((outcome, runner.typed), ('continued_after_restart', [CONTINUE_PROMPT]))
+
     def test_limit_stopped_session_without_a_switch_is_left_alone(self):
         """한도에 멈췄어도 전환이 끝내 오지 않으면(두 계정 모두 한도 등) 다시 띄워도 같은 계정이므로 아무것도 넣지 않는다."""
         # given
@@ -856,25 +1069,181 @@ class SelfRestartTests(unittest.TestCase):
                 with patch('macos.process_arguments', return_value=arguments):
                     outcomes = [fixture.restart(runner).run() for _ in range(2)]
 
-                self.assertEqual((outcomes, runner.typed), (['restart_refused'] * 2, ['/restart']))
+                self.assertEqual((outcomes, runner.typed), (['restart_refused:not_relaunchable'] * 2, ['/restart']))
+
+    def test_a_restart_claude_code_refuses_or_ignores_ends_by_its_reason(self):
+        """2.1.333이 `/restart`를 거부한 이유대로 처리한다. 모르는 명령이거나 2분 동안 아무 답이 없으면 셸에서 다시 띄우고, 보이지 않는 작업이 돌면 그 작업처럼 기다리며, Remote Control 연결은 사용자에게 둔다."""
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        for note, expected in ((UNKNOWN_COMMAND, ('restarted', ['/restart', '/exit', relaunch])),
+                               (None, ('restarted', ['/restart', '/exit', relaunch])),
+                               (BACKGROUND_WORK, ('not_ready:background_work', ['/restart'])),
+                               (REMOTE_CONTROL, ('restart_refused:remote_control', ['/restart']))):
+            with self.subTest(note=note):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                runner = RefusingRunner(fixture, note=note)
+
+                with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), expected)
+
+    def test_a_refusal_for_running_work_holds_back_the_next_restart_until_the_model_answers(self):
+        """보이지 않는 작업 때문에 거부되면 그 거부 기록이 남은 동안 다음 도우미도 `/restart`를 다시 넣지 않는다(전에는 턴마다 다시 넣고 거부됐다)."""
+        fixture = self.fixture()
+        runner = RefusingRunner(fixture, note=BACKGROUND_WORK)
+        fixture.restart(runner).run()
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('not_ready', ['/restart']))
+
+    def test_reported_background_work_holds_the_restart_back_and_none_skips_the_process_checks(self):
+        """턴 끝(Stop 훅)에 Claude Code가 알린 백그라운드 작업 수를 기준으로 삼는다. 작업이 있으면 ps가 못 보는 작업(MCP 작업 등)이어도 넣지 않고, 없으면 ps·lsof 없이 바로 `/restart`를 넣는다."""
+        for tasks, expected in (([{'type': 'mcp_task'}], ('not_ready', [])), ([], ('restarted', ['/restart']))):
+            with self.subTest(tasks=tasks):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(tasks)))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5)
+                runner = Mock(wraps=FakeRunner(fixture))
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner._mock_wraps.typed), expected)
+                checks = [call for call in runner.call_args_list if '-ax' in call.args[0] or 'lsof' in call.args[0][0]]
+                self.assertEqual(checks, [])
+
+    def test_a_stalled_session_listing_a_scheduled_task_is_not_exited(self):
+        """2.1.333의 「Exit and stop tasks」는 세션의 예약 작업(/loop·cron)까지 끝내므로, 한도에 멈추고 10분이 지난 세션이라도 `/exit` 질문에 예약 작업이 있으면 고르지 않고 질문을 닫은 채 그대로 둔다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question('  scheduled task · wakes in 5m · 배포 상태 확인')
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+        self.assertTrue((fixture.home / 'sessions' / '101.json').exists())
+
+    def test_the_exit_question_of_a_session_not_stalled_at_a_limit_is_declined(self):
+        """한도에 멈추지 않은 세션은 `/restart`에 답이 없어 다시 띄우려다 `/exit` 질문이 뜨면(ps가 못 본 작업) 작업을 멈추지 않고 질문을 닫아 기다린다."""
+        fixture = self.fixture()
+        runner = TaskStoppingRunner(fixture, children='', note=None)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('not_ready:background_work', ['/restart', '/exit', '\x1b'], []))
+
+    def test_a_command_that_did_not_start_the_session_from_its_shell_is_typed_again(self):
+        """`/exit` 뒤 셸에 넣은 명령을 cmux가 거부하거나(아무것도 안 들어감) Claude Code가 뜨지 않고 셸이 다시 창을 잡으면, 같은 명령을 다시 넣어 세션을 띄운다."""
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        for failure in ('refused', 'not_started'):
+            with self.subTest(failure=failure):
+                fixture = SessionFixture(Path(self.tmp.name) / failure, status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = RefusingRunner(fixture)
+                commands = []
+
+                def flaky(argv, **kwargs):
+                    if argv[1:3] == ['rpc', 'terminal.input']:
+                        commands.append(argv)
+                        if len(commands) == 1 and failure == 'refused':
+                            return Mock(returncode=1, stdout='')
+                        if len(commands) == 1:  # Claude Code exits again at once and the shell holds the pane
+                            runner.typed.append(json.loads(argv[3])['text'])
+                            return Mock(returncode=0, stdout='{}')
+                    return runner(argv, **kwargs)
+
+                with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(flaky).run()
+
+                typed = ['/restart', '/exit', relaunch, CONTINUE_PROMPT]
+                if failure == 'not_started':
+                    typed.insert(2, relaunch)
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', typed))
+
+    def test_a_session_a_helper_exited_and_could_not_start_again_is_started_by_the_next_sweep(self):
+        """`/exit` 뒤 명령을 넣다가 도우미가 끝나면(cmux가 제출을 확인하지 않음) 대화가 꺼진 채 남았다. 넣을 명령을 기록해 두고, 다음 sweep이 셸이 창을 잡은 그 세션에 도우미를 띄워 다시 띄운 뒤 이어서 넣는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+
+        def unconfirmed(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.input']:
+                raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            with self.assertRaises(OSError):
+                fixture.restart(unconfirmed).run()
+        with patch('refresh.time.time', return_value=fixture.clock()):
+            due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual(due, [(SESSION, SURFACE, 100, '--helper')])
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_a_recorded_relaunch_of_a_session_that_runs_again_is_dropped(self):
+        """사용자가 직접 다시 띄운 세션의 다시 띄우기 기록은 지워, 나중에 사용자가 그 세션을 끝내도 다시 띄우지 않는다."""
+        fixture = self.fixture()
+        restart = fixture.restart(FakeRunner(fixture))
+        fixture.state.save(restart.relaunching, {'session_id': SESSION, 'pane': SURFACE, 'command': 'claude',
+                                                 'shell': 100, 'since': SWITCHED_AT, 'unfinished': None,
+                                                 'at': fixture.clock(), 'tries': 1})
+
+        with patch('refresh.time.time', return_value=fixture.clock()):
+            due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), RefusingRunner(fixture))
+
+        self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
+
+    def test_options_new_in_claude_code_2_1_333_survive_a_relaunch(self):
+        """2.1.333의 새 실행 옵션 하나 때문에 다시 띄우기를 통째로 포기하지 않는다. 2.1.333 자신의 재시작처럼 값 옵션과 플래그는 그대로 넘기고, 디버그 출력과 시작할 세션을 고르는 옵션은 --resume이 대신하므로 뺀다."""
+        arguments = [CLAUDE, '--plugin-url', 'https://plugins.example/a.zip', '--betas', 'beta-a', 'beta-b',
+                     '--file', 'file_1:doc.txt', '-d', 'hooks', '--debug-file', '/tmp/debug.log',
+                     '--remote-control', 'phone', '--teleport', 'web-1', '--bare', '--', 'old task']
+
+        command = relaunch_command(arguments, SESSION)
+
+        self.assertEqual(command, shlex.join([CLAUDE, '--resume', SESSION, '--plugin-url', 'https://plugins.example/a.zip',
+                                              '--betas', 'beta-a', 'beta-b', '--file', 'file_1:doc.txt',
+                                              '--debug-file', '/tmp/debug.log', '--remote-control', 'phone', '--bare']))
+
+    def test_tool_rules_each_restart_appended_again_are_relaunched_once(self):
+        """2.1.333의 `/restart`는 세션의 --allowed-tools 규칙을 재시작마다 argv에 다시 붙인다(12-01: 같은 규칙 24개가 192개까지). 다시 띄울 명령에는 같은 옵션과 값을 한 번만 넣는다."""
+        rules = ['mcp__computer-use__click', 'mcp__computer-use__type']
+        arguments = [CLAUDE, '--allowed-tools', *rules, '--model', 'opus']
+        for _ in range(3):
+            arguments += [part for rule in rules for part in ('--allowed-tools', rule)]
+
+        command = relaunch_command(arguments, SESSION)
+
+        self.assertEqual(command, shlex.join([CLAUDE, '--resume', SESSION, '--allowed-tools', *rules, '--model', 'opus']))
 
     def test_refused_restart_leaves_the_terminal_input_untouched(self):
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())
         runner = RefusingRunner(fixture)
         for _ in range(2):
-            self.assertEqual(fixture.restart(runner).run(), 'restart_refused')
+            self.assertEqual(fixture.restart(runner).run(), 'restart_refused:not_relaunchable')
         self.assertEqual(runner.typed, ['/restart'])
 
     def test_restart_that_never_happens_is_reported(self):
-        """`/restart`를 넣어도 등록 시작 시각이 그대로면 재시작 미확인으로 알리고 더 넣지 않는다."""
-        # given
+        """`/restart`를 넣고 2분이 지나도 등록 시작 시각이 그대로면 거부로 보고, 셸에서 다시 띄울 수 없는 세션이면 거부로 남기고 더 넣지 않는다."""
         fixture = self.fixture()
         runner = FakeRunner(fixture, restarts=False)
-        # when
+
         outcome = fixture.restart(runner).run()
-        # then
-        self.assertEqual((outcome, runner.typed), ('restart_unconfirmed', ['/restart']))
+
+        self.assertEqual((outcome, runner.typed), ('restart_refused:not_relaunchable', ['/restart']))
 
     def test_slow_process_list_is_retried(self):
         """여러 세션이 한도에 함께 멈춰 ps가 시간 안에 끝나지 않아도 포기하지 않고 다음 확인에서 다시 띄운다."""
@@ -885,6 +1254,73 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
         # then
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_slow_look_outside_the_waits_is_tried_again(self):
+        """11-30 12:21 전환에서 도우미 16개가 함께 돌 때 입력 직전 마지막 화면 읽기나 대기 기록 확인의 ps가 시간 초과되면 도우미가 오류로 끝났다. 한 번 느린 확인은 다시 보고 `/restart`를 넣는다."""
+        for slow in ('read-screen', 'ps'):
+            with self.subTest(slow=slow):
+                fixture = SessionFixture(Path(self.tmp.name) / slow)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                normal = FakeRunner(fixture)
+                calls = {'read-screen': 0, 'ps': 0}
+
+                def runner(argv, **kwargs):
+                    called = 'ps' if argv[0] == '/bin/ps' else argv[1]
+                    calls[called] = calls.get(called, 0) + 1
+                    # The first ps checks the receipt; the second screen read is the last look before typing.
+                    if (slow, calls[slow]) in (('ps', 1), ('read-screen', 2)) and called == slow:
+                        raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+                    return normal(argv, **kwargs)
+
+                restart = fixture.restart(runner)
+                if slow == 'ps':
+                    fixture.state.save(restart.receipt, {'phase': 'waiting', 'pid': 101, 'procStart': STARTED,
+                                                         'startedAt': int(fixture.started_at() * 1000),
+                                                         'since': SWITCHED_AT})
+
+                outcome = restart.run()
+
+                self.assertEqual((outcome, normal.typed), ('restarted', ['/restart']))
+
+    def test_a_continue_the_terminal_refused_is_typed_by_the_next_helper(self):
+        """cmux가 입력 요청을 거부하면(비정상 종료) 아무것도 들어가지 않았으므로 한 번만 넣는 기록을 남기지 않아, 다음 도우미가 같은 끊김에 이어하기 문구를 넣는다. 제출만 확인하지 못했으면 들어갔을 수 있어 기록을 남긴다."""
+        fixture = self.fixture()
+        refusing = FakeRunner(fixture)
+
+        def refused(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                return Mock(returncode=1, stdout='')
+            return refusing(argv, **kwargs)
+
+        with self.assertRaises(OSError):
+            fixture.restart(refused).type(RESUME_PROMPT, once_for='entry-uuid-1')
+        normal = FakeRunner(fixture)
+        typed = fixture.restart(normal).type(RESUME_PROMPT, once_for='entry-uuid-1')
+
+        self.assertEqual((typed, normal.typed), (True, [RESUME_PROMPT]))
+        unconfirmed = Mock(side_effect=lambda argv, **kwargs: (
+            Mock(returncode=0, stdout='{"submitted":false}') if argv[1:3] == ['rpc', 'terminal.paste']
+            else normal(argv, **kwargs)))
+        with self.assertRaises(OSError):
+            fixture.restart(unconfirmed).type(RESUME_PROMPT, once_for='entry-uuid-2')
+        self.assertFalse(fixture.restart(normal).type(RESUME_PROMPT, once_for='entry-uuid-2'))
+
+    def test_a_cmux_outside_the_usual_places_is_used_and_a_missing_one_is_logged(self):
+        """cmux 앱이 다른 위치에 있으면 cmux가 터미널에 넣어 주는 CLI 경로(CMUX_BUNDLED_CLI_PATH)를 쓰고, CLI를 끝내 못 찾으면 도우미가 TypeError로 죽지 않고 원인을 남겨 끝낸다."""
+        cli = Path(self.tmp.name) / 'cmux'
+        cli.write_text('')
+        with patch('switchcore.cmux.CMUX_PATHS', ()), patch.dict(os.environ, CMUX_BUNDLED_CLI_PATH=str(cli)):
+            self.assertEqual(CmuxTerminal().path, str(cli))
+        fixture = self.fixture()
+        runner = FakeRunner(fixture)
+        with patch('switchcore.cmux.CMUX_PATHS', ()), patch.dict(os.environ, CMUX_BUNDLED_CLI_PATH=''):
+            restart = SelfRestart(fixture.state, fixture.home, SESSION, SURFACE, CmuxTerminal(runner=runner),
+                                  runner, sleep=fixture.clock.sleep, clock=fixture.clock)
+
+        outcome = restart.run()
+
+        self.assertEqual((outcome, runner.typed), ('not_ready:TerminalUnavailable', []))
 
 
 class ResumeTests(unittest.TestCase):
@@ -902,13 +1338,47 @@ class ResumeTests(unittest.TestCase):
         return fixture
 
     def test_only_interruptions_are_resumed_and_limits_or_credits_are_left_to_the_user(self):
-        """잠자기, 연결 실패, 무응답, 스트림 멈춤, 로그인 만료만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
-        for kind in ('computer_slept', 'connection_failed', 'no_response', 'stream_idle_timeout'):
+        """잠자기, 연결 실패, 무응답, 요청 시간 초과, 스트림 멈춤, 로그인 만료, 로그인 저장 실패만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
+        for kind in ('computer_slept', 'connection_failed', 'no_response', 'request_timeout', 'stream_idle_timeout'):
             self.assertTrue(is_interruption(interruption(kind)), kind)
-        self.assertTrue(is_interruption(login_expired()))
+        for entry in (timed_out(), login_expired(), login_unsaved()):
+            self.assertTrue(is_interruption(entry), entry)
         for kind in ('usage_limit_reached', 'model_requires_usage_credits'):
             self.assertFalse(is_interruption(interruption(kind)), kind)
         self.assertFalse(is_interruption(tool_call()))
+
+    def test_a_turn_whose_login_the_keychain_refused_to_save_is_continued_once_it_can_save(self):
+        """2.1.333은 갱신한 로그인을 키체인이 저장하지 못하면(잠김) 턴을 끝낸다. 도우미는 키체인이 풀려 저장된 로그인을 읽을 수 있을 때까지 기다렸다가 이어하기 문구를 넣는다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_unsaved())
+        normal, typed_at = FakeRunner(fixture), []
+        unlocked_at = fixture.clock() + 3600
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                return stored_login('old-access')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock, locked_until=unlocked_at)
+        outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertGreaterEqual(typed_at[0], unlocked_at)
+
+    def test_an_error_the_helper_does_not_continue_is_logged_with_its_kind(self):
+        """이어하지 않는 API 오류로 끝난 턴은 그 오류 종류를 결과에 남겨, 정상 종료와 구별되게 한다."""
+        for entry, outcome in ((interruption('model_requires_usage_credits'), 'resume_skipped:model_requires_usage_credits'),
+                               (dict(interruption(), error='invalid_request', apiError=None), 'resume_skipped:invalid_request'),
+                               (user_text('계속해'), 'resume_superseded')):
+            with self.subTest(outcome=outcome):
+                fixture = self.fixture(user_text('작업해 줘'), entry)
+                runner = FakeRunner(fixture)
+
+                result = fixture.restart(runner).resume()
+
+                self.assertEqual((result, runner.typed), (outcome, []))
 
     def test_a_turn_cut_by_an_ended_login_is_continued_once_a_login_is_stored_again(self):
         """로그인 만료로 끊긴 턴은 Claude Code가 비운 로그인이 다시 저장될 때(어느 세션에서든 /login)까지 기다렸다가 이어하기 문구를 한 번 넣는다."""
@@ -930,6 +1400,44 @@ class ResumeTests(unittest.TestCase):
 
         self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
         self.assertGreaterEqual(typed_at[0], signed_in_at)
+
+    def test_a_helper_waiting_for_a_login_reads_the_keychain_item_only_after_the_keychain_changed(self):
+        """로그인을 기다리는 동안 저장된 로그인을 30초마다 통째로 읽지 않고, 키체인 파일이 바뀌었을 때(어느 세션의 /login)와 10분마다만 읽는다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_expired())
+        keychain_file = Path(self.tmp.name) / 'login.keychain-db'
+        keychain_file.write_text('')
+        os.utime(keychain_file, ns=(1, 1))
+        normal, reads, typed_at = FakeRunner(fixture), [], []
+        signed_in_at = fixture.clock() + 3600
+        fixture.clock.at(signed_in_at, lambda: os.utime(keychain_file, ns=(2, 2)))
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                reads.append(fixture.clock())
+                return stored_login('new-access' if fixture.clock() >= signed_in_at else '')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock)
+        with patch('refresh.KEYCHAIN_FILE', keychain_file):
+            outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertLessEqual(len(reads), 8)
+        self.assertLessEqual(typed_at[0] - signed_in_at, 30)
+
+    def test_a_resume_helper_walks_the_cut_turn_once_while_the_transcript_stays(self):
+        """이어하기 도우미는 기다리는 동안 대화 기록이 그대로면 잘린 턴을 확인마다 다시 거꾸로 읽지 않는다."""
+        fixture = self.fixture(user_text('작업해 줘'), interruption())
+        drafting = FakeRunner(fixture)
+        drafting.screen_text = screen('❯ 아직 쓰는 중')
+
+        with patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            outcome = fixture.restart(drafting).resume()
+
+        self.assertEqual((outcome, walks.call_count), ('resume_not_ready', 1))
 
     def test_a_locked_keychain_is_not_read_until_it_unlocks(self):
         """키체인이 잠긴 동안에는 저장된 로그인을 읽지 않고(읽으면 security가 잠금 해제 창을 띄운다) 기다리다가, 풀리면 이어하기 문구를 넣는다."""
@@ -967,7 +1475,7 @@ class ResumeTests(unittest.TestCase):
         restart.keychain = FakeKeychain(fixture.clock)
         outcome = restart.resume()
 
-        self.assertEqual((outcome, reads), ('session_ended', []))
+        self.assertEqual((outcome, reads), ('session_ended:unregistered', []))
         self.assertLess(fixture.clock() - started, 60)
 
     def test_a_turn_cut_by_sleep_is_continued_once_the_lid_opens(self):
@@ -1063,6 +1571,17 @@ class ResumeTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('resume_superseded', []))
 
+    def test_a_draft_holds_the_resume_without_asking_pmset_whether_the_mac_is_awake(self):
+        """입력창에 초안이 있는 동안에는 이어하기를 넣지 못하므로 Mac이 깨어 있는지(pmset)부터 묻지 않는다."""
+        fixture = self.fixture(user_text('작업해 줘'), interruption())
+        drafting = Mock(wraps=FakeRunner(fixture))
+        drafting._mock_wraps.screen_text = screen('❯ 아직 쓰는 중')
+
+        outcome = fixture.restart(drafting).resume()
+
+        self.assertEqual(outcome, 'resume_not_ready')
+        self.assertFalse([call for call in drafting.call_args_list if call.args[0][0] == '/usr/bin/pmset'])
+
     def test_background_work_does_not_hold_back_the_resume_but_an_answer_or_a_draft_does(self):
         """이어하기는 재시작과 달리 백그라운드 작업을 끊지 않아 기다리지 않지만, 응답 중이거나 입력창에 초안이 있으면 넣지 않는다."""
         fixture = self.fixture(user_text('작업해 줘'), interruption())
@@ -1090,18 +1609,18 @@ class StuckSessionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.count = 0
 
-    def found(self, *entries, environment=f'claude CMUX_SURFACE_ID={SURFACE} TERM=xterm',
-              window_open=True, ps_status=0):
-        self.count += 1
-        fixture = SessionFixture(Path(self.tmp.name) / str(self.count))
-        record_switch(fixture.state, SWITCHED_AT)
-        fixture.transcript(*entries)
-
-        def runner(argv, **kwargs):
-            return Mock(returncode=ps_status, stdout='' if ps_status else environment + '\n')
+    def found(self, *entries, environment=f'CMUX_SURFACE_ID={SURFACE} TERM=xterm', window_open=True,
+              ended=False, fixture=None):
+        if fixture is None:
+            self.count += 1
+            fixture = SessionFixture(Path(self.tmp.name) / str(self.count))
+            record_switch(fixture.state, SWITCHED_AT)
+            fixture.transcript(*entries)
+        variables = dict(word.split('=', 1) for word in environment.split())
+        reader = Mock(side_effect=OSError(3, 'No such process')) if ended else Mock(return_value=variables)
         now = SWITCHED_AT + (60 if window_open else REFRESH_WINDOW_SECONDS + 60)
-        with patch('refresh.time.time', return_value=now):
-            return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+        with patch('refresh.time.time', return_value=now), patch('macos.process_environment', reader):
+            return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock())
 
     def test_switch_scans_every_old_interactive_session_on_its_own_surface(self):
         fixture = SessionFixture(self.tmp.name)
@@ -1116,11 +1635,10 @@ class StuckSessionTests(unittest.TestCase):
             (sessions / f'{pid}.json').write_text(json.dumps(dict(original, pid=pid, sessionId=name,
                                                         kind=kind, startedAt=started * 1000)))
             (project / f'{name}.jsonl').write_text(json.dumps(user_text('work')))
-        def runner(args, **_):
-            pid = args[args.index('-p') + 1]
-            extra = ' CLAUDE_CONFIG_DIR=/custom' if pid == '105' else ''
-            return Mock(returncode=0, stdout=f'claude CMUX_SURFACE_ID=pane-{pid}{extra}')
-        results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner, switched_at=SWITCHED_AT)
+        def environment(pid):
+            return dict({'CMUX_SURFACE_ID': f'pane-{pid}'}, **({'CLAUDE_CONFIG_DIR': '/custom'} if pid == 105 else {}))
+        with patch('macos.process_environment', side_effect=environment):
+            results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
         self.assertCountEqual(results, [(SESSION, 'pane-101', 101, '--switch-helper'),
                                         ('second', 'pane-102', 102, '--switch-helper')])
 
@@ -1139,9 +1657,9 @@ class StuckSessionTests(unittest.TestCase):
             cut += [user_text(RESUME_PROMPT), interruption(uuid=f'e{i + 1}')]
         retried = [user_text('작업해 줘'), limit_error(), user_text(CONTINUE_PROMPT), limit_error()]
         self.assertEqual(self.found(user_text('작업해 줘'), assistant_text('끝났습니다.')), [])
-        outside = 'claude TERM=xterm'
+        outside = 'TERM=xterm'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=outside), [])
-        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
+        managed = f'CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=managed), [])
         inherited = managed.replace('PID=101', 'PID=7')
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=inherited),
@@ -1153,7 +1671,112 @@ class StuckSessionTests(unittest.TestCase):
 
     def test_a_session_whose_process_ended_is_left_out(self):
         """등록 파일이 남아 있어도 프로세스가 끝나 그 환경을 읽지 못하면 뺀다."""
-        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ps_status=1), [])
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ended=True), [])
+
+    def test_the_records_of_a_session_gone_for_a_week_are_removed(self):
+        """세션별 기록(이어하기 1회 기록과 잠금, 포기한 멈춤, 턴 끝 작업 수)은 그 세션이 등록에서 사라지고 일주일 동안 그대로면 지운다. 살아 있는 세션과 최근 기록은 남긴다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝났습니다.'))
+        week_ago = SWITCHED_AT - 8 * 86400
+        names = {('continue-', 'gone-old'): week_ago, ('stop-', 'gone-old'): week_ago, ('tasks-', 'gone-new'): SWITCHED_AT,
+                 ('continue-', SESSION): week_ago}
+        for (prefix, session_id), at in names.items():
+            path = fixture.state.root / f'{prefix}{refresh.session_key(session_id)}.json'
+            path.write_text('{}')
+            os.utime(path, (at, at))
+            if prefix == 'continue-':
+                path.with_suffix('.lock').write_text('')
+
+        self.found(fixture=fixture)
+
+        left = sorted(path.name.split('-')[0] + ('-live' if refresh.session_key(SESSION) in path.name else '')
+                      + path.suffix for path in fixture.state.root.glob('*-*.*') if path.name.startswith(('continue', 'stop', 'tasks')))
+        self.assertEqual(left, ['continue-live.json', 'continue-live.lock', 'tasks.json'])
+
+    def test_a_session_on_a_provider_or_gateway_of_claude_code_2_1_333_is_left_out(self):
+        """2.1.333의 새 인증 경로(게이트웨이, AWS·Google Cloud·Mantle 공급자, federation, 파일 기술자 토큰)로 띄운 세션은 기본 구독 로그인을 쓰지 않으므로 다른 프로필처럼 뺀다."""
+        for variable in ('CLAUDE_CODE_USE_GATEWAY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_MANTLE',
+                         'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'ANTHROPIC_FEDERATION_RULE_ID',
+                         'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR'):
+            with self.subTest(variable=variable):
+                environment = f'CMUX_SURFACE_ID={SURFACE} {variable}=1'
+
+                self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=environment), [])
+
+    def test_a_session_in_tmux_is_left_out_also_outside_a_switch(self):
+        """cmux 창 안의 tmux에서 도는 세션은 창에 다른 tmux 창이 보일 수 있으므로, 전환 분배처럼 1분 점검에서도 뺀다."""
+        environment = f'CMUX_SURFACE_ID={SURFACE} TMUX=/private/tmp/tmux-501/default,1,0'
+
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=environment), [])
+
+    def test_a_switch_reaches_a_session_that_has_no_transcript_yet(self):
+        """전환 직전에 열고 아직 첫 메시지를 보내지 않은 세션(대화 기록 없음)도 이전 계정을 들고 있으므로 전환 분배에 넣는다."""
+        fixture = SessionFixture(self.tmp.name)
+
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
+
+        self.assertEqual(results, [(SESSION, SURFACE, 101, '--switch-helper')])
+
+    def test_the_transcript_in_the_project_folder_of_the_session_directory_decides(self):
+        """레지스트리의 작업 폴더로 만든 프로젝트 폴더의 대화 기록을 먼저 본다. 다른 프로젝트 폴더를 모두 훑지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        registry = fixture.home / 'sessions' / '101.json'
+        registry.write_text(json.dumps(dict(json.loads(registry.read_text()), cwd='/Users/test')))
+        other = fixture.home / 'projects' / '-Users-old'
+        other.mkdir()
+        (other / f'{SESSION}.jsonl').write_text(json.dumps(assistant_text('끝났습니다.')) + '\n')
+
+        self.assertEqual(self.found(fixture=fixture), [(SESSION, SURFACE, 101, '--helper')])
+
+    def test_a_cut_turn_is_walked_once_while_its_transcript_stays_the_same(self):
+        """멈춘 세션의 잘린 턴은 대화 기록이 그대로인 동안 1분 점검마다 다시 거꾸로 읽지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+
+        with patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            results = [self.found(fixture=fixture) for _ in range(2)]
+            fixture.note(user_text(RESUME_PROMPT))
+            fixture.note(interruption(uuid='e1'))
+            results.append(self.found(fixture=fixture))
+
+        self.assertEqual(results, [[(SESSION, SURFACE, 101, '--resume')]] * 3)
+        self.assertEqual(walks.call_count, 2)
+
+    def test_a_helper_that_waited_in_vain_leaves_its_stop_to_the_user(self):
+        """창이 지난 한도 멈춤과 끊긴 턴의 도우미가 입력창 초안 때문에 8시간 동안 아무것도 넣지 못하고 끝나면, 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다(전에는 8시간 폴링이 끝없이 되풀이됐다)."""
+        for stop in (dict(limit_error(), uuid='l0'), interruption()):
+            with self.subTest(stop=stop['uuid']):
+                fixture = SessionFixture(Path(self.tmp.name) / stop['uuid'])
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), stop)
+                fixture.clock.now = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 60
+                runner = FakeRunner(fixture)
+                runner.screen_text = screen('❯ 아직 쓰는 중')
+                restart = fixture.restart(runner)
+
+                outcome = restart.resume() if stop['uuid'] == 'e0' else restart.run()
+
+                self.assertIn(outcome, ('continuation_deferred', 'resume_not_ready'))
+                self.assertEqual(self.found(fixture=fixture, window_open=False), [])
+
+    def test_a_stop_a_helper_waited_on_in_vain_gets_no_helper_until_it_or_the_switch_changes(self):
+        """창이 지난 한도 멈춤이나 이어하기를 못 넣은 끊김을 8시간 기다리다 끝난 도우미가 있으면, 대화 기록 끝이나 전환이 바뀔 때까지 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='l0'))
+        fixture.state.save('stop-' + refresh.session_key(SESSION),
+                           {'entry': 'l0', 'since': SWITCHED_AT, 'outcome': 'continuation_deferred'})
+
+        skipped = self.found(fixture=fixture, window_open=False)
+        record_switch(fixture.state, SWITCHED_AT + REFRESH_WINDOW_SECONDS)
+        found = self.found(fixture=fixture, window_open=False)
+
+        self.assertEqual((skipped, found), ([], [(SESSION, SURFACE, 101, '--helper')]))
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 import refresh
 import refresh_hook
-from refresh import SessionEnded, SessionUnavailable
+from refresh import SessionEnded, SessionUnavailable, session_key
 from storage import State, SwitcherError
 
 # Before setUp replaces it, so the once-a-minute rule itself can be tested.
@@ -43,8 +43,8 @@ def turn_ended_with(entry):
 
 class HookTests(unittest.TestCase):
     def test_the_hook_loads_no_network_or_service_modules(self):
-        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드, 저장과 키체인에서만 쓰는 모듈을 불러오지 않는다."""
-        unused = ('http.client', 'ssl', 'service', 'tempfile', 'ctypes', 'macos')
+        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드, 저장과 키체인에서만 쓰는 모듈, OpenSSL을 싣는 hashlib, 인터페이스 선언에만 쓰는 typing을 불러오지 않는다."""
+        unused = ('http.client', 'ssl', 'service', 'tempfile', 'ctypes', 'macos', '_hashlib', 'typing')
         script = f'import sys, refresh_hook; print(sorted(m for m in {unused!r} if m in sys.modules))'
 
         result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True,
@@ -157,9 +157,11 @@ class HookTests(unittest.TestCase):
     def test_a_failed_turn_is_judged_before_its_error_is_written(self):
         """실패 훅이 오류 항목보다 먼저 와도, 한도 문장이면 재시작 도우미를, 다른 실패면 이어하기 도우미를 띄운다."""
         limit = "You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)"
-        for message, modes in ((limit, ['--helper']), ('API Error: Connection refused', ['--resume'])):
+        credits = "You're out of usage credits · resets 5pm"
+        for message, error, modes in ((limit, 'server_error', ['--helper']), (credits, 'rate_limit', ['--helper']),
+                                      ('API Error: Connection refused', 'server_error', ['--resume'])):
             payload = {'session_id': 'abc-123', 'hook_event_name': 'StopFailure',
-                       'error': 'server_error', 'last_assistant_message': message}
+                       'error': error, 'last_assistant_message': message}
             stdin = io.StringIO(json.dumps(payload))
             with self.subTest(modes=modes), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
                     patch('subprocess.Popen') as popen, patch('sys.stdin', stdin):
@@ -197,6 +199,18 @@ class HookTests(unittest.TestCase):
             refresh_hook.helper('fixture', 'surface')
 
         self.assertEqual(seen, [transcript])
+
+    def test_each_turn_end_keeps_the_background_work_claude_code_reported(self):
+        """Stop 훅이 받은 background_tasks 수를 세션별로 남겨 도우미가 ps로 못 보는 작업도 알게 하고, 그것을 알리지 않는 StopFailure 뒤에는 모름으로 둔다."""
+        state = State(self.state_dir)
+        for payload, tasks in (({'hook_event_name': 'Stop', 'background_tasks': [{'type': 'mcp_task'}]}, 1),
+                               ({'hook_event_name': 'StopFailure', 'error': 'server_error'}, None)):
+            stdin = io.StringIO(json.dumps(dict(payload, session_id='abc-123')))
+            with self.subTest(tasks=tasks), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen'), patch('sys.stdin', stdin):
+                refresh_hook.hook()
+
+                self.assertEqual(state.load('tasks-' + session_key('abc-123'))['tasks'], tasks)
 
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""

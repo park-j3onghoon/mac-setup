@@ -3,7 +3,6 @@
 from contextlib import contextmanager, ExitStack
 import errno
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,8 @@ class UnreadableStateFile(ValueError):
 
 
 def fingerprint(oauth):
+    import hashlib  # here: the turn-end hook imports this module and must not load OpenSSL (about 3 ms)
+
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:
         raise SwitcherError('Claude subscription OAuth access token is missing')
