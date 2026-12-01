@@ -118,6 +118,19 @@ class ProfileTest(unittest.TestCase):
                     with self.assertRaises(UsageUnavailable):
                         profile.tokens()
 
+    def test_login_without_a_plan_type_is_still_usable(self):
+        """0.172.0이 선택으로 다루는 chatgpt_plan_type이 없어도 workspace와 만료 시각으로 프로필을 쓴다."""
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            claims = {'exp': 1e12, 'https://api.openai.com/auth': {'chatgpt_account_id': 'workspace'}}
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+            (home / 'auth.json').write_text(json.dumps({'tokens': {'access_token': f'x.{payload}.x'}}))
+
+            profile = Profile('company', home)
+
+            self.assertEqual(profile.account_id, 'workspace')
+            self.assertIsNone(profile.tokens()['chatgptPlanType'])
+
     def test_duplicate_workspaces_cannot_be_automatic_candidates(self):
         """두 프로필이 같은 워크스페이스이면 현재 연결을 유지하고 후보를 만들지 않는다."""
         from supervisor import collect

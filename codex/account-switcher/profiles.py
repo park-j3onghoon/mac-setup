@@ -95,8 +95,9 @@ def credentials(home):
         if (not isinstance(account, str) or not account.strip() or isinstance(expires, bool)
                 or not isinstance(expires, (float, int)) or not math.isfinite(expires)):
             raise ValueError('Invalid saved workspace or token lifetime')
+        # The plan type is optional in login and refresh replies (0.172.0); Codex then derives it.
         return {"accessToken": token, "chatgptAccountId": account,
-                "chatgptPlanType": auth["chatgpt_plan_type"], "expires": expires}
+                "chatgptPlanType": auth.get("chatgpt_plan_type"), "expires": expires}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
         raise LoginUnreadable("Saved ChatGPT login cannot be read") from error
 
