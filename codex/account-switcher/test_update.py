@@ -180,6 +180,19 @@ class UpdateTest(unittest.TestCase):
         new.start.assert_called_once_with(restore_account="personal")
         old.close.assert_called_once_with()
 
+    def test_server_restarted_after_a_crash_logs_back_into_the_last_observed_account(self):
+        """공유 서버가 비정상 종료돼 새 서버를 띄우면 직전에 쓰던 계정으로 먼저 로그인한다. 그래야 두 계정이 모두 기준 이상인 주간 막바지에도 전환 규칙이 그 계정을 유지한다."""
+        replacement = Mock(pid=202, pid_start="new")
+        replacement.client.version = "0.170.0"
+        state = {"active": None, "last_observed_active": "personal",
+                 "runtime_pid": 101, "runtime_pid_start": "crashed"}
+
+        with patch("supervisor.Runtime", return_value=replacement), patch("supervisor.save"), \
+                patch("supervisor.monitor", return_value=False):
+            supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
+
+        replacement.start.assert_called_once_with(restore_account="personal")
+
     def test_replacement_restores_the_previous_login_without_a_new_account_selection(self):
         runtime = Runtime({"personal": Mock(account_id="same")})
         runtime.profiles["personal"].tokens.return_value = {}

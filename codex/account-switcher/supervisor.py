@@ -361,7 +361,9 @@ def run_runtimes(profiles, stop, state, settings):
             continue
         runtime.workspace_handoffs = dict(state.get('workspace_handoffs', {}))
         try:
-            runtime.start(restore_account=state.get("restore_account"))
+            # 비정상 종료 뒤 새로 띄운 서버는 로그아웃 상태다. 직전 계정으로 먼저 로그인해야 두 계정이
+            # 모두 기준 이상일 때도 전환 규칙이 그 계정을 유지한다.
+            runtime.start(restore_account=state.get("restore_account") or state.get('last_observed_active'))
             if isinstance(runtime.restore_error, str):
                 state['restore_error'] = runtime.restore_error
             same_runtime = (runtime.pid, runtime.pid_start) == (state.get("runtime_pid"), state.get("runtime_pid_start"))
