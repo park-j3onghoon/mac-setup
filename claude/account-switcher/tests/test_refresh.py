@@ -2084,6 +2084,21 @@ class StuckSessionTests(unittest.TestCase):
         self.assertEqual(results, [[(SESSION, SURFACE, 101, '--resume')]] * 3)
         self.assertEqual(walks.call_count, 2)
 
+    def test_a_session_a_helper_holds_is_passed_over_before_its_cut_turn_is_walked(self):
+        """도우미가 잡고 있는 세션은 1분 점검과 전환 분배가 그 창의 도우미 잠금을 먼저 보고 거른다. 잘린 턴을 걷지 않는다(12-01 P-014, P-052)."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+
+        with fixture.state.lock(refresh.helper_lock('--resume', SESSION, SURFACE)), \
+                patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            held = self.found(fixture=fixture)
+        with fixture.state.lock(refresh.helper_lock('--switch-helper', SESSION, SURFACE)), \
+                patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            dispatched = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
+
+        self.assertEqual((held, walks.call_count, dispatched), ([], 0, []))
+
     def test_a_helper_that_waited_in_vain_leaves_its_stop_to_the_user(self):
         """창이 지난 한도 멈춤과 끊긴 턴의 도우미가 입력창 초안 때문에 8시간 동안 아무것도 넣지 못하고 끝나면, 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다(전에는 8시간 폴링이 끝없이 되풀이됐다)."""
         for stop in (dict(limit_error(), uuid='l0'), interruption()):

@@ -197,6 +197,20 @@ def receipt_name(session_id, pane):
     return 'handoff-' + sha256(f'{session_id}/{pane}'.encode()).hexdigest()[:32]
 
 
+def helper_lock(mode, session_id, pane):
+    return ('restart-resume-' if mode == '--resume' else 'restart-') + \
+        receipt_name(session_id, pane).removeprefix('handoff-')
+
+
+def helper_running(state, mode, session_id, pane):
+    """True while a helper of this mode holds the session."""
+    try:
+        with state.lock(helper_lock(mode, session_id, pane)):
+            return False
+    except LockBusy:
+        return True
+
+
 def session_key(session_id):
     """The part of a session's state file names that stands for it, whichever pane it is in."""
     return sha256(session_id.encode()).hexdigest()[:32]
@@ -646,13 +660,14 @@ def process_start(pid, runner):
 
 
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
-    """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
-    switch every interactive session started before it, else each one whose last turn stopped at a
+    """(session id, terminal pane, pid, helper mode) of each live session a helper should handle and none
+    holds: at a switch every interactive session started before it, else each one whose last turn stopped at a
     limit or an interruption that a helper can still continue, or whose handoff for the pending switch its
     helper left open: a restart it never recorded the end of (it failed or was killed), or a continue of the
     turn the restart cut that it put off. A turn end starts that helper; this finds
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
-    restart window passed in its sleep, and an idle session has no next turn)."""
+    restart window passed in its sleep, and an idle session has no next turn). A session a helper holds is
+    passed over before its cut turn is walked: the sweep walked it every minute only to drop it (12-01 P-014)."""
     from macos import process_environment
     config_home, now, found, registered = Path(config_home), time.time(), [], {}
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
@@ -693,6 +708,8 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
                        or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
             since = switching if managed and mode == '--resume' else None
             if managed and (mode != '--resume' or since and entry.get('startedAt', 0) < since * 1000):
+                continue
+            if pane and mode and helper_running(state, mode, session_id, pane):
                 continue
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')

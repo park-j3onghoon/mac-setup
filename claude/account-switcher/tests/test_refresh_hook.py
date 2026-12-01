@@ -513,7 +513,7 @@ class HookTests(unittest.TestCase):
             'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
             'startedAt': int(time.time() * 1000)}))
         state = State(self.state_dir)
-        receipt = state.root / (refresh_hook.receipt_name('abc-123', 'S-1') + '.json')
+        receipt = state.root / (refresh.receipt_name('abc-123', 'S-1') + '.json')
         switch = json.dumps({'since': time.time() - 60, 'generation': 1, 'notify_sessions': True})
         for switch_record, receipt_record in (('', '{}'), (switch, '{')):
             (state.root / 'session_refresh.json').write_text(switch_record)

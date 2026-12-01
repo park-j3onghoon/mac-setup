@@ -24,8 +24,8 @@ sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, LOGIN_ENDED,  # noqa: E402
                      LOGIN_UNSAVED_TEXT, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded, SessionUnavailable,
-                     hook_ancestors, is_interruption, is_limit_error, last_message, note_turn_end, receipt_name,
-                     stuck_sessions, switch_pending)
+                     helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
+                     note_turn_end, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -226,20 +226,6 @@ def launch(arguments, environment):
                             stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
 
 
-def helper_lock(mode, session_id, pane):
-    return ('restart-resume-' if mode == '--resume' else 'restart-') + \
-        receipt_name(session_id, pane).removeprefix('handoff-')
-
-
-def helper_running(state, mode, session_id, pane):
-    """True while a helper of this mode holds the session."""
-    try:
-        with state.lock(helper_lock(mode, session_id, pane)):
-            return False
-    except LockBusy:
-        return True
-
-
 def start_watcher_if_due(state):
     """Start the watcher from this turn end, at most once a SWEEP_SECONDS, while none runs or the
     running one is due for replacement."""
@@ -427,10 +413,11 @@ def sweep(state, *, switched_at=None):
     state.prune_handoffs(Path.home() / '.claude/sessions')
     helpers = []
     for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
-        if helper_running(state, mode, session_id, pane):
-            continue
         if helpers:
             time.sleep(DISPATCH_GAP_SECONDS)
+        # A turn end may have started a helper for the session during the gaps before it.
+        if helper_running(state, mode, session_id, pane):
+            continue
         environment = os.environ.copy()
         environment.pop('CLAUDE_SWITCHER_ANCESTORS', None)
         environment.pop('CLAUDE_SWITCHER_TRANSCRIPT', None)
