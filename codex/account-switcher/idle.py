@@ -24,7 +24,7 @@ import uuid
 from policy import UsageUnavailable
 from runtime import peer_process
 from state import DRAIN_REPORT, save
-from unix_ws import UnixWebSocket, read_handshake, wait_ready
+from unix_ws import SINGLE_WRITE, UnixWebSocket, read_handshake, wait_ready
 
 
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
@@ -430,7 +430,7 @@ class ClientSocket(UnixWebSocket):
             header = bytes([0x80 | opcode, 126]) + struct.pack("!H", length)
         else:
             header = bytes([0x80 | opcode, 127]) + struct.pack("!Q", length)
-        self.write((header, data), deadline, **options)
+        self.write((header + data,) if length <= SINGLE_WRITE else (header, data), deadline, **options)
 
 
 class ForwardQueue(queue.Queue):

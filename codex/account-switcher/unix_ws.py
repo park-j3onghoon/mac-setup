@@ -13,6 +13,8 @@ import time
 
 
 WRITE_TIMEOUT = 30
+# A frame this small is copied once into a single send; a larger payload is not copied.
+SINGLE_WRITE = 16 << 10
 
 
 @lru_cache(maxsize=256)
@@ -146,7 +148,8 @@ class UnixWebSocket:
             header = bytes([0x80 | opcode, 0xFF]) + struct.pack("!Q", length)
         mask = os.urandom(4)
         masked = mask_payload(data, mask)
-        self.write((header + mask, masked), deadline, **options)
+        parts = (header + mask + masked,) if length <= SINGLE_WRITE else (header + mask, masked)
+        self.write(parts, deadline, **options)
 
     def write(self, parts, deadline=None, *, cancel=None, guard=None):
         deadline = time.monotonic() + WRITE_TIMEOUT if deadline is None else deadline
