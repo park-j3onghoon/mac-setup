@@ -393,8 +393,7 @@ class Runtime:
                     raise UsageUnavailable("Automatic Codex runtime did not start")
                 if self.socket.exists():
                     try:
-                        self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
-                                          notification=self.activity)
+                        self.client = self.connect()
                         break
                     except (ConnectionRefusedError, FileNotFoundError):
                         pass
@@ -419,6 +418,10 @@ class Runtime:
                 self.package_cleanup_error = None
                 self.server_binary = None
 
+    def connect(self):
+        return Rpc(self.binary, self.home, self.socket, {'account/chatgptAuthTokens/refresh': self.refresh},
+                   notification=self.activity)
+
     def recover_missing_socket(self):
         if not self.socket_connected or self.socket.exists() or self.recovering_socket:
             return self.recovering_socket
@@ -438,8 +441,7 @@ class Runtime:
         if self.client is None or self.client.closed:
             if self.client:
                 self.client.close()
-            self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
-                              notification=self.activity)
+            self.client = self.connect()
         response = self.client.request("account/read", {"refreshToken": False})
         self.observed_account_id = None
         if 'account' not in response:
@@ -632,9 +634,7 @@ class Runtime:
         except (UsageUnavailable, OSError) as error:
             self.restore_error = type(error).__name__
 
-    def refresh(self, method, params, *, cancel=None):
-        if method != "account/chatgptAuthTokens/refresh":
-            raise UsageUnavailable("Unexpected runtime request")
+    def refresh(self, params, *, cancel=None):
         previous = params.get("previousAccountId")
         for profile in self.profiles.values():
             if previous and profile.account_id == previous:

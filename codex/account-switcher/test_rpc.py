@@ -64,13 +64,13 @@ class RpcTest(unittest.TestCase):
         entered = threading.Event()
         calls = []
 
-        def handler(method, params):
-            calls.append(method)
+        def handler(params):
+            calls.append(params)
             entered.set()
             release.wait(2)
             return {}
 
-        client.handler = handler
+        client.handlers = {'fixture/refresh': handler}
         try:
             for request_id in range(9):
                 transport.incoming.put(json.dumps({'id': request_id, 'method': 'fixture/refresh'}).encode())
@@ -148,6 +148,29 @@ class RpcTest(unittest.TestCase):
 
         self.assertTrue(client.closed)
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_server_requests_without_a_handler_are_left_to_other_connections(self):
+        """감독 연결은 토큰 갱신 요청에만 답하고, 하위 대화의 승인 요청은 TUI가 답하도록 응답하지 않는다."""
+        with patch('rpc.UnixWebSocket', Socket):
+            client = Rpc(None, None, '/fixture.sock',
+                         {'account/chatgptAuthTokens/refresh': lambda params: {'accessToken': 'fixture'}})
+        self.addCleanup(client.close)
+        transport = client.websocket
+        replied = threading.Event()
+        send = transport.send
+
+        def record(data, deadline=None):
+            send(data, deadline)
+            if json.loads(data).get('id') == 'refresh':
+                replied.set()
+
+        transport.send = record
+        for request_id, method in (('approval', 'item/commandExecution/requestApproval'),
+                                   ('refresh', 'account/chatgptAuthTokens/refresh')):
+            transport.incoming.put(json.dumps({'id': request_id, 'method': method, 'params': {}}).encode())
+
+        self.assertTrue(replied.wait(1))
+        self.assertEqual([message['id'] for message in transport.sent if 'method' not in message], ['refresh'])
 
     def test_budget_shortened_read_timeouts_keep_the_connection(self):
         """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고, 기본 제한시간 초과 두 번은 닫는다."""

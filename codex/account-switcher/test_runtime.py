@@ -848,12 +848,12 @@ class SwitchingTest(unittest.TestCase):
 
     def test_token_refresh_cannot_select_an_unknown_workspace(self):
         with self.assertRaises(UsageUnavailable):
-            self.runtime.refresh("account/chatgptAuthTokens/refresh", {"previousAccountId": "other"})
+            self.runtime.refresh({"previousAccountId": "other"})
         for profile in self.profiles.values():
             profile.tokens.assert_not_called()
 
     def test_refresh_uses_original_profile_for_requested_identity(self):
-        self.runtime.refresh("account/chatgptAuthTokens/refresh", {"previousAccountId": "company"})
+        self.runtime.refresh({"previousAccountId": "company"})
         self.profiles["company"].tokens.assert_called_once_with(force=True)
         self.profiles["personal"].tokens.assert_not_called()
 

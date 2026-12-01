@@ -95,7 +95,7 @@ def version_from_initialize(result):
 
 
 class Rpc:
-    def __init__(self, binary, home, socket_path=None, handler=None, notification=None, *, cancel=None):
+    def __init__(self, binary, home, socket_path=None, handlers=None, notification=None, *, cancel=None):
         self.process = self.websocket = None
         self.closing = threading.Event()
         self.reader_wakeup = None
@@ -109,12 +109,12 @@ class Rpc:
                 [str(binary), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=dict(os.environ, CODEX_HOME=str(home)),
             )
-        self.handler = handler
+        self.handlers = handlers or {}
         self.notification = notification
         self.pending = {}
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.handlers = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT)
+        self.handler_slots = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT)
         self.serial = 0
         self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -254,13 +254,18 @@ class Rpc:
                     del line
                     continue
                 if "method" in message and "id" in message:
-                    if not self.handlers.acquire(blocking=False):
+                    handler = self.handlers.get(message["method"])
+                    if handler is None:
+                        # 서버는 같은 요청을 구독한 모든 연결에 보내고 먼저 온 응답을 쓴다. 승인과
+                        # 입력 요청은 사용자가 TUI에서 답하도록 이 연결은 응답하지 않는다.
+                        continue
+                    if not self.handler_slots.acquire(blocking=False):
                         raise UsageUnavailable('Too many pending server requests')
                     if not HANDLER_CAPACITY.acquire(blocking=False):
-                        self.handlers.release()
+                        self.handler_slots.release()
                         raise UsageUnavailable('Server request workers are busy')
                     worker = threading.Thread(target=Rpc.respond, args=(
-                        weakref.ref(self), self.handler, self.closing, self.handlers, message), daemon=True)
+                        weakref.ref(self), handler, self.closing, self.handler_slots, message), daemon=True)
                     try:
                         with self.lock:
                             self.workers.add(worker)
@@ -268,7 +273,7 @@ class Rpc:
                     except RuntimeError:
                         with self.lock:
                             self.workers.discard(worker)
-                        self.handlers.release()
+                        self.handler_slots.release()
                         HANDLER_CAPACITY.release()
                         raise
                 elif "id" in message:
@@ -335,13 +340,13 @@ class Rpc:
     @staticmethod
     def respond(owner, handler, cancelled, slots, message):
         try:
-            if handler is None or cancelled.is_set():
-                raise UsageUnavailable("No handler for this server request")
-            args = (message["method"], message.get("params") or {})
+            if cancelled.is_set():
+                raise UsageUnavailable("Connection closed before the server request was handled")
+            params = message.get("params") or {}
             if 'cancel' in inspect.signature(handler).parameters:
-                result = handler(*args, cancel=cancelled)
+                result = handler(params, cancel=cancelled)
             else:
-                result = handler(*args)
+                result = handler(params)
             reply = {"id": message["id"], "result": result}
         except Exception:
             reply = {"id": message["id"], "error": {
