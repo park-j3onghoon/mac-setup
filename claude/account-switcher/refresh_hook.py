@@ -10,7 +10,7 @@ continue prompt once the Mac is awake. Set ACCOUNT_SWITCHER_STATE_DIR to use ano
 directory (tests).
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -58,79 +58,97 @@ def transcript_hint(session_id, value):
 
 
 def hook():
-    """Never fail or block a turn: any problem just skips the restart."""
+    """Never fail or block a turn: a problem only skips the helpers, and its name goes to the restart
+    log."""
+    state = session_id = None
     try:
         payload = json.load(sys.stdin)
+        session_id = payload.get('session_id')
         state = State(state_dir())
-        terminal_name = configured_terminal(state)
+        start_helpers(payload, state)
+    except (SessionEnded, SwitcherError, OSError, ValueError, subprocess.SubprocessError) as failure:
+        if state is not None:
+            with suppress(SwitcherError, OSError):
+                record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+    return 0
+
+
+def start_helpers(payload, state):
+    """Start the helpers this turn end calls for: a restart after a switch or a limit stop, and a resume
+    after an interruption."""
+    terminal_name = configured_terminal(state)
+    try:
+        terminal = pick('terminal', terminal_name, TERMINALS)()
+    except ValueError:
+        record_outcome(state, payload.get('session_id'), 'config_error:terminal')
+        return
+    session_id, pane = payload.get('session_id'), terminal.pane_in(os.environ)
+    if (not isinstance(session_id, str) or not session_id.replace('-', '').isalnum() or not pane
+            or os.environ.get('TMUX') or os.environ.get('STY')
+            or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
+        return
+    try:
+        start_watcher_if_due(state)
+    except (SwitcherError, OSError, ValueError) as failure:
+        record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+    managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
+    managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
+    if managed_pid.isdecimal():
         try:
-            terminal = pick('terminal', terminal_name, TERMINALS)()
-        except ValueError:
-            record_outcome(state, payload.get('session_id'), 'config_error:terminal')
-            return 0
-        session_id, pane = payload.get('session_id'), terminal.pane_in(os.environ)
-        if (not isinstance(session_id, str) or not session_id.replace('-', '').isalnum() or not pane
-                or os.environ.get('TMUX') or os.environ.get('STY')
-                or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
-            return 0
+            managed = read_json(Path.home() / '.claude/sessions' / f'{managed_pid}.json')
+        except (FileNotFoundError, ValueError):
+            managed = {}
+        managed_session |= managed.get('sessionId') == session_id
+    restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
+    hint = transcript_hint(session_id, payload.get('transcript_path'))
+    restart.transcript = hint
+    pending = restart.pending()
+    # limited() first: needed() runs ps, which timed out when many sessions stopped at a
+    # limit at once (2026-11-16 11:08).
+    # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
+    # transcript still ended with the prompt). Its own error text tells a limit stop, and any
+    # other failure starts the resume helper, which reads the transcript later.
+    failed = payload.get('hook_event_name') == 'StopFailure'
+    error = payload.get('last_assistant_message') if failed else None
+    try:
+        limited = (isinstance(error, str) and bool(LIMIT_ERROR.search(error))
+                   or restart.limited(retry_replacement=False))
+        interrupted = not limited and (failed or restart.interrupted())
+        switching = pending or switch_pending(restart.state, time.time())
+        if not (limited or interrupted or switching):
+            return
         try:
-            start_watcher_if_due(state)
-        except (SwitcherError, OSError, ValueError) as error:
-            record_outcome(state, session_id, f'hook_error:{type(error).__name__}')
-        managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
-        managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
-        if managed_pid.isdecimal():
-            try:
-                managed = read_json(Path.home() / '.claude/sessions' / f'{managed_pid}.json')
-            except (FileNotFoundError, ValueError):
-                managed = {}
-            managed_session |= managed.get('sessionId') == session_id
-        restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
-        hint = transcript_hint(session_id, payload.get('transcript_path'))
-        restart.transcript = hint
-        pending = restart.pending()
-        # limited() first: needed() runs ps, which timed out when many sessions stopped at a
-        # limit at once (2026-11-16 11:08).
-        # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
-        # transcript still ended with the prompt). Its own error text tells a limit stop, and any
-        # other failure starts the resume helper, which reads the transcript later.
-        failed = payload.get('hook_event_name') == 'StopFailure'
-        error = payload.get('last_assistant_message') if failed else None
-        interrupted = False
-        try:
-            limited = (isinstance(error, str) and bool(LIMIT_ERROR.search(error))
-                       or restart.limited(retry_replacement=False))
-            interrupted = not limited and (failed or restart.interrupted())
-            switching = pending or switch_pending(restart.state, time.time())
-            if not (limited or interrupted or switching):
-                return 0
             restart.ancestors = hook_ancestors()
-            needed = limited or bool(pending) or restart.needed()
-        except SessionUnavailable:
-            # The Stop hook must return while a temporarily missing transcript is republished.
-            needed = True
+        except (OSError, subprocess.SubprocessError) as failure:
+            # Without the process chain a resume helper still finds the session by its id.
+            record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+            restart.ancestors = None
+        needed = limited or bool(pending) or restart.ancestors is not None and restart.needed()
         if managed_session:
             needed = False
             interrupted = interrupted and not pending and not restart.needed()
-        modes = [mode for mode, wanted in (('--resume', interrupted), ('--helper', needed))
-                 if wanted]
-        if not modes:
-            return 0
-        environment = os.environ.copy()
-        environment.pop('CLAUDE_SWITCHER_REGISTRY_PID', None)
-        environment.pop('CLAUDE_SWITCHER_TRANSCRIPT', None)
-        chain = restart.ancestors if isinstance(restart.ancestors, (list, tuple)) else hook_ancestors()
-        environment['CLAUDE_SWITCHER_ANCESTORS'] = ','.join(str(pid) for pid in chain)
-        environment['CLAUDE_SWITCHER_TERMINAL'] = terminal_name
-        if hint:
-            environment['CLAUDE_SWITCHER_TRANSCRIPT'] = str(hint)
-        if isinstance(restart.last_session, dict):
-            environment['CLAUDE_SWITCHER_REGISTRY_PID'] = str(restart.last_session['pid'])
-        for mode in modes:
-            launch([mode, session_id, pane], environment)
-    except (SessionEnded, SwitcherError, OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return 0
+    except SessionUnavailable as unavailable:
+        # A helper started without a readable registration waited 15 seconds and ended as session_ended
+        # (2026-11-26~27: 55 times for one session); the watcher's sweep takes up a session that stays
+        # stopped.
+        record_outcome(state, session_id, f'hook_unavailable:{unavailable}')
+        return
+    modes = [mode for mode, wanted in (('--resume', interrupted), ('--helper', needed))
+             if wanted]
+    if not modes:
+        return
+    environment = os.environ.copy()
+    for key in ('CLAUDE_SWITCHER_ANCESTORS', 'CLAUDE_SWITCHER_REGISTRY_PID', 'CLAUDE_SWITCHER_TRANSCRIPT'):
+        environment.pop(key, None)
+    if restart.ancestors is not None:
+        environment['CLAUDE_SWITCHER_ANCESTORS'] = ','.join(str(pid) for pid in restart.ancestors)
+    environment['CLAUDE_SWITCHER_TERMINAL'] = terminal_name
+    if hint:
+        environment['CLAUDE_SWITCHER_TRANSCRIPT'] = str(hint)
+    if isinstance(restart.last_session, dict):
+        environment['CLAUDE_SWITCHER_REGISTRY_PID'] = str(restart.last_session['pid'])
+    for mode in modes:
+        launch([mode, session_id, pane], environment)
 
 
 def configured_terminal(state):

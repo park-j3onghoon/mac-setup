@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 import refresh
-from test_refresh import (SESSION, SWITCHED_AT, FakeRunner, SessionFixture,
+from test_refresh import (SESSION, SURFACE, SWITCHED_AT, FakeRunner, SessionFixture,
                           limit_error, screen, user_text)
 
 
@@ -43,6 +43,28 @@ class HandoffTests(unittest.TestCase):
             self.restart.session()
         self.restart.ancestors = (202, 1)
         self.assertEqual(self.restart.session()['pid'], 202)
+
+    def restart_outside_the_process_chain(self, pane):
+        """A helper whose hook passed a process chain without the session process, which runs in pane."""
+        def runner(argv, **kwargs):
+            if argv[:2] == ['/bin/ps', '-E']:
+                return Mock(returncode=0, stdout=f'claude CMUX_SURFACE_ID={pane}\n')
+            return self.runner(argv, **kwargs)
+        self.restart.runner, self.restart.ancestors = runner, (999, 1)
+        return self.restart
+
+    def test_a_session_outside_the_hooks_process_chain_is_found_in_its_own_pane(self):
+        """훅이 넘긴 프로세스 줄에 세션 프로세스가 없어도, 그 대화의 등록이 이 창에서 돌면 도우미가 그 세션을 쓴다."""
+        restart = self.restart_outside_the_process_chain(SURFACE)
+
+        self.assertEqual(restart.session()['pid'], 101)
+
+    def test_a_session_of_another_pane_is_not_taken_for_this_one(self):
+        """같은 대화라도 다른 창에서 도는 프로세스면 이 창의 세션으로 쓰지 않고 등록을 더 기다린다."""
+        restart = self.restart_outside_the_process_chain('ANOTHER-PANE')
+
+        with self.assertRaises(refresh.SessionUnavailable):
+            restart.session()
 
     def test_initially_torn_registration_is_retryable(self):
         (self.fixture.home / 'sessions' / '101.json').write_bytes(b'{')

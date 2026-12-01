@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import refresh_hook
-from refresh import SessionEnded
+from refresh import SessionEnded, SessionUnavailable
 from storage import State, SwitcherError
 
 # Before setUp replaces it, so the once-a-minute rule itself can be tested.
@@ -300,17 +300,50 @@ class HookTests(unittest.TestCase):
         self.assertEqual((result, json.loads(log)['outcome']), (0, 'config_error:terminal'))
 
     def test_an_unreadable_settings_file_is_not_logged_as_a_terminal_error(self):
-        """설정 파일을 못 읽으면 다른 훅 오류처럼 조용히 넘기고, 터미널 이름 오류로 기록하지 않는다."""
-        # given
+        """설정 파일을 못 읽으면 다른 훅 오류처럼 예외 이름을 남기고, 터미널 이름 오류로 기록하지 않는다."""
         state = State(self.state_dir)
         (state.root / 'config.json').write_text('{"terminal": ')
         with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), \
                 patch('subprocess.Popen') as popen:
-            # when
             result = refresh_hook.hook()
-        # then
+
         popen.assert_not_called()
-        self.assertEqual((result, (state.root / refresh_hook.LOG).exists()), (0, False))
+        log = (state.root / refresh_hook.LOG).read_text()
+        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:JSONDecodeError'))
+
+    def test_an_unavailable_registration_starts_no_helper_and_is_logged(self):
+        """훅이 등록에서 자기 세션을 확인하지 못하면 15초 뒤 session_ended로 끝날 도우미를 띄우지 않고 이유를 남긴다."""
+        unavailable = SessionUnavailable('Waiting for the source process registration')
+        with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=unavailable, interrupted=True)), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        popen.assert_not_called()
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_unavailable:Waiting for the source process registration')
+
+    def test_a_failed_process_list_still_starts_the_resume_helper(self):
+        """ps -ax가 실패해도 끊긴 턴의 이어하기 도우미는 프로세스 줄 없이 띄우고, 실패를 남긴다."""
+        with patch.object(refresh_hook, 'hook_ancestors', side_effect=subprocess.TimeoutExpired('/bin/ps', 3)), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub(interrupted=True)), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual([call.args[0][-3] for call in popen.call_args_list], ['--resume'])
+        self.assertNotIn('CLAUDE_SWITCHER_ANCESTORS', popen.call_args.kwargs['env'])
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_error:TimeoutExpired')
+
+    def test_a_hook_error_is_logged_by_its_name(self):
+        """훅이 상태 파일을 못 읽는 등 다른 이유로 도우미를 못 띄우면 그 예외 이름을 남기고 턴은 그대로 끝낸다."""
+        stub = restart_stub(needed=True)
+        stub.return_value.pending.side_effect = OSError('Resource temporarily unavailable')
+        with patch.object(refresh_hook, 'SelfRestart', stub), patch('subprocess.Popen') as popen:
+            result = refresh_hook.hook()
+
+        popen.assert_not_called()
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:OSError'))
 
     def test_the_helper_gets_the_terminal_the_hook_chose(self):
         """훅이 고른 터미널 이름을 도우미에 넘겨, 그 사이 설정이 바뀌어도 둘이 같은 터미널을 쓴다."""

@@ -655,6 +655,8 @@ class SelfRestart:
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
                                self.last_session or self.registry_hint, self.ancestors)
+        if session is None and self.last_session is None and self.ancestors is not None:
+            session = self.session_in_pane()
         if session:
             self.last_session = session
         else:
@@ -674,6 +676,15 @@ class SelfRestart:
             if result.returncode == 0 and result.stdout.strip() != self.last_session['procStart']:
                 raise SessionEnded
         return session
+
+    def session_in_pane(self):
+        """The conversation's one live registration while its process runs in this pane, though the hook's
+        process chain missed it (2026-11-26~27: 55 helpers of one session ended 21 seconds after its turn
+        ends)."""
+        session = live_session(self.config_home, self.session_id, self.runner)
+        if session and self.terminal.pane_in(process_environment(session['pid'], self.runner)) == self.pane:
+            return session
+        return None
 
     def limited(self, *, retry_replacement=True):
         def check():
