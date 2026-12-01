@@ -9,12 +9,12 @@ import subprocess
 import sys
 import time
 
-from base import BINARY, SWITCH_GATE, is_switching_accounts
+from base import BINARY, SWITCH_GATE, is_switching_accounts, request_usage
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
 from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record, request_usage,
+from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record,
                    save, usage_history, wait_for_save)
 from unix_ws import UnixWebSocket
 
@@ -272,6 +272,11 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     keeps_directory = has_directory_option(arguments) or command_name(arguments) in ("resume", "fork")
     directory = [] if keeps_directory else ["-C", os.getcwd()]
     command = terminal_command(SOCKET, state.get("runtime_version"))
+    try:
+        from quota_dialogs import start_watcher
+        start_watcher()
+    except OSError as error:
+        print(f'[codex] Could not start quota dialog recovery: {error}', file=sys.stderr)
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
                            *shell_overrides(), *arguments], environment)
@@ -433,7 +438,7 @@ def wait_for_fresh_usage(state):
     """Ask the running supervisor for a new reading: the latest state, and whether it answered."""
     from service import running
     deadline = time.monotonic() + 150
-    requested = request_usage(RUNTIME, state, deadline)
+    requested = request_usage(RUNTIME, state.get('usage_request_at', 0), deadline)
     # A request can arrive during an existing poll. Budget for both polls.
     next_health_check = time.monotonic() + 1
     seen = file_identity(STATE_FILE)

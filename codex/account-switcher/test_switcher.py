@@ -23,6 +23,19 @@ from test_profiles import login
 from usage import handle_message, read_usage
 
 
+
+def setUpModule():
+    # launch_automatic starts the quota dialog watcher inside cmux (these tests may run in a cmux pane); a test
+    # must not start a real one against the real cmux socket and ~/.codex-auto.
+    global QUOTA_WATCHER
+    QUOTA_WATCHER = patch('quota_dialogs.start_watcher')
+    QUOTA_WATCHER.start()
+
+
+def tearDownModule():
+    QUOTA_WATCHER.stop()
+
+
 class PolicyTest(unittest.TestCase):
     def test_personal_preference_keeps_automatic_fallback(self):
         """개인 계정을 먼저 쓰고 개인 한도에 도달하면 회사로 전환한다."""
@@ -454,13 +467,15 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["--remote", "unix://" + str(SOCKET), "--cd", "/chosen"])
 
     def test_session_in_a_cmux_tab_passes_the_tab_to_its_shell_commands(self):
-        with patch("service.ensure", return_value={"active": "company"}), \
+        with patch("quota_dialogs.start_watcher") as watch, \
+             patch("service.ensure", return_value={"active": "company"}), \
              patch.dict(launcher.os.environ, {"CMUX_SURFACE_ID": "SURFACE-1",
                                               "CMUX_SOCKET_CAPABILITY": "v1.CAP"}, clear=True), \
              patch.object(launcher.os, "getpid", return_value=4321), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
                 account_launch.launch_automatic(["--cd", "/chosen"])
+        watch.assert_called_once_with()
         self.assertEqual(run.call_args.args[1][1:], [
             "--remote", "unix://" + str(SOCKET),
             "-c", 'shell_environment_policy.set.CMUX_SURFACE_ID="SURFACE-1"',

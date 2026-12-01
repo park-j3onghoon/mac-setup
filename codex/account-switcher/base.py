@@ -6,6 +6,7 @@ import한다(12-01 점검 P-082, P-071).
 
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -58,6 +59,47 @@ def save(value, path=STATE_FILE, *, durable=False):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+# Several terminals that hit the limit at once ask once: a request the supervisor has not answered for this
+# long is reused (2026-12-01: many automatic sessions stopped at the same limit).
+USAGE_REQUEST_COALESCE_SECONDS = 15
+
+
+def request_usage(directory, acknowledged=0, deadline=None, *, coalesce=False):
+    """Ask the supervisor for an immediate usage lookup; the request time, always later than an earlier
+    request and than acknowledged (its state's usage_request_at). deadline (time.monotonic) bounds the
+    wait for the lock. With coalesce, an unanswered request from the last USAGE_REQUEST_COALESCE_SECONDS is
+    reused, and acknowledged comes from the supervisor's state file."""
+    directory = Path(directory)
+    path = directory / 'usage-request.json'
+    with (directory / 'usage-request.lock').open('a') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise UsageUnavailable('Timed out waiting for the local switcher lock') from None
+                time.sleep(.05)
+        if coalesce:
+            acknowledged = read_record(directory / STATE_FILE.name).get('usage_request_at', 0)
+        previous = max(acknowledged, read_record(path).get('requested_at', 0))
+        now = time.time()
+        if coalesce and previous > acknowledged and 0 <= now - previous < USAGE_REQUEST_COALESCE_SECONDS:
+            return previous
+        requested = max(now, math.nextafter(previous, math.inf))
+        save({'requested_at': requested}, path)
+        return requested
+
+
+def read_record(path):
+    """A small JSON object file; {} when it is missing or not an object (the next save replaces it)."""
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def is_switching_accounts(gate):

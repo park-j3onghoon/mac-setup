@@ -16,7 +16,8 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
-from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, request_usage, wait_for_save
+from base import request_usage
+from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, wait_for_save
 
 
 LABEL = 'local.codex-account-switcher'
@@ -286,7 +287,7 @@ def ensure(settings):
             raise UsageUnavailable(f"Automatic account service could not start ({unready_reason(state)})")
         if not requested and not state.get('active') and running(state):
             # 첫 조회가 실패해 로그인 전인 서버는 다음 정기 조회(최대 60초)를 기다리지 않고 바로 다시 조회하게 한다.
-            request_usage(RUNTIME, state, deadline)
+            request_usage(RUNTIME, state.get('usage_request_at', 0), deadline)
             requested = True
         wait_for_save(STATE_FILE, seen, 1)
     raise UsageUnavailable(f"Automatic account service is not ready ({unready_reason(state)}); saved logins are unchanged")

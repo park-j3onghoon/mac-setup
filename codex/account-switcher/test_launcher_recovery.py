@@ -21,6 +21,19 @@ from switchcore.policy import StrictPriorityPolicy
 from test_profiles import login
 
 
+
+def setUpModule():
+    # launch_automatic starts the quota dialog watcher inside cmux (these tests may run in a cmux pane); a test
+    # must not start a real one against the real cmux socket and ~/.codex-auto.
+    global QUOTA_WATCHER
+    QUOTA_WATCHER = patch('quota_dialogs.start_watcher')
+    QUOTA_WATCHER.start()
+
+
+def tearDownModule():
+    QUOTA_WATCHER.stop()
+
+
 class LauncherRecoveryTests(unittest.TestCase):
     def test_directory_is_an_option_only_before_separator(self):
         self.assertFalse(account_launch.has_directory_option(['--', '-C shopping list']))

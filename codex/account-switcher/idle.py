@@ -21,8 +21,8 @@ import threading
 import time
 import uuid
 
-from base import (DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
-                  peer_process, save)
+from base import (DRAIN_REPORT, RUNTIME, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
+                  peer_process, request_usage, save)
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -630,6 +630,15 @@ class Proxy:
             return
         params = message.get("params") or {}
         thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
+        if side == 'server' and message.get('method') == 'turn/completed':
+            turn = params.get('turn') or {}
+            if turn.get('status') == 'failed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
+                # The server sends this to the terminal's subscribers; the supervisor may have released its own
+                # subscription to the thread, so it learns of the limit only from here.
+                try:
+                    request_usage(RUNTIME, coalesce=True)
+                except (OSError, UsageUnavailable):
+                    pass  # The periodic lookup still sees the limit, and the failure goes to the terminal.
         if side == 'server' and message.get('method') == 'thread/closed':
             with self.unsubscribe_lock:
                 if thread_id in self.idle.sleeping:

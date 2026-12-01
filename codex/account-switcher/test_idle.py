@@ -206,6 +206,26 @@ class IdleTest(unittest.TestCase):
 
 
 class ProxyTest(unittest.TestCase):
+    def test_foreground_limit_failure_requests_a_usage_check_and_reaches_the_terminal(self):
+        """터미널 턴이 한도 소진으로 끝나면 중계기가 감독에 사용량 재조회를 한 번 요청하고, 15초 안의 같은 실패는
+        아직 처리 안 된 요청을 합치며, 실패 알림은 그대로 터미널에 간다."""
+        with tempfile.TemporaryDirectory() as directory, patch('idle.RUNTIME', Path(directory)):
+            failure = {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {
+                'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}}}
+            payload = json.dumps(failure).encode()
+            self.proxy.receive('server', payload)
+            first = base.read_record(Path(directory) / 'usage-request.json')
+            self.proxy.receive('server', payload)
+
+            self.assertGreater(first.get('requested_at', 0), 0)
+            self.assertEqual(base.read_record(Path(directory) / 'usage-request.json'), first)
+            self.assertEqual(self.proxy.events.get_nowait()[1], payload)
+
+            base.save({'usage_request_at': first['requested_at']}, Path(directory) / 'account-switcher.json')
+            self.proxy.receive('server', payload)
+            self.assertGreater(base.read_record(Path(directory) / 'usage-request.json')['requested_at'],
+                               first['requested_at'])
+
     def test_failed_idle_check_does_not_delay_other_threads(self):
         """첫 대화 조회 실패 뒤에도 다른 유휴 대화는 다음 점검에서 바로 검사한다."""
         self.proxy.initialized = True
