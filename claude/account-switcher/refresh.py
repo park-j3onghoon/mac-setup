@@ -11,6 +11,7 @@ ends normally starts the count again.
 
 import contextlib
 from datetime import datetime
+import functools
 import getpass
 import hashlib
 import json
@@ -87,6 +88,8 @@ WAIT_STEP_SECONDS = 3
 # helpers of the 2026-11-30 12:21 switch finished within 24 seconds, and one that gave up on a slow
 # read-screen left its session on the old account for 2.6 hours.
 RETRY_SECONDS = 30
+# The default Keychain that holds Claude's login (`security default-keychain`).
+KEYCHAIN_FILE = Path.home() / 'Library/Keychains/login.keychain-db'
 # How long a registered process ps confirmed is taken for the same process without asking ps again. A
 # process that exits drops its registry file, so only one that crashed is found this much later.
 CONFIRM_SECONDS = 600
@@ -620,10 +623,16 @@ def session_transcript(config_home, entry):
     the newest one of the session in any project folder (51 on 2026-12-01)."""
     projects = Path(config_home) / 'projects'
     if isinstance(entry.get('cwd'), str):
-        path = projects / re.sub(r'[^A-Za-z0-9]', '-', entry['cwd']) / f"{entry['sessionId']}.jsonl"
+        path = project_folder(projects, entry['cwd']) / f"{entry['sessionId']}.jsonl"
         if path.is_file():
             return path
     return max(projects.glob(f"*/{entry['sessionId']}.jsonl"), key=lambda item: item.stat().st_mtime_ns)
+
+
+def project_folder(projects_dir, cwd):
+    """The folder Claude Code keeps a directory's transcripts in: every character but letters and digits
+    becomes a dash (/Users/me/repo → -Users-me-repo)."""
+    return Path(projects_dir) / re.sub(r'[^A-Za-z0-9]', '-', cwd)
 
 
 def stop_mode(state, session_id, last):
@@ -779,15 +788,36 @@ def background_work(session, children, projects_dir, now, runner=subprocess.run,
     # with an earlier process (2026-11-23: 22c0f27e kept agents killed on 11-13).
     started = session.get('startedAt', 0) / 1000
     return any(path.stat().st_mtime >= started and not finished_agent(path)
-               for path in Path(projects_dir).glob(f"*/{session['sessionId']}/subagents/*.jsonl"))
+               for path in subagent_transcripts(projects_dir, session))
+
+
+def subagent_transcripts(projects_dir, session):
+    """The transcripts of the session's subagents: beside its transcript in the project folder of its
+    directory, else in any project folder."""
+    if isinstance(session.get('cwd'), str):
+        folder = project_folder(projects_dir, session['cwd'])
+        if (folder / f"{session['sessionId']}.jsonl").is_file():
+            return (folder / session['sessionId'] / 'subagents').glob('*.jsonl')
+    return Path(projects_dir).glob(f"*/{session['sessionId']}/subagents/*.jsonl")
 
 
 def finished_agent(path):
     """Claude Code marks an agent that ended, failed or was stopped `finished` in its meta file and
     drops the mark when SendMessage resumes it (2026-11-23: 1,016 of 1,036 agents of two weeks; the
     other 20 were 7 resumed after a completion notice and 13 cut off with their process)."""
+    meta = path.with_suffix('.meta.json')
     try:
-        return json.loads(path.with_suffix('.meta.json').read_text()).get('finished') is True
+        return marked_finished(meta, meta.stat().st_mtime_ns)
+    except FileNotFoundError:
+        return False
+
+
+@functools.lru_cache(maxsize=4096)
+def marked_finished(meta, mtime_ns):
+    """The meta file's `finished` mark; mtime_ns keys the cache, so a waiting helper reads a meta file
+    again only after Claude Code rewrote it."""
+    try:
+        return json.loads(meta.read_text()).get('finished') is True
     except (FileNotFoundError, ValueError):
         return False
 
@@ -829,6 +859,7 @@ class SelfRestart:
         self.last_resumed = None
         self.last_failure = None
         self.confirmed = {}
+        self.no_login_seen = None
         self.receipt = receipt_name(session_id, pane)
         self.relaunching = 'relaunch-' + self.receipt.removeprefix('handoff-')
 
@@ -1140,13 +1171,20 @@ class SelfRestart:
         # entry (2026-11-24 11:17: the transcript still ended with the prompt), so look later.
         self.sleep(RESUME_GAP_SECONDS)
 
+        read = {}
+
         def due():
             path = self.transcript_path()
             try:
-                entry, (attempts, total) = last_entry(path), prompt_counts(path, RESUME_PROMPT)
+                # A long cut turn is walked again only once the transcript grew or changed.
+                info = path.stat()
+                stamp = (path, info.st_size, info.st_mtime_ns)
+                if read.get('stamp') != stamp:
+                    read.update(stamp=stamp, entry=last_entry(path), counts=prompt_counts(path, RESUME_PROMPT))
             except FileNotFoundError:
                 self.transcript = None
                 raise SessionUnavailable('Session transcript is being replaced') from None
+            entry, (attempts, total) = read['entry'], read['counts']
             if is_api_error(entry) and not is_interruption(entry):
                 return f"resume_skipped:{entry.get('apiError') or entry.get('error')}"
             if not is_interruption(entry) or entry == self.last_resumed:
@@ -1188,14 +1226,24 @@ class SelfRestart:
 
     def login_stored(self):
         """True while Claude's stored login holds an access token. A locked Keychain counts as none:
-        `security` would ask for its password."""
+        `security` would ask for its password. After a read finds none, the item is read again once the
+        Keychain file changed (a login stores it there) or CONFIRM_SECONDS passed: a helper read the
+        whole item every 3 to 30 seconds for up to 8 hours."""
+        try:
+            stamp = (KEYCHAIN_FILE.stat().st_mtime_ns, int(self.monotonic() // CONFIRM_SECONDS))
+        except FileNotFoundError:  # another default Keychain: read every time
+            stamp = None
+        if stamp is not None and stamp == self.no_login_seen:
+            return False
         try:
             if self.keychain is None:
                 self.keychain = Keychain(False)
             login = NativeKeychain(self.keychain, getpass.getuser(), self.runner).read().get('claudeAiOauth')
         except KeychainError:
             return False
-        return isinstance(login, dict) and bool(login.get('accessToken'))
+        stored = isinstance(login, dict) and bool(login.get('accessToken'))
+        self.no_login_seen = None if stored else stamp
+        return stored
 
     def answerable(self):
         """The session not answering, with an empty prompt; a dialog such as a permission prompt

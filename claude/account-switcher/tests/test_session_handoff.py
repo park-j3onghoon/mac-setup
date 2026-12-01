@@ -1,8 +1,9 @@
 import io
 import json
+from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import refresh
 from test_refresh import (SESSION, SWITCHED_AT, FakeRunner, SessionFixture,
@@ -70,6 +71,21 @@ class HandoffTests(unittest.TestCase):
         self.fixture.transcript({'type': 'queue-operation', 'operation': 'enqueue', 'content': notice})
         self.fixture.subagent({'agentType': 'general-purpose'})
         self.assertTrue(self.agent_busy())
+
+    def test_agents_are_looked_up_beside_the_transcript_and_a_finished_mark_is_read_once(self):
+        """하위 에이전트는 세션 대화 기록 옆 폴더에서 찾고(다른 프로젝트 폴더를 훑지 않음), 끝난 표시는 meta 파일이 바뀔 때까지 다시 읽지 않는다."""
+        self.fixture.transcript(user_text('리뷰해 줘'))
+        self.fixture.subagent({'finished': True})
+        decoy = self.fixture.home / 'projects' / '-Users-elsewhere' / SESSION / 'subagents'
+        decoy.mkdir(parents=True)
+        (decoy / 'agent-old.jsonl').write_text('{}\n')
+        session = {'pid': 101, 'sessionId': SESSION, 'startedAt': 0, 'cwd': '/Users/test'}
+
+        with patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as reads:
+            busy = [refresh.background_work(session, {}, self.restart.projects, SWITCHED_AT, Mock()) for _ in range(2)]
+
+        self.assertEqual(busy, [False, False])
+        self.assertEqual(len([call for call in reads.call_args_list if call.args[0].name.endswith('.meta.json')]), 1)
 
     def test_agent_left_by_an_earlier_process_is_not_busy(self):
         self.fixture.subagent({}, written=SWITCHED_AT - 60)

@@ -1401,6 +1401,44 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
         self.assertGreaterEqual(typed_at[0], signed_in_at)
 
+    def test_a_helper_waiting_for_a_login_reads_the_keychain_item_only_after_the_keychain_changed(self):
+        """로그인을 기다리는 동안 저장된 로그인을 30초마다 통째로 읽지 않고, 키체인 파일이 바뀌었을 때(어느 세션의 /login)와 10분마다만 읽는다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_expired())
+        keychain_file = Path(self.tmp.name) / 'login.keychain-db'
+        keychain_file.write_text('')
+        os.utime(keychain_file, ns=(1, 1))
+        normal, reads, typed_at = FakeRunner(fixture), [], []
+        signed_in_at = fixture.clock() + 3600
+        fixture.clock.at(signed_in_at, lambda: os.utime(keychain_file, ns=(2, 2)))
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                reads.append(fixture.clock())
+                return stored_login('new-access' if fixture.clock() >= signed_in_at else '')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock)
+        with patch('refresh.KEYCHAIN_FILE', keychain_file):
+            outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertLessEqual(len(reads), 8)
+        self.assertLessEqual(typed_at[0] - signed_in_at, 30)
+
+    def test_a_resume_helper_walks_the_cut_turn_once_while_the_transcript_stays(self):
+        """이어하기 도우미는 기다리는 동안 대화 기록이 그대로면 잘린 턴을 확인마다 다시 거꾸로 읽지 않는다."""
+        fixture = self.fixture(user_text('작업해 줘'), interruption())
+        drafting = FakeRunner(fixture)
+        drafting.screen_text = screen('❯ 아직 쓰는 중')
+
+        with patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            outcome = fixture.restart(drafting).resume()
+
+        self.assertEqual((outcome, walks.call_count), ('resume_not_ready', 1))
+
     def test_a_locked_keychain_is_not_read_until_it_unlocks(self):
         """키체인이 잠긴 동안에는 저장된 로그인을 읽지 않고(읽으면 security가 잠금 해제 창을 띄운다) 기다리다가, 풀리면 이어하기 문구를 넣는다."""
         fixture = self.fixture(user_text('작업해 줘'), login_expired())
