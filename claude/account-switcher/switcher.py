@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import plistlib
+import random
 import re
 import shlex
 import shutil
@@ -40,6 +41,7 @@ HALT_POLL_SECONDS = 300
 DEFAULT_STATE = Path(__file__).resolve().parents[2] / 'private/claude/account-switcher'
 ENROLL_SECONDS = 300
 LOG_BYTES = 1024 * 1024
+RATE_LIMIT_JITTER = .1
 
 
 def parser():
@@ -219,6 +221,8 @@ def tick_once(app, apply, last_outcome):
     if report['reason'] == 'waiting_for_operation':
         return report, 5, outcome
     delay = app.next_delay(time.time()) if apply else app.next_delay(time.time(), report)
+    if 'http_429' in report['errors'].values():
+        delay += random.uniform(0, RATE_LIMIT_JITTER * delay)
     return report, delay, outcome
 
 
