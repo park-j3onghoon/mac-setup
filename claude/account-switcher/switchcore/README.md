@@ -64,7 +64,7 @@
 - `threshold`: 1~100 사이의 숫자다.
 - 우선 계정은 이 파일이 아니라 `~/.codex-auto/preference.json`으로 고른다.
 - 폴더와 파일이 링크이거나 내 소유가 아니면 읽지 않는다. 폴더는 시작할 때 0700으로 맞춘다.
-- 잘못된 값이 있으면 실행기는 고칠 값을 알려 주고 멈춘다. `CODEX_ACCOUNT`로 계정을 고른 실행도 멈추고, `CODEX_HOME`을 직접 준 실행만 이 파일을 읽지 않고 돈다. 감독은 상태 파일에 `status: failed`와 `settings_error`를 남긴다.
+- 잘못된 값이 있으면 실행기는 고칠 값을 알려 주고 멈춘다. `CODEX_ACCOUNT`로 계정을 고른 실행도 멈춘다. `CODEX_HOME`을 직접 준 실행과 계정을 고르지 않는 실행(`--help`, `--version`, `--remote`, `CODEX_ACCOUNT` 없이 준 로컬 모델 옵션, `codex update`, `codex --account-stop`)만 이 파일을 읽지 않고 돈다. 감독은 상태 파일에 `status: failed`와 `settings_error`를 남기고 정상 종료해 launchd가 다시 띄우지 않는다. 고친 뒤 `codex`를 실행하면 실행기가 멈춘 감독을 다시 띄운다. 감독은 설정을 읽으면 지난 `settings_error`를 지운다.
 - 홈을 다른 워크스페이스가 든 폴더로 바꾸면, 그 이름을 `codex --account-register company`(또는 `personal`)로 다시 등록할 때까지 그 계정을 쓰지 않는다(`degraded`).
 
 ### 설정을 바꾼 뒤
@@ -115,7 +115,7 @@ TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}
 
 switchcore 안에서는 상대 import만 쓰고 파일 경로를 만들지 않는다. Codex 폴더에 `policy.py`와 `usage.py`가 따로 있어서 맨이름 import는 폴더마다 다른 파일로 풀린다. 심링크로 불린 모듈의 `__file__`은 Codex 쪽 경로이고 `resolve()`하면 이 폴더라서, 파일 경로도 어느 쪽으로 만드느냐에 따라 달라진다. 그래서 switchcore 테스트는 두 전환기 폴더에서 모두 돌린다.
 
-Python 3.10에서도 돌아야 한다(3.11 이후 API를 쓰지 않는다). Claude 서비스는 `service-install`을 실행한 Python으로, Codex 감독은 감독을 설치한 `codex` 실행의 Python 버전으로, Claude 훅은 `settings.json`의 훅 명령이 적은 Python으로, zsh의 Claude 관리 실행기는 `python@3.14`로, Codex 실행기는 PATH의 `python3`로 돌아 버전이 서로 다를 수 있다. 테스트는 그 컴퓨터에서 쓰는 버전 모두로 돌린다.
+Python 3.10에서도 돌아야 한다(3.11 이후 API를 쓰지 않는다). Claude 서비스는 `service-install`을 실행한 Python으로, Codex 감독은 감독을 처음 등록한 `codex` 실행의 Python 버전으로(그 실행 파일이 있는 동안), Claude 훅은 `settings.json`의 훅 명령이 적은 Python으로, zsh의 Claude 관리 실행기는 `python@3.14`로, Codex 실행기는 PATH의 `python3`로 돌아 버전이 서로 다를 수 있다. 테스트는 그 컴퓨터에서 쓰는 버전 모두로 돌린다.
 
 ```sh
 cd "$HOME/git/mac-setup/claude/account-switcher"
