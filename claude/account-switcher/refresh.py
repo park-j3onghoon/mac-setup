@@ -138,9 +138,11 @@ OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't
 STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
 # The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
 # 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
-# as many items as the terminal has rows, and Esc declines it like 「Stay」 (`declineValue: "stay"`).
+# as many items as the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc
+# declines it like 「Stay」 (`declineValue: "stay"`).
 BACKGROUND_QUESTION = 'Background work is running'
 SCHEDULED_TASK = 'scheduled task'
+HIDDEN_ITEMS = '… +'
 QUESTION_LINES = 60
 DECLINE_KEY = '\x1b'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
@@ -233,12 +235,13 @@ def offers_stop_tasks(screen):
 
 
 def lists_scheduled_task(screen):
-    """True when the `/exit` question lists a scheduled task, or its top is off the screen."""
+    """True when the `/exit` question lists a scheduled task or may hide one: its top is off the screen, or
+    it shortens its list, which hides scheduled tasks first (12-01 review 2)."""
     lines = [line.strip() for line in screen.splitlines()]
     if BACKGROUND_QUESTION not in lines:
         return True
     start = len(lines) - lines[::-1].index(BACKGROUND_QUESTION)
-    return any(line.startswith(SCHEDULED_TASK) for line in lines[start:])
+    return any(line.startswith((SCHEDULED_TASK, HIDDEN_ITEMS)) for line in lines[start:])
 
 
 def message_text(entry):

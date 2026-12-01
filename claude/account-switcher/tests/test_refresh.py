@@ -1307,6 +1307,18 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
+    def test_a_question_that_hides_part_of_its_list_is_declined(self):
+        """12-01 재시작 검토 2: 2.1.333은 `/exit` 질문 목록을 화면 높이에 맞춰 자르고 「… +N items」 한 줄로 줄이는데 예약 작업은 맨 끝이라 먼저 가려진다. 가려진 항목이 있으면 예약 작업이 있을 수 있다고 보고 「Exit and stop tasks」를 고르지 않는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=stop_tasks_question('  … +1 item'))
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
