@@ -120,6 +120,20 @@ def task_notification():
             'message': {'role': 'user', 'content': text}}
 
 
+def compaction(uuid='c0'):
+    """What auto-compaction leaves at the end of an idle session's transcript: its boundary and the
+    summary as a user entry (2026-11-28 15:15)."""
+    text = 'This session is being continued from a previous conversation that ran out of context.'
+    return [{'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'},
+            {'type': 'user', 'uuid': uuid, 'isCompactSummary': True, 'isVisibleInTranscriptOnly': True,
+             'message': {'role': 'user', 'content': text}}]
+
+
+def user_stop(text='[Request interrupted by user]'):
+    """The note Claude Code writes when the user presses Esc during a turn."""
+    return {'type': 'user', 'uuid': 's0', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}}
+
+
 class Clock:
     def __init__(self, now):
         self.now = now
@@ -575,6 +589,40 @@ class SelfRestartTests(unittest.TestCase):
         runner = FakeRunner(fixture)
         self.assertEqual(fixture.restart(runner).run(), 'restarted_and_continued')
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
+
+    def test_a_cut_turn_or_a_waiting_request_continues_also_behind_a_compaction_summary(self):
+        """연결이 끊긴 턴과 답을 받지 못한 요청은 재시작 뒤 이어서 하라고 넣는다. 그 뒤에 압축 요약이 붙어도 요약 앞의 항목으로 판단한다."""
+        waiting = dict(user_text('작업해 줘'), uuid='u1')
+        for entries in ([user_text('작업해 줘'), interruption('connection_failed')], [waiting],
+                        [assistant_text('끝났습니다.'), waiting, *compaction()]):
+            with self.subTest(entries=entries):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_turn_that_ended_before_a_compaction_or_the_user_stopped_gets_no_continue(self):
+        """11-28~30 전환에서 이어하기를 받은 9개 중 8개는 끝난 턴 뒤 쉬는 동안 압축된 대화였고, 하나는 사용자가 Esc로 멈춘 대화였다. 둘 다 `/restart`만 넣는다."""
+        rejected = {'type': 'user', 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'content': "The user doesn't want to proceed with this tool use."}]}}
+        answering = {'type': 'assistant', 'message': {'role': 'assistant', 'stop_reason': None,
+                                                      'content': [{'type': 'text', 'text': '확인하겠습니다.'}]}}
+        for entries in ([user_text('작업해 줘'), assistant_text('끝났습니다.'), *compaction()],
+                        [user_text('작업해 줘'), tool_call(), rejected, user_stop('[Request interrupted by user for tool use]')],
+                        [user_text('작업해 줘'), answering, user_stop(), task_notification()]):
+            with self.subTest(entries=entries):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
 
     def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
         from concurrent.futures import ThreadPoolExecutor

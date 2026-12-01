@@ -90,6 +90,8 @@ STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
 # limit stop (2026-11-16 11:08~11:09), so they do not mean the user asked to go on.
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
+# The note Claude Code writes when the user stops a turn with Esc, also 「… for tool use]」.
+USER_STOP = '[Request interrupted by user'
 # Dimmed hints Claude Code 2.1.331 puts in an empty prompt after an API error (`Tlo`); read-screen
 # returns them as plain text (2026-11-24: 「❯ Resend your message to try again」 after
 # connection_failed, the hint for every error in INTERRUPTIONS).
@@ -209,6 +211,28 @@ def last_entry(path):
         if (entry.get('type') == 'assistant' or entry.get('type') == 'user' and not is_generated(entry)
                 or limit_notice(entry)):
             return entry
+    return None
+
+
+def unfinished_entry(path):
+    """The newest entry of a turn that ended without an answer: an interruption, a tool call or a
+    request. A turn the user stopped ended on purpose. The summary compaction writes into an idle
+    session is no request, so the entry before it decides (2026-11-28~30: 8 of 9 continued sessions
+    had ended their turn before it)."""
+    for line in transcript_lines(path):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get('isCompactSummary') or entry.get('isVisibleInTranscriptOnly'):
+            continue
+        if entry.get('type') == 'user' and not is_generated(entry):
+            return None if message_text(entry).startswith(USER_STOP) else entry
+        if entry.get('type') == 'assistant':
+            cut = is_interruption(entry) or (entry.get('message') or {}).get('stop_reason') == 'tool_use'
+            return entry if cut else None
+        if limit_notice(entry):
+            return None
     return None
 
 
@@ -806,11 +830,12 @@ class SelfRestart:
         return outcome
 
     def unfinished_id(self):
-        entry = last_message(self.projects, self.session_id, self.transcript) or {}
-        if (is_interruption(entry) or entry.get('type') == 'user' and not is_generated(entry)
-                or (entry.get('message') or {}).get('stop_reason') == 'tool_use'):
-            return entry.get('uuid')
-        return None
+        try:
+            entry = unfinished_entry(self.transcript_path())
+        except (SessionUnavailable, FileNotFoundError):  # no transcript yet, or being replaced
+            self.transcript = None
+            return None
+        return entry and entry.get('uuid')
 
     def refusals(self):
         """Claude Code's refusals of `/restart` so far; none before the session has a transcript."""
