@@ -384,7 +384,7 @@ def run_runtimes(profiles, stop, state, settings):
             state.update(runtime_pid=runtime.pid, runtime_pid_start=runtime.pid_start,
                          runtime_version=runtime.client.version)
             if isinstance(runtime.active, str):
-                # 인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 기록해, 새 터미널이 바로 붙게 한다.
+                # 인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 기록해 새 터미널이 바로 붙게 한다.
                 state.update(active=runtime.active, updated_at=time.time())
                 save(state)
             if not monitor(runtime, profiles, stop, state, first_usage):

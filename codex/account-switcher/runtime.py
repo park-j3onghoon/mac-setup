@@ -197,7 +197,7 @@ def preserve_server_package(binary, home):
     cached, original = identity(current), identity(release)
     recorded = load(current / manifest)
     source = recorded.get('source')
-    # 기록한 그대로인 보관본은, 원본이 같거나 온전하지 않거나 기록보다 파일을 잃었으면(Homebrew가 지우는 중) 그대로 쓴다.
+    # 원본이 같거나 온전하지 않거나 기록보다 파일을 잃었으면(Homebrew가 지우는 중) 기록한 그대로인 보관본을 쓴다.
     if cached and cached == recorded.get('cache') and (
             original is None or original == source or isinstance(source, dict) and bool(source.keys() - original.keys())):
         return current / "bin" / installed.name
@@ -395,7 +395,7 @@ class Runtime:
         except UsageUnavailable as error:
             self.continuation_error = str(error)
         if self.socket.exists() and not self.socket.is_socket():
-            # 복원이나 수동 작업으로 생긴 파일·폴더는 지우지 않고 옮긴 뒤 그 자리에 새 서버를 띄운다.
+            # 복원이나 수동 작업으로 생긴 파일이나 폴더는 지우지 않고 옮긴 뒤 그 자리에 새 서버를 띄운다.
             displaced = self.socket.with_name(f'{self.socket.name}.not-socket-{time.time_ns()}')
             self.socket.rename(displaced)
             self.displaced_socket = str(displaced)
@@ -413,7 +413,7 @@ class Runtime:
                     self.observe_account()
                 except UsageUnavailable:
                     # 연결한 서버의 계정만 확인하지 못했으면 실행 중과 같이 계정을 모르는 보류 상태로
-                    # 인계하고, 감독의 첫 조회가 account_error로 남긴다. 연결조차 못 하면 시작 실패다.
+                    # 인계한다. 감독의 첫 조회가 account_error로 남긴다. 연결조차 못 하면 시작 실패다.
                     if self.client is None:
                         raise
                 if restore_account and self.active is None:
@@ -1121,8 +1121,8 @@ class Runtime:
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
             if isinstance(error, RpcRejected):
-                # 서버가 같은 실패 턴·계정·사용 주기로 다시 받아 줄 근거가 없다. 서버 교체(drain) 같은
-                # 일시 거절도 있어 감독 메모리에만 두고, 새 서버나 감독 재시작 뒤에는 한 번 더 보낸다.
+                # 서버가 같은 실패 턴과 계정과 사용 주기로 다시 받아 줄 근거가 없다. 서버 교체(drain) 같은
+                # 일시 거절도 있어 감독 메모리에만 둔다. 새 서버나 감독 재시작 뒤에는 한 번 더 보낸다.
                 self.rejected_continuations[thread_id] = [turn['id'], *period]
                 return
             if isinstance(error, ActivityChanged):
@@ -1141,9 +1141,9 @@ class Runtime:
             self.store_continuations()
 
     def experimental_list(self, request, method, params):
-        """0.169.0·0.172.0의 실험 API 목록을 읽는다.
+        """0.169.0과 0.172.0의 실험 API 목록을 읽는다.
 
-        서버에서 그 메서드가 없어졌으면 빈 목록으로 보고 thread/read 상태와 턴 확인만으로 판단하며, 상태에
+        서버에서 그 메서드가 없어졌으면 빈 목록으로 보고 thread/read 상태와 턴 확인만으로 판단하며 상태에
         남겨 확인이 줄었음을 알린다.
         """
         try:
@@ -1161,7 +1161,7 @@ class Runtime:
                 self.settled_threads[thread_id] = (client, time.monotonic() + 300)
 
     def profile_name(self, account):
-        """이어하기 기록의 계정(workspace ID, 없으면 프로필 이름)을 가진 프로필."""
+        """이어하기 기록의 계정(workspace ID나 그것이 없을 때의 프로필 이름)을 가진 프로필."""
         return next((name for name, profile in self.profiles.items() if account in (name, profile.account_id)), None)
 
     @staticmethod

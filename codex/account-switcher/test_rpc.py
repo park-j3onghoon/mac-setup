@@ -152,7 +152,7 @@ class RpcTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1)
 
     def test_server_requests_without_a_handler_are_left_to_other_connections(self):
-        """감독 연결은 토큰 갱신 요청에만 답하고, 하위 대화의 승인 요청은 TUI가 답하도록 응답하지 않는다."""
+        """감독 연결은 토큰 갱신 요청에만 답하고 하위 대화의 승인 요청은 TUI가 답하도록 응답하지 않는다."""
         with patch('rpc.UnixWebSocket', Socket):
             client = Rpc(None, None, '/fixture.sock',
                          {'account/chatgptAuthTokens/refresh': lambda params: {'accessToken': 'fixture'}})
@@ -175,7 +175,7 @@ class RpcTest(unittest.TestCase):
         self.assertEqual([message['id'] for message in transport.sent if 'method' not in message], ['refresh'])
 
     def test_rejection_of_an_unknown_method_is_marked_as_missing(self):
-        """서버가 모르는 메서드라고 거절하면 method_missing으로 표시하고, 대화 단위 거절은 표시하지 않는다."""
+        """서버가 모르는 메서드라고 거절하면 method_missing으로 표시하고 대화 단위 거절은 표시하지 않는다."""
         client, transport = connect()
         self.addCleanup(client.close)
         errors = {'unknown variant': {'code': -32600, 'message': 'Invalid request: unknown variant '
@@ -195,7 +195,7 @@ class RpcTest(unittest.TestCase):
         self.assertEqual(marks, {'unknown variant': True, 'method not found': True, 'thread rejection': False})
 
     def test_budget_shortened_read_timeouts_keep_the_connection(self):
-        """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고, 기본 제한시간 초과 두 번은 닫는다."""
+        """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고 기본 제한시간 초과 두 번은 닫는다."""
         client, _ = connect()
         self.addCleanup(client.close)
 

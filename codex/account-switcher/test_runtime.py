@@ -99,7 +99,7 @@ class HomeTest(unittest.TestCase):
                 server.close()
 
     def test_adopted_server_outside_the_saved_profiles_is_kept_for_the_monitor(self):
-        """감독이 다시 시작할 때 서버 계정이 등록 밖이어도 끝나지 않고, 실행 중과 같이 계정을 모르는 상태로 인계한다."""
+        """감독이 다시 시작할 때 서버 계정이 등록 밖이어도 끝나지 않고 실행 중과 같이 계정을 모르는 상태로 인계한다."""
         profiles = {'company': Mock(account_id='company')}
         with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
             server = Runtime(profiles, home=directory)
@@ -119,7 +119,7 @@ class HomeTest(unittest.TestCase):
                 server.close()
 
     def test_process_start_matches_saved_ps_values_without_running_ps(self):
-        """상태 파일에 남은 ps -o lstart 값과 같은 문자열을 ps 없이 만들고(다른 사용자의 프로세스 포함), 끝난 PID는 None이다."""
+        """상태 파일에 남은 ps -o lstart 값과 같은 문자열을 ps 없이 만들고(다른 사용자의 프로세스 포함) 끝난 PID는 None이다."""
         from runtime import process_start
         finished = subprocess.Popen(['/usr/bin/true'])
         finished.wait()
@@ -183,7 +183,7 @@ class HomeTest(unittest.TestCase):
                 spawn.assert_called_once()
 
     def test_new_server_socket_is_checked_every_10ms(self):
-        """새 서버를 띄운 뒤 소켓이 생겼는지 10ms마다 확인해, 서버를 시작할 때마다 평균 50ms를 그냥 기다리지 않는다."""
+        """새 서버를 띄운 뒤 소켓이 생겼는지 10ms마다 확인해 서버를 시작할 때마다 평균 50ms를 그냥 기다리지 않는다."""
         server = Runtime({}, home='/unused', binary=Path(sys.executable))
         with patch('runtime.prepare_home'), patch('runtime.preserve_server_package', return_value='/fixture'), \
                 patch.object(Path, 'exists', side_effect=[False, False, False, True]), \
@@ -416,7 +416,7 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual([p.name for p in (self.home / "app-server-packages").iterdir()], ["0.170.0"])
 
     def test_server_starts_without_an_undeclared_host_and_follows_the_repaired_cask(self):
-        """manifest가 선언하지 않은 host가 빠진 Cask로도 서버를 띄우고, Cask를 복구하면 같은 버전 보관본도 다시 만든다."""
+        """manifest가 선언하지 않은 host가 빠진 Cask로도 서버를 띄우고 Cask를 복구하면 같은 버전 보관본도 다시 만든다."""
         release = self.install("0.170.0")
         host = release / "bin" / "codex-code-mode-host"
         host.rename(self.root / "saved-host")
@@ -537,7 +537,7 @@ class IdleTest(unittest.TestCase):
                                   if call.args[0] != 'thread/loaded/list'], list(answers))
 
     def test_periodic_cleanup_checks_only_its_own_subscriptions_it_could_not_release(self):
-        """전체 loaded 스캔은 연결마다 한 번이고, 10분 주기에는 바빠서 못 놓은 자기 구독만 다시 확인한다."""
+        """전체 loaded 스캔은 연결마다 한 번만 한다. 10분 주기에는 바빠서 못 놓은 자기 구독만 다시 확인한다."""
         clock = [1000]
         busy = {'child': True}
         runtime = Runtime({})
@@ -711,7 +711,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual([params["threadId"] for params in self.started()], ["parent"])
 
     def test_failed_thread_does_not_starve_later_continuations(self):
-        """앞 대화의 재개가 거절돼도 배치는 실패하지 않고 뒤 대화를 계속하며, 거절된 대화는 같은 주기에 다시 보내지 않는다."""
+        """앞 대화의 재개가 거절돼도 배치는 실패하지 않고 뒤 대화를 계속하며 거절된 대화는 같은 주기에 다시 보내지 않는다."""
         from rpc import RpcRejected
         self.answer({'bad': ('idle', LIMITED), 'good': ('idle', {
             'data': [dict(LIMITED['data'][0], id='turn-good')]})})
@@ -789,7 +789,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual(len(self.started()), 2)
 
     def test_unconfirmed_continuation_is_reported_without_failing_later_batches(self):
-        """응답을 잃은 이어하기는 확인 필요 건수로만 남고, 그 대화가 loaded로 남아 있어도 다음 배치는 정상 완료한다."""
+        """응답을 잃은 이어하기는 확인 필요 건수로만 남고 그 대화가 loaded로 남아 있어도 다음 배치는 정상 완료한다."""
         self.answer({'t1': ('idle', LIMITED)})
         self.runtime.uncertain_continuations, self.runtime.continued = {'t1': 'turn-1'}, {'t1': 'turn-1'}
 
@@ -856,7 +856,7 @@ class SwitchingTest(unittest.TestCase):
                 release.set()
 
     def test_switch_wait_reads_the_busy_thread_before_rereading_every_loaded_thread(self):
-        """전환을 기다리는 동안 직전에 바빴던 대화가 아직 바쁘면 그 대화만 읽고, 쉬게 된 뒤에만 전체를 다시 읽는다."""
+        """전환을 기다리는 동안 직전에 바빴던 대화가 아직 바쁘면 그 대화만 읽고 쉬게 된 뒤에만 전체를 다시 읽는다."""
         busy = {'work'}
         def request(method, params=None, **kwargs):
             if method == 'thread/loaded/list':

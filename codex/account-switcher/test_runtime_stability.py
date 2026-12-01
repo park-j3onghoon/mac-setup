@@ -129,7 +129,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertIsNotNone(self.rt.server_binary)
 
     def test_stop_drains_only_the_verified_owner_of_the_shared_socket(self):
-        """정지 명령의 drain은 소켓 상대가 확인된 공유 서버에만 SIGHUP을 보내고, 서버가 없으면 아무것도 하지 않는다."""
+        """정지 명령의 drain은 소켓 상대가 확인된 공유 서버에만 SIGHUP을 보내고 서버가 없으면 아무것도 하지 않는다."""
         with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / 'auto.sock'
             self.assertIsNone(runtime.drain_shared_server(path))
@@ -197,7 +197,7 @@ class RuntimeStabilityTest(unittest.TestCase):
                 self.assertEqual('turn/start' in methods, continued)
 
     def test_missing_queue_list_falls_back_to_the_turn_checks_and_is_reported(self):
-        """실험 API인 thread/queue/list가 없어진 서버에서도 최신 턴 확인으로 이어하기를 계속하고, 없어진 메서드를 남긴다."""
+        """실험 API인 thread/queue/list가 없어진 서버에서도 최신 턴 확인으로 이어하기를 계속하고 없어진 메서드를 남긴다."""
         client = self.limited_client()
         normal = client.request.side_effect
         def without_queue(method, params, **kwargs):
@@ -214,7 +214,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual(self.rt.missing_methods, {'thread/queue/list'})
 
     def test_missing_background_terminal_list_falls_back_to_thread_status_in_cleanup(self):
-        """실험 API인 thread/backgroundTerminals/list가 없어지면 thread/read 상태로 쉬는 자기 구독을 놓고, 없어진 메서드를 남긴다."""
+        """실험 API인 thread/backgroundTerminals/list가 없어지면 thread/read 상태로 쉬는 자기 구독을 놓고 없어진 메서드를 남긴다."""
         def answer(method, params=None, **kwargs):
             if method == 'thread/backgroundTerminals/list':
                 missing = rpc.RpcRejected('Codex thread/backgroundTerminals/list failed')
@@ -240,7 +240,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual(saved['missing_methods'], ['thread/queue/list'])
 
     def test_goal_that_keeps_a_limited_thread_paused_is_checked_first_and_remembered(self):
-        """goal이 이어하기를 막는 한도 실패 대화는 경합 확인 전에 goal로 돌아오고, 다음 배치에서는 다시 읽지 않는다."""
+        """goal이 이어하기를 막는 한도 실패 대화는 경합 확인 전에 goal로 돌아오고 다음 배치에서는 다시 읽지 않는다."""
         client = self.limited_client(goal={'status': 'paused', 'updatedAt': 300}, started_at=200)
 
         self.rt.continue_thread('work', client)
@@ -263,7 +263,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
 
     def test_rejected_continuation_is_not_resent_until_the_quota_period_or_account_changes(self):
-        """서버가 거절한 이어하기는 예외로 올리지 않고, 같은 실패 턴·계정·사용 주기로는 다시 보내지 않는다."""
+        """서버가 거절한 이어하기는 예외로 올리지 않고 같은 실패 턴과 계정과 사용 주기로는 다시 보내지 않는다."""
         client = self.limited_client()
         normal = client.request.side_effect
         def reject(method, params, **kwargs):
@@ -283,7 +283,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual(state.load(self.rt.continuation_path), {})
 
     def test_unloaded_continuation_records_are_read_again_only_after_the_quota_period_changes(self):
-        """언로드된 대화의 이어하기 기록은 사용 주기가 바뀔 때만 다시 읽고, 지난 주기의 실패 기록은 지운다."""
+        """언로드된 대화의 이어하기 기록은 사용 주기가 바뀔 때만 다시 읽고 지난 주기의 실패 기록은 지운다."""
         self.rt.followups['followed'] = ['continuation', 'company', 0]
         self.rt.uncertain_continuations['uncertain'] = 'limited'
         client = Mock()
@@ -404,7 +404,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual((cached / 'voice').read_bytes(), b'voice')
 
     def test_package_requires_only_the_executables_its_manifest_declares(self):
-        """0.172.0 manifest가 선언한 entrypoint와 execServer만 요구해, 선언 없는 보조 실행 파일이 빠져도 보존한다."""
+        """0.172.0 manifest가 선언한 entrypoint와 execServer만 요구해 선언 없는 보조 실행 파일이 빠져도 보존한다."""
         cases = {'undeclared helper missing': ('codex', 'codex-exec-server'),
                  'declared exec server missing': ('codex', 'codex-code-mode-host')}
         for number, (case, present) in enumerate(cases.items()):
@@ -609,7 +609,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual([active for active, _ in self.run_once(server)], ['company'])
 
     def test_first_usage_poll_starts_while_the_shared_server_starts(self):
-        """첫 사용량 조회는 공유 서버가 뜨기를 기다리지 않고 함께 시작해, 감독의 첫 조회가 그 결과를 쓴다."""
+        """첫 사용량 조회는 공유 서버가 뜨기를 기다리지 않고 함께 시작해 감독의 첫 조회가 그 결과를 쓴다."""
         collecting, overlapped = threading.Event(), []
         def collect(_profiles):
             collecting.set()
@@ -623,7 +623,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual(polls, [(None, ({'company': 'fixture usage'}, {}))])
 
     def test_first_poll_uses_the_early_usage_unless_a_fresh_poll_was_requested(self):
-        """감독의 첫 조회는 미리 받은 사용량을 쓰고, 그사이 들어온 직접 조회 요청은 새로 조회해 답한다."""
+        """감독의 첫 조회는 미리 받은 사용량을 쓰고 그사이 들어온 직접 조회 요청은 새로 조회해 답한다."""
         early = Future()
         early.set_result(({'company': {'used_percent': 98, 'windows': {}, 'observed_at': 1000},
                            'personal': {'used_percent': 2, 'windows': {}, 'observed_at': 1000}}, {}))

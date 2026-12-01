@@ -16,7 +16,7 @@ WRITE_TIMEOUT = 30
 # macOS AF_UNIX stream은 보내는 쪽 송신 버퍼만큼만 한 번에 넘긴다(net.local.stream.sendspace 기본 8 KiB).
 SEND_BUFFER_BYTES = 1 << 20
 # 블로킹 소켓의 send가 버퍼가 비기를 기다리는 상한(struct timeval, 50ms). macOS의 AF_UNIX send는 빈 공간보다
-# 큰 쓰기에서 MSG_DONTWAIT을 무시하고 블록해서(2026-12-01 실측), 이 상한으로 쓰기 제한시간과 취소를 지킨다.
+# 큰 쓰기에서 MSG_DONTWAIT을 무시하고 블록한다(2026-12-01 실측). 이 상한으로 쓰기 제한시간과 취소를 지킨다.
 SEND_WAIT = struct.pack('qi4x', 0, 50_000)
 
 
@@ -41,7 +41,7 @@ def prepare_stream(connection):
 def write_all(connection, parts, deadline, cancel=None, guard=None):
     """먼저 보내고 버퍼가 차 있을 때만 기다린다.
 
-    소켓은 블로킹 그대로 둬 수신 스레드가 recv 한 번으로 기다리게 하고, send는 prepare_stream의 SO_SNDTIMEO만큼만
+    소켓은 블로킹 그대로 둬 수신 스레드가 recv 한 번으로 기다리게 한다. send는 prepare_stream의 SO_SNDTIMEO만큼만
     블록한다. stdio 파이프 descriptor는 non-blocking이다.
     """
     written = 0

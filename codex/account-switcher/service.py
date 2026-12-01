@@ -195,7 +195,7 @@ def install_registration(destination, watch):
 
 
 def stop_service():
-    """감독을 내리고 공유 서버를 drain하며, 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
+    """감독을 내리고 공유 서버를 drain하며 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
     target = f'gui/{os.getuid()}/{LABEL}'
     registration = service_plist()
     registration.with_suffix('.reload-pending').unlink(missing_ok=True)

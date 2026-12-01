@@ -56,7 +56,7 @@ NOTIFICATIONS = (
     "turn/moderationMetadata", "turn/plan/updated", "turn/started", "warning",
     "windows/worldWritableWarning", "windowsSandbox/setupCompleted",
 )
-# 유휴 판단과, 다른 연결의 로그인·로그아웃으로 바뀐 서버 계정을 알아채는 데 쓰는 작은 알림이다.
+# 유휴 판단과 다른 연결이 바꾼 서버 계정(로그인이나 로그아웃) 확인에 쓰는 작은 알림이다.
 OBSERVED_NOTIFICATIONS = (
     "account/updated", "thread/status/changed", "thread/started", "turn/started", "thread/queue/changed",
     "thread/goal/updated", "thread/goal/cleared", "turn/completed",
@@ -231,7 +231,7 @@ class Rpc:
                     return {'goal': None}
                 rejected = RpcRejected(f"Codex {method} failed")
                 # 0.172.0 app-server는 모르는 메서드를 요청 해석 오류로 거절한다(바이너리 문자열 「Invalid request: 」,
-                # 「unknown variant `」, 2026-12-01 확인). 표준 JSON-RPC의 -32601도 같은 뜻으로 받는다.
+                # 「unknown variant `」로 2026-12-01 확인). 표준 JSON-RPC의 -32601도 같은 뜻으로 받는다.
                 rejected.method_missing = (message['error'].get('code') == -32601
                                            or f'unknown variant `{method}`' in str(message['error'].get('message')))
                 if method == 'turn/interrupt':

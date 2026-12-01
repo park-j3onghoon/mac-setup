@@ -32,7 +32,7 @@ def connection(incoming=b""):
 
 class WebSocketTest(unittest.TestCase):
     def test_frames_are_sent_without_waiting_and_the_socket_stays_blocking(self):
-        """버퍼에 자리가 있으면 기다리지 않고 바로 보내고, 수신 스레드가 recv 한 번으로 기다리도록 소켓을 블로킹으로 둔다."""
+        """버퍼에 자리가 있으면 기다리지 않고 바로 보내고 수신 스레드가 recv 한 번으로 기다리도록 소켓을 블로킹으로 둔다."""
         left, right = socket.socketpair()
         self.addCleanup(left.close)
         self.addCleanup(right.close)
@@ -49,7 +49,7 @@ class WebSocketTest(unittest.TestCase):
         self.assertTrue(left.getblocking())
 
     def test_large_messages_cross_in_megabyte_chunks(self):
-        """송신 버퍼를 1 MiB로 키워, 큰 응답을 macOS 기본 8 KiB 조각으로 쪼개 받는 쪽을 수백 번 깨우지 않는다."""
+        """송신 버퍼를 1 MiB로 키워 큰 응답을 macOS 기본 8 KiB 조각으로 쪼개 받는 쪽을 수백 번 깨우지 않는다."""
         left, right = socket.socketpair()
         self.addCleanup(left.close)
         self.addCleanup(right.close)

@@ -37,7 +37,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
 
     def test_stop_boots_out_the_supervisor_drains_the_server_and_removes_the_registration(self):
-        """정지 명령은 감독을 내리고 공유 서버에 drain을 요청하며, 다음 로그인 때 다시 뜨지 않게 등록 파일을 지운다."""
+        """정지 명령은 감독을 내리고 공유 서버에 drain을 요청하며 다음 로그인 때 다시 뜨지 않게 등록 파일을 지운다."""
         with tempfile.TemporaryDirectory() as directory, patch('service.Path.home', return_value=Path(directory)):
             registration = service.service_plist()
             registration.parent.mkdir(parents=True)

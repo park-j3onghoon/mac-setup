@@ -128,7 +128,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(saved['last_external_change']['to'], 'personal')
 
     def test_unknown_server_account_rechecks_only_the_account_between_usage_polls(self):
-        """서버 계정을 모르는 동안 사용량은 우선 계정 기준 간격(10% → 540초)으로 조회하고, 계정만 60초마다 다시 확인한다."""
+        """서버 계정을 모르는 동안 사용량은 우선 계정 기준 간격(10% → 540초)으로 조회하고 계정만 60초마다 다시 확인한다."""
         rt = self.monitor_runtime()
 
         def observe():
@@ -328,7 +328,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(cached.read_bytes(), b'original')
 
     def test_new_release_is_preserved_by_cloning_without_hashing(self):
-        """새 버전 보관본은 원본과 사본을 해시하지 않고 만들며, 실행 파일과 리소스를 그대로 담는다."""
+        """새 버전 보관본은 원본과 사본을 해시하지 않고 만들며 실행 파일과 리소스를 그대로 담는다."""
         release = self.home / 'Caskroom/codex/2.0'
         (release / 'bin').mkdir(parents=True)
         (release / 'resources').mkdir()
