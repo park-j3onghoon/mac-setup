@@ -1183,11 +1183,13 @@ def start_proxy(upstream, delay):
     read_fd, write_fd = os.pipe()
     process = None
     try:
+        # macOS malloc otherwise keeps freed large blocks dirty for the proxy's whole life, 2 to 5 times
+        # each large message it relayed (measured 2026-12-01).
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), str(upstream), str(endpoint), str(delay),
              str(os.getpid()), str(write_fd)], pass_fds=(write_fd,),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            start_new_session=True, env=dict(os.environ, MallocSpaceEfficient='1'),
         )
         os.close(write_fd)
         write_fd = None
