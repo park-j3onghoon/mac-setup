@@ -5,6 +5,7 @@ import hashlib
 from contextlib import nullcontext
 from functools import lru_cache
 import os
+import select
 import selectors
 import socket
 import struct
@@ -20,6 +21,11 @@ SEND_BUFFER_BYTES = 1 << 20
 SEND_WAIT = struct.pack('qi4x', 0, 50_000)
 # A frame this small is copied once into a single send; a larger payload is not copied.
 SINGLE_WRITE = 16 << 10
+# 연결된 AF_UNIX 소켓은 보내는 쪽 송신 버퍼와 받는 쪽 수신 버퍼(기본 8 KiB) 모두에 이만큼 자리가 있을 때만 poll이
+# 쓰기 가능을 알린다(xnu sowriteable). 그때 이 크기까지의 프레임은 send 한 번에 다 들어가 기다리지 않는다.
+SEND_LOW_WATER = 2048
+# 가장 긴 WebSocket 프레임 머리(10바이트)와 마스크(4바이트).
+FRAME_OVERHEAD = 14
 
 
 @lru_cache(maxsize=256)
@@ -38,6 +44,7 @@ def wait_ready(objects, *, writing=False, timeout=None):
 def prepare_stream(connection):
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, SEND_WAIT)
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDLOWAT, SEND_LOW_WATER)
 
 
 def write_all(connection, parts, deadline, cancel=None, guard=None):
@@ -145,11 +152,7 @@ class UnixWebSocket:
                 raise TimeoutError("Codex socket deadline expired")
             self.socket.settimeout(remaining)
 
-    def send_frame(self, opcode, data, deadline=None, **options):
-        if deadline is not None and time.monotonic() >= deadline:
-            error = TimeoutError('Codex transport write deadline expired')
-            error.bytes_written = 0
-            raise error
+    def frame(self, opcode, data):
         length = len(data)
         if length < 126:
             header = bytes([0x80 | opcode, 0x80 | length])
@@ -159,8 +162,28 @@ class UnixWebSocket:
             header = bytes([0x80 | opcode, 0xFF]) + struct.pack("!Q", length)
         mask = os.urandom(4)
         masked = mask_payload(data, mask)
-        parts = (header + mask + masked,) if length <= SINGLE_WRITE else (header + mask, masked)
-        self.write(parts, deadline, **options)
+        return (header + mask + masked,) if length <= SINGLE_WRITE else (header + mask, masked)
+
+    def send_frame(self, opcode, data, deadline=None, **options):
+        if deadline is not None and time.monotonic() >= deadline:
+            error = TimeoutError('Codex transport write deadline expired')
+            error.bytes_written = 0
+            raise error
+        self.write(self.frame(opcode, data), deadline, **options)
+
+    def send_now(self, data):
+        """작은 메시지를 버퍼에 자리가 있을 때만 기다리지 않고 쓴다. 쓰지 못하면 아무것도 보내지 않고 BlockingIOError를 낸다.
+        macOS AF_UNIX의 send는 MSG_DONTWAIT을 무시하고 자리가 날 때까지 블록하므로 poll로 자리를 먼저 본다."""
+        if len(data) + FRAME_OVERHEAD > SEND_LOW_WATER or not self.lock.acquire(blocking=False):
+            raise BlockingIOError
+        try:
+            room = select.poll()
+            room.register(self.socket, select.POLLOUT)
+            if not room.poll(0):
+                raise BlockingIOError
+            write_all(self.socket, self.frame(1, data), time.monotonic() + WRITE_TIMEOUT)
+        finally:
+            self.lock.release()
 
     def write(self, parts, deadline=None, *, cancel=None, guard=None):
         deadline = time.monotonic() + WRITE_TIMEOUT if deadline is None else deadline

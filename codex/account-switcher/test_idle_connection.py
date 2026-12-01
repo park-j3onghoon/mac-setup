@@ -247,6 +247,65 @@ class ProxyConnectionTest(unittest.TestCase):
         self.assertEqual(during_switch, [])
         self.assertEqual(after_switch, submitted)
 
+    def test_mixed_traffic_keeps_each_direction_in_order_across_a_switch(self):
+        """중계기는 작은 메시지를 받은 스레드에서 바로 쓰고 큰 메시지와 자리를 기다리는 메시지 뒤의 메시지는 송신 스레드로
+        쓴다(12-01 점검 P-088, P-089). 두 길이 섞이고 계정 전환 표시가 켜졌다 꺼져도 방향마다 받은 순서를 지키고,
+        전환 중 turn/start부터의 터미널 메시지는 표시가 사라진 뒤에 서버에 간다. 그동안 서버 메시지는 계속 흐른다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        sizes = [40, 1900, 2100, 70000, 300, 16000, 10, 5000, 1200, 150000]
+        supervisor = Runtime({}, home=self.upstream.parent)
+        at_server, at_terminal = [], []
+        last_before_turn, first_held, all_arrived = threading.Event(), threading.Event(), threading.Event()
+
+        def message(method, number):
+            return json.dumps({"method": method, "params": {
+                "threadId": "saved-thread", "n": number, "pad": "x" * sizes[number % len(sizes)]}}).encode()
+
+        def collect_at_server():
+            for payload in server.messages():
+                at_server.append(json.loads(payload)["params"]["n"])
+                if at_server[-1] == 69:
+                    last_before_turn.set()
+                if at_server[-1] == 70:
+                    first_held.set()
+                if len(at_server) == 150:
+                    all_arrived.set()
+                    return
+
+        def collect_at_terminal():
+            for payload in client.messages():
+                at_terminal.append(json.loads(payload)["params"]["n"])
+                if len(at_terminal) == 200:
+                    return
+
+        def stream_from_server():
+            for number in range(200):
+                server.send(message("item/completed" if sizes[number % len(sizes)] > 65536 else
+                                    "item/agentMessage/delta", number))
+
+        workers = [threading.Thread(target=target, daemon=True)
+                   for target in (collect_at_server, collect_at_terminal, stream_from_server)]
+        for worker in workers:
+            worker.start()
+        for number in range(60):
+            client.send(message("fixture/notify", number))
+        with supervisor.hold_new_turns():
+            for number in range(60, 90):
+                client.send(message("turn/start" if number == 70 else "fixture/notify", number))
+            passed = last_before_turn.wait(5)
+            held = not first_held.wait(.5)
+        for number in range(90, 150):
+            client.send(message("fixture/notify", number))
+        self.assertTrue(all_arrived.wait(10))
+        for worker in workers:
+            worker.join(10)
+
+        self.assertTrue(passed)
+        self.assertTrue(held)
+        self.assertEqual(at_server, list(range(150)))
+        self.assertEqual(at_terminal, list(range(200)))
+
     def test_client_reconnects_repeatedly_and_owner_exit_removes_endpoint(self):
         """터미널의 반복 재접속을 받되 터미널 종료 후에는 중계 주소를 회수한다."""
         status = json.loads(self.endpoint.with_suffix('.json').read_text())

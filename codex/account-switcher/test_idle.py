@@ -33,6 +33,8 @@ class Transport:
     def send(self, payload):
         self.outgoing.put(payload)
 
+    send_now = send
+
     def close(self):
         self.incoming.put(None)
 
@@ -817,10 +819,44 @@ class ProxyTest(unittest.TestCase):
 
         self.assertEqual(outgoing.qsize(), 12000)
 
+    def test_output_is_written_by_the_relaying_thread_while_the_writer_is_idle(self):
+        """송신 대기열이 비어 있으면 메시지를 전달하는 스레드가 send_now로 바로 써 송신 스레드를 깨우지 않는다
+        (12-01 점검 P-089)."""
+        self.proxy.writers['server'] = ForwardQueue(self.proxy.request_byte_limit // 2)
+        request = {'id': 1, 'method': 'thread/read', 'params': {'threadId': 'thread'}}
+
+        self.send_client(request)
+
+        self.assertEqual(json.loads(self.server.send_now.call_args.args[0]), request)
+        self.assertTrue(self.proxy.writers['server'].empty())
+
+    def test_output_behind_a_message_waiting_for_room_keeps_its_order(self):
+        """자리가 없어 송신 스레드에 넘긴 메시지가 남아 있으면 뒤 메시지는 자리가 생겨도 바로 쓰지 않고 그 뒤에 줄을 세운다."""
+        self.proxy.writers['server'] = ForwardQueue(self.proxy.request_byte_limit // 2)
+        self.server.send_now.side_effect = [BlockingIOError, None]
+
+        for request_id in (1, 2):
+            self.send_client({'id': request_id, 'method': 'thread/read', 'params': {'threadId': 'thread'}})
+
+        queued = [json.loads(payload)['id'] for _, payload in self.proxy.writers['server'].queue]
+        self.assertEqual(queued, [1, 2])
+        self.assertEqual(self.server.send_now.call_count, 1)
+
+    def test_failed_direct_write_closes_both_connections_like_the_writer(self):
+        """바로 쓰다 연결이 끊기면 송신 스레드가 실패했을 때처럼 두 연결을 닫는다."""
+        self.proxy.writers['server'] = ForwardQueue(self.proxy.request_byte_limit // 2)
+        self.server.send_now.side_effect = BrokenPipeError
+
+        self.send_client({'id': 1, 'method': 'thread/read', 'params': {'threadId': 'thread'}})
+
+        self.client.close.assert_called()
+        self.server.close.assert_called()
+
     def test_slow_consumer_disconnects_at_byte_budget_without_blocking_reader(self):
         """터미널이 읽지 않아 송신 대기열이 byte 상한에 닿으면 종료하며 내부 RPC reader를 막지 않는다."""
         outgoing = ForwardQueue(100)
         self.proxy.writers['client'] = outgoing
+        self.client.send_now.side_effect = BlockingIOError
         payload = json.dumps({'method': 'fixture', 'params': {'data': 'x' * 35}}).encode()
         self.server.messages.return_value = iter([payload, payload])
 
@@ -834,6 +870,7 @@ class ProxyTest(unittest.TestCase):
         """송신 스레드가 꺼낸 payload의 예산을 반환하고 내부 응답은 가득 찬 송신 대기열을 거치지 않는다."""
         outgoing = ForwardQueue(100)
         self.proxy.writers['client'] = outgoing
+        self.client.send_now.side_effect = BlockingIOError
         self.proxy.receive('server', b'{"method":"fixture","params":{}}')
         outgoing.get_nowait()
         self.assertEqual(outgoing.queued_bytes, 0)

@@ -428,7 +428,7 @@ class ClientSocket(UnixWebSocket):
                             "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accepted + "\r\n\r\n").encode())
         connection.settimeout(None)
 
-    def send_frame(self, opcode, data, deadline=None, **options):
+    def frame(self, opcode, data):
         length = len(data)
         if length < 126:
             header = bytes([0x80 | opcode, length])
@@ -436,7 +436,7 @@ class ClientSocket(UnixWebSocket):
             header = bytes([0x80 | opcode, 126]) + struct.pack("!H", length)
         else:
             header = bytes([0x80 | opcode, 127]) + struct.pack("!Q", length)
-        self.write((header + data,) if length <= SINGLE_WRITE else (header, data), deadline, **options)
+        return (header + data,) if length <= SINGLE_WRITE else (header, data)
 
 
 class ForwardQueue(queue.Queue):
@@ -749,13 +749,27 @@ class Proxy:
                 writer.join(timeout=2)
 
     def send(self, side, payload):
-        if side in self.writers:
+        transport = self.upstream if side == 'server' else self.client
+        outgoing = self.writers.get(side)
+        if outgoing is None:
+            transport.send(payload)
+            return
+        # 송신 스레드가 쉬고 있으면 부른 스레드가 바로 쓴다. 자리가 없어 넘긴 메시지가 남아 있는 동안에는 뒤 메시지도
+        # 송신 스레드 뒤에 줄을 세워 순서를 지킨다.
+        if not outgoing.unfinished_tasks:
             try:
-                self.writers[side].put_nowait((side, payload))
-            except queue.Full as error:
-                raise OSError('Proxy output buffer is full') from error
-        else:
-            (self.upstream if side == 'server' else self.client).send(payload)
+                transport.send_now(payload)
+                return
+            except BlockingIOError:
+                pass
+            except (OSError, ValueError):
+                # 송신 스레드가 쓰다 실패했을 때처럼 두 연결을 닫는다. 이미 닫힌 소켓은 ValueError를 낸다.
+                self.close()
+                return
+        try:
+            outgoing.put_nowait((side, payload))
+        except queue.Full as error:
+            raise OSError('Proxy output buffer is full') from error
 
     def write_messages(self, outgoing, transport):
         try:
