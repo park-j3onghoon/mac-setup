@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import account_launch
 import launcher
 import service
 from policy import UsageUnavailable, choose, utilization
@@ -104,11 +105,11 @@ class LauncherTest(unittest.TestCase):
             return {'used_percent': 10, 'observed_at': 1000, 'windows': {}}
 
         with patch('service.running', return_value=False), \
-                patch.object(launcher, 'load', side_effect=lambda: copy.deepcopy(stored)), \
-                patch.object(launcher, 'read_snapshot', side_effect=query), \
-                patch.object(launcher, 'save', side_effect=stored.update, create=True), \
+                patch.object(account_launch, 'load', side_effect=lambda: copy.deepcopy(stored)), \
+                patch.object(account_launch, 'read_snapshot', side_effect=query), \
+                patch.object(account_launch, 'save', side_effect=stored.update, create=True), \
                 redirect_stdout(StringIO()):
-            launcher.show_status()
+            account_launch.show_status()
 
         self.assertEqual(stored['pid'], 101)
         self.assertEqual(stored['runtime_pid'], 202)
@@ -120,8 +121,8 @@ class LauncherTest(unittest.TestCase):
         state = {"active": None, "preferred": "company", "status": "degraded",
                  "account_error": "UsageUnavailable"}
         with patch("service.running", return_value=True), \
-             patch.object(launcher, "load", return_value=state), redirect_stdout(output):
-            launcher.show_status()
+             patch.object(account_launch, "load", return_value=state), redirect_stdout(output):
+            account_launch.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
 
@@ -134,8 +135,8 @@ class LauncherTest(unittest.TestCase):
                 state = {"active": "company", "status": "ready", "source_files": files,
                          "source_revision": revision or service.source_revision(files)}
                 with patch("service.running", return_value=True), \
-                        patch.object(launcher, "load", return_value=state), redirect_stdout(output):
-                    launcher.show_status()
+                        patch.object(account_launch, "load", return_value=state), redirect_stdout(output):
+                    account_launch.show_status()
 
                 self.assertEqual('launchctl kickstart -k' in output.getvalue(), shown)
 
@@ -145,26 +146,29 @@ class LauncherTest(unittest.TestCase):
         state = {"active": "personal", "status": "ready", "errors": {"company": "LoginExpired"},
                  "reauthentication_required": ["company"]}
         with patch("service.running", return_value=True), \
-             patch.object(launcher, "load", return_value=state), redirect_stdout(output):
-            launcher.show_status()
+             patch.object(account_launch, "load", return_value=state), redirect_stdout(output):
+            account_launch.show_status()
 
         self.assertIn("company: sign in again with CODEX_ACCOUNT=company codex login", output.getvalue())
 
     def setUp(self):
-        proxy_patch = patch.object(launcher, "start_proxy", return_value=SOCKET)
+        proxy_patch = patch.object(account_launch, "start_proxy", return_value=SOCKET)
         self.proxy = proxy_patch.start()
         self.addCleanup(proxy_patch.stop)
-        binary_patch = patch.object(launcher, "BINARY", Path(sys.executable))
-        binary_patch.start()
-        self.addCleanup(binary_patch.stop)
-        settings_patch = patch.object(launcher, "load_settings", return_value=DEFAULT_SETTINGS)
+        for module in (launcher, account_launch):
+            binary_patch = patch.object(module, "BINARY", Path(sys.executable))
+            binary_patch.start()
+            self.addCleanup(binary_patch.stop)
+        settings_patch = patch.object(account_launch, "load_settings", return_value=DEFAULT_SETTINGS)
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
         # A launcher path a test leaves unpatched must not reach the running supervisor's files.
         runtime = tempfile.TemporaryDirectory()
         self.addCleanup(runtime.cleanup)
-        for name, value in (("RUNTIME", Path(runtime.name)), ("load", lambda *_: {})):
-            isolation = patch.object(launcher, name, value)
+        for module, name, value in ((launcher, "RUNTIME", Path(runtime.name)),
+                                    (account_launch, "RUNTIME", Path(runtime.name)),
+                                    (account_launch, "load", lambda *_: {})):
+            isolation = patch.object(module, name, value)
             isolation.start()
             self.addCleanup(isolation.stop)
         running = patch("service.running", return_value=False)
@@ -177,7 +181,7 @@ class LauncherTest(unittest.TestCase):
              patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher.os, "execve", side_effect=SystemExit):
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic([])
+                account_launch.launch_automatic([])
 
         self.assertEqual(self.proxy.call_args.args[1], 900)
         self.proxy.reset_mock()
@@ -185,7 +189,7 @@ class LauncherTest(unittest.TestCase):
              patch.dict(launcher.os.environ, {"CODEX_IDLE_SECONDS": "0"}, clear=True), \
              patch.object(launcher.os, "execve", side_effect=SystemExit):
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic([])
+                account_launch.launch_automatic([])
 
         self.proxy.assert_not_called()
 
@@ -202,9 +206,9 @@ class LauncherTest(unittest.TestCase):
     def test_status_names_experimental_methods_the_server_no_longer_has(self):
         output = StringIO()
         state = {"active": "company", "status": "ready", "missing_methods": ["thread/queue/list"]}
-        with patch("service.running", return_value=True), patch.object(launcher, "load", return_value=state), \
+        with patch("service.running", return_value=True), patch.object(account_launch, "load", return_value=state), \
                 redirect_stdout(output):
-            launcher.show_status()
+            account_launch.show_status()
 
         self.assertIn("thread/queue/list", output.getvalue())
 
@@ -215,12 +219,12 @@ class LauncherTest(unittest.TestCase):
                 patch("service.ensure", return_value={"active": "company"}), \
                 patch.object(launcher.os, "execve", side_effect=SystemExit), redirect_stderr(launch):
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic([])
+                account_launch.launch_automatic([])
         with patch('runtime.missing_link_targets', return_value=['AGENTS.md', 'skills']), \
                 patch("service.running", return_value=True), \
-                patch.object(launcher, "load", return_value={"active": "company", "status": "ready"}), \
+                patch.object(account_launch, "load", return_value={"active": "company", "status": "ready"}), \
                 redirect_stdout(status):
-            launcher.show_status()
+            account_launch.show_status()
 
         self.assertIn('AGENTS.md, skills', launch.getvalue())
         self.assertIn('AGENTS.md, skills', status.getvalue())
@@ -233,11 +237,11 @@ class LauncherTest(unittest.TestCase):
                                                     "account_id": name}
                      for name, percent in zip(ids, (76, 0))}
         with patch("service.running", return_value=False), \
-             patch.object(launcher, "load", return_value={"preferred": "personal"}), \
-             patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
-             patch.object(launcher, "read_snapshot", side_effect=lambda _binary, home: snapshots[home]), \
+             patch.object(account_launch, "load", return_value={"preferred": "personal"}), \
+             patch.object(account_launch, "profile_identities", return_value=(ids, ids)), \
+             patch.object(account_launch, "read_snapshot", side_effect=lambda _binary, home: snapshots[home]), \
              redirect_stdout(output):
-            launcher.show_status()
+            account_launch.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
         self.assertIn("next selection: personal", output.getvalue())
@@ -251,10 +255,10 @@ class LauncherTest(unittest.TestCase):
             name = next(key for key, value in DEFAULT_SETTINGS.homes.items() if value == home)
             return {"used_percent": 10, "observed_at": 100, "windows": {}, "account_id": name}
         output = StringIO()
-        with patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
-             patch.object(launcher, "read_snapshot", side_effect=lookup), \
+        with patch.object(account_launch, "profile_identities", return_value=(ids, ids)), \
+             patch.object(account_launch, "read_snapshot", side_effect=lookup), \
              redirect_stdout(output):
-            launcher.show_status()
+            account_launch.show_status()
 
         self.assertIn("company: 10% used", output.getvalue())
         self.assertIn("personal: 10% used", output.getvalue())
@@ -265,8 +269,8 @@ class LauncherTest(unittest.TestCase):
 
     def test_status_through_the_cmux_wrapper_shows_status(self):
         """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""
-        with patch.object(launcher, "show_status", return_value=0) as status, \
-             patch.object(launcher, "launch_automatic") as automatic:
+        with patch.object(account_launch, "show_status", return_value=0) as status, \
+             patch.object(account_launch, "launch_automatic") as automatic:
             self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-status"]), 0)
 
         status.assert_called_once_with(DEFAULT_SETTINGS)
@@ -275,10 +279,10 @@ class LauncherTest(unittest.TestCase):
     def test_registration_through_the_cmux_wrapper_records_the_login(self):
         """cmux 래퍼를 거친 --account-register도 등록 요청으로 처리한다."""
         with tempfile.TemporaryDirectory() as directory, \
-             patch.object(launcher, "RUNTIME", Path(directory)), \
-             patch.object(launcher, "credentials", return_value={"chatgptAccountId": "workspace"}), \
-             patch.object(launcher, "registered_accounts"), \
-             patch.object(launcher, "launch_automatic") as automatic:
+             patch.object(account_launch, "RUNTIME", Path(directory)), \
+             patch.object(account_launch, "credentials", return_value={"chatgptAccountId": "workspace"}), \
+             patch.object(account_launch, "registered_accounts"), \
+             patch.object(account_launch, "launch_automatic") as automatic:
             self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-register", "company"]), 0)
             saved = json.loads((Path(directory) / "profile-registration-company.json").read_text())
 
@@ -297,10 +301,10 @@ class LauncherTest(unittest.TestCase):
         def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 5, 'personal': 5}
-        with patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME)}, clear=True), \
+        with patch.dict(launcher.os.environ, {"CODEX_HOME": str(account_launch.RUNTIME)}, clear=True), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
-             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+             patch.object(account_launch, "direct_usages", side_effect=sample), \
              patch.object(launcher.os, "execv", side_effect=AssertionError("ran on the server home")), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(StringIO()):
@@ -313,7 +317,7 @@ class LauncherTest(unittest.TestCase):
     def test_explicit_home_runs_even_with_broken_switcher_settings(self):
         """CODEX_HOME을 직접 준 실행은 전환기 설정을 읽지 않으므로 설정이 잘못돼도 막히지 않는다."""
         broken = UsageUnavailable("Invalid switcher setting: threshold (a number from 1 to 100)")
-        with patch.object(launcher, "load_settings", side_effect=broken), \
+        with patch.object(account_launch, "load_settings", side_effect=broken), \
              patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
              patch.object(launcher.os, "execv", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
@@ -324,7 +328,7 @@ class LauncherTest(unittest.TestCase):
     def test_company_management_does_not_query_or_select_personal(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, "direct_usages") as query, \
+             patch.object(account_launch, "direct_usages") as query, \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
                 launcher.main(["login", "status"])
@@ -333,7 +337,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_resume_uses_same_automatic_runtime_history(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
-             patch.object(launcher, "launch_automatic", return_value=0) as run:
+             patch.object(account_launch, "launch_automatic", return_value=0) as run:
             self.assertEqual(launcher.main(["resume", "--last"]), 0)
         run.assert_called_once_with(["resume", "--last"], DEFAULT_SETTINGS)
 
@@ -342,11 +346,11 @@ class LauncherTest(unittest.TestCase):
             observed_ids.update(company='company', personal='personal')
             return {'company': 90, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
-             patch.object(launcher, "load", return_value={}), \
+             patch.object(account_launch, "load", return_value={}), \
              patch("service.running", return_value=False), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
-             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(account_launch, "direct_usages", side_effect=sample), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
                 launcher.main(["--cd", "/project", "exec", "do work"])
@@ -359,11 +363,11 @@ class LauncherTest(unittest.TestCase):
             observed_ids.update(company='company', personal='personal')
             return {'company': 100, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
-             patch.object(launcher, "load", return_value={}), \
+             patch.object(account_launch, "load", return_value={}), \
              patch("service.running", return_value=False), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
-             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(account_launch, "direct_usages", side_effect=sample), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit):
@@ -379,12 +383,12 @@ class LauncherTest(unittest.TestCase):
             "company": {"used_percent": 95, "account_id": "company"},
             "personal": {"used_percent": 5, "account_id": "personal"}}}
         with patch.dict(launcher.os.environ, {}, clear=True), \
-             patch.object(launcher, "load", return_value=state), \
+             patch.object(account_launch, "load", return_value=state), \
              patch("service.running", return_value=True), \
-             patch.object(launcher.time, "time", return_value=now), \
-             patch.object(launcher, "save", side_effect=AssertionError("requested a fresh reading")), \
+             patch.object(account_launch.time, "time", return_value=now), \
+             patch.object(account_launch, "save", side_effect=AssertionError("requested a fresh reading")), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit):
@@ -394,7 +398,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_interactive_session_uses_automatic_runtime(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
-             patch.object(launcher, "launch_automatic", return_value=0) as run:
+             patch.object(account_launch, "launch_automatic", return_value=0) as run:
             self.assertEqual(launcher.main(["--model", "chosen-model"]), 0)
         run.assert_called_once_with(["--model", "chosen-model"], DEFAULT_SETTINGS)
 
@@ -404,7 +408,7 @@ class LauncherTest(unittest.TestCase):
              patch.object(launcher.os, "getcwd", return_value="/project"), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["fix the bug"])
+                account_launch.launch_automatic(["fix the bug"])
         self.assertEqual(run.call_args.args[1][1:],
                          ["--remote", "unix://" + str(SOCKET), "-C", "/project", "fix the bug"])
 
@@ -417,7 +421,7 @@ class LauncherTest(unittest.TestCase):
                  patch.object(launcher.os, "getcwd", return_value="/main-tree"), \
                  patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
                 with self.assertRaises(SystemExit):
-                    launcher.launch_automatic(arguments)
+                    account_launch.launch_automatic(arguments)
 
                 self.assertEqual(run.call_args.args[1][1:], ["--remote", "unix://" + str(SOCKET), *arguments])
 
@@ -426,7 +430,7 @@ class LauncherTest(unittest.TestCase):
              patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["--cd", "/chosen"])
+                account_launch.launch_automatic(["--cd", "/chosen"])
         self.assertEqual(run.call_args.args[1][1:], ["--remote", "unix://" + str(SOCKET), "--cd", "/chosen"])
 
     def test_session_in_a_cmux_tab_passes_the_tab_to_its_shell_commands(self):
@@ -436,7 +440,7 @@ class LauncherTest(unittest.TestCase):
              patch.object(launcher.os, "getpid", return_value=4321), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["--cd", "/chosen"])
+                account_launch.launch_automatic(["--cd", "/chosen"])
         self.assertEqual(run.call_args.args[1][1:], [
             "--remote", "unix://" + str(SOCKET),
             "-c", 'shell_environment_policy.set.CMUX_SURFACE_ID="SURFACE-1"',
@@ -456,7 +460,7 @@ class LauncherTest(unittest.TestCase):
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(notice):
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["--cd", "/chosen"])
+                account_launch.launch_automatic(["--cd", "/chosen"])
 
         self.assertEqual(run.call_args.args[1][1:], [
             "--remote", "unix://" + str(SOCKET),
@@ -475,7 +479,7 @@ class LauncherTest(unittest.TestCase):
                           ["responses-api-proxy"], ["tcp-tunnel", "--port", "22"]):
             with self.subTest(arguments=arguments), \
                  patch.dict(launcher.os.environ, {}, clear=True), \
-                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(account_launch, "launch_automatic") as automatic, \
                  patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
                  redirect_stderr(StringIO()):
                 with self.assertRaises(SystemExit):
@@ -491,7 +495,7 @@ class LauncherTest(unittest.TestCase):
             notice = StringIO()
             with self.subTest(arguments=arguments), \
                  patch.dict(launcher.os.environ, {}, clear=True), \
-                 patch.object(launcher, "direct_usages") as query, \
+                 patch.object(account_launch, "direct_usages") as query, \
                  patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
                  redirect_stderr(notice):
                 with self.assertRaises(SystemExit):
@@ -513,7 +517,7 @@ class LauncherTest(unittest.TestCase):
         ensure.assert_called_once()
         self.assertEqual(run.call_args.args[1][1:], [
             "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
-        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(launcher.RUNTIME))
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(account_launch.RUNTIME))
 
     def test_session_store_command_for_a_chosen_account_uses_that_home(self):
         """계정을 고른 archive는 그 계정 홈의 기록을 다룬다."""
@@ -536,9 +540,9 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(arguments=arguments), \
                  patch.dict(launcher.os.environ, {}, clear=True), \
                  patch.object(Path, "is_file", return_value=True), \
-                 patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
-                 patch.object(launcher, "direct_usages", side_effect=sample), \
-                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+                 patch.object(account_launch, "direct_usages", side_effect=sample), \
+                 patch.object(account_launch, "launch_automatic") as automatic, \
                  patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
                  redirect_stderr(notice):
                 with self.assertRaises(SystemExit):
@@ -550,8 +554,8 @@ class LauncherTest(unittest.TestCase):
                 self.assertIn("shared server", notice.getvalue())
 
     def test_management_after_global_options_is_recognized(self):
-        self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
-        self.assertFalse(launcher.interactive(["--cd=/project", "exec", "do work"]))
+        self.assertFalse(account_launch.interactive(["-c", "model=chosen", "login", "status"]))
+        self.assertFalse(account_launch.interactive(["--cd=/project", "exec", "do work"]))
 
 
 class TerminalVersionTest(unittest.TestCase):
@@ -567,9 +571,9 @@ class TerminalVersionTest(unittest.TestCase):
             cli.touch(mode=0o700)
         link = root / "codex"
         link.symlink_to(self.installed)
-        stack.enter_context(patch.object(launcher, "BINARY", link))
-        stack.enter_context(patch.object(launcher, "RUNTIME", root / "auto"))
-        self.connection = stack.enter_context(patch.object(launcher, "UnixWebSocket")).return_value
+        stack.enter_context(patch.object(account_launch, "BINARY", link))
+        stack.enter_context(patch.object(account_launch, "RUNTIME", root / "auto"))
+        self.connection = stack.enter_context(patch.object(account_launch, "UnixWebSocket")).return_value
         stack.enter_context(patch("service.ensure", return_value={"active": "company"}))
         stack.enter_context(patch.dict(launcher.os.environ, {"CODEX_IDLE_SECONDS": "0"}, clear=True))
         self.run = stack.enter_context(patch.object(launcher.os, "execve", side_effect=SystemExit))
@@ -579,7 +583,7 @@ class TerminalVersionTest(unittest.TestCase):
             json.dumps({"id": 1, "result": {"userAgent": f"codex/{version} (macOS)"}}).encode()
         ]
         with self.assertRaises(SystemExit):
-            launcher.launch_automatic(arguments)
+            account_launch.launch_automatic(arguments)
         executable, argv, _ = self.run.call_args.args
         self.assertEqual(argv[0], executable)
         return Path(executable)
@@ -588,7 +592,7 @@ class TerminalVersionTest(unittest.TestCase):
         """새 대화와 resume은 구형 서버에 맞추고 서버가 교체되면 새 CLI를 쓴다."""
         self.assertEqual(self.launched("0.169.0", []), self.previous)
         self.assertEqual(self.run.call_args.args[1][1:3], ["-c", "check_for_update_on_startup=false"])
-        saved = launcher.RUNTIME / "app-server-packages" / "0.169.0" / "bin" / "codex"
+        saved = account_launch.RUNTIME / "app-server-packages" / "0.169.0" / "bin" / "codex"
         saved.parent.mkdir(parents=True)
         self.previous.rename(saved)
         self.assertEqual(self.launched("0.169.0", ["resume", "--last"]), saved)
@@ -601,14 +605,14 @@ class TerminalVersionTest(unittest.TestCase):
         with patch("service.ensure", return_value={"active": "company", "runtime_version": "0.169.0"}), \
              redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic([])
+                account_launch.launch_automatic([])
 
         self.assertEqual(Path(self.run.call_args.args[0]), self.previous)
-        launcher.UnixWebSocket.assert_not_called()
+        account_launch.UnixWebSocket.assert_not_called()
 
     def test_current_server_uses_homebrew_for_future_updates(self):
         """같은 버전 보관본이 있어도 Homebrew 설치를 인식하는 CLI로 새 업데이트를 확인한다."""
-        cached = launcher.RUNTIME / "app-server-packages" / "0.170.0" / "bin" / "codex"
+        cached = account_launch.RUNTIME / "app-server-packages" / "0.170.0" / "bin" / "codex"
         cached.parent.mkdir(parents=True)
         cached.touch(mode=0o700)
 

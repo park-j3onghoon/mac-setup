@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import account_launch
 import launcher
 from policy import UsageUnavailable
 from profiles import DEFAULT_SETTINGS
@@ -185,13 +186,13 @@ class UpdateTest(unittest.TestCase):
         self.signal.assert_not_called()
 
     def test_bare_update_runs_both_native_updaters_even_if_one_fails(self):
-        with patch("launcher.subprocess.run") as run, patch("launcher.load", return_value={}), \
+        with patch("account_launch.subprocess.run") as run, patch("account_launch.load", return_value={}), \
                 patch("runtime.SOCKET", self.runtime.home / 'fixture-update.sock'), \
                 patch.object(launcher, "RUNTIME", self.runtime.home):
             run.side_effect = [Mock(returncode=1), Mock(returncode=0)]
             self.assertNotEqual(launcher.main(["update"]), 0)
         self.assertEqual([str(call.args[0][0]) for call in run.call_args_list],
-                         [str(launcher.BINARY), str(Path.home() / ".local/bin/claude")])
+                         [str(account_launch.BINARY), str(Path.home() / ".local/bin/claude")])
         self.assertTrue(all(call.args[0][1:] == ["update"] for call in run.call_args_list))
 
     def test_both_zsh_commands_update_together_and_pass_other_arguments_unchanged(self):
@@ -216,11 +217,11 @@ class UpdateTest(unittest.TestCase):
 
     def test_pending_work_and_update_failures_have_distinct_results(self):
         state = {"runtime_version": "0.169.0", "upgrade_target": "0.170.0", "upgrade_status": "waiting_for_idle"}
-        with patch.object(launcher, "BINARY", self.installed), patch("service.running", return_value=True), \
-                patch.object(launcher, "load", return_value=state):
-            self.assertTrue(launcher.report_runtime_update())
+        with patch.object(account_launch, "BINARY", self.installed), patch("service.running", return_value=True), \
+                patch.object(account_launch, "load", return_value=state):
+            self.assertTrue(account_launch.report_runtime_update())
             state["upgrade_error"] = "TimeoutError"
-            self.assertFalse(launcher.report_runtime_update())
+            self.assertFalse(account_launch.report_runtime_update())
 
     def test_thread_read_failure_does_not_hide_other_running_turns(self):
         self.threads.return_value = [(n, {'status': {'type': 'active'}}) for n in ('lost', 'active')]

@@ -1,6 +1,7 @@
-"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 상태 폴더 위치, 오류, 원자적 저장, 프로세스 확인.
+"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 고정 위치, 오류, 원자적 저장, 프로세스 확인.
 
-중계기는 자동 터미널마다 새 Python으로 뜨므로 이 모듈은 표준 라이브러리만 import한다(12-01 점검 P-082).
+중계기는 자동 터미널마다 새 Python으로 뜨고 실행기는 codex를 부를 때마다 뜨므로 이 모듈은 표준 라이브러리만
+import한다(12-01 점검 P-082, P-071).
 """
 
 import fcntl
@@ -13,6 +14,7 @@ import tempfile
 import time
 
 
+BINARY = Path("/opt/homebrew/bin/codex")
 RUNTIME = Path.home() / ".codex-auto"
 STATE_FILE = RUNTIME / "account-switcher.json"
 DRAIN_REPORT = RUNTIME / "runtime-draining.json"
