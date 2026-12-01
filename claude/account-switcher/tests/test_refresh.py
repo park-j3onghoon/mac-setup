@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
-                     ended_with_limit_error, input_ready, is_interruption, live_session,
+                     ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
                      record_switch, stuck_sessions, switch_pending)
 from storage import State
 from switchcore.cmux import CmuxTerminal
@@ -40,12 +40,25 @@ def limit_choices():
                       '   Enter to confirm · Esc to cancel'])
 
 
-def stop_tasks_question():
-    """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40)."""
+def stop_tasks_question(*items):
+    """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40);
+    2.1.333 lists scheduled tasks after the work."""
     return '\n'.join(['▔' * 40, '  Background work is running', '  The following will stop when you exit:',
-                      '', '  shell · Run the Android 14 emulator in the background', '',
+                      '', '  shell · Run the Android 14 emulator in the background', *items, '',
                       '  ❯ 1. Exit and stop tasks', '    2. Move to background and exit', '    3. Stay', '',
                       '  Enter to confirm · Esc to cancel'])
+
+
+def local_note(text):
+    """How Claude Code 2.1.333 records the output of a local command such as a refused `/restart`."""
+    return {'type': 'system', 'subtype': 'local_command', 'content': f'<local-command-stdout>{text}</local-command-stdout>'}
+
+
+UNKNOWN_COMMAND = {'type': 'system', 'subtype': 'informational', 'content': 'Unknown command: /restart'}
+BACKGROUND_WORK = local_note("Can't restart while work is running in the background. Wait for it to finish "
+                             'or stop it in /tasks, then try again.')
+REMOTE_CONTROL = local_note("Can't restart while Remote Control is connected. To use the installed version, "
+                            'exit and start Claude Code again, then run /resume.')
 
 
 def iso(at):
@@ -248,9 +261,9 @@ class RefusingRunner(FakeRunner):
     the transcript (2026-11-27), `/exit` gives the pane back to the shell the session runs from, and
     the command typed there starts the same session in process 102."""
 
-    def __init__(self, fixture, shell='-zsh'):
+    def __init__(self, fixture, shell='-zsh', note=UNKNOWN_COMMAND):
         super().__init__(fixture, restarts=False)
-        self.shell, self.foreground = shell, False
+        self.shell, self.foreground, self.note = shell, False, note
 
     def __call__(self, argv, **kwargs):
         if argv[:3] == ['/bin/ps', '-o', 'ppid=']:
@@ -260,9 +273,8 @@ class RefusingRunner(FakeRunner):
         result = super().__call__(argv, **kwargs)
         text = (json.loads(argv[3])['text'] if argv[1:3] in (['rpc', 'terminal.paste'], ['rpc', 'terminal.input'])
                 else None)
-        if text == '/restart':
-            self.fixture.note({'type': 'system', 'subtype': 'informational',
-                               'content': 'Unknown command: /restart'})
+        if text == '/restart' and self.note:
+            self.fixture.note(self.note)
         elif text == '/exit':
             self.exit()
         elif text and ' --resume ' in text:
@@ -276,23 +288,24 @@ class RefusingRunner(FakeRunner):
 
 class TaskStoppingRunner(RefusingRunner):
     """Claude Code 2.1.332 with background work running: `/exit` first asks whether to stop it, and
-    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40)."""
+    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40). Work ps
+    cannot see (2.1.333 MCP tasks) asks without children."""
 
-    def __init__(self, fixture, children):
-        super().__init__(fixture)
-        self.children, self.pressed = children, []
+    def __init__(self, fixture, children, question=stop_tasks_question(), note=UNKNOWN_COMMAND):
+        super().__init__(fixture, note=note)
+        self.children, self.question, self.pressed = children, question, []
 
     def __call__(self, argv, **kwargs):
         if argv[1:2] == ['send-key']:
             self.pressed.append(argv[-1])
-            if self.screen_text == stop_tasks_question():
+            if self.screen_text == self.question:
                 self.children, self.screen_text = '', screen()
                 self.exit()
             return Mock(returncode=0, stdout='OK\n')
         text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
-        if text == '/exit' and self.children:
+        if text == '/exit':
             self.typed.append(text)
-            self.screen_text = stop_tasks_question()
+            self.screen_text = self.question
             return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
         return super().__call__(argv, **kwargs)
 
@@ -995,25 +1008,93 @@ class SelfRestartTests(unittest.TestCase):
                 with patch('refresh.process_arguments', return_value=arguments):
                     outcomes = [fixture.restart(runner).run() for _ in range(2)]
 
-                self.assertEqual((outcomes, runner.typed), (['restart_refused'] * 2, ['/restart']))
+                self.assertEqual((outcomes, runner.typed), (['restart_refused:not_relaunchable'] * 2, ['/restart']))
+
+    def test_a_restart_claude_code_refuses_or_ignores_ends_by_its_reason(self):
+        """2.1.333이 `/restart`를 거부한 이유대로 처리한다. 모르는 명령이거나 2분 동안 아무 답이 없으면 셸에서 다시 띄우고, 보이지 않는 작업이 돌면 그 작업처럼 기다리며, Remote Control 연결은 사용자에게 둔다."""
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        for note, expected in ((UNKNOWN_COMMAND, ('restarted', ['/restart', '/exit', relaunch])),
+                               (None, ('restarted', ['/restart', '/exit', relaunch])),
+                               (BACKGROUND_WORK, ('not_ready:background_work', ['/restart'])),
+                               (REMOTE_CONTROL, ('restart_refused:remote_control', ['/restart']))):
+            with self.subTest(note=note):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(os.listdir(self.tmp.name))))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                runner = RefusingRunner(fixture, note=note)
+
+                with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), expected)
+
+    def test_a_refusal_for_running_work_holds_back_the_next_restart_until_the_model_answers(self):
+        """보이지 않는 작업 때문에 거부되면 그 거부 기록이 남은 동안 다음 도우미도 `/restart`를 다시 넣지 않는다(전에는 턴마다 다시 넣고 거부됐다)."""
+        fixture = self.fixture()
+        runner = RefusingRunner(fixture, note=BACKGROUND_WORK)
+        fixture.restart(runner).run()
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('not_ready', ['/restart']))
+
+    def test_reported_background_work_holds_the_restart_back_and_none_skips_the_process_checks(self):
+        """턴 끝(Stop 훅)에 Claude Code가 알린 백그라운드 작업 수를 기준으로 삼는다. 작업이 있으면 ps가 못 보는 작업(MCP 작업 등)이어도 넣지 않고, 없으면 ps·lsof 없이 바로 `/restart`를 넣는다."""
+        for tasks, expected in (([{'type': 'mcp_task'}], ('not_ready', [])), ([], ('restarted', ['/restart']))):
+            with self.subTest(tasks=tasks):
+                fixture = SessionFixture(Path(self.tmp.name) / str(len(tasks)))
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5)
+                runner = Mock(wraps=FakeRunner(fixture))
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner._mock_wraps.typed), expected)
+                checks = [call for call in runner.call_args_list if '-ax' in call.args[0] or 'lsof' in call.args[0][0]]
+                self.assertEqual(checks, [])
+
+    def test_a_stalled_session_listing_a_scheduled_task_is_not_exited(self):
+        """2.1.333의 「Exit and stop tasks」는 세션의 예약 작업(/loop·cron)까지 끝내므로, 한도에 멈추고 10분이 지난 세션이라도 `/exit` 질문에 예약 작업이 있으면 고르지 않고 질문을 닫은 채 그대로 둔다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question('  scheduled task · wakes in 5m · 배포 상태 확인')
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+        self.assertTrue((fixture.home / 'sessions' / '101.json').exists())
+
+    def test_the_exit_question_of_a_session_not_stalled_at_a_limit_is_declined(self):
+        """한도에 멈추지 않은 세션은 `/restart`에 답이 없어 다시 띄우려다 `/exit` 질문이 뜨면(ps가 못 본 작업) 작업을 멈추지 않고 질문을 닫아 기다린다."""
+        fixture = self.fixture()
+        runner = TaskStoppingRunner(fixture, children='', note=None)
+
+        with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('not_ready:background_work', ['/restart', '/exit', '\x1b'], []))
 
     def test_refused_restart_leaves_the_terminal_input_untouched(self):
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())
         runner = RefusingRunner(fixture)
         for _ in range(2):
-            self.assertEqual(fixture.restart(runner).run(), 'restart_refused')
+            self.assertEqual(fixture.restart(runner).run(), 'restart_refused:not_relaunchable')
         self.assertEqual(runner.typed, ['/restart'])
 
     def test_restart_that_never_happens_is_reported(self):
-        """`/restart`를 넣어도 등록 시작 시각이 그대로면 재시작 미확인으로 알리고 더 넣지 않는다."""
-        # given
+        """`/restart`를 넣고 2분이 지나도 등록 시작 시각이 그대로면 거부로 보고, 셸에서 다시 띄울 수 없는 세션이면 거부로 남기고 더 넣지 않는다."""
         fixture = self.fixture()
         runner = FakeRunner(fixture, restarts=False)
-        # when
+
         outcome = fixture.restart(runner).run()
-        # then
-        self.assertEqual((outcome, runner.typed), ('restart_unconfirmed', ['/restart']))
+
+        self.assertEqual((outcome, runner.typed), ('restart_refused:not_relaunchable', ['/restart']))
 
     def test_slow_process_list_is_retried(self):
         """여러 세션이 한도에 함께 멈춰 ps가 시간 안에 끝나지 않아도 포기하지 않고 다음 확인에서 다시 띄운다."""

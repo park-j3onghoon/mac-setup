@@ -99,9 +99,21 @@ LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
 # (`tengu_fancy_wand`, `hasFreshFeatures`), and sessions stopped at a usage limit had lost them:
 # 30 refusals in 3 sessions on 2026-11-26~27.
 RESTART_REFUSED = 'Unknown command: /restart'
-# Claude Code 2.1.332 refuses `/restart` while background work runs (「Can't restart while work is
-# running in the background」) and asks on `/exit` whether to stop it, this choice selected (2026-11-30).
+# Claude Code 2.1.332 refuses `/restart` while background work runs and asks on `/exit` whether to
+# stop it, this choice selected (2026-11-30). 2.1.333 counts work ps cannot see (MCP tasks, workflows,
+# teammates, remote agents) and also refuses while Remote Control is connected, a newer version is on
+# hold or the session is not saved; its refusals are local command output in the transcript.
+BACKGROUND_REFUSAL = "Can't restart while work is running in the background"
+REMOTE_CONTROL_REFUSAL = "Can't restart while Remote Control is connected"
+OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't available")
 STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
+# The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
+# 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
+# as many items as the terminal has rows, and Esc declines it like 「Stay」 (`declineValue: "stay"`).
+BACKGROUND_QUESTION = 'Background work is running'
+SCHEDULED_TASK = 'scheduled task'
+QUESTION_LINES = 60
+DECLINE_KEY = '\x1b'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
 # limit stop (2026-11-16 11:08~11:09), so they do not mean the user asked to go on.
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
@@ -126,6 +138,20 @@ def record_switch(state, switched_at, generation=None):
 
 def receipt_name(session_id, pane):
     return 'handoff-' + hashlib.sha256(f'{session_id}/{pane}'.encode()).hexdigest()[:32]
+
+
+def session_key(session_id):
+    """The part of a session's state file names that stands for it, whichever pane it is in."""
+    return hashlib.sha256(session_id.encode()).hexdigest()[:32]
+
+
+def note_turn_end(state, session_id, payload, now):
+    """Keep for the session's helpers how much background work Claude Code 2.1.333 reported at its turn
+    end: the Stop hook's `background_tasks` also counts MCP tasks, workflows, teammates and remote
+    agents, which ps and lsof cannot see. StopFailure reports none, so after it the count is unknown."""
+    tasks = payload.get('background_tasks')
+    state.save('tasks-' + session_key(session_id),
+               {'at': now, 'tasks': len(tasks) if isinstance(tasks, list) else None})
 
 
 def last_switch(state):
@@ -174,6 +200,15 @@ def offers_stop_tasks(screen):
     「Enter to confirm」 hint and 「Exit and stop tasks」 selected."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
     return STOP_TASKS_CHOICE in lines and lines[-1].startswith('Enter to confirm')
+
+
+def lists_scheduled_task(screen):
+    """True when the `/exit` question lists a scheduled task, or its top is off the screen."""
+    lines = [line.strip() for line in screen.splitlines()]
+    if BACKGROUND_QUESTION not in lines:
+        return True
+    start = len(lines) - lines[::-1].index(BACKGROUND_QUESTION)
+    return any(line.startswith(SCHEDULED_TASK) for line in lines[start:])
 
 
 def message_text(entry):
@@ -318,8 +353,8 @@ def prompt_counts(path, prompt):
 
 
 def restart_refusals(path):
-    """Claude Code's notes refusing `/restart` since the model last answered."""
-    refusals = 0
+    """The reasons of Claude Code's refusals of `/restart` since the model last answered, newest first."""
+    refusals = []
     for line in transcript_lines(path):
         try:
             entry = json.loads(line)
@@ -329,9 +364,23 @@ def restart_refusals(path):
             continue
         if entry.get('type') == 'assistant':
             break
-        if entry.get('type') == 'system' and entry.get('content') == RESTART_REFUSED:
-            refusals += 1
+        content = entry.get('content') if entry.get('type') == 'system' else None
+        reason = refusal_reason(content) if isinstance(content, str) else None
+        if reason:
+            refusals.append(reason)
     return refusals
+
+
+def refusal_reason(content):
+    """Why a system note refuses `/restart`, else None."""
+    if content == RESTART_REFUSED:
+        return 'unknown_command'
+    text = content.removeprefix('<local-command-stdout>')
+    if text.startswith(BACKGROUND_REFUSAL):
+        return 'background_work'
+    if text.startswith(REMOTE_CONTROL_REFUSAL):
+        return 'remote_control'
+    return 'other' if text.startswith(OTHER_REFUSALS) else None
 
 
 def is_limit_error(entry):
@@ -790,9 +839,9 @@ class SelfRestart:
             return self.confirm(pending)
         saved = self.state.load(self.receipt)
         # The refusal holds for the process that refused, not for one the user started since.
-        if (saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state)
+        if (str(saved.get('phase')).startswith('restart_refused') and saved.get('since') == last_switch(self.state)
                 and self.predates(saved['since'])):
-            return 'restart_refused'
+            return saved['phase']
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
                 and self.predates(last_switch(self.state))):
@@ -848,15 +897,20 @@ class SelfRestart:
                 self.state.save(self.receipt, pending)
 
             def answered():
-                return restarted() or self.refusals() > refusals
+                return restarted() or len(self.refusals()) > len(refusals)
 
             if not session.get('stop_tasks'):
                 # The user may restart meanwhile or start a draft after the last look.
-                typed = self.type('/restart', only_if=lambda: not restarted())
-                if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
-                    return 'restart_unconfirmed' if typed else self.finish(pending, 'not_ready')
-            if not self.retry(restarted) and not self.relaunch():
-                return self.finish(pending, 'restart_refused')
+                if not self.type('/restart', only_if=lambda: not restarted()):
+                    return self.finish(pending, 'not_ready')
+                self.wait(answered, RESTART_TIMEOUT_SECONDS)
+                outcome = None if self.retry(restarted) else self.refused(refusals)
+                if outcome:
+                    return self.finish(pending, outcome)
+            if not self.retry(restarted):
+                outcome = self.relaunch(stop_tasks=bool(session.get('stop_tasks')))
+                if outcome:
+                    return self.finish(pending, outcome)
         def needs_continuation():
             return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
 
@@ -883,41 +937,64 @@ class SelfRestart:
         return entry and entry.get('uuid')
 
     def refusals(self):
-        """Claude Code's refusals of `/restart` so far; none before the session has a transcript."""
+        """Why Claude Code refused `/restart` since the model last answered, newest first; nothing before
+        the session has a transcript."""
         try:
             return restart_refusals(self.transcript_path())
         except SessionUnavailable:
-            return 0
+            return []
 
-    def relaunch(self):
-        """Exit the session and start it again from its shell with the command line of its process;
-        True once the new process registers. A session exited here is quiet or stalled at a limit, so
-        the `/exit` question about its background work gets 「Exit and stop tasks」."""
+    def refused(self, before):
+        """The outcome for a `/restart` that did not restart the session within RESTART_TIMEOUT_SECONDS
+        when another restart cannot help, else None to relaunch it: 2.1.331 forgot the command, or 2.1.333
+        left no note at all. Work the helper could not see waits like other work; Remote Control or a
+        version on hold are the user's."""
+        refusals = self.refusals()
+        reason = refusals[0] if len(refusals) > len(before) else 'unconfirmed'
+        if reason == 'background_work':
+            return 'not_ready:background_work'
+        return None if reason in ('unknown_command', 'unconfirmed') else f'restart_refused:{reason}'
+
+    def relaunch(self, *, stop_tasks):
+        """Exit the session and start it again from its shell with the command line of its process; None
+        once the new process registers, else the outcome. The `/exit` question about background work
+        gets 「Exit and stop tasks」 only when stop_tasks (a session stalled at a limit, the user's rule of
+        2026-11-30) and it lists no scheduled task, which that choice ends for good since 2.1.333;
+        otherwise the helper declines it and the session stays."""
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
         except OSError:  # the process ended meanwhile
-            return False
+            return 'restart_refused:not_relaunchable'
         shell = self.retry(lambda: parent_shell(pid, self.runner))
-        if not (command and shell and self.type('/exit')):
-            return False
+        if not (command and shell):
+            return 'restart_refused:not_relaunchable'
+        if not self.type('/exit'):
+            return 'not_ready'
 
         def exited():
+            """True once the shell holds the pane, the outcome once the helper declined the question."""
             if '+' in process_state(shell, self.runner)[0]:
                 return True
-            if offers_stop_tasks(self.screen()):
+            screen = self.terminal.read_screen(self.pane, QUESTION_LINES)
+            if not offers_stop_tasks(screen):
+                return None
+            if stop_tasks and not lists_scheduled_task(screen):
                 self.terminal.press_enter(self.pane)
-            return False
+                return None
+            self.terminal.type_keys(self.pane, DECLINE_KEY)
+            return 'restart_refused:scheduled_tasks' if lists_scheduled_task(screen) else 'not_ready:background_work'
 
-        if not self.wait(exited, RESTART_TIMEOUT_SECONDS):
-            return False
-        self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + command + '\r')
+        result = self.wait(exited, RESTART_TIMEOUT_SECONDS)
+        if result is not True:
+            return result or 'restart_refused:not_exited'
+        self.retry(lambda: self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + command + '\r'))
         session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
                             RESTART_TIMEOUT_SECONDS)
         if session is None:
-            return False
+            return 'restart_refused:not_registered'
         self.last_session = session
-        return True
+        return None
 
     def resume(self):
         """Type RESUME_PROMPT into the empty input box of a turn an interruption cut,
@@ -1043,7 +1120,7 @@ class SelfRestart:
     def type(self, text, only_if=None, *, once_for=None):
         """Type text with Enter in one request when a last look finds the input box empty; look and
         type again after a slow look or a terminal that refused the request."""
-        key = 'continue-' + hashlib.sha256(self.session_id.encode()).hexdigest()[:32] if once_for else None
+        key = 'continue-' + session_key(self.session_id) if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
             return self.retry(lambda: self.type_once(text, only_if, key, once_for))
 
@@ -1129,11 +1206,22 @@ class SelfRestart:
         return self.terminal.read_screen(self.pane, 12)
 
     def quiet_session(self):
+        """The session when it answers nothing and runs no background work. The work Claude Code reported
+        at the latest turn end of this process decides, and a refusal of `/restart` for running work
+        stands until the model answers again; without a report the session's processes tell."""
         session = self.session()
         if not session:
             return None
         if session.get('status') != 'idle' and not self.limited():
             return None
-        if background_work(session, process_children(self.runner), self.projects, self.clock(), self.runner):
+        tasks = self.reported_tasks(session)
+        if tasks or self.refusals()[:1] == ['background_work']:
+            return None
+        if tasks is None and background_work(session, process_children(self.runner), self.projects,
+                                             self.clock(), self.runner):
             return None
         return session
+
+    def reported_tasks(self, session):
+        record = self.state.load('tasks-' + session_key(self.session_id))
+        return record.get('tasks') if record.get('at', 0) * 1000 >= session['startedAt'] else None

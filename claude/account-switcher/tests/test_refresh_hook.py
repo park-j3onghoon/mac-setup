@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import refresh_hook
-from refresh import SessionEnded
+from refresh import SessionEnded, session_key
 from storage import State, SwitcherError
 
 # Before setUp replaces it, so the once-a-minute rule itself can be tested.
@@ -143,6 +143,18 @@ class HookTests(unittest.TestCase):
                     patch('subprocess.Popen') as popen, patch('sys.stdin', stdin):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
+
+    def test_each_turn_end_keeps_the_background_work_claude_code_reported(self):
+        """Stop 훅이 받은 background_tasks 수를 세션별로 남겨 도우미가 ps로 못 보는 작업도 알게 하고, 그것을 알리지 않는 StopFailure 뒤에는 모름으로 둔다."""
+        state = State(self.state_dir)
+        for payload, tasks in (({'hook_event_name': 'Stop', 'background_tasks': [{'type': 'mcp_task'}]}, 1),
+                               ({'hook_event_name': 'StopFailure', 'error': 'server_error'}, None)):
+            stdin = io.StringIO(json.dumps(dict(payload, session_id='abc-123')))
+            with self.subTest(tasks=tasks), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen'), patch('sys.stdin', stdin):
+                refresh_hook.hook()
+
+                self.assertEqual(state.load('tasks-' + session_key('abc-123'))['tasks'], tasks)
 
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""

@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
-                     SessionUnavailable, hook_ancestors, receipt_name, stuck_sessions, switch_pending)
+                     SessionUnavailable, hook_ancestors, note_turn_end, receipt_name, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -63,6 +63,7 @@ def hook():
                 or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
             return 0
         sweep_if_due(state)
+        note_turn_end(state, session_id, payload, time.time())
         managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
         managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
         if managed_pid.isdecimal():
