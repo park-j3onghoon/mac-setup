@@ -824,6 +824,31 @@ class SwitchingTest(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_switch_wait_reads_the_busy_thread_before_rereading_every_loaded_thread(self):
+        """전환을 기다리는 동안 직전에 바빴던 대화가 아직 바쁘면 그 대화만 읽고, 쉬게 된 뒤에만 전체를 다시 읽는다."""
+        busy = {'work'}
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['quiet-1', 'quiet-2', 'work']}
+            return {'thread': {'status': {'type': 'active' if params['threadId'] in busy else 'idle'}}}
+        self.runtime.client.request.side_effect = request
+        tokens = self.profiles['personal'].tokens()
+        def scan():
+            self.runtime.client.request.reset_mock()
+            idle = self.runtime.idle_ready('personal', tokens)
+            if self.runtime.idle_job is not None:
+                self.runtime.idle_job['future'].result(timeout=1)
+                idle = self.runtime.idle_ready('personal', tokens)
+            return idle, [call.args[1].get('threadId') for call in self.runtime.client.request.call_args_list]
+
+        first, still_busy = scan(), scan()
+        busy.clear()
+        finished = scan()
+
+        self.assertEqual(first, (False, [None, 'quiet-1', 'quiet-2', 'work']))
+        self.assertEqual(still_busy, (False, ['work']))
+        self.assertEqual(finished, (True, ['work', None, 'quiet-1', 'quiet-2', 'work']))
+
     def test_token_preparation_finishes_before_the_idle_snapshot(self):
         """토큰 갱신 중 시작된 작업은 유휴 검사에서 발견하고 로그인을 바꾸지 않는다."""
         active = [False]

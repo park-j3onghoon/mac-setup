@@ -301,10 +301,19 @@ def all_idle(client, deadline=None, progress=None):
         return all(quiet(thread) for _, thread in loaded_threads(client, deadline))
     # Each RPC keeps its own timeout. Save the iterator between maintenance slices.
     if 'threads' not in progress:
+        busy = progress.get('busy')
+        try:
+            still_busy = busy is not None and not quiet(
+                client.request('thread/read', {'threadId': busy, 'includeTurns': False}).get('thread', {}))
+        except RpcRejected:
+            still_busy = False
+        if still_busy:
+            return False
         progress['threads'] = loaded_threads(client)
-    for _, thread in progress['threads']:
+    for thread_id, thread in progress['threads']:
         progress['observed_at'] = time.monotonic()
         if not quiet(thread):
+            progress['busy'] = thread_id
             return False
         if time.monotonic() >= deadline:
             return None
@@ -368,6 +377,7 @@ class Runtime:
         self.release_cursor = None
         self.idle_pool = None
         self.idle_job = None
+        self.busy_thread = None
         self.activity_lock = threading.Lock()
         self.activity_serial = 0
         self.continuing_thread = None
@@ -814,7 +824,8 @@ class Runtime:
     def idle_ready(self, name, tokens):
         if self.idle_job is None:
             with self.activity_lock:
-                progress = {'observed_at': time.monotonic()}
+                # 직전 검사에서 바빴던 대화가 아직 바쁘면 앞의 쉬는 대화를 처음부터 다시 읽지 않는다.
+                progress = {'observed_at': time.monotonic(), 'busy': self.busy_thread}
                 self.idle_job = {'name': name, 'tokens': tokens, 'client': self.client,
                                  'serial': self.activity_serial, 'progress': progress,
                                  'future': self.worker_pool().submit(all_idle, self.client,
@@ -828,6 +839,8 @@ class Runtime:
             self.idle_job = None
             raise
         self.idle_job = None
+        if idle is not None:
+            self.busy_thread = job['progress']['busy'] if idle is False else None
         with self.activity_lock:
             valid = (time.monotonic() - job['progress']['observed_at'] < 300
                      and job['name'] == name and job['tokens'] == tokens
