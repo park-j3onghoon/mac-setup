@@ -105,10 +105,15 @@ class ServiceTest(unittest.TestCase):
         return state, install.call_count, prepare.call_count
 
     def test_ready_service_is_used_without_launchctl_or_home_setup(self):
-        """감독이 준비돼 있으면 자동 실행은 launchctl 확인과 공유 홈 준비 없이 바로 붙는다."""
-        ready = {'status': 'ready', 'active': 'company'}
+        """감독이 준비돼 있고 저장소와 같은 코드로 돌면 자동 실행은 launchctl 확인과 공유 홈 준비 없이 바로 붙는다.
+        코드가 바뀌었으면 등록(plist)도 바뀌었을 수 있어 등록을 확인한다."""
+        files = ['service.py']
+        current = {'status': 'ready', 'active': 'company', 'source_files': files,
+                   'source_revision': service.source_revision(files)}
+        older = dict(current, source_revision='older')
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(self.ensure(Path(directory), [ready]), (ready, 0, 0))
+            self.assertEqual(self.ensure(Path(directory), [current]), (current, 0, 0))
+            self.assertEqual(self.ensure(Path(directory), [older, older]), (older, 1, 1))
 
     def test_launch_waiting_for_a_logged_out_server_asks_for_a_lookup_at_once(self):
         """첫 조회가 실패해 로그인 전인 감독을 기다리는 실행은 다음 정기 조회(60초)를 기다리지 않고 바로 조회를 요청한다."""

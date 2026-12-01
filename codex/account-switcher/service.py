@@ -238,9 +238,10 @@ def refusal(result):
 
 
 def ensure(settings):
-    """감독이 로그인한 공유 서버를 쓸 수 있을 때의 상태. 이미 준비돼 있으면 launchctl과 공유 홈 준비 없이 돌려준다."""
+    """감독이 로그인한 공유 서버를 쓸 수 있을 때의 상태. 이미 준비돼 있고 저장소와 같은 코드로 돌면 launchctl과
+    공유 홈 준비 없이 돌려준다. 코드가 바뀌었으면 등록(plist)도 바뀌었을 수 있어 등록을 확인한다."""
     state = load()
-    if serving(state):
+    if serving(state) and state.get('source_revision') == source_revision(state.get('source_files', [])):
         return state
     started_at = time.time()
     deadline = time.monotonic() + 60
