@@ -1144,10 +1144,10 @@ class MonitorTest(unittest.TestCase):
         self.runtime.select.assert_not_called()
 
     def test_unchanged_status_writes_heartbeat_but_preference_is_saved_immediately(self):
-        """변화가 없으면 30초마다 저장하고 수동 선택은 다음 2초 주기에 바로 기록한다."""
+        """변화가 없으면 240초마다 저장하고(실행기는 300초까지 믿는다) 수동 선택은 다음 2초 주기에 바로 기록한다."""
         clock = [1000]
         stop = Mock()
-        stop.is_set.side_effect = lambda: clock[0] > 1060
+        stop.is_set.side_effect = lambda: clock[0] > 1260
         stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
         runtime = Mock(active='company', policy=DEFAULT_POLICY)
         runtime.select.return_value = True
@@ -1162,7 +1162,29 @@ class MonitorTest(unittest.TestCase):
 
             monitor(runtime, {}, stop, {})
 
-        self.assertEqual(written, [1000, 1010, 1040])
+        self.assertEqual(written, [1000, 1010, 1250])
+
+    def test_state_is_saved_before_slow_work_when_the_mac_wakes_from_a_long_sleep(self):
+        """5분 넘게 잠들었다 깨면 느린 조회보다 먼저 상태를 저장해 실행기가 감독을 멈춘 것으로 보지 않는다."""
+        clock, events = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1610
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + (600 if clock[0] == 1000 else 2))
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(*_):
+            events.append(('collect', clock[0]))
+            return fresh, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.changed_file', return_value={}), \
+             patch('supervisor.save', side_effect=lambda state: events.append(('save', state['updated_at']))), \
+             patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(events[:4], [('collect', 1000), ('save', 1000), ('save', 1600), ('collect', 1600)])
 
     def run_monitor(self, batches, preferred="company", requested=None, policy=DEFAULT_POLICY):
         clock = [1000]

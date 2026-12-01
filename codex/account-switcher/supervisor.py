@@ -22,6 +22,8 @@ from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_window
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
 IMMEDIATE_REQUEST_SECONDS = 120
+# 바뀐 것이 없어도 이 간격으로 상태를 다시 저장한다. service.running()이 updated_at을 300초까지 믿는다.
+STATE_REFRESH_SECONDS = 240
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 
@@ -114,6 +116,11 @@ def monitor(runtime, profiles, stop, state):
             retry_registration.clear()
             saved_content = None
         previous_wall = now
+        if saved_at and now - saved_at >= STATE_REFRESH_SECONDS:
+            # 잠자기에서 깬 직후에도 조회 같은 느린 일보다 먼저 저장해야 실행기가 감독을 멈춘 것으로 보지 않는다.
+            state['updated_at'] = now
+            save(state)
+            saved_at = now
         report = changed_file(DRAIN_REPORT)
         if (state.get("upgrade_status") not in DRAIN_STATUSES and runtime.pid and runtime.pid_start
                 and isinstance(report.get('observed_at'), (float, int))
@@ -343,7 +350,7 @@ def monitor(runtime, profiles, stop, state):
         else:
             state.pop('uncertain_continuation_count', None)
         content = {key: value for key, value in state.items() if key != 'updated_at'}
-        if content != saved_content or time.time() - saved_at >= 30:
+        if content != saved_content:
             state['updated_at'] = time.time()
             save(state)
             saved_content, saved_at = content, state['updated_at']
