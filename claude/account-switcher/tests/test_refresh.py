@@ -439,6 +439,19 @@ class LimitErrorTests(unittest.TestCase):
             # then
             self.assertTrue(limited)
 
+    def test_a_usage_limit_error_in_any_words_is_a_limit_stop(self):
+        """2.1.333은 크레딧이나 조직 사용량이 떨어져 멈춘 턴도 apiError usage_limit_reached로 남기지만 문구가 「hit your … limit」이 아니다. 문구와 관계없이 한도 멈춤으로 본다."""
+        for text in ("You're out of usage credits · resets 5pm", 'Your org is out of usage · add funds to continue',
+                     "You're out of extra usage · resets 5pm"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                fixture = SessionFixture(tmp)
+                fixture.transcript(user_text('작업해 줘'), dict(limit_error(text), apiError='usage_limit_reached',
+                                                              error='rate_limit'))
+
+                limited = ended_with_limit_error(fixture.home / 'projects', SESSION)
+
+                self.assertTrue(limited)
+
     def test_limit_notice_after_a_wrap_up_answer_is_a_limit_stop(self):
         """모델이 한도 유예 안에 정리 답을 끝내면 그 뒤의 「Usage limit reached」 시스템 안내로 한도에 걸려 멈춘 세션으로 본다."""
         with tempfile.TemporaryDirectory() as tmp:

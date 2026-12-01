@@ -85,6 +85,11 @@ WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 RELAUNCH_SHELL = 'zsh'
 KEEP_SHELL_DRAFT = '\x1bq'
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
+# Claude Code 2.1.333 marks every usage-limit stop with this apiError and `error` rate_limit (also the
+# StopFailure hook's `error`), also when its words are not 「You've hit your … limit」 (「You're out
+# of usage credits」, 「Your org is out of usage」); the words stay a fallback for records without it.
+LIMIT_REACHED = 'usage_limit_reached'
+LIMIT_FAILURE = 'rate_limit'
 LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
 # Claude Code 2.1.331 offers /restart only while its process holds freshly fetched feature flags
 # (`tengu_fancy_wand`, `hasFreshFeatures`), and sessions stopped at a usage limit had lost them:
@@ -325,8 +330,10 @@ def is_limit_error(entry):
         return False
     if limit_notice(entry):
         return True
-    if entry['type'] != 'assistant' or not entry.get('isApiErrorMessage'):
+    if not is_api_error(entry):
         return False
+    if entry.get('apiError') == LIMIT_REACHED:
+        return True
     content = (entry.get('message') or {}).get('content') or []
     text = ''.join(c.get('text', '') for c in content if isinstance(c, dict))
     return bool(LIMIT_ERROR.search(text))

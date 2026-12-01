@@ -21,7 +21,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
+from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
                      SessionUnavailable, hook_ancestors, receipt_name, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
@@ -84,7 +84,8 @@ def hook():
         error = payload.get('last_assistant_message') if failed else None
         interrupted = False
         try:
-            limited = (isinstance(error, str) and bool(LIMIT_ERROR.search(error))
+            limited = (failed and payload.get('error') == LIMIT_FAILURE
+                       or isinstance(error, str) and bool(LIMIT_ERROR.search(error))
                        or restart.limited(retry_replacement=False))
             interrupted = not limited and (failed or restart.interrupted())
             switching = pending or switch_pending(restart.state, time.time())
