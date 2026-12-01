@@ -251,7 +251,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 and isinstance(report.get('observed_at'), (float, int))
                 and (report.get('pid'), report.get('pid_start')) == (runtime.pid, runtime.pid_start)):
             # 감독 밖에서 보낸 SIGHUP도 Codex의 같은 drain이라 이 서버가 종료돼야 터미널이 새 턴을 보낼 수 있다.
-            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=report['observed_at'])
+            # 남은 턴을 끊기 전 120초는 이 감독이 보고를 본 때부터 센다. 정지 명령(--account-stop)의 drain은 감독이
+            # 없을 때 보고되므로 보고 시각부터 세면 다시 켠 감독이 첫 반복에 실행 중인 턴을 끊는다.
+            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=now)
         if state.get("runtime_version") and state.get("upgrade_status") not in DRAIN_STATUSES and now >= next_upgrade:
             try:
                 check_upgrade(runtime, state)

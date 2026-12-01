@@ -698,6 +698,19 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.interrupt_running_turns.assert_called_once_with()
         self.assertEqual(saved['last_drain_interrupt'], {'at': 1122, 'turns': [['watch', 'turn']]})
 
+    def test_supervisor_started_after_a_stop_gives_running_turns_the_full_grace(self):
+        """정지 명령의 drain을 중계기가 5분 전에 보고했어도, 그 뒤 다시 켠 감독은 실행 중인 턴을 첫 반복에 끊지 않고
+        자기가 drain을 본 때부터 120초를 기다린다."""
+        self.rt.pid, self.rt.pid_start = 20, 'fixture'
+        self.rt.interrupt_running_turns = Mock(return_value=[['long', 'turn']])
+        report = {'pid': 20, 'pid_start': 'fixture', 'observed_at': 1000 - 300}
+        saved = {}
+
+        self.monitor(saved, [{'company': 2}] * 2, files={base.DRAIN_REPORT: report})
+
+        self.assertEqual((saved['upgrade_status'], saved['drain_started_at']), ('draining', 1000))
+        self.rt.interrupt_running_turns.assert_not_called()
+
     def test_drain_report_of_an_earlier_process_with_the_same_pid_is_ignored(self):
         self.rt.pid, self.rt.pid_start = 20, 'fixture'
         self.rt.interrupt_running_turns = Mock()
