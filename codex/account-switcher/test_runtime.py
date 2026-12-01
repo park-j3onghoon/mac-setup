@@ -1550,6 +1550,28 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual((default, configured), (["personal"], ["company"]))
 
+    def test_start_removes_every_save_temporary_of_an_ended_writer(self):
+        """감독은 시작할 때 save()가 쓰다 남긴 임시 파일을 대상 이름과 관계없이 쓰던 프로세스가 끝났으면 지운다.
+        pid가 없는 옛 이름은 하루가 지나야 지우고, 임시 파일 모양이 아닌 파일과 링크는 두지 않고 건드리지 않는다."""
+        ended, alive = 99_999_999, os.getpid()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = {f'.profile-bindings.json-{ended}-ab12cd34': False,
+                     f'.direct-usage-company.json-{ended}-x_1y2z3w': False,
+                     f'.account-switcher.json-{alive}-ab12cd34': True,
+                     '.usage-old12345': False, '.usage-new12345': True,
+                     'account-switcher.json': True, '.hook-trust': True, f'.lock-{ended}-backup': True}
+            for name in names:
+                (root / name).write_text('{}')
+            day_old = time.time() - 2 * 86400
+            os.utime(root / '.usage-old12345', (day_old, day_old))
+            (root / f'.continuation-receipts.json-{ended}-linked00').symlink_to(root / 'account-switcher.json')
+            names[f'.continuation-receipts.json-{ended}-linked00'] = True
+
+            supervisor.remove_orphan_temporaries(root)
+
+            self.assertEqual({name: os.path.lexists(root / name) for name in names}, names)
+
     def test_invalid_settings_stop_the_supervisor_with_the_reason_in_its_status(self):
         """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다."""
         reason = "Invalid switcher setting: threshold (a number from 1 to 100)"

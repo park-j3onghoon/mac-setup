@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import math
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -29,6 +30,8 @@ STATE_REFRESH_SECONDS = 240
 UPGRADE_RETRY_LIMIT = 1800
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
+# state.save()의 임시 파일 이름 .<JSON 파일 이름>-<pid>-<무작위>, 2026-11-19 이전 이름 .usage-<무작위>
+SAVE_TEMPORARY = re.compile(r'\.(?:.+?\.json-(?P<pid>\d+)|usage)-\w+')
 # 감독 루프가 조회 응답(계정당 최대 20~28초)을 기다리지 않도록 조회는 이 상주 작업자에서 돈다.
 # 조회 한 번(collect)과 그 안의 계정별 조회 두 건이 함께 돌 자리다.
 USAGE_LOOKUPS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='codex-usage')
@@ -414,6 +417,29 @@ def monitor(runtime, profiles, stop, state):
         stop.wait(2)
 
 
+def remove_orphan_temporaries(directory):
+    """save()가 쓰다 남긴 임시 파일 중 쓰던 프로세스가 끝난 것을 지운다. pid가 없는 옛 이름은 하루 뒤에 지운다."""
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = SAVE_TEMPORARY.fullmatch(entry.name)
+            try:
+                if not match or not entry.is_file(follow_symlinks=False):
+                    continue
+                if match['pid']:
+                    try:
+                        os.kill(int(match['pid']), 0)
+                        continue
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        continue
+                elif time.time() - entry.stat(follow_symlinks=False).st_mtime < 86400:
+                    continue
+                os.unlink(entry.path)
+            except FileNotFoundError:
+                pass
+
+
 def run_runtimes(profiles, stop, state, settings):
     while not stop.is_set():
         runtime = Runtime(profiles, policy=settings.policy, server_config=settings.server_config)
@@ -466,28 +492,7 @@ def main():
             save(state)
             return
         prepare_home(config=settings.server_config)
-        for prefix in (f'.{STATE_FILE.name}-', '.continuation-receipts.json-', '.usage-request.json-',
-                       '.profile-registration.json-', '.profile-registration-company.json-',
-                       '.profile-registration-personal.json-', '.continuation-followups.json-', '.usage-',
-                       f'.{DRAIN_REPORT.name}-'):
-            for orphan in STATE_FILE.parent.glob(prefix + '*'):
-                try:
-                    if not orphan.is_file() or orphan.is_symlink():
-                        continue
-                    pid, _, _ = orphan.name[len(prefix):].partition('-')
-                    if pid.isdecimal():
-                        try:
-                            os.kill(int(pid), 0)
-                            continue
-                        except ProcessLookupError:
-                            pass
-                        except PermissionError:
-                            continue
-                    elif prefix not in (f'.{STATE_FILE.name}-', '.continuation-receipts.json-') and time.time() - orphan.stat().st_mtime < 86400:
-                        continue
-                    orphan.unlink(missing_ok=True)
-                except FileNotFoundError:
-                    pass
+        remove_orphan_temporaries(RUNTIME)
         state = load()
         if 'active' in state:
             state.setdefault('last_observed_active', state['active'])
