@@ -36,6 +36,9 @@ class RuntimeStabilityTest(unittest.TestCase):
         for name, profile in self.profiles.items():
             profile.tokens.return_value = {'chatgptAccountId': name}
             profile.usage.return_value = {'used_percent': 1}
+        settle = patch('runtime.SWITCH_SETTLE_SECONDS', 0)
+        settle.start()
+        self.addCleanup(settle.stop)
         self.rt = runtime.Runtime(self.profiles, self.home)
         self.rt.active = 'company'
         self.rt.client = Mock(closed=False)

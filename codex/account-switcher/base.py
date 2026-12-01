@@ -16,6 +16,11 @@ import time
 RUNTIME = Path.home() / ".codex-auto"
 STATE_FILE = RUNTIME / "account-switcher.json"
 DRAIN_REPORT = RUNTIME / "runtime-draining.json"
+# 감독이 공유 서버의 계정을 바꾸는 동안 그 서버의 중계기가 터미널의 새 모델 호출을 붙잡게 하는 표시 파일.
+# 공유 소켓과 같은 폴더에 두고 {"pid": 쓴 감독, "expires_at": 만료 시각(epoch 초)}을 담는다.
+SWITCH_GATE = "switch-gate.json"
+# 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초).
+SWITCH_HOLD_SECONDS = 10
 # macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
 # p_starttime(struct timeval)이다.
 KERN_PROC_PID = (1, 14, 1)

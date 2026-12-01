@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from base import peer_process, process_start
+from base import SWITCH_GATE, SWITCH_HOLD_SECONDS, peer_process, process_start
 from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
@@ -35,6 +35,8 @@ SCAN_COMPLETE = object()
 SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
 # 감독이 이만큼 안에 읽은 대상 계정 값은 로그인 직전에 다시 조회하지 않는다.
 RECENT_READING_SECONDS = 10
+# 전환 표시를 남긴 뒤 중계기가 표시를 보기 전에 보낸 요청이 서버에 닿을 때까지 마지막 유휴 확인을 미루는 시간(초).
+SWITCH_SETTLE_SECONDS = .2
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
@@ -899,65 +901,80 @@ class Runtime:
         self.observe_account()
         if self.active != old or old_id is not None and self.observed_account_id != old_id:
             return False
-        if not force and not self.is_still_idle():
-            return False
-        with self.activity_lock:
-            if not force and serial != self.activity_serial:
+        with self.hold_new_turns():
+            if not force and not self.is_still_idle():
                 return False
-            self.activity_serial += 1
-            serial = self.activity_serial
-            self.settled_threads.clear()
-            if self.continuing_thread:
-                self.continuation_changed = True
-        @contextmanager
-        def idle_at_send():
             with self.activity_lock:
                 if not force and serial != self.activity_serial:
-                    raise ActivityChanged('New activity before account switch')
-                yield
-        login_sent = False
-        try:
-            with guard_request('account/login/start', idle_at_send):
-                self.login(tokens)
-            login_sent = True
-            verified = self.client.request("account/rateLimits/read")
-            owner = usage_account(verified, lambda: self.client.request("account/read", {"refreshToken": False}))
-            if owner != profile.account_id:
-                raise UsageUnavailable("Runtime account verification did not match")
-            if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
-                raise UsageUnavailable('Runtime rejected the target workspace capacity')
-            self.active, self.observed_account_id = name, profile.account_id
-            self.finish_package_cleanup()
-            return True
-        except Exception as error:
-            if isinstance(error, ActivityChanged):
-                return False
-            if isinstance(error, (RpcNotSent, RpcRejected)) and not login_sent:
-                raise
-            self.active = None
-            self.must_observe_account = True
-            if old is not None:
-                try:
-                    self.observe_account()
-                    if self.active == name:
-                        rollback_tokens = self.profiles[old].tokens()
+                    return False
+                self.activity_serial += 1
+                serial = self.activity_serial
+                self.settled_threads.clear()
+                if self.continuing_thread:
+                    self.continuation_changed = True
+            @contextmanager
+            def idle_at_send():
+                with self.activity_lock:
+                    if not force and serial != self.activity_serial:
+                        raise ActivityChanged('New activity before account switch')
+                    yield
+            login_sent = False
+            try:
+                with guard_request('account/login/start', idle_at_send):
+                    self.login(tokens)
+                login_sent = True
+                verified = self.client.request("account/rateLimits/read")
+                owner = usage_account(verified, lambda: self.client.request("account/read", {"refreshToken": False}))
+                if owner != profile.account_id:
+                    raise UsageUnavailable("Runtime account verification did not match")
+                if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
+                    raise UsageUnavailable('Runtime rejected the target workspace capacity')
+                self.active, self.observed_account_id = name, profile.account_id
+                self.finish_package_cleanup()
+                return True
+            except Exception as error:
+                if isinstance(error, ActivityChanged):
+                    return False
+                if isinstance(error, (RpcNotSent, RpcRejected)) and not login_sent:
+                    raise
+                self.active = None
+                self.must_observe_account = True
+                if old is not None:
+                    try:
                         self.observe_account()
                         if self.active == name:
-                            @contextmanager
-                            def rollback_guard():
+                            rollback_tokens = self.profiles[old].tokens()
+                            self.observe_account()
+                            if self.active == name:
+                                @contextmanager
+                                def rollback_guard():
+                                    with self.activity_lock:
+                                        if serial != self.activity_serial:
+                                            raise ActivityChanged('Activity started before rollback')
+                                        yield
                                 with self.activity_lock:
                                     if serial != self.activity_serial:
                                         raise ActivityChanged('Activity started before rollback')
-                                    yield
-                            with self.activity_lock:
-                                if serial != self.activity_serial:
-                                    raise ActivityChanged('Activity started before rollback')
-                            with guard_request('account/login/start', rollback_guard):
-                                self.login(rollback_tokens)
-                            self.observe_account()
-                except (UsageUnavailable, OSError):
-                    self.active = None
-            raise
+                                with guard_request('account/login/start', rollback_guard):
+                                    self.login(rollback_tokens)
+                                self.observe_account()
+                    except (UsageUnavailable, OSError):
+                        self.active = None
+                raise
+
+    @contextmanager
+    def hold_new_turns(self):
+        """계정을 바꾸는 동안 이 서버의 터미널 중계기가 새 모델 호출을 붙잡게 공유 소켓 옆에 전환 표시를 둔다.
+
+        감독 연결은 터미널이 연 대화를 구독하지 않아 그 대화의 새 턴을 보지 못한다(12-01 점검 S-042).
+        """
+        gate = self.socket.with_name(SWITCH_GATE)
+        save({'pid': os.getpid(), 'expires_at': time.time() + SWITCH_HOLD_SECONDS}, gate)
+        try:
+            time.sleep(SWITCH_SETTLE_SECONDS)
+            yield
+        finally:
+            gate.unlink(missing_ok=True)
 
     def is_still_idle(self):
         """로그인 직전에 loaded 대화가 모두 쉬는지 2초 예산으로 다시 읽는다.
