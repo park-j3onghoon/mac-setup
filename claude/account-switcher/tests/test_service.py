@@ -172,10 +172,11 @@ class ServiceTests(unittest.TestCase):
             security.calls.clear()
 
             report = app.tick(apply=True, now=NOW)
+            journal = store.read('__transaction__')  # inside the patch: never the real Keychain
 
         self.assertTrue(report['switched'])
         self.assertEqual([command[:2] for command, _ in security.calls if 'add-generic-password' in command], [])
-        self.assertIsNone(store.read('__transaction__'))
+        self.assertIsNone(journal)
 
     def test_journal_left_by_the_previous_version_still_recovers(self):
         """로그인을 기록 한 항목에 담던 이전 버전이 전환 도중 남긴 기록도 다음 주기에 마저 복구한다."""
