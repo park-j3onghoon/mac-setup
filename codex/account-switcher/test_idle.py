@@ -167,6 +167,34 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(releases, ["child", "child"])
 
 
+    def test_busy_thread_is_recognized_before_reading_the_loaded_graph(self):
+        """백그라운드 터미널·goal·대기 입력이 있는 대화는 서버 전체 그래프를 읽기 전에 미룬다."""
+        for field, value in (("background", [{}]), ("goal", {"status": "active"}), ("queue", [{}])):
+            with self.subTest(field=field):
+                server = Server()
+                setattr(server, field, value)
+                idle = IdleThreads(server.request, delay=1)
+                idle.track({"thread": {"id": "thread", "ephemeral": False, "parentThreadId": None}}, {}, now=0)
+
+                idle.park(now=2)
+
+                methods = {method for method, _ in server.calls}
+                self.assertFalse(methods & {"thread/loaded/list", "thread/list"})
+                self.assertFalse(idle.sleeping)
+
+    def test_unloaded_parked_child_is_deferred_after_reading_only_its_state(self):
+        """구독을 놓은 하위 대화가 서버에서 내려갔으면 부모 관계를 조회하지 않고 미룬다."""
+        self.server.loaded = ["child"]
+        self.idle.track({"thread": {"id": "child", "ephemeral": False, "parentThreadId": "thread"}}, {}, now=0)
+        self.idle.park(now=10)
+        self.server.calls.clear()
+        self.server.state = "notLoaded"
+
+        self.idle.park(now=21)
+
+        self.assertEqual([method for method, _ in self.server.calls], ["thread/read"])
+
+
 class ProxyTest(unittest.TestCase):
     def test_failed_idle_check_does_not_delay_other_threads(self):
         """첫 대화 조회 실패 뒤에도 다른 유휴 대화는 다음 점검에서 바로 검사한다."""
@@ -174,12 +202,12 @@ class ProxyTest(unittest.TestCase):
         self.proxy.idle.track({'thread': {'id': 'healthy', 'ephemeral': False}}, {}, 0)
         self.proxy.inspect_idle()
         first = json.loads(self.server.send.call_args.args[0])
-        self.assertEqual(first['params']['parentThreadId'], 'thread')
+        self.assertEqual(first['params']['threadId'], 'thread')
         self.proxy.pending[self.proxy.check_id].put({'error': {'message': 'unavailable'}})
         self.proxy.inspect_idle()
         self.proxy.inspect_idle()
         next_request = json.loads(self.server.send.call_args.args[0])
-        self.assertEqual(next_request['params']['parentThreadId'], 'healthy')
+        self.assertEqual(next_request['params']['threadId'], 'healthy')
         self.assertEqual(self.proxy.idle.threads['healthy']['last_activity'], 0)
 
     def test_failed_discovery_keeps_the_next_unqueried_thread(self):
@@ -297,6 +325,21 @@ class ProxyTest(unittest.TestCase):
     def send_server(self, message):
         self.proxy.forward_server(message, json.dumps(message).encode())
 
+    def test_parked_child_the_server_closed_is_no_longer_tracked(self):
+        """구독을 놓은 하위 대화를 서버가 닫으면 추적을 끝내 15분마다 다시 검사하지 않는다."""
+        self.proxy.idle.track({'thread': {'id': 'child', 'ephemeral': False, 'parentThreadId': 'thread'}}, {}, 0)
+        self.proxy.idle.sleeping.add('child')
+        closed = {'method': 'thread/closed', 'params': {'threadId': 'child'}}
+
+        self.proxy.receive('server', json.dumps(closed).encode())
+        while self.proxy.events.qsize():
+            side, payload, route = self.proxy.events.get_nowait()
+            self.proxy.forward_server(route, payload)
+
+        self.assertNotIn('child', self.proxy.idle.threads)
+        self.assertNotIn('child', self.proxy.idle.sleeping)
+        self.client.send.assert_not_called()
+
     def test_draining_rejection_reaches_terminal_and_reports_its_server_once(self):
         """서버가 drain으로 새 턴을 거절하면 응답은 터미널에 그대로 전달하고, 그 서버를 감독에게 한 번만 알린다."""
         rejection = {"error": {"code": -32600, "message": "Server is draining; retry after reconnecting",
@@ -321,7 +364,7 @@ class ProxyTest(unittest.TestCase):
         worker.start()
         try:
             query = json.loads(server.outgoing.get(timeout=3))
-            self.assertEqual(query['method'], 'thread/list')
+            self.assertEqual(query['method'], 'thread/read')
             payload = b'{"id":42,"method":"thread/read","params":{"threadId":"thread"}}'
             client.incoming.put(payload)
 

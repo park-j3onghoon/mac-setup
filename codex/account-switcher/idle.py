@@ -274,6 +274,30 @@ class IdleThreads:
             if not self.can_park():
                 self.schedule(thread_id, now + 1, earlier=True)
                 continue
+            # 이 대화만 보는 확인을 서버 전체 그래프보다 먼저 한다. 바쁘거나 이미 내려간 대화는 여기서 미룬다.
+            params = {"threadId": thread_id}
+            thread = (yield "thread/read", params)["thread"]
+            if thread["status"]["type"] != "idle" or thread["ephemeral"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            terminals = yield "thread/backgroundTerminals/list", params
+            if terminals["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            goal = (yield "thread/goal/get", params)["goal"]
+            if goal and goal["status"] != "complete":
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            queued = yield "thread/queue/list", params
+            if queued["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            turns = yield "thread/turns/list", {
+                **params, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+            }
+            if not turns["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
             # root runtime은 내려간 자식의 mailbox·environment도 소유한다 (0.169.0).
             children = yield "thread/list", {"parentThreadId": thread_id, "limit": 1}
             if children["data"]:
@@ -316,29 +340,6 @@ class IdleThreads:
                 cache['ancestors'] = ancestors
             if thread_id in ancestors:
                 saved["blocked"] = True
-                continue
-            params = {"threadId": thread_id}
-            thread = (yield "thread/read", params)["thread"]
-            if thread["status"]["type"] != "idle" or thread["ephemeral"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            terminals = yield "thread/backgroundTerminals/list", params
-            if terminals["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            goal = (yield "thread/goal/get", params)["goal"]
-            if goal and goal["status"] != "complete":
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            queued = yield "thread/queue/list", params
-            if queued["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            turns = yield "thread/turns/list", {
-                **params, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
-            }
-            if not turns["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
                 continue
             if not self.can_park() or revision != self.discovery_revision():
                 self.schedule(thread_id, now + 1, earlier=True)
@@ -603,7 +604,9 @@ class Proxy:
                             and self.check_params.get('threadId') == thread_id
                             or thread_id in self.uncertain_unsubscribes.values()):
                         self.early_closes[thread_id] = (side, payload, routing(message, side))
-                    return
+                        return
+                    if not (self.idle.threads.get(thread_id) or {}).get('parent'):
+                        return
         if (side == "server" and thread_id in self.idle.sleeping
                 and (message.get("method") == "thread/started" or
                      message.get("method") == "thread/status/changed" and
@@ -966,6 +969,12 @@ class Proxy:
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
         if not method and self.discard_cancelled('client', message.get('id')):
+            return
+        if method == 'thread/closed' and thread_id in self.idle.sleeping and self.idle.threads[thread_id]['parent']:
+            # 서버가 내린 잠든 하위 대화는 부모가 다시 실행할 때 서버가 이 연결을 다시 구독시킨다.
+            if not (thread_id in self.wakeups or thread_id in self.wake_requests or thread_id in self.resuming
+                    or self.deferred.get(thread_id)):
+                self.idle.forget(thread_id)
             return
         if method in ('thread/archived', 'thread/deleted') and thread_id:
             self.cancel_thread_requests(thread_id, method)
