@@ -2,6 +2,7 @@
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -132,6 +133,34 @@ class DirectSelectionTests(unittest.TestCase):
             login(self.homes['company'], 'replacement')
             with self.assertRaisesRegex(UsageUnavailable, 'needs registration'):
                 launcher.direct_usages({}, self.settings)
+
+    def test_registration_without_a_running_supervisor_applies_to_the_next_direct_launch(self):
+        """감독이 없을 때 --account-register는 묶음을 바로 갱신해 다음 직접 조회가 새 workspace로 진행한다."""
+        with patch.object(launcher, 'read_snapshot', return_value=self.sample('company', 1)):
+            launcher.direct_usages({}, self.settings)
+        login(self.homes['company'], 'replacement')
+        with patch.object(launcher, 'raise_file_limit'), patch.object(launcher, 'load', return_value={}), \
+                patch.object(service, 'running', return_value=False):
+            self.assertEqual(launcher.main(['--account-register', 'company']), 0)
+
+        with patch.object(launcher, 'read_snapshot', return_value=self.sample('replacement', 1)):
+            self.assertEqual(launcher.direct_usages({}, self.settings), {'company': 1})
+
+    def test_unreadable_bindings_are_set_aside_and_rebuilt_from_the_saved_logins(self):
+        """비거나 잘리거나 형식이 틀리거나 읽을 수 없는 묶음 파일은 옆에 두고 지금 로그인으로 다시 만든다."""
+        path = self.home / 'profile-bindings.json'
+        for content, mode in (('', 0o600), ('{"company": "comp', 0o600), ('{"company": 5}', 0o600),
+                              ('{"company": "company"}', 0o000)):
+            with self.subTest(content=content, mode=mode):
+                path.write_text(content)
+                path.chmod(mode)
+                with patch.object(launcher, 'read_snapshot', return_value=self.sample('company', 1)):
+                    self.assertEqual(launcher.direct_usages({}, self.settings), {'company': 1})
+
+                self.assertEqual(json.loads(path.read_text()), {'company': 'company', 'personal': 'personal'})
+                aside = path.with_name(path.name + '.unreadable')
+                aside.chmod(0o600)
+                self.assertEqual(aside.read_text(), content)
 
     def test_direct_and_supervisor_history_keep_independent_blocks(self):
         direct = self.sample('company', 100, 10, ordinary_usage_allowed=False)

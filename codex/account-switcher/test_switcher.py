@@ -202,6 +202,7 @@ class LauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(launcher, "RUNTIME", Path(directory)), \
              patch.object(launcher, "credentials", return_value={"chatgptAccountId": "workspace"}), \
+             patch.object(launcher, "registered_accounts"), \
              patch.object(launcher, "launch_automatic") as automatic:
             self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-register", "company"]), 0)
             saved = json.loads((Path(directory) / "profile-registration-company.json").read_text())

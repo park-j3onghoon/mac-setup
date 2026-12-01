@@ -139,9 +139,19 @@ def registered_accounts(homes, runtime_dir, previous_state=None, *, registration
     path = directory / 'profile-bindings.json'
     with (directory / 'profile-bindings.lock').open('a') as lock:
         lock_before(lock, time.monotonic() + 20 if deadline is None else deadline)
-        bindings = read_checkpoint(path)
-        if not all(isinstance(value, str) and value for value in bindings.values()):
-            raise UsageUnavailable('Invalid saved workspace registration')
+        try:
+            bindings = read_checkpoint(path)
+            if not all(isinstance(value, str) and value for value in bindings.values()):
+                raise UsageUnavailable(f'Invalid saved workspace registration: {path}')
+        except UsageUnavailable as error:
+            cause = error.__cause__
+            if isinstance(cause, OSError) and not isinstance(cause, PermissionError):
+                raise
+            # A file emptied, cut short or locked by a restore or an edit is set aside, then rebuilt below
+            # from the saved logins and accepted registration requests like a first run.
+            if persist:
+                os.replace(path, path.with_name(path.name + '.unreadable'))
+            bindings = {}
         original = dict(bindings)
         if registration is not None:
             name, expected = registration

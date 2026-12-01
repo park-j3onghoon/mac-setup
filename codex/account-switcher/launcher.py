@@ -428,6 +428,10 @@ def main(arguments):
         save(binding, RUNTIME / f'profile-registration-{name}.json')
         # A previously started supervisor still consumes the single-file protocol.
         save(binding, RUNTIME / 'profile-registration.json')
+        from service import running
+        if not running(load()):
+            # Only the supervisor consumes the request files; a direct launch reads the bindings.
+            registered_accounts(homes, RUNTIME, registration=(name, binding['account_id']))
         return 0
     # An explicit CODEX_HOME wins. Automatic sessions' shells inherit the shared server's home, which
     # holds no login, so codex run there chooses an account like any other.
