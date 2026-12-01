@@ -22,7 +22,6 @@ import time
 import uuid
 
 from policy import UsageUnavailable
-from runtime import peer_process
 from state import DRAIN_REPORT, save
 from unix_ws import SINGLE_WRITE, UnixWebSocket, read_handshake, wait_ready
 
@@ -1217,6 +1216,12 @@ class Proxy:
             if not self.owner_counts[owner]:
                 del self.owner_counts[owner]
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
+
+
+def peer_process(connection):
+    # runtime brings profiles, rpc and concurrent.futures into every proxy; only a drain report needs it.
+    from runtime import peer_process as verified_peer
+    return verified_peer(connection)
 
 
 def remove_stale_proxies(base):
