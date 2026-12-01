@@ -248,6 +248,28 @@ class ServiceTests(unittest.TestCase):
                                             'work@example.com': 'inactive_token_needs_refresh'})
         self.assertEqual(app.api.refreshes, 0)
 
+    def test_runtime_records_each_decision_without_a_second_report_file(self):
+        """주기의 결정 이유와 교체 여부는 runtime.json에만 남기고, 같은 내용을 담던 last_report.json은 쓰지 않는다."""
+        app = self.app
+        first = app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 0
+
+        second = app.tick(apply=True, now=NOW + 1)
+
+        runtime = app.state.load('runtime')
+        self.assertEqual((first['reason'], first['switched']), ('fallback_available', True))
+        self.assertEqual((runtime['reason'], runtime['switched']), (second['reason'], False))
+        self.assertEqual(second['reason'], 'waiting_for_credential_cache')
+        self.assertFalse((app.state.root / 'last_report.json').exists())
+
+    def test_switching_tick_marks_runtime_as_switched(self):
+        """계정을 바꾼 주기는 runtime.json에 바꿨다고 남긴다."""
+        report = self.app.tick(apply=True, now=NOW)
+
+        runtime = self.app.state.load('runtime')
+        self.assertEqual((runtime['reason'], runtime['switched'], runtime['active']),
+                         (report['reason'], True, 'work@example.com'))
+
     def test_dark_wake_defers_the_inactive_token_refresh(self):
         """다크 웨이크에서는 갱신 요청이 응답 전에 끊겨 재로그인이 필요해질 수 있어, 만료된 비활성 계정 토큰을 완전히 깬 뒤에 갱신한다."""
         app = self.app

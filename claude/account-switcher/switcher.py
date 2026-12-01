@@ -175,7 +175,6 @@ def build(state, allow_interaction=False):
 def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
-                      'last_report': state.load('last_report'),
                       'last_observation': state.load('last_observation'),
                       'halt': state.load('halt'),
                       'service_settings': state.load('service_settings'),

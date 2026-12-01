@@ -638,9 +638,14 @@ class Switcher:
                 record_switch(self.state, now)
                 report['identity_changed'] = True
             runtime['verified_active'] = email
+        switch = decision.target is not None and decision.target != email
+        if switch and now < settle_until and not immediate:
+            switch, report['reason'] = False, 'waiting_for_credential_cache'
+        elif switch and not self.awake():
+            switch, report['reason'] = False, 'waiting_for_full_wake'
         runtime.update(active=email, sampled_at=now, usage=report['usage'], errors=errors,
                        policy=self.config.get('policy', DEFAULT_POLICY_NAME),
-                       reauthentication_required=reauth,
+                       reauthentication_required=reauth, reason=report['reason'], switched=False,
                        preferred=preferred, last_preference=preference, target=decision.target,
                        error_stages=stages, oauth_errors=oauth_errors)
         if getattr(self, 'writer_daemon', False):
@@ -649,21 +654,16 @@ class Switcher:
         if acknowledge and decision.target == email:
             runtime['preference_at'] = preference.get('requested_at')
         self.state.save('runtime', runtime)
-        if decision.target and decision.target != email:
-            if now < settle_until and not immediate:
-                report['reason'] = 'waiting_for_credential_cache'
-            elif not self.awake():
-                report['reason'] = 'waiting_for_full_wake'
-            else:
-                report['switched'] = self.switch_to(active, decision.target, now, readings[decision.target],
-                                                    reading_tokens[decision.target], clock=clock,
-                                                    preference=preference)
-                if not report['switched']:
-                    report['reason'] = 'preference_replaced'
-        self.state.save('last_report', report)
-        if report['switched'] and acknowledge:
+        if switch:
+            report['switched'] = self.switch_to(active, decision.target, now, readings[decision.target],
+                                                reading_tokens[decision.target], clock=clock,
+                                                preference=preference)
             runtime = self.state.load('runtime')
-            runtime['preference_at'] = preference.get('requested_at')
+            if not report['switched']:
+                report['reason'] = runtime['reason'] = 'preference_replaced'
+            elif acknowledge:
+                runtime['preference_at'] = preference.get('requested_at')
+            runtime['switched'] = report['switched']
             self.state.save('runtime', runtime)
         return report
 
