@@ -358,16 +358,17 @@ class BoundaryTests(unittest.TestCase):
                 self.assertNotIn(self.fallback, result['usage'])
 
     def test_restart_helper_distinguishes_invalid_state_from_another_owner(self):
-        """상태 오류는 결과를 남기고 실제 중복 실행은 별도의 오류 결과를 남기지 않는다."""
+        """깨진 전환 기록은 기록 없음으로 읽어 오류 없이 판단을 끝내고, 실제 중복 실행은 결과를 남기지 않는다(12-01 점검 S-076)."""
         self.state.save('session_refresh', [])
-        with patch('refresh_hook.state_dir', return_value=self.state.root), patch('refresh_hook.Path.home', return_value=self.root):
+        with patch('refresh_hook.state_dir', return_value=self.state.root), patch('refresh_hook.Path.home', return_value=self.root), \
+                patch('refresh.SWITCH_TIMEOUT_SECONDS', 0):
             with self.state.lock(refresh_hook.helper_lock('--helper', 'session', 'surface')):
                 refresh_hook.helper('session', 'surface')
             log = self.state.root / refresh_hook.LOG
             self.assertFalse(log.exists())
             refresh_hook.helper('session', 'surface')
 
-        self.assertEqual(json.loads(log.read_text())['outcome'], 'error:UnreadableStateFile')
+        self.assertEqual(json.loads(log.read_text())['outcome'], 'no_switch')
 
     def test_new_plan_begins_with_a_baseline_after_unobserved_gap(self):
         """두 주기 사이 교체한 측정 계획에 휴지기 요청을 귀속하지 않는다."""

@@ -362,7 +362,7 @@ class HookTests(unittest.TestCase):
 
         popen.assert_not_called()
         log = (state.root / refresh_hook.LOG).read_text()
-        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:JSONDecodeError'))
+        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:UnreadableStateFile'))
 
     def test_a_turn_end_after_a_switch_reads_its_own_registration_without_listing_processes(self):
         """전환 뒤 8시간 동안의 턴 끝은 ps -ax 없이 훅을 띄운 프로세스의 등록 하나로 재시작 여부를 정한다."""
