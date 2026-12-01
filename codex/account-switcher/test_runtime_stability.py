@@ -91,7 +91,8 @@ class RuntimeStabilityTest(unittest.TestCase):
 
     def test_new_activity_at_transport_write_cancels_login(self):
         self.rt.idle_ready = Mock(return_value=True)
-        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'},
+                                               'data': []}
         self.rt.login = lambda _: self.send_after_activity('account/login/start')
         self.assertFalse(self.rt.select('personal'))
         self.assertEqual(self.rt.active, 'company')

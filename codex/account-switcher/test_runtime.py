@@ -829,7 +829,7 @@ class SwitchingTest(unittest.TestCase):
 
     def test_idle_switch_is_verified(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"data": []}, {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
         ]
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
@@ -842,6 +842,32 @@ class SwitchingTest(unittest.TestCase):
         self.profiles['personal'].usage.side_effect = quota
         self.assertFalse(self.runtime.select('personal'))
         self.assertNotIn('account/login/start', [c.args[0] for c in self.runtime.client.request.call_args_list])
+
+    def test_terminal_turn_started_during_the_target_quota_check_postpones_login(self):
+        """감독이 구독하지 않는 터미널 대화에서 대상 계정 사용량 조회 중 턴이 시작되면 로그인 직전 재확인이 전환을 미룬다."""
+        started = []
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if started else 'idle'}}}
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+            if method == 'account/rateLimits/read':
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+            return {}
+        def quota():
+            started.append('turn/started reached only the terminal connection')
+            return usage(10, 9999, 1000)
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+        self.profiles['personal'].usage.side_effect = quota
+
+        changed = self.runtime.select('personal')
+
+        self.assertFalse(changed)
+        self.assertEqual(self.runtime.active, 'company')
+        self.assertNotIn('account/login/start', [call.args[0] for call in self.runtime.client.request.call_args_list])
 
     def test_manual_switch_reauthenticates_without_waiting_for_active_work(self):
         """수동 전환은 실행 중인 대화가 있어도 새 계정으로 로그인하고 검증한다."""
@@ -918,8 +944,8 @@ class SwitchingTest(unittest.TestCase):
     def test_wrong_identity_rolls_back(self):
         account = lambda name: {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": name}}
         self.runtime.client.request.side_effect = [
-            {"data": []}, account('company'), {}, {"accountId": "unexpected"}, account('personal'), account('personal'),
-            {}, account('company'),
+            {"data": []}, account('company'), {"data": []}, {}, {"accountId": "unexpected"}, account('personal'),
+            account('personal'), {}, account('company'),
         ]
         with self.assertRaises(UsageUnavailable):
             self.runtime.select("personal")
@@ -928,7 +954,7 @@ class SwitchingTest(unittest.TestCase):
 
     def test_failed_rollback_does_not_claim_an_unverified_active_account(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"data": []}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
         ]
         with self.assertRaises(UsageUnavailable):
             self.runtime.select("personal")

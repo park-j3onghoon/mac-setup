@@ -848,6 +848,8 @@ class Runtime:
         self.observe_account()
         if self.active != old or old_id is not None and self.observed_account_id != old_id:
             return False
+        if not force and not self.is_still_idle():
+            return False
         with self.activity_lock:
             if not force and serial != self.activity_serial:
                 return False
@@ -904,6 +906,17 @@ class Runtime:
                 except (UsageUnavailable, OSError):
                     self.active = None
             raise
+
+    def is_still_idle(self):
+        """로그인 직전에 loaded 대화가 모두 쉬는지 2초 예산으로 다시 읽는다.
+
+        감독 연결은 TUI가 연 대화를 구독하지 않아 그 대화의 turn/started를 받지 못한다. 백그라운드
+        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다.
+        """
+        try:
+            return all_idle(self.client, deadline=time.monotonic() + 2)
+        except UsageUnavailable:
+            return False
 
     def continue_limited(self):
         """Start CONTINUE_PROMPT once on each quiet thread whose newest turn hit the usage limit.
