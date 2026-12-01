@@ -70,6 +70,9 @@ LOGIN_ENDED = 'authentication_failed'
 # Claude Code 2.1.333 ends a turn whose refreshed login the Keychain refused to store (「can't save
 # to the Keychain. If locked, run `security unlock-keychain`」); a resend works once it can store.
 LOGIN_UNSAVED = 'oauth_refresh_store_refused'
+# Its StopFailure gives only error invalid_request, as for a request that fails again, and one of two
+# texts that both hold this (「Could not refresh your login: can't save to the Keychain · …」).
+LOGIN_UNSAVED_TEXT = "can't save to the Keychain"
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
