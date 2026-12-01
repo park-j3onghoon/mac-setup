@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""나에게 직접 온 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. 자동 레포는 확인 뒤 GitHub에 올리고,
-나머지는 초안으로 둔다. 같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전마다 Claude 계정
+"""나에게 직접 온 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. --draft-requester로 지정한 사람이 보낸 요청은
+대시보드에 초안으로 남기고 다른 사람이 보낸 요청은 코멘트를 포함해 GitHub에 올린다.
+같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전마다 Claude 계정
 전환기에 두 계정의 주간 사용량을 새로 읽게 해, 모두 찼거나 확인하지 못하면 새 리뷰를 다음 실행으로 미룬다.
 
 launchd가 10분마다 `run`을 부른다.
-- 켜기: /usr/bin/python3 review_bot.py install [--requester LOGIN] [--auto-repo OWNER/REPO]
+- 켜기: /usr/bin/python3 review_bot.py install --draft-requester LOGIN [--draft-requester LOGIN ...]
+  (기존 --auto-repo는 지정한 레포에서만 자동 게시한다. 두 옵션이 모두 없으면 초안으로 둔다.)
   (처음 켤 때 이미 기다리던 요청은 건너뛴다)
 - 끄기: launchctl bootout gui/$(id -u)/local.review-bot
 - 한 PR 바로 초안 만들기: /usr/bin/python3 review_bot.py review --repo OWNER/REPO NUMBER
@@ -68,18 +70,30 @@ REVIEW_TIMEOUT_SECONDS = 90 * 60
 MODEL_ARGS = ('--model', 'opus', '--effort', 'xhigh')
 TOOLS = 'Read,Grep,Glob,Edit,Write,Bash,Agent'
 REQUEST_SEARCH = 'is:pr is:open archived:false draft:false user-review-requested:@me'
-# PR마다 마지막 100개 리뷰 요청을 받는다. 다음 페이지는 gh --paginate가 $endCursor로 받는다.
+REQUEST_HISTORY = '''fragment RequestHistory on PullRequest {
+  timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 100) {
+    nodes { ... on ReviewRequestedEvent { createdAt actor { login } requestedReviewer { ... on User { login } } } }
+  }
+}'''
 REQUEST_QUERY = '''query($q: String!, $endCursor: String) {
   search(query: $q, type: ISSUE, first: 100, after: $endCursor) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
       number title url headRefOid isCrossRepository repository { nameWithOwner }
-      timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 100) {
-        nodes { ... on ReviewRequestedEvent { createdAt actor { login } requestedReviewer { ... on User { login } } } }
-      }
+      ...RequestHistory
     } }
   }
-}'''
+}''' + REQUEST_HISTORY
+PULL_REQUEST_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    state isDraft headRefOid title url ...RequestHistory
+    reviewRequests(first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { requestedReviewer { ... on User { login } } }
+    }
+  } }
+}''' + REQUEST_HISTORY
 # ai-review 4단계가 --draft에서 마지막에 내는 결과 한 줄의 꼴이다.
 DRAFT_LINE = re.compile(r'초안 · (APPROVE|COMMENT) · CRITICAL (\d+) · INFO (\d+)')
 EVENTS = ('APPROVE', 'COMMENT')
@@ -146,7 +160,7 @@ def main(argv=None):
     args = parse_args(argv)
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
-    with hold_lock(state_dir) as locked:
+    with hold_lock(state_dir, wait_for_run=args.command == 'install') as locked:
         if not locked:
             print('다른 리뷰 봇 실행이 돌고 있어 끝낸다')
             if args.command == 'verify':
@@ -172,11 +186,11 @@ def main(argv=None):
                 save_state(state_dir, state)
             print(entry['reviewUrl'])
         elif args.command == 'run':
-            poll(set(args.requester), set(args.auto_repo), state_dir)
+            poll(args, state_dir)
         elif args.command == 'review':
             review_now(args.repo, args.number, state_dir)
         else:
-            install(args.requester, args.auto_repo, state_dir)
+            install(args, state_dir)
     return 0
 
 
@@ -187,7 +201,10 @@ def parse_args(argv):
     for name in ('run', 'install'):
         command = commands.add_parser(name)
         command.add_argument('--requester', action='append', default=[], help='처리할 요청자의 GitHub login. 기본값은 모든 요청자')
-        command.add_argument('--auto-repo', action='append', default=[], help='확인 없이 리뷰를 올릴 레포')
+        posting = command.add_mutually_exclusive_group()
+        posting.add_argument('--draft-requester', action='append', default=[], metavar='LOGIN',
+                             help='모든 레포에서 이 요청자의 리뷰는 대시보드에 두고 나머지는 자동 게시한다')
+        posting.add_argument('--auto-repo', action='append', default=[], help='확인 없이 리뷰를 올릴 레포')
     review = commands.add_parser('review')
     review.add_argument('--repo', required=True)
     review.add_argument('number', type=int)
@@ -199,17 +216,17 @@ def parse_args(argv):
 
 
 @contextlib.contextmanager
-def hold_lock(state_dir):
+def hold_lock(state_dir, *, wait_for_run=False):
     with (state_dir / 'lock').open('w') as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX if wait_for_run else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             yield False
         else:
             yield True
 
 
-def poll(requesters, auto_repos, state_dir):
+def poll(args, state_dir):
     state = load_state(state_dir)
     started = now_utc()
     try:
@@ -231,8 +248,8 @@ def poll(requesters, auto_repos, state_dir):
                     continue
                 if request['request'] is None:
                     log(state_dir, f'{request["key"]} 마지막 100개 리뷰 요청에 나에게 온 것이 없어 건너뜀')
-                elif accepts_requester(request['requester'], requesters):
-                    job = handle(request, mode_of(request, auto_repos), state, state_dir, login)
+                elif accepts_requester(request['requester'], args.requester):
+                    job = handle(request, args, state, state_dir, login)
                     if job is not None:
                         jobs.append(job)
                     seen.add(request['key'])
@@ -254,13 +271,16 @@ def poll(requesters, auto_repos, state_dir):
     save_state(state_dir, state)
 
 
-def handle(request, mode, state, state_dir, login):
+def handle(request, args, state, state_dir, login):
     """같은 요청은 한 번만 리뷰하고, 그 요청에 새 커밋만 오면 head만 갱신한다."""
     key = request['key']
+    mode = mode_of(request, args)
     entry = state['prs'].get(key)
-    if entry is not None and entry['request'] == request['request']:
+    if entry is not None and same_request(entry, request):
         with STATE_LOCK:
             entry['head'] = request['head']
+            if entry['status'] == Status.DRAFT and mode is Mode.DRAFT:
+                entry['mode'] = Mode.DRAFT.value
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
             return ReviewJob(key, partial(resume_delivery, request, entry), needs_quota=False)
         elif entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
@@ -271,6 +291,8 @@ def handle(request, mode, state, state_dir, login):
         finish(key, record(request, mode, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
         return None
     since = last_review_commit(request['repo'], request['number'], login)
+    if since == request['head'] and args.draft_requester and mode is Mode.DRAFT:
+        since = None  # 같은 커밋도 새 요청자가 확인할 수 있도록 전체 초안을 만든다.
     if since == request['head']:
         finish(key, record(request, mode, note='같은 커밋으로 리뷰를 다시 요청받았습니다. 직접 확인해 주세요.'), state, state_dir)
         return None
@@ -405,8 +427,18 @@ def accepts_requester(requester, requesters):
     return not requesters or requester in requesters
 
 
-def mode_of(request, auto_repos):
-    return Mode.AUTO if request['repo'] in auto_repos else Mode.DRAFT
+def mode_of(request, args):
+    if args.draft_requester:
+        sender = (request['requester'] or '').casefold()
+        if not sender or any(sender == name.casefold() for name in args.draft_requester):
+            return Mode.DRAFT
+        return Mode.AUTO
+    return Mode.AUTO if request['repo'] in args.auto_repo else Mode.DRAFT
+
+
+def same_request(first, second):
+    return (first['request'] == second['request']
+            and (first.get('requester') or '').casefold() == (second.get('requester') or '').casefold())
 
 
 def prune(state, requests):
@@ -445,15 +477,13 @@ def review_now(repo, number, state_dir):
     state = load_state(state_dir)
     login = current_login()
     recover(state, login, state_dir)
-    key, pull = f'{repo}#{number}', view_pull_request(repo, number)
-    waiting = next((request for request in parse_review_requests(fetch_review_request_pages(), login)
-                    if request['key'] == key), {})
+    key, pull = f'{repo}#{number}', view_pull_review_request(repo, number)
     request = {'key': key, 'repo': repo, 'number': number, 'title': pull['title'], 'url': pull['url'],
-               'head': pull['headRefOid'], 'request': waiting.get('request'), 'requester': waiting.get('requester')}
+               'head': pull['headRefOid'], 'request': pull['request'], 'requester': pull['requester']}
     review(request, Mode.DRAFT, 1, last_review_commit(repo, number, login), state, state_dir)
 
 
-def install(requesters, auto_repos, state_dir):
+def install(args, state_dir):
     """launchd에 등록한다. 처음 설치할 때만 이미 기다리던 요청을 건너뛴 것으로 적어, 오래 밀린 요청을 한꺼번에
     리뷰하지 않는다. 다시 설치할 때는 기록을 건드리지 않아 그사이 온 요청도 그대로 리뷰한다."""
     state = load_state(state_dir)
@@ -461,21 +491,22 @@ def install(requesters, auto_repos, state_dir):
         # 요청 시각이 없는 옛 꼴(커밋 기준 봇) 기록은 새 기준으로 읽을 수 없어 버린다.
         state['prs'] = {key: entry for key, entry in state['prs'].items() if 'request' in entry}
         for request in parse_review_requests(fetch_review_request_pages(), current_login()):
-            if request['request'] is not None and accepts_requester(request['requester'], requesters):
-                waiting = record(request, mode_of(request, auto_repos), note='설치 전부터 대기')
+            if request['request'] is not None and accepts_requester(request['requester'], args.requester):
+                waiting = record(request, mode_of(request, args), note='설치 전부터 대기')
                 state['prs'].setdefault(request['key'], waiting)
         state['installedAt'] = now_utc()
         save_state(state_dir, state)
     register_launch_agent({
         'Label': LABEL,
         'ProgramArguments': ['/usr/bin/python3', str(Path(__file__).resolve()), '--state-dir', str(state_dir), 'run',
-                             *options('--requester', requesters), *options('--auto-repo', auto_repos)],
+                             *options('--requester', args.requester), *options('--draft-requester', args.draft_requester),
+                             *options('--auto-repo', args.auto_repo)],
         'StartInterval': INTERVAL_SECONDS,
         'RunAtLoad': True,
         'StandardOutPath': str(state_dir / 'launchd.log'),
         'StandardErrorPath': str(state_dir / 'launchd.log'),
     })
-    senders = ', '.join(requesters) or '모든 요청자'
+    senders = ', '.join(args.requester) or '모든 요청자'
     print(f'{LABEL} 등록: {INTERVAL_SECONDS // 60}분마다 {senders}의 리뷰 요청 확인 -> {PLIST}')
 
 
@@ -484,7 +515,7 @@ def options(flag, values):
 
 
 def review(request, mode, attempt, since, state, state_dir):
-    """PR 하나를 초안으로 리뷰하고, 자동 레포면 이어서 올린 뒤 결과를 기록하고 알린다.
+    """PR 하나를 초안으로 리뷰하고 자동 게시 대상이면 이어서 올린 뒤 결과를 기록하고 알린다.
     since는 내가 마지막으로 리뷰한 커밋이고, 있으면 그 뒤의 커밋만 리뷰한다."""
     entry = draft_review(request, mode, attempt, since, state, state_dir)
     if mode is Mode.AUTO:
@@ -589,7 +620,7 @@ def is_line_comment(comment):
 
 
 def deliver(request, entry, state, state_dir):
-    """자동 레포 초안을 올린다. 올리기 직전에 head가 바뀌었으면 새 head로 한 번 다시 리뷰한다(ai-review 3단계 5번)."""
+    """자동 게시할 초안을 올린다. 올리기 직전에 head가 바뀌었으면 새 head로 한 번 다시 리뷰한다(ai-review 3단계 5번)."""
     entry = post(request, entry)
     if is_moved(entry):
         if not quota_allows_review(state, state_dir):
@@ -609,15 +640,21 @@ def post(request, entry):
     """초안을 확인한 뒤 올린다. head가 바뀌었으면 올리지 않고 새 head만 적어 돌려준다."""
     if entry['status'] != Status.DRAFT:
         return entry
-    pull = view_pull_request(request['repo'], request['number'])
+    pull = view_pull_review_request(request['repo'], request['number'])
     if pull['state'] != 'OPEN':
         return {**entry, 'status': Status.CLOSED.value, 'note': f'PR {pull["state"]}'}
+    if not same_request(request, pull):
+        return {**entry, 'status': Status.SKIPPED.value, 'note': '리뷰 중 직접 요청이 바뀌거나 철회됨'}
     if pull['headRefOid'] != entry['sha']:
         return {**entry, 'head': pull['headRefOid']}
     try:
         draft = read_draft(Path(entry['runDir']))
     except ValueError as error:
         return {**entry, **failure(str(error))}
+    if draft['commit_id'] != entry['sha'] or draft['event'] != entry['event']:
+        return {**entry, **failure('저장된 초안의 커밋 또는 event가 리뷰 결과와 다름')}
+    if draft['event'] == 'APPROVE' and entry.get('critical') != 0:
+        return {**entry, **failure('CRITICAL 지적이 있는 리뷰는 승인할 수 없음')}
     if any(SECRET_PATTERN.search(text) for text in (draft['body'], *(comment['body'] for comment in draft['comments']))):
         return {**entry, **failure('초안에 비밀값 꼴 문자열이 있어 올리지 않음')}
     try:
@@ -881,16 +918,41 @@ def parse_review_requests(pages, login):
     requests = {}
     for page in pages:
         for node in page['data']['search']['nodes']:
-            mine = [event for event in node['timelineItems']['nodes']
-                    if (event['requestedReviewer'] or {}).get('login') == login]
-            last = mine[-1] if mine else {}
             repo = node['repository']['nameWithOwner']
             key = f'{repo}#{node["number"]}'
             requests[key] = {'key': key, 'repo': repo, 'number': node['number'],
                              'title': node['title'], 'url': node['url'], 'head': node['headRefOid'],
-                             'fork': node['isCrossRepository'], 'request': last.get('createdAt'),
-                             'requester': (last.get('actor') or {}).get('login')}
+                             'fork': node['isCrossRepository'], **last_direct_request(node, login)}
     return list(requests.values())
+
+
+def requested_from_me(event, login):
+    return ((event['requestedReviewer'] or {}).get('login') or '').casefold() == login.casefold()
+
+
+def last_direct_request(pull, login):
+    for event in reversed(pull['timelineItems']['nodes']):
+        if requested_from_me(event, login):
+            return {'request': event['createdAt'], 'requester': (event['actor'] or {}).get('login')}
+    return {'request': None, 'requester': None}
+
+
+def fetch_pull_review_pages(repo, number):
+    owner, name = repo.split('/')
+    return json.loads(gh('api', 'graphql', '--paginate', '--slurp', '-f', f'query={PULL_REQUEST_QUERY}',
+                         '-f', f'owner={owner}', '-f', f'name={name}', '-F', f'number={number}'))
+
+
+def view_pull_review_request(repo, number):
+    pages = fetch_pull_review_pages(repo, number)
+    login = pages[0]['data']['viewer']['login']
+    pull = pages[0]['data']['repository']['pullRequest']
+    if pull['state'] == 'OPEN' and not pull['isDraft']:
+        for page in pages:
+            requests = page['data']['repository']['pullRequest']['reviewRequests']['nodes']
+            if any(requested_from_me(row, login) for row in requests):
+                return {**pull, **last_direct_request(pull, login)}
+    return {**pull, 'request': None, 'requester': None}
 
 
 def view_pull_request(repo, number):
