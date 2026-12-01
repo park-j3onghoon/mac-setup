@@ -330,6 +330,7 @@ class Runtime:
         self.continuation_missing = None
         self.uncertain_continuations = {}
         self.uncertain_periods = {}
+        self.unloaded_periods = {}
         self.continuation_error = None
         self.restore_error = None
         self.package_cleanup_error = None
@@ -935,8 +936,12 @@ class Runtime:
                         self.continuation_missing = deque()
                         for gone in self.continued.keys() - self.continuation_seen - self.uncertain_continuations.keys():
                             self.continued.pop(gone)
-                        self.continuation_missing.extend((self.uncertain_continuations.keys() | self.followups.keys())
-                                                         - self.continuation_seen)
+                        unloaded = (self.uncertain_continuations.keys() | self.followups.keys()) - self.continuation_seen
+                        self.unloaded_periods = {key: value for key, value in self.unloaded_periods.items()
+                                                 if key in unloaded}
+                        # 언로드된 대화의 기록은 사용 주기가 바뀔 때까지 다시 읽어도 달라지지 않는다.
+                        self.continuation_missing.extend(key for key in unloaded
+                                                         if self.unloaded_periods.get(key) != self.quota_periods)
                         with self.activity_lock:
                             for gone in self.settled_threads.keys() - self.continuation_seen:
                                 self.settled_threads.pop(gone)
@@ -947,7 +952,10 @@ class Runtime:
                             client.request('thread/read', {'threadId': gone, 'includeTurns': False})
                             if gone in self.followups:
                                 latest = newest_turn(client, gone)
-                                if latest and (latest['id'] != self.followups[gone][0] or latest['status'] == 'completed'):
+                                turn_id, account, period = self.followups[gone]
+                                # 계정의 사용 주기가 지난 기록은 다시 이어하기를 막을 일이 없다.
+                                if latest and (latest['id'] != turn_id or latest['status'] == 'completed'
+                                               or period != self.quota_periods.get(self.profile_name(account), 0)):
                                     self.followups.pop(gone)
                                     self.store_followups(gone)
                         except RpcRejected as error:
@@ -958,7 +966,8 @@ class Runtime:
                                 if self.followups.pop(gone, None):
                                     self.store_followups(gone)
                         except UsageUnavailable:
-                            pass
+                            continue
+                        self.unloaded_periods[gone] = dict(self.quota_periods)
                         continue
                     self.continuation_missing = None
                     self.continuation_started = self.continuation_failed = False
@@ -1081,6 +1090,10 @@ class Runtime:
             self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+
+    def profile_name(self, account):
+        """이어하기 기록의 계정(workspace ID, 없으면 프로필 이름)을 가진 프로필."""
+        return next((name for name, profile in self.profiles.items() if account in (name, profile.account_id)), None)
 
     @staticmethod
     def followup_key(thread_id):

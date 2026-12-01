@@ -191,6 +191,31 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.continue_thread('work', client)
         self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
 
+    def test_unloaded_continuation_records_are_read_again_only_after_the_quota_period_changes(self):
+        """언로드된 대화의 이어하기 기록은 사용 주기가 바뀔 때만 다시 읽고, 지난 주기의 실패 기록은 지운다."""
+        self.rt.followups['followed'] = ['continuation', 'company', 0]
+        self.rt.uncertain_continuations['uncertain'] = 'limited'
+        client = Mock()
+        def request(method, params, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': []}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'notLoaded'}}}
+            turn = 'continuation' if params['threadId'] == 'followed' else 'limited'
+            return {'data': [{'id': turn, 'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}]}
+        client.request.side_effect = request
+        reads = []
+        for periods in ({'company': 0}, {'company': 0}, {'company': 0}, {'company': 50}):
+            self.rt.quota_periods = periods
+            client.request.reset_mock()
+
+            self.assertTrue(self.rt.continue_batch(client))
+
+            reads.append(sum(call.args[0] != 'thread/loaded/list' for call in client.request.call_args_list))
+        self.assertEqual(reads, [3, 0, 0, 3])
+        self.assertNotIn('followed', self.rt.followups)
+        self.assertEqual(self.rt.uncertain_continuations, {'uncertain': 'limited'})
+
     def test_incomplete_acceptance_keeps_the_receipt_across_restart(self):
         client = self.limited_client()
         call = client.request.side_effect
