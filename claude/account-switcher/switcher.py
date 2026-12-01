@@ -403,7 +403,7 @@ def run(app, apply):
                 app.state.prune_restart_locks()
                 next_lock_cleanup = time.monotonic() + 3600
             try:
-                requested = app.preference()
+                requested = (app.preference(), app.rejected_preference)
             except SwitcherError:
                 requested = None
             ticked_at = time.time()
@@ -424,7 +424,7 @@ def run(app, apply):
             deadline = time.monotonic() + delay
             while not stopping.is_set() and time.monotonic() < deadline:
                 try:
-                    changed = app.preference() != requested
+                    changed = (app.preference(), app.rejected_preference) != requested
                 except SwitcherError:
                     changed = False
                 if changed or reading_requested(app, ticked_at):

@@ -106,6 +106,22 @@ class AuthStabilityTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(SwitcherError):
                 validate_config(dict(self.app.config, **{key: name}))
 
+    def test_configured_address_with_capitals_matches_the_login(self):
+        """init에 대문자가 섞인 주소를 넣어도 설정에는 소문자로 남고, 같은 계정의 로그인을 설정 밖으로 보지 않는다."""
+        args = SimpleNamespace(primary='Personal@Example.com', fallback='work@example.com', threshold=95)
+        state = State(self.root / 'fresh-state')
+        with patch('switcher.Path.home', return_value=self.root), \
+                patch('switcher.shutil.which', return_value=str(self.root / 'claude')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            switcher.initialize(args, state)
+        mixed = type(self.app)(dict(self.app.config, primary='Personal@example.com'), self.state, self.app.live,
+                               self.app.vault, self.app.api)
+
+        report = mixed.tick(apply=False, now=NOW)
+
+        self.assertEqual(state.load('config')['primary'], 'personal@example.com')
+        self.assertEqual(report['active'], 'Personal@example.com')
+
     def test_mixed_case_domain_uses_existing_saved_account_keys(self):
         actual = self.app.live.read()[1]
         self.app.live.write_account(dict(actual, emailAddress=self.primary.replace('example', 'EXAMPLE')))

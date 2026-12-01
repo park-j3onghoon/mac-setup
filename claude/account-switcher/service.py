@@ -109,6 +109,7 @@ class Switcher:
         self.unblocked_policy = PriorityPolicy(100, config['poll_seconds'])
 
         self._last_preference = None
+        self.rejected_preference = None
         self.compatibility_failure = None
 
     def account_key(self, email):
@@ -119,20 +120,26 @@ class Switcher:
             ('preferred' in value and self.account_key(value['preferred']) in (*self.accounts, None)))
 
     def preference(self):
+        """The dashboard's last valid request; {} is the automatic rule. A request naming an account outside
+        the roster stays in rejected_preference while the previous request goes on."""
         try:
             value = self.state.load('preference')
-            if not self.valid_preference(value):
-                raise SwitcherError('Preferred account is not configured')
         except (OSError, ValueError, SwitcherError):
-            if self._last_preference is None:
-                saved = self.state.load('runtime').get('last_preference')
-                if self.valid_preference(saved):
-                    self._last_preference = saved
-            if self._last_preference is not None:
-                return self._last_preference
-            raise SwitcherError('Account preference is temporarily unreadable') from None
-        self._last_preference = value
-        return value
+            value = None  # the dashboard is replacing the file
+        if self.valid_preference(value):
+            self._last_preference, self.rejected_preference = value, None
+            return value
+        if isinstance(value, dict):
+            self.rejected_preference = value
+        if self._last_preference is None:
+            saved = self.state.load('runtime').get('last_preference')
+            if self.valid_preference(saved):
+                self._last_preference = saved
+        if self._last_preference is not None:
+            return self._last_preference
+        if self.rejected_preference is not None:
+            return {}
+        raise SwitcherError('Account preference is temporarily unreadable')
 
     def request_metadata(self, email, operation, now, call, *args):
         now = time.time() if now is None else now
@@ -713,7 +720,9 @@ class Switcher:
                        reauthentication_required=reauth, reason=report['reason'], switched=False,
                        preferred=preferred, last_preference=preference, target=decision.target,
                        error_stages=stages, oauth_errors=oauth_errors,
-                       unrecognized_quota_windows=report['unrecognized_quota_windows'])
+                       unrecognized_quota_windows=report['unrecognized_quota_windows'],
+                       preference_error=self.rejected_preference and {
+                           key: self.rejected_preference.get(key) for key in ('preferred', 'requested_at')})
         if getattr(self, 'writer_daemon', False):
             runtime['observed_at'] = now
         acknowledge = decision.target is not None and preferred in (None, decision.target)

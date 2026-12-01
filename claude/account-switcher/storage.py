@@ -34,10 +34,9 @@ def fingerprint(oauth):
 
 
 def email_key(value):
-    if not isinstance(value, str):
-        return None
-    local, at, domain = value.rpartition('@')
-    return local + at + domain.lower()
+    """The address compared without case: Claude reports a login's address in lower case, whatever
+    capitals init or the dashboard used."""
+    return value.lower() if isinstance(value, str) else None
 
 
 def read_json(path):

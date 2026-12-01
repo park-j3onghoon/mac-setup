@@ -195,6 +195,29 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(report['switched'])
         self.assertEqual(app.state.load('runtime')['active'], 'work@example.com')
 
+    def test_preferred_address_matches_regardless_of_letter_case(self):
+        """대시보드가 대소문자를 달리 적은 주소로 계정을 고정해도 설정의 같은 계정으로 알아본다."""
+        app = self.app
+        app.state.save('preference', {'preferred': 'Work@Example.com', 'requested_at': NOW, 'immediate': True})
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['switched']), ('work@example.com', True))
+        self.assertEqual(app.state.load('runtime')['preference_at'], NOW)
+
+    def test_unrecognized_preferred_account_is_reported_in_runtime(self):
+        """설정에 없는 주소로 계정 고정을 요청하면 이전 선택을 계속 쓰되 그 요청을 runtime.json의 preference_error로 알린다."""
+        app = self.app
+        app.state.save('preference', {'preferred': 'other@example.com', 'requested_at': NOW, 'immediate': True})
+
+        app.tick(apply=True, now=NOW)
+        error = app.state.load('runtime')['preference_error']
+        app.state.save('preference', {'preferred': None, 'requested_at': NOW + 1, 'immediate': True})
+        app.tick(apply=True, now=NOW + 1)
+
+        self.assertEqual(error, {'preferred': 'other@example.com', 'requested_at': NOW})
+        self.assertIsNone(app.state.load('runtime')['preference_error'])
+
     def test_dashboard_pin_holds_the_selected_account_at_its_limit(self):
         """개인 ID 고정은 한도에 닿아도 다른 계정을 선택하지 않는다."""
         app = self.app
