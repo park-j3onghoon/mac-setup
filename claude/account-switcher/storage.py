@@ -4,6 +4,7 @@ from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -17,6 +18,10 @@ import time
 # Claude Code touches a lock directory while it holds it (2.1.333 strings: "holder has not touched it for"),
 # and this switcher every second; one untouched for longer most likely lost its holder.
 ABANDONED_LOCK_SECONDS = 60
+# Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
+# against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
+# open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
+_owner_records = threading.local()
 
 
 class SwitcherError(RuntimeError):
@@ -206,19 +211,24 @@ def directory_lock(path, timeout=5):
     """Reclaim only our recorded directory after its kernel-held owner lock is released."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
-    fd = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    held = _owner_records.__dict__.setdefault('held', set())
+    if owner in held:
+        # flock lets this thread's own descriptor lock again, which would reclaim its live directory.
+        raise RetryLater(f'Claude is busy: lock={path.name}')
+    fd = owner_record(owner)
     deadline = time.monotonic() + timeout
     try:
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.add(owner)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise RetryLater(f'Claude is busy: lock={path.name}') from None
                 time.sleep(0.1)
         try:
-            recorded = json.loads(os.read(fd, 1024))
+            recorded = json.loads(os.pread(fd, 1024, 0))
         except (ValueError, UnicodeDecodeError):
             recorded = None
         try:
@@ -229,7 +239,29 @@ def directory_lock(path, timeout=5):
         with owned_directory_lock(path, max(0, deadline - time.monotonic()), fd):
             yield
     finally:
+        if owner in held:
+            held.discard(owner)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def owner_record(owner):
+    """This thread's open descriptor of a lock's owner record, reopened when the file was replaced."""
+    records = _owner_records.__dict__.setdefault('fds', {})
+    fd = records.get(owner)
+    if fd is not None:
+        try:
+            if os.path.samestat(os.fstat(fd), owner.lstat()):
+                return fd
+        except FileNotFoundError:
+            pass
         os.close(fd)
+    records[owner] = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return records[owner]
+
+
+@functools.lru_cache(maxsize=None)
+def renamex_np():
+    return ctypes.CDLL(None, use_errno=True).renamex_np
 
 
 def untouched_seconds(path):
@@ -261,8 +293,7 @@ def owned_directory_lock(path, timeout, owner_fd):
             raise OSError('Incomplete Claude lock ownership record')
         os.fsync(owner_fd)
         # macOS renamex_np(RENAME_EXCL) never replaces another owner's empty lock.
-        rename = ctypes.CDLL(None, use_errno=True).renamex_np
-        while rename(os.fsencode(staged), os.fsencode(path), 4) != 0:
+        while renamex_np()(os.fsencode(staged), os.fsencode(path), 4) != 0:
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))

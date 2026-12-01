@@ -1,6 +1,7 @@
 """Framework-backed private vault and Claude's login item through /usr/bin/security."""
 
 import ctypes as C
+import functools
 import getpass
 import json
 import os
@@ -57,9 +58,14 @@ def system_awake(runner=subprocess.run, *, unknown=True):
     return unknown
 
 
+@functools.lru_cache(maxsize=None)
+def libsystem():
+    return C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+
+
 def process_arguments(pid):
     """Another process's argv word for word; ps joins the words with spaces."""
-    libc = C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    libc = libsystem()
     mib = (C.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
     size = C.c_size_t()
     if libc.sysctl(mib, 3, None, C.byref(size), None, 0):
@@ -91,6 +97,7 @@ class Keychain:
             raise KeychainError('macOS is required')
         self.cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
         self.sec = C.CDLL('/System/Library/Frameworks/Security.framework/Security')
+        self.constants = {}
         self.declare_core_foundation()
         self.declare_security()
         self.allow_interaction = allow_interaction
@@ -160,8 +167,10 @@ class Keychain:
             f'Keychain {action} denied or unavailable: status={status}')
 
     def constant(self, name):
-        library = self.cf if name.startswith('kCF') else self.sec
-        return C.c_void_p.in_dll(library, name).value
+        if name not in self.constants:
+            library = self.cf if name.startswith('kCF') else self.sec
+            self.constants[name] = C.c_void_p.in_dll(library, name).value
+        return self.constants[name]
 
     def dictionary(self, values):
         owned = []
