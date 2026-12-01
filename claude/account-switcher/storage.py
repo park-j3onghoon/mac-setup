@@ -87,6 +87,14 @@ class State:
             raise SwitcherError('State files must not be symlinks')
         return read_json(path) if path.exists() else ({} if default is None else default)
 
+    def load_record(self, name):
+        """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
+        leave, reads as no record, so the next save repairs it instead of every reader failing on it."""
+        try:
+            return self.load(name)
+        except ValueError:
+            return {}
+
     def save(self, name, data):
         write_json(self.root / f'{name}.json', data)
 

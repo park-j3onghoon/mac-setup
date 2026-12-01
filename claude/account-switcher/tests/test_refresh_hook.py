@@ -1,11 +1,14 @@
 import io
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,7 +17,7 @@ from refresh import SessionEnded
 from storage import State, SwitcherError
 
 # Before setUp replaces it, so the once-a-minute rule itself can be tested.
-SWEEP_IF_DUE = refresh_hook.sweep_if_due
+START_WATCHER_IF_DUE = refresh_hook.start_watcher_if_due
 
 
 def restart_stub(limited=False, needed=False, interrupted=False):
@@ -72,7 +75,7 @@ class HookTests(unittest.TestCase):
                 holder.__exit__(None, None, None)
 
     def setUp(self):
-        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('sweep_if_due', None)]
+        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('start_watcher_if_due', None)]
         for name, value in stubs:
             mocked = patch.object(refresh_hook, name, return_value=value)
             mocked.start()
@@ -184,9 +187,9 @@ class HookTests(unittest.TestCase):
         state = State(self.state_dir)
         with patch('subprocess.Popen', side_effect=[OSError('temporarily unavailable'), Mock()]) as spawn:
             with self.assertRaises(OSError):
-                SWEEP_IF_DUE(state)
+                START_WATCHER_IF_DUE(state)
             self.assertFalse(state.load('sweep'))
-            SWEEP_IF_DUE(state)
+            START_WATCHER_IF_DUE(state)
             self.assertEqual(spawn.call_count, 2)
             self.assertTrue(state.load('sweep'))
 
@@ -226,13 +229,13 @@ class HookTests(unittest.TestCase):
         self.assertEqual(json.loads((state.root / refresh_hook.LOG).read_text())['outcome'], 'third')
         self.assertEqual(json.loads((state.root / (refresh_hook.LOG + '.1')).read_text())['outcome'], 'second')
 
-    def test_turn_ends_start_a_sweep_at_most_once_a_minute(self):
-        """어느 세션이든 턴이 끝나면 멈춘 세션 찾기를 띄우되 1분에 한 번만 띄운다."""
+    def test_turn_ends_start_a_watcher_at_most_once_a_minute(self):
+        """감시 프로세스가 없으면 어느 세션이든 턴이 끝날 때 감시를 띄우되 1분에 한 번만 띄운다."""
         state = State(self.state_dir)
         with patch('subprocess.Popen') as popen, \
                 patch.object(refresh_hook.time, 'time', side_effect=[100, 130, 161]):
             for _ in range(3):
-                SWEEP_IF_DUE(state)
+                START_WATCHER_IF_DUE(state)
         self.assertEqual([call.args[0][2:] for call in popen.call_args_list],
                          [['--sweep'], ['--sweep']])
 
@@ -282,6 +285,134 @@ class HookTests(unittest.TestCase):
             refresh_hook.hook()
         # then
         popen.assert_not_called()
+
+
+class WatcherTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = State(Path(tmp.name) / 'state')
+        self.clock = 0.0
+        monotonic = patch.object(refresh_hook.time, 'monotonic', lambda: self.clock)
+        monotonic.start()
+        self.addCleanup(monotonic.stop)
+
+    def watch(self, wakes, *, on_wake=None):
+        """watch_switches on a fake clock for the given number of waits, each running out its timeout;
+        another process claims the watch at the last one."""
+        waits = []
+
+        def wait(timeout):
+            self.clock += timeout
+            if on_wake:
+                on_wake()
+            waits.append(timeout)
+            if len(waits) == wakes:
+                self.state.save(refresh_hook.WATCH, {'pid': os.getpid() + 1})
+        with patch.object(refresh_hook, 'folder_changes', lambda folder: nullcontext(wait)):
+            refresh_hook.watch_switches(self.state)
+
+    def hold_watch(self, record):
+        """A running watcher: its lock and the record it wrote."""
+        if record is not None:
+            self.state.save(refresh_hook.WATCH, record)
+        watch = self.state.lock('switch-watch')
+        watch.__enter__()
+        self.addCleanup(watch.__exit__, None, None, None)
+
+    def test_the_watcher_starts_helpers_for_stopped_sessions_every_minute(self):
+        """모든 세션이 쉬어 턴 끝이 없어도 감시 프로세스가 1분마다 멈춘 세션을 찾아 도우미를 띄운다."""
+        stuck = [('fixture', 'S-9', 4242, '--resume')]
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), \
+                patch('subprocess.Popen') as popen:
+            self.watch(3)
+
+        self.assertEqual([call.args[0][-3:] for call in popen.call_args_list],
+                         [['--resume', 'fixture', 'S-9']] * 3)
+        self.assertEqual(self.clock, 3 * refresh_hook.SWEEP_SECONDS)
+
+    def test_a_watcher_lets_go_once_a_newer_one_claims_the_watch(self):
+        """새 감시 프로세스가 자리를 청하면 지금 감시 프로세스는 감시를 놓고 끝난다."""
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=[]):
+            self.watch(1)
+
+        with self.state.lock('switch-watch'):
+            pass
+
+    def test_a_turn_end_replaces_a_watcher_that_is_old_or_runs_older_code(self):
+        """턴 끝은 감시 프로세스가 없거나, 1시간 넘게 돌았거나, 그 뒤 코드가 바뀌었을 때만 새 감시를 띄운다."""
+        now = time.time()
+        fresh = {'pid': 1, 'started': now - 60, 'code': refresh_hook.code_version()}
+        cases = [(fresh, 0), (dict(fresh, started=now - refresh_hook.WATCH_REPLACE_SECONDS - 1), 1),
+                 (dict(fresh, code=0), 1), (None, 1)]
+        for record, launched in cases:
+            with self.subTest(record=record), patch('subprocess.Popen') as popen:
+                (self.state.root / 'sweep.json').unlink(missing_ok=True)
+                (self.state.root / (refresh_hook.WATCH + '.json')).unlink(missing_ok=True)
+                with self.state.lock('switch-watch'):
+                    if record is not None:
+                        self.state.save(refresh_hook.WATCH, record)
+
+                    refresh_hook.start_watcher_if_due(self.state)
+
+                self.assertEqual([call.args[0][2:] for call in popen.call_args_list], [['--sweep']] * launched)
+
+    def test_a_sweep_sweeps_once_when_the_watcher_keeps_the_watch(self):
+        """자리를 청해도 놓지 않는 이전 코드의 감시 프로세스가 있으면 한 번 찾고 끝나며, 다음 턴 끝이 다시 청하게 한다."""
+        self.hold_watch(None)
+        stuck = [('fixture', 'S-9', 4242, '--helper')]
+        with patch.object(refresh_hook, 'WATCH_HANDOVER_SECONDS', 0), \
+                patch.object(refresh_hook, 'state_dir', return_value=self.state.root), \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), patch('subprocess.Popen') as popen:
+            refresh_hook.run_sweep()
+
+            refresh_hook.start_watcher_if_due(self.state)
+
+        self.assertEqual([call.args[0][2:] for call in popen.call_args_list],
+                         [['--helper', 'fixture', 'S-9'], ['--sweep']])
+
+    def test_a_failed_watch_step_is_logged_once_and_tried_again(self):
+        """감시 단계가 실패하면 기록을 남기고 다음 주기에 다시 하며, 같은 실패가 이어져도 한 번만 남긴다."""
+        sweeps = Mock(side_effect=[OSError('cmux timed out'), OSError('cmux timed out'), []])
+        with patch.object(refresh_hook, 'sweep', sweeps):
+            self.watch(3)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertEqual((log, sweeps.call_count), (['watch_error:OSError'], 3))
+
+    def test_the_watcher_reaps_helpers_that_ended(self):
+        """끝난 도우미는 감시 프로세스가 거둬 <defunct>로 남지 않는다."""
+        helpers = []
+
+        def start(arguments, environment):
+            helpers.append(subprocess.Popen(['/usr/bin/true']))
+            return helpers[-1]
+
+        def ended():
+            if helpers[0].returncode is None:
+                queue = select.kqueue()
+                with suppress(ProcessLookupError):  # ended already
+                    queue.control([select.kevent(helpers[0].pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD,
+                                                 select.KQ_NOTE_EXIT)], 1, 5)
+                queue.close()
+        stuck = iter([[('fixture', 'S-9', 4242, '--resume')], []])
+        with patch.object(refresh_hook, 'stuck_sessions', side_effect=lambda *args, **kwargs: next(stuck)), \
+                patch.object(refresh_hook, 'launch', side_effect=start):
+            self.watch(2, on_wake=ended)
+
+        self.assertEqual(helpers[0].returncode, 0)
+
+    def test_a_saved_state_file_wakes_the_watcher_at_once(self):
+        """상태 파일이 저장되면 감시 프로세스가 기다리는 시간과 관계없이 바로 깨어난다."""
+        saved = threading.Timer(.05, self.state.save, ('session_refresh', {'since': 1}))
+        with refresh_hook.folder_changes(self.state.root) as wait:
+            started = time.monotonic_ns()
+            saved.start()
+            wait(5)
+            waited = (time.monotonic_ns() - started) / 1e9
+        saved.join()
+
+        self.assertLess(waited, 2)
 
 
 if __name__ == '__main__':

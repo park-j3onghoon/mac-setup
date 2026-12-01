@@ -10,10 +10,11 @@ continue prompt once the Mac is awake. Set ACCOUNT_SWITCHER_STATE_DIR to use ano
 directory (tests).
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
@@ -29,8 +30,15 @@ from switchcore.choices import TERMINALS, pick  # noqa: E402
 DEFAULT_STATE = HERE.parents[1] / 'private/claude/account-switcher'
 LOG = 'session-restarts.log'
 # Only a process started inside cmux may read or type into a surface ("Access denied - only
-# processes started inside cmux can connect", 2026-11-25), so sessions' own hooks start the sweep.
+# processes started inside cmux can connect", 2026-11-25), so a session's turn end starts the one
+# watcher, and the helpers it starts inherit that access.
 SWEEP_SECONDS = 60
+WATCH = 'switch_watch'
+# A later turn end replaces a watcher this old or one whose code changed: the watcher started 2026-11-27
+# 15:34 still ran on 12-01 the code from before three commits, with the cmux access of a pane closed since.
+WATCH_REPLACE_SECONDS = 3600
+# Longer than the watcher's longest step, a switch dispatch.
+WATCH_HANDOVER_SECONDS = 60
 RESTART_LOG_BYTES = 1 << 20
 
 
@@ -62,7 +70,7 @@ def hook():
                 or os.environ.get('TMUX') or os.environ.get('STY')
                 or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
             return 0
-        sweep_if_due(state)
+        start_watcher_if_due(state)
         managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
         managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
         if managed_pid.isdecimal():
@@ -136,9 +144,9 @@ def record_outcome(state, session_id, outcome):
 
 
 def launch(arguments, environment):
-    subprocess.Popen([sys.executable, __file__, *arguments],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
+    return subprocess.Popen([sys.executable, __file__, *arguments],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
 
 
 def helper_lock(mode, session_id, pane):
@@ -146,8 +154,11 @@ def helper_lock(mode, session_id, pane):
         receipt_name(session_id, pane).removeprefix('handoff-')
 
 
-def sweep_if_due(state):
-    """Start a detached sweep at most once a SWEEP_SECONDS from any session's turn end."""
+def start_watcher_if_due(state):
+    """Start the watcher from this turn end, at most once a SWEEP_SECONDS, while none runs or the
+    running one is due for replacement."""
+    if watcher_current(state):
+        return
     now = time.time()
     try:
         with state.lock('sweep-launch'):
@@ -159,41 +170,121 @@ def sweep_if_due(state):
         return
 
 
+def watcher_current(state):
+    """True while a watcher holds the watch that started less than WATCH_REPLACE_SECONDS ago on the code
+    here."""
+    try:
+        with state.lock('switch-watch'):
+            return False
+    except LockBusy:
+        record = state.load_record(WATCH)
+        started = record.get('started')
+        return (type(started) in (int, float) and 0 <= time.time() - started < WATCH_REPLACE_SECONDS
+                and record.get('code') == code_version())
+
+
+def code_version():
+    """When the watcher's code last changed. A change in another module takes effect with the next
+    replacement by age."""
+    return max(os.stat(HERE / name).st_mtime_ns for name in ('refresh_hook.py', 'refresh.py'))
+
+
 def run_sweep():
+    """Become the watcher, or sweep once while a watcher keeps the watch past the handover, as one of the
+    code before 2026-12-01 does."""
     state = State(state_dir())
     try:
-        with state.lock('sweep'):
-            sweep(state)
-        watch_switches(state)
-    except (LockBusy, SwitcherError, OSError, ValueError, subprocess.SubprocessError):
-        pass  # the next turn end tries again
+        try:
+            watch_switches(state)
+        except LockBusy:
+            with state.lock('sweep'):
+                sweep(state)
+    except LockBusy:
+        pass  # another sweep runs now
+    except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as error:
+        record_outcome(state, 'watch', f'watch_error:{type(error).__name__}')
     return 0
 
 
+def watch_switches(state):
+    """Dispatch each new switch and sweep stopped sessions every SWEEP_SECONDS, also while every session
+    idles and no turn ends, until a newer watcher claims the watch. A failed step is logged and tried
+    again on the next wake."""
+    with ExitStack() as watch:
+        take_watch(state, watch)
+        wait = watch.enter_context(folder_changes(state.root))
+        helpers, due, failure = [], 0.0, None
+        while state.load_record(WATCH).get('pid', os.getpid()) == os.getpid():
+            # Popen only reaps finished children when it starts another: 15 helpers stayed <defunct> for
+            # a day (2026-12-01).
+            helpers = [helper for helper in helpers if helper.poll() is None]
+            try:
+                helpers += dispatch_switch(state)
+                if time.monotonic() >= due:
+                    due = time.monotonic() + SWEEP_SECONDS
+                    with state.lock('sweep'):
+                        helpers += sweep(state)
+                failure = None
+            except LockBusy:
+                pass  # a sweep that could not take the watch runs now
+            except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as error:
+                if type(error).__name__ != failure:
+                    record_outcome(state, 'watch', f'watch_error:{type(error).__name__}')
+                failure = type(error).__name__
+            wait(max(0, due - time.monotonic()))
+
+
+def take_watch(state, watch):
+    """Claim the watch, then hold its lock once the watcher before this one sees the claim and lets go;
+    LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS."""
+    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version()})
+    deadline = time.monotonic() + WATCH_HANDOVER_SECONDS
+    while True:
+        try:
+            watch.enter_context(state.lock('switch-watch'))
+            return
+        except LockBusy:
+            if time.monotonic() >= deadline:
+                # The next turn end tries again.
+                state.save(WATCH, {'pid': os.getpid(), 'started': 0, 'code': None})
+                raise
+            time.sleep(0.5)
+
+
+@contextmanager
+def folder_changes(folder):
+    """A wait(timeout) that returns once a file in folder is created, replaced or removed, as every
+    State.save does, or after timeout seconds; a switch is seen at once without waking every few seconds."""
+    descriptor = os.open(folder, os.O_RDONLY | os.O_EVTONLY)
+    queue = select.kqueue()
+    try:
+        queue.control([select.kevent(descriptor, select.KQ_FILTER_VNODE,
+                                     select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+        yield lambda timeout: queue.control(None, 1, timeout)
+    finally:
+        queue.close()
+        os.close(descriptor)
+
+
 def dispatch_switch(state):
+    """Start a helper for each session started before a switch not dispatched yet; returns them."""
     change = state.load('session_refresh')
     since = change.get('since')
     if (not change.get('notify_sessions') or type(since) not in (int, float)
             or not 0 <= time.time() - since <= REFRESH_WINDOW_SECONDS or state.load('session_scan').get('since') == since):
-        return
-    sweep(state, switched_at=since)
+        return []
+    helpers = sweep(state, switched_at=since)
     state.save('session_scan', {'since': since})
-
-
-def watch_switches(state):
-    # One helper inherits cmux access from its own terminal. launchd cannot drive cmux.
-    with state.lock('switch-watch'):
-        while True:
-            dispatch_switch(state)
-            time.sleep(3)
+    return helpers
 
 
 def sweep(state, *, switched_at=None):
-    """Start a helper for each stopped session that none handles now. The helpers inherit this
-    process's terminal access and type into the stopped session's own pane."""
+    """Start a helper for each stopped session that none handles now; returns them. The helpers inherit
+    this process's terminal access and type into the stopped session's own pane."""
     terminal_name = configured_terminal(state)
     terminal = pick('terminal', terminal_name, TERMINALS)()
     state.prune_handoffs(Path.home() / '.claude/sessions')
+    helpers = []
     for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
         try:
             with state.lock(helper_lock(mode, session_id, pane)):
@@ -205,7 +296,8 @@ def sweep(state, *, switched_at=None):
         environment.pop('CLAUDE_SWITCHER_TRANSCRIPT', None)
         environment.update(ACCOUNT_SWITCHER_STATE_DIR=str(state.root),
                            CLAUDE_SWITCHER_REGISTRY_PID=str(pid), CLAUDE_SWITCHER_TERMINAL=terminal_name)
-        launch([mode, session_id, pane], environment)
+        helpers.append(launch([mode, session_id, pane], environment))
+    return helpers
 
 
 def helper(session_id, pane, mode='--helper'):
@@ -258,14 +350,8 @@ def helper(session_id, pane, mode='--helper'):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--watch-switches']:
-        try:
-            watch_switches(State(state_dir()))
-        except LockBusy:
-            pass
-        sys.exit(0)
+    if sys.argv[1:] in (['--sweep'], ['--watch-switches']):
+        sys.exit(run_sweep())
     if len(sys.argv) == 4 and sys.argv[1] in ('--helper', '--switch-helper', '--resume'):
         sys.exit(helper(sys.argv[2], sys.argv[3], sys.argv[1]))
-    if sys.argv[1:] == ['--sweep']:
-        sys.exit(run_sweep())
     sys.exit(hook())
