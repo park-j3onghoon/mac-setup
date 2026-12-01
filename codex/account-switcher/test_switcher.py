@@ -521,6 +521,16 @@ class TerminalVersionTest(unittest.TestCase):
         self.assertEqual(self.launched("0.170.0", []), self.installed)
         self.assertNotIn("check_for_update_on_startup=false", self.run.call_args.args[1])
 
+    def test_version_the_supervisor_reported_needs_no_extra_server_connection(self):
+        """감독이 알려 준 서버 버전이 있으면 새 연결로 initialize하지 않고 그 버전의 CLI를 고른다."""
+        with patch("service.ensure", return_value={"active": "company", "runtime_version": "0.169.0"}), \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic([])
+
+        self.assertEqual(Path(self.run.call_args.args[0]), self.previous)
+        launcher.UnixWebSocket.assert_not_called()
+
     def test_current_server_uses_homebrew_for_future_updates(self):
         """같은 버전 보관본이 있어도 Homebrew 설치를 인식하는 CLI로 새 업데이트를 확인한다."""
         cached = launcher.RUNTIME / "app-server-packages" / "0.170.0" / "bin" / "codex"

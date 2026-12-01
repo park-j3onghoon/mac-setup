@@ -199,11 +199,12 @@ def server_version(socket_path):
             return version_from_initialize(message.get("result"))
 
 
-def terminal_command(socket_path):
+def terminal_command(socket_path, version=None):
+    """version is the one the supervisor recorded for the live server; without it, ask the server."""
     try:
         installed = BINARY.resolve(strict=True)
     except FileNotFoundError:
-        version = server_version(socket_path)
+        version = version or server_version(socket_path)
         if isinstance(version, str) and Path(version).name == version:
             cached = RUNTIME / 'app-server-packages' / version / 'bin/codex'
             if cached.is_file() and os.access(cached, os.X_OK):
@@ -214,7 +215,7 @@ def terminal_command(socket_path):
     if cache is None:
         return command
     try:
-        version = server_version(socket_path)
+        version = version or server_version(socket_path)
     except (OSError, EOFError, ValueError):
         return command
     if version and version != installed.parent.parent.name:
@@ -252,7 +253,7 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     # directory (measured on 0.168.0, 2026-11-13). A resumed or forked thread keeps its recorded one.
     keeps_directory = has_directory_option(arguments) or command_name(arguments) in ("resume", "fork")
     directory = [] if keeps_directory else ["-C", os.getcwd()]
-    command = terminal_command(SOCKET)
+    command = terminal_command(SOCKET, state.get("runtime_version"))
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
                            *shell_overrides(), *arguments], environment)
@@ -261,12 +262,12 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
 def launch_session_store(arguments, settings):
     from service import ensure
     from runtime import SOCKET
-    ensure(settings)
+    state = ensure(settings)
     position = command_position(arguments)
     name = arguments[position]
     print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
           f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
-    command = terminal_command(SOCKET)
+    command = terminal_command(SOCKET, state.get("runtime_version"))
     os.execve(command[0], [*command, *arguments[:position + 1], "--remote", "unix://" + str(SOCKET),
                            *arguments[position + 1:]], dict(os.environ, CODEX_HOME=str(RUNTIME)))
 
