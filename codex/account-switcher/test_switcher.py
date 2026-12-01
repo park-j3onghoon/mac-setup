@@ -137,6 +137,16 @@ class LauncherTest(unittest.TestCase):
 
         self.proxy.assert_not_called()
 
+    def test_account_stop_command_stops_the_service(self):
+        output = StringIO()
+        with patch('service.stop_service', return_value=4321) as stop, redirect_stdout(output):
+
+            code = launcher.main(['--account-stop'])
+
+        self.assertEqual(code, 0)
+        stop.assert_called_once_with()
+        self.assertIn('pid 4321', output.getvalue())
+
     def test_launch_and_status_warn_about_missing_shared_items(self):
         """끊긴 공유 링크가 있으면 자동 실행과 상태 명령이 어떤 항목 없이 도는지 알린다."""
         launch, status = StringIO(), StringIO()

@@ -360,6 +360,13 @@ def main(arguments):
             return update_clis()
     if arguments == ["--account-status"]:
         return show_status(load_settings())
+    if arguments == ["--account-stop"]:
+        from service import stop_service
+        pid = stop_service()
+        print("[codex] Automatic switching stopped; running `codex` starts it again. "
+              + (f"The shared server (pid {pid}) exits after its running turns finish." if pid else
+                 "No shared server was running."))
+        return 0
     if len(arguments) == 2 and arguments[0] == '--account-register':
         homes = load_settings().homes
         name = arguments[1]

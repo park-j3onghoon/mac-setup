@@ -127,6 +127,20 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual(self.rt.package_cleanup_error, 'PermissionError')
         self.assertIsNotNone(self.rt.server_binary)
 
+    def test_stop_drains_only_the_verified_owner_of_the_shared_socket(self):
+        """정지 명령의 drain은 소켓 상대가 확인된 공유 서버에만 SIGHUP을 보내고, 서버가 없으면 아무것도 하지 않는다."""
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory) / 'auto.sock'
+            self.assertIsNone(runtime.drain_shared_server(path))
+            listener.bind(str(path))
+            listener.listen(1)
+            with patch('runtime.peer_process', return_value=(4321, 'fixture')), patch('runtime.os.kill') as signal:
+
+                drained = runtime.drain_shared_server(path)
+
+        self.assertEqual(drained, 4321)
+        signal.assert_called_once_with(4321, runtime.signal.SIGHUP)
+
     def test_missing_owned_socket_requests_only_one_graceful_drain(self):
         self.rt.pid, self.rt.pid_start, self.rt.socket_connected = 12345, 'fixture', True
         with patch('runtime.process_start', return_value='fixture'), patch('runtime.os.kill') as signal:

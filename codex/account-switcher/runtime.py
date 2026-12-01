@@ -66,6 +66,23 @@ def peer_process(connection):
     return pid, started
 
 
+def drain_shared_server(path=SOCKET):
+    """소켓 상대로 확인한 공유 서버에 Codex의 drain(SIGHUP)을 요청하고 그 PID를 돌려준다.
+
+    서버는 새 턴 접수를 닫고 실행 중인 턴이 모두 끝나야 종료한다(app-server/src/lib.rs
+    ShutdownState::update, 0.170.0).
+    """
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+        pid, _ = peer_process(probe)
+        os.kill(pid, signal.SIGHUP)
+    return pid
+
+
 def raise_file_limit():
     """새 Codex 프로세스의 용량을 보완하며 hard limit은 유지한다."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)

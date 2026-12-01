@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from policy import UsageUnavailable
-from runtime import SOCKET, peer_process, prepare_home, process_start
+from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
 from state import RUNTIME, load, lock_before
 
 
@@ -192,6 +192,19 @@ def install_registration(destination, watch):
                     raise UsageUnavailable('Previous service file restored; supervisor bootstrap failed')
         raise
     pending.unlink(missing_ok=True)
+
+
+def stop_service():
+    """감독을 내리고 공유 서버를 drain하며, 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
+    target = f'gui/{os.getuid()}/{LABEL}'
+    registration = service_plist()
+    registration.with_suffix('.reload-pending').unlink(missing_ok=True)
+    if job_status(target).returncode == 0:
+        result = launchctl('bootout', target)
+        if result.returncode:
+            raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
+    registration.unlink(missing_ok=True)
+    return drain_shared_server()
 
 
 def ensure(settings):
