@@ -10,13 +10,34 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from managed_session import (Handoff, claim_continuation, finish_receipt, receipt_in_history, recovery_message, run_session,
-                             resume_options, switch_target, wait_exit)
+from managed_session import (Handoff, claim_continuation, finish_receipt, main, receipt_in_history, recovery_message,
+                             run_session, resume_options, switch_target, wait_exit)
 from refresh import LIMIT_WAIT_STEP_SECONDS
 from storage import State
 
 
 class ManagedSessionTests(unittest.TestCase):
+    def test_the_wrapper_loads_no_network_or_service_modules(self):
+        """zsh에서 claude를 열 때마다 도는 관리 실행기는 HTTP·TLS 모듈과 서비스 코드를 불러오지 않는다."""
+        unused = ('http.client', 'ssl', 'service', 'switcher', 'api')
+        script = f'import sys, managed_session; print(sorted(m for m in {unused!r} if m in sys.modules))'
+
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True,
+                                cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)
+
+        self.assertEqual(result.stdout.strip(), '[]')
+
+    def test_another_profile_runs_claude_unmanaged(self):
+        """API 키 같은 다른 프로필 설정이 있으면 관리하지 않고 원래 CLI를 그대로 띄운다."""
+        with patch.dict(os.environ, ANTHROPIC_API_KEY='fixture-key'), \
+                patch('managed_session.os.execv', side_effect=SystemExit('exec')) as execv, \
+                patch('managed_session.run_session') as managed:
+            with self.assertRaises(SystemExit):
+                main('/fixture/claude', ['--model', 'opus'])
+
+        execv.assert_called_once_with('/fixture/claude', ['/fixture/claude', '--model', 'opus'])
+        managed.assert_not_called()
+
     def test_resuming_keeps_options_and_drops_initial_prompt_and_session_selectors(self):
         self.assertEqual(resume_options(['--model', 'opus', '--effort=max', '--fork-session',
                                          '-r', 'before', '--', 'old task']),

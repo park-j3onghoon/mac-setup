@@ -13,12 +13,11 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from launch_options import resume_options
-from refresh import (CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, WAIT_STEP_SECONDS, SelfRestart, SessionEnded, background_work,
-                     completed, latest_message, process_children, transcript_lines)
+from refresh import (ALTERNATE_PROFILE_ENV, CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, WAIT_STEP_SECONDS, SelfRestart,
+                     SessionEnded, background_work, completed, latest_message, process_children, transcript_lines)
 from refresh_hook import configured_terminal, state_dir
 from switchcore.choices import TERMINALS, pick
 from storage import State, SwitcherError, read_json
-from switcher import check_environment
 
 
 def continuation_id(sid, since, generation=None):
@@ -380,9 +379,10 @@ def main(binary, args):
     options = resume_options(args)
     root = state_dir()
     try:
-        check_environment()
-        manage = (options is not None and os.isatty(0) and os.isatty(1)
-                  and os.tcgetpgrp(0) == os.getpgrp() and (root / 'config.json').is_file())
+        # Not switcher.check_environment: switcher imports the service and its HTTP and TLS modules.
+        manage = (options is not None and not any(os.environ.get(name) for name in ALTERNATE_PROFILE_ENV)
+                  and os.isatty(0) and os.isatty(1) and os.tcgetpgrp(0) == os.getpgrp()
+                  and (root / 'config.json').is_file())
         if manage:
             state = State(root)
     except (OSError, SwitcherError):
