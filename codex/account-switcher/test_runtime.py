@@ -1233,27 +1233,31 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
 
     def test_quiet_loop_sleeps_until_its_next_task(self):
-        """할 일이 없으면 2초마다 깨지 않고 다음 할 일(조회, 구독 정리, 상태 저장) 시각까지, 길어도 15초까지 잔다."""
-        clock, pauses = [1000], []
-        stop = Mock()
-        stop.is_set.side_effect = lambda: clock[0] > 1600
+        """할 일이 없으면 2초마다 깨지 않고 다음 할 일(조회, 구독 정리, 상태 저장) 시각까지, 길어도 15초까지 잔다.
+        두 계정이 모두 기준 이상이라 이어하기를 미룬 동안에도 마찬가지다."""
+        for percent in (10, 95):
+            with self.subTest(percent=percent):
+                clock, pauses = [1000], []
+                stop = Mock()
+                stop.is_set.side_effect = lambda: clock[0] > 1600
 
-        def wait(seconds):
-            pauses.append(seconds)
-            clock[0] += seconds
+                def wait(seconds):
+                    pauses.append(seconds)
+                    clock[0] += seconds
 
-        stop.wait.side_effect = wait
-        runtime = Mock(active='company', policy=DEFAULT_POLICY, idle_pending=False)
-        runtime.select.return_value = True
-        runtime.continue_limited.return_value = True
-        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
-             patch('supervisor.collect', side_effect=lambda *_: ({'company': usage(10, 9999, clock[0])}, {})), \
-             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
-            monitor(runtime, {}, stop, {})
+                stop.wait.side_effect = wait
+                runtime = Mock(active='company', policy=DEFAULT_POLICY, idle_pending=False)
+                runtime.select.return_value = True
+                runtime.continue_limited.return_value = True
+                with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+                     patch('supervisor.collect', side_effect=lambda *_: ({name: usage(percent, 9999, clock[0])
+                                                                         for name in ('company', 'personal')}, {})), \
+                     patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+                    monitor(runtime, {}, stop, {})
 
-        self.assertLessEqual(len(pauses), 50)
-        self.assertEqual(max(pauses), 15)
-        self.assertGreater(min(pauses[1:]), 2)
+                self.assertLessEqual(len(pauses), 60)
+                self.assertEqual(max(pauses), 15)
+                self.assertGreater(min(pauses[1:]), 2)
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
@@ -1671,7 +1675,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1])
         self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
                          ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
-        self.assertEqual([call.args[0] for call in stop.wait.call_args_list if call.args[0] != 25], [0, 10, 30])
+        self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
 
     def test_supervisor_records_the_code_it_runs(self):
         """감독은 시작할 때 자기가 불러온 전환기 코드 파일과 그 해시를 상태에 남겨, 저장소 코드가 바뀌었는지 비교할 수 있다."""

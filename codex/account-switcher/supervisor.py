@@ -422,6 +422,7 @@ def monitor(runtime, profiles, stop, state):
                 runtime.quota_periods = periods
                 check_limited = True
         state["desired"] = desired
+        continuing = False
         if (desired is not None and time.time() >= retry_switch_at and not (dark and desired != runtime.active)
                 and "account_error" not in state):
             try:
@@ -446,7 +447,7 @@ def monitor(runtime, profiles, stop, state):
                     check_limited = True
                 # 한도 실패 뒤의 점검은 그 실패로 시작한 조회가 끝나 지금 계정에 여유가 있는지 본 다음에 한다.
                 if changed and check_limited and lookup is None and usable(state["accounts"][runtime.active]):
-                    check_limited = runtime.continue_limited() is False
+                    check_limited = continuing = runtime.continue_limited() is False
                 state["status"] = "ready" if changed else "waiting_for_idle"
                 if changed:
                     retry_switch_at, idle_retry_delay = 0, 2
@@ -480,10 +481,10 @@ def monitor(runtime, profiles, stop, state):
             state['updated_at'] = time.time()
             save(state)
             saved_content, saved_at = content, state['updated_at']
-        # 진행 중인 일(조회, 전환 대기, 이어하기, 다크 웨이크)이 있으면 2초 뒤 다시 보고, 조용하면 다음 할 일
+        # 진행 중인 일(조회, 전환 대기, 이어하기 배치, 다크 웨이크)이 있으면 2초 뒤 다시 보고, 조용하면 다음 할 일
         # 시각까지 잔다. 요청 파일과 소켓이 바뀌면 watch_folder가 깨우고, 한도 실패 알림과 서버 종료는
         # QUIET_SECONDS 안에 본다.
-        if (lookup is not None or dark or check_limited or desired not in (None, runtime.active)
+        if (lookup is not None or dark or continuing or desired not in (None, runtime.active)
                 or runtime.idle_pending is True):
             stop.wait(2)
             continue
@@ -616,7 +617,7 @@ def main():
                          last_failure_at=time.time(), failure_count=count, updated_at=time.time())
             save(state)
             # launchd는 ThrottleInterval 10초 뒤 다시 띄운다. 같은 이유가 거듭되면 그 간격을 늘린다.
-            stop.wait(min(10 * 2 ** (count - 1), RESTART_LIMIT_SECONDS) - 10)
+            stop.sleep(min(10 * 2 ** (count - 1), RESTART_LIMIT_SECONDS) - 10)
         finally:
             stop.set()
             for thread in (pulse, watcher):
