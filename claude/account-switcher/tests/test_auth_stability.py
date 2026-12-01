@@ -176,7 +176,8 @@ class AuthStabilityTests(unittest.TestCase):
         self.assertEqual(report['oauth_errors'][self.fallback], 'rotation_uncertain')
 
     def test_native_write_failure_preserves_keychain_halt(self):
-        with patch.object(self.app.vault, 'write_active', side_effect=KeychainError('native write failed')), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(self.app.vault, 'write_active', side_effect=KeychainError('native write failed')), \
+                patch('switcher.system_awake', return_value=True), contextlib.redirect_stdout(io.StringIO()):
             switcher.tick_once(self.app, True, None)
         self.assertEqual(self.state.load('halt')['error_type'], 'KeychainError')
 

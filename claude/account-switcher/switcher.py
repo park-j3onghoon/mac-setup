@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -42,6 +43,7 @@ DEFAULT_STATE = Path(__file__).resolve().parents[2] / 'private/claude/account-sw
 ENROLL_SECONDS = 300
 LOG_BYTES = 1024 * 1024
 RATE_LIMIT_JITTER = .1
+HEALTH_REFRESH_SECONDS = 3600
 
 
 def parser():
@@ -163,10 +165,27 @@ def halts_keychain_work(exc, awake=system_awake):
 
 
 def halt_on_writer_error(app, apply, exc):
-    if apply and halts_keychain_work(exc, awake=system_awake):
-        app.state.save('halt', {'observed_at': time.time(),
-                                'error_type': type(exc).__name__, 'reason': str(exc)})
-        print(json.dumps({'halted': str(exc)}), flush=True)
+    """Whether this error halted the writer."""
+    if not (apply and halts_keychain_work(exc, awake=system_awake)):
+        return False
+    app.state.save('halt', {'observed_at': time.time(),
+                            'error_type': type(exc).__name__, 'reason': str(exc)})
+    log_line(halted=str(exc))
+    return True
+
+
+def log_line(**fields):
+    print(json.dumps({'observed_at': time.time(), **fields}), flush=True)
+
+
+def notify(title, message):
+    """A macOS notification; failing to show one leaves only a log line."""
+    try:
+        subprocess.run(['/usr/bin/osascript', '-e', 'on run argv', '-e',
+                        'display notification (item 2 of argv) with title (item 1 of argv)',
+                        '-e', 'end run', title, message], capture_output=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log_line(notification_error=type(exc).__name__)
 
 
 def measurement_deadline(state):
@@ -177,53 +196,115 @@ def measurement_deadline(state):
             raise ValueError('Invalid measurement retry deadline')
         return error, value
     except (SwitcherError, OSError, ValueError, OverflowError) as exc:
-        print(json.dumps({'measurement_state_error': type(exc).__name__}), flush=True)
+        log_line(measurement_state_error=type(exc).__name__)
         return {}, 0
 
 
-def tick_once(app, apply, last_outcome):
-    """Return (report, delay, outcome). While halted, nothing reads Claude's login item."""
+@dataclass
+class PollLog:
+    """What the service last reported, so service.log, switcher_health.json and runtime.json change with it."""
+    outcome: tuple = None
+    health: dict = None
+    health_at: float = 0
+    problem: bool = True  # runtime.json may hold a blocked_reason; unknown when the service starts
+
+
+def tick_once(app, apply, log):
+    """Return (report, delay, log). While halted, nothing reads Claude's login item."""
+    log = log or PollLog()
     health = 'switcher_health' if apply else 'observer_health'
     halt = app.state.load('halt')
     if halt:
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
             'threshold': app.config['threshold']})
-        return None, HALT_POLL_SECONDS, last_outcome
+        log.health = None
+        report_problem(app, log, f"halted: {halt.get('reason')}")
+        return None, HALT_POLL_SECONDS, log
     try:
         report = app.tick(apply=apply)
     except (SwitcherError, KeychainError, OSError, ValueError) as exc:
         # Every admitted exception has a credential-free message.
         outcome = (type(exc).__name__, str(exc))
-        if outcome != last_outcome:
-            print(json.dumps({'error': type(exc).__name__, 'message': str(exc)}), flush=True)
+        if outcome != log.outcome:
+            log_line(error=type(exc).__name__, message=str(exc))
+        log.outcome, log.health = outcome, None
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        halt_on_writer_error(app, apply, exc)
-        return None, max(60, getattr(exc, 'retry_after', 0)), outcome
-    app.state.save(health, {
-        'observed_at': time.time(), 'state': 'running',
-        'reason': report['reason'], 'threshold': app.config['threshold'],
-        'error_stages': report.get('error_stages', {}),
-        'reauthentication_required': report.get('reauthentication_required', []),
-        'compatibility': getattr(app, 'compatibility', {})})
+        halted = halt_on_writer_error(app, apply, exc)
+        report_problem(app, log, f'halted: {exc}' if halted else str(exc))
+        return None, max(60, getattr(exc, 'retry_after', 0)), log
+    save_running_health(app, health, report, log)
+    clear_problem(app, log)
     outcome = (report['active'], report['target'], report['reason'],
                report['switched'], tuple(sorted(report['errors'].items())),
                tuple(report.get('reauthentication_required', ())))
-    if outcome != last_outcome:
+    if outcome != log.outcome:
         print(json.dumps({k: report[k] for k in (
             'observed_at', 'active', 'target', 'reason', 'switched', 'errors')}
                          | {'reauthentication_required': report.get('reauthentication_required', [])}), flush=True)
+    log.outcome = outcome
     if report['reason'] == 'waiting_for_retry_after':
-        return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), outcome
+        return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), log
     if report['reason'] == 'waiting_for_operation':
-        return report, 5, outcome
+        return report, 5, log
     delay = app.next_delay(time.time()) if apply else app.next_delay(time.time(), report)
     if 'http_429' in report['errors'].values():
         delay += random.uniform(0, RATE_LIMIT_JITTER * delay)
-    return report, delay, outcome
+    return report, delay, log
+
+
+def save_running_health(app, name, report, log):
+    """Only halted and blocked polls need a fresh observed_at (the dashboard compares it with its requests);
+    a running record is written when it changes, and hourly for the monitoring review's period check."""
+    record = {'state': 'running', 'reason': report['reason'], 'threshold': app.config['threshold'],
+              'error_stages': report.get('error_stages', {}),
+              'reauthentication_required': report.get('reauthentication_required', []),
+              'compatibility': getattr(app, 'compatibility', {})}
+    now = time.time()
+    if record != log.health or now - log.health_at >= HEALTH_REFRESH_SECONDS:
+        app.state.save(name, {'observed_at': now, **record})
+        log.health, log.health_at = record, now
+
+
+def report_problem(app, log, reason):
+    """While polls stop, the service keeps the dashboard online with the reason (runtime.json) and
+    notifies once per new reason. Only the service does: a manual run is not what the dashboard shows."""
+    if not getattr(app, 'writer_daemon', False):
+        return
+    now = time.time()
+    try:
+        with app.state.lock():
+            runtime = app.state.load('runtime')
+            new = runtime.get('blocked_reason') != reason
+            runtime.update(observed_at=now, blocked_reason=reason,
+                           blocked_since=now if new else runtime.get('blocked_since', now))
+            app.state.save('runtime', runtime)
+    except LockBusy:
+        return
+    log.problem = True
+    if new:
+        advice = ('원인을 고친 뒤 switcher.py resume을 실행하세요.' if reason.startswith('halted: ')
+                  else '원인이 풀리면 다음 조회에서 저절로 이어 갑니다.')
+        notify('Claude 계정 자동 전환 멈춤', f'{reason}. {advice}')
+
+
+def clear_problem(app, log):
+    if not (getattr(app, 'writer_daemon', False) and log.problem):
+        return
+    try:
+        with app.state.lock():
+            runtime = app.state.load('runtime')
+            reason, since = runtime.pop('blocked_reason', None), runtime.pop('blocked_since', None)
+            if reason is not None:
+                app.state.save('runtime', runtime)
+    except LockBusy:
+        return
+    log.problem = False
+    if reason is not None:
+        log_line(resolved=reason, lasted_seconds=round(time.time() - since))
 
 
 def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped=False):
@@ -261,7 +342,7 @@ def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped
                 save_measurement_error(app.state, {})
         except (SwitcherError, OSError, ValueError) as exc:
             # Measurement failures must not interrupt an account swap.
-            print(json.dumps({'measurement_error': type(exc).__name__}), flush=True)
+            log_line(measurement_error=type(exc).__name__)
             save_measurement_error(app.state, {'observed_at': time.time(), 'stage': 'record',
                                                'type': type(exc).__name__,
                                                'retry_at': error.get('retry_at', 0)})
@@ -269,7 +350,7 @@ def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped
         review_if_due(app.state, max_reports=1)
         measurement.prune(time.time())
     except (SwitcherError, OSError, ValueError) as exc:
-        print(json.dumps({'monitoring_error': type(exc).__name__}), flush=True)
+        log_line(monitoring_error=type(exc).__name__)
     return delay
 
 
@@ -277,7 +358,7 @@ def save_measurement_error(state, details):
     try:
         state.save('measurement_error', details)
     except (SwitcherError, OSError, ValueError) as exc:
-        print(json.dumps({'measurement_state_error': type(exc).__name__}), flush=True)
+        log_line(measurement_state_error=type(exc).__name__)
 
 
 def rotate_logs(state):
@@ -365,7 +446,7 @@ def run(app, apply):
                 try:
                     rotate_logs(app.state)
                 except OSError as exc:
-                    print(json.dumps({'log_rotation_error': type(exc).__name__}), flush=True)
+                    log_line(log_rotation_error=type(exc).__name__)
             if time.monotonic() >= next_lock_cleanup:
                 app.state.prune_restart_locks()
                 next_lock_cleanup = time.monotonic() + 3600
@@ -383,7 +464,7 @@ def run(app, apply):
                     try:
                         measuring.result()
                     except (OSError, ValueError, SwitcherError) as error:
-                        print(json.dumps({'measurement_error': type(error).__name__}), flush=True)
+                        log_line(measurement_error=type(error).__name__)
                 overlap = threading.Event()
                 measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
                                            overlap=overlap, skipped=skipped)
