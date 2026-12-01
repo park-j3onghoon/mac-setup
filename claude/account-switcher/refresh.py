@@ -459,17 +459,7 @@ def live_session(config_home, session_id, runner=subprocess.run, prior=None, anc
         if (entry.get('sessionId') != session_id or entry.get('kind') != 'interactive'
                 or type(entry.get('pid')) is not int or str(entry['pid']) != path.stem):
             continue
-        result = runner(['/bin/ps', '-o', 'lstart=', '-p', str(entry['pid'])], capture_output=True,
-                        text=True, timeout=5, check=False, env={'LC_ALL': 'C', 'TZ': 'UTC'})
-        if result.returncode:
-            try:
-                os.kill(entry['pid'], 0)
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
-            raise subprocess.CalledProcessError(result.returncode, '/bin/ps')
-        if result.stdout.strip() == entry.get('procStart'):
+        if process_start(entry['pid'], runner) == entry.get('procStart'):
             if prior and prior.get('procStart', entry['procStart']) != entry['procStart']:
                 continue
             if pids is not None and not unreadable:
@@ -480,6 +470,21 @@ def live_session(config_home, session_id, runner=subprocess.run, prior=None, anc
     if len(matches) > 1:
         raise SessionUnavailable('More than one process has this conversation open')
     return matches[0] if matches else None
+
+
+def process_start(pid, runner):
+    """A process's start time as Claude Code registers it (`ps -o lstart` in UTC), None once it exited."""
+    result = runner(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, timeout=5,
+                    check=False, env={'LC_ALL': 'C', 'TZ': 'UTC'})
+    if result.returncode:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            pass
+        raise subprocess.CalledProcessError(result.returncode, '/bin/ps')
+    return result.stdout.strip()
 
 
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
@@ -681,7 +686,8 @@ TRANSIENT = (subprocess.TimeoutExpired, subprocess.CalledProcessError, SessionUn
 
 
 class SessionEnded(Exception):
-    pass
+    """Nothing is left to do for the session; the reason tells why: its process is 'gone', no process
+    registers it ('unregistered'), or the user went on from its limit stop ('user_continued')."""
 
 
 class WindowPassed(Exception):
@@ -717,18 +723,9 @@ class SelfRestart:
             if self.last_session is None:
                 if self.ancestors is not None and self.monotonic() - self.first_lookup < 15:
                     raise SessionUnavailable('Waiting for the source process registration')
-                raise SessionEnded
-            pid = self.last_session['pid']
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError as error:
-                raise SessionEnded from error
-            except PermissionError:
-                return None
-            result = self.runner(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True,
-                                 text=True, timeout=5, check=False, env={'LC_ALL': 'C', 'TZ': 'UTC'})
-            if result.returncode == 0 and result.stdout.strip() != self.last_session['procStart']:
-                raise SessionEnded
+                raise SessionEnded('unregistered')
+            if process_start(self.last_session['pid'], self.runner) != self.last_session['procStart']:
+                raise SessionEnded('gone')
         return session
 
     def limited(self, *, retry_replacement=True):
@@ -779,15 +776,17 @@ class SelfRestart:
         """Wait for the switch and a quiet moment, restart, and continue after a limit stop."""
         try:
             return self._run()
-        except SessionEnded:
-            return 'session_ended'
+        except SessionEnded as ended:
+            return f'session_ended:{ended}'
 
     def _run(self):
         pending = self.pending()
         if pending:
             return self.confirm(pending)
         saved = self.state.load(self.receipt)
-        if saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state):
+        # The refusal holds for the process that refused, not for one the user started since.
+        if (saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state)
+                and self.predates(saved['since'])):
             return 'restart_refused'
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
@@ -800,7 +799,7 @@ class SelfRestart:
             if was_limited:
                 self.session()
                 if not self.limited():
-                    raise SessionEnded
+                    raise SessionEnded('user_continued')
             return False
 
         if not self.wait(awaiting_switch, REFRESH_WINDOW_SECONDS if was_limited else SWITCH_TIMEOUT_SECONDS):
@@ -815,8 +814,11 @@ class SelfRestart:
 
     def confirm(self, pending):
         """Type `/restart` once the session is quiet with an empty input box, then continue a
-        limit stop in the restarted session."""
-        self.last_session = {key: pending[key] for key in ('pid', 'procStart', 'startedAt')}
+        limit stop in the restarted session. A receipt whose process is gone was left by a helper that
+        ended first; the session's process found now decides (2026-11-27 11:39: the process the user
+        started again got session_ended on six turn ends)."""
+        if self.retry(lambda: process_start(pending['pid'], self.runner)) == pending['procStart']:
+            self.last_session = {key: pending[key] for key in ('pid', 'procStart', 'startedAt')}
 
         def restarted():
             current = self.session()
@@ -829,7 +831,7 @@ class SelfRestart:
                 # 2026-11-25 02:46: subagents kept the session busy until the window passed in
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
-                return self.continue_after_window() if self.limited() else self.unready('not_ready')
+                return self.continue_after_window() if self.limited() else self.finish(pending, self.unready('not_ready'))
             refusals = self.refusals()
             unfinished = self.unfinished_id()
             if unfinished:
@@ -843,11 +845,9 @@ class SelfRestart:
                 # The user may restart meanwhile or start a draft after the last look.
                 typed = self.type('/restart', only_if=lambda: not restarted())
                 if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
-                    return 'restart_unconfirmed' if typed else 'not_ready'
+                    return 'restart_unconfirmed' if typed else self.finish(pending, 'not_ready')
             if not self.retry(restarted) and not self.relaunch():
-                self.state.save(self.receipt, {'phase': 'restart_refused', 'since': pending['since'],
-                                               'session_id': self.session_id})
-                return 'restart_refused'
+                return self.finish(pending, 'restart_refused')
         def needs_continuation():
             return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
 
@@ -858,6 +858,10 @@ class SelfRestart:
             outcome = 'restarted_and_continued'
         else:
             outcome = 'restarted_continuation_deferred'
+        return self.finish(pending, outcome)
+
+    def finish(self, pending, outcome):
+        """Record how the wait for this switch ended, so no later helper takes it for a wait still on."""
         self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'], 'session_id': self.session_id})
         return outcome
 
@@ -912,8 +916,8 @@ class SelfRestart:
         maintenance wake wrote the 2026-11-23 19:25 sleep error two seconds before sleeping again)."""
         try:
             return self._resume()
-        except SessionEnded:
-            return 'session_ended'
+        except SessionEnded as ended:
+            return f'session_ended:{ended}'
 
     def _resume(self):
         # The hook starts this helper as the turn fails, before Claude Code writes the error

@@ -569,7 +569,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('os.kill', side_effect=ProcessLookupError):
             outcome = fixture.restart(runner).run()
 
-        self.assertEqual(outcome, 'session_ended')
+        self.assertEqual(outcome, 'session_ended:gone')
         self.assertLess(fixture.clock() - started, 60)
         self.assertEqual(normal.typed, [])
 
@@ -791,6 +791,50 @@ class SelfRestartTests(unittest.TestCase):
             outcome = fixture.restart(runner).run()
 
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_receipt_whose_process_is_gone_hands_over_to_the_process_started_since(self):
+        """11-27 7f8d991e: 앞선 도우미가 대기 기록(pid 101)을 남긴 채 끝나고 사용자가 세션을 새 프로세스(102)로 다시 띄우면, 다음 도우미는 끝난 101 대신 102를 보고 남은 한도 멈춤이나 끊긴 턴을 이어서 한다(전에는 턴마다 session_ended)."""
+        tool = {'uuid': 'last-tool', 'type': 'assistant', 'message': {'stop_reason': 'tool_use'}}
+        for entries, unfinished in (([user_text('작업해 줘'), limit_error()], None),
+                                    ([user_text('작업해 줘'), tool], 'last-tool')):
+            with self.subTest(unfinished=unfinished):
+                fixture = SessionFixture(Path(self.tmp.name) / str(unfinished), status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                normal = FakeRunner(fixture)
+
+                def runner(argv, **kwargs):
+                    if argv[:3] == ['/bin/ps', '-o', 'lstart='] and argv[-1] == '101':
+                        return Mock(returncode=1, stdout='')
+                    return normal(argv, **kwargs)
+
+                def kill(pid, signal):
+                    if pid == 101:
+                        raise ProcessLookupError(pid)
+
+                restart = fixture.restart(runner)
+                receipt = {'phase': 'waiting', 'pid': 101, 'procStart': STARTED, 'since': SWITCHED_AT,
+                           'startedAt': int(fixture.started_at() * 1000), 'session_id': SESSION}
+                fixture.state.save(restart.receipt, dict(receipt, unfinished=unfinished) if unfinished else receipt)
+                (fixture.home / 'sessions' / '101.json').unlink()
+                fixture.register('idle', SWITCHED_AT + 300, pid=102)
+                fixture.clock.now = SWITCHED_AT + 400
+
+                with patch('refresh.os.kill', side_effect=kill):
+                    outcome = restart.run()
+
+                self.assertEqual((outcome, normal.typed), ('restarted_and_continued', [CONTINUE_PROMPT]))
+
+    def test_a_limit_stop_the_user_continues_while_waiting_ends_the_helper_and_says_so(self):
+        """전환을 기다리던 한도 멈춤 세션에 사용자가 직접 이어서 입력하면 도우미는 끝나고, 결과에 그 이유(user_continued)를 남긴다."""
+        fixture = self.fixture(status='waiting', started_at=SWITCHED_AT + 30)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        fixture.clock.at(fixture.clock() + 60, lambda: fixture.note(user_text('계속해')))
+        runner = FakeRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('session_ended:user_continued', []))
 
     def test_work_that_outlasts_the_window_ends_in_a_continue_without_a_restart(self):
         """재시작 기간이 끝나기 5분 전에 한도에 멈춘 세션은 기간이 지나도 백그라운드 셸이 돌면, 멈추고 10분 뒤 재시작 없이 이어하기만 넣는다.
@@ -1144,7 +1188,7 @@ class ResumeTests(unittest.TestCase):
         restart.keychain = FakeKeychain(fixture.clock)
         outcome = restart.resume()
 
-        self.assertEqual((outcome, reads), ('session_ended', []))
+        self.assertEqual((outcome, reads), ('session_ended:unregistered', []))
         self.assertLess(fixture.clock() - started, 60)
 
     def test_a_turn_cut_by_sleep_is_continued_once_the_lid_opens(self):
