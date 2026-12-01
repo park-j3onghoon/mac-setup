@@ -685,10 +685,10 @@ class Proxy:
             route['result']['thread'] = {'id': reply[2].decode()}
         return route
 
-    def run(self, owner_exited=None):
+    def run(self, finished=None):
         writers, readers = [], []
         next_check = time.monotonic() + 1
-        next_owner_check = 0
+        next_finish_check = 0
         try:
             try:
                 for side, transport in (('client', self.client), ('server', self.upstream)):
@@ -704,10 +704,10 @@ class Proxy:
             except RuntimeError as error:
                 raise OSError('Could not start proxy workers') from error
             while True:
-                if owner_exited is not None and time.monotonic() >= next_owner_check:
-                    if owner_exited():
+                if finished is not None and time.monotonic() >= next_finish_check:
+                    if finished():
                         break
-                    next_owner_check = time.monotonic() + 1
+                    next_finish_check = time.monotonic() + 1
                 with self.state_lock:
                     if self.held:
                         self.release_held()
@@ -1332,17 +1332,17 @@ def start_proxy(upstream, delay):
             os.close(write_fd)
 
 
-def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
+def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=lambda: False):
     endpoint = Path(endpoint)
     listener = socket.socket(socket.AF_UNIX)
     owner = select.kqueue()
     owner_finished = False
     identity = None
-    def owner_exited():
+    def finished():
         nonlocal owner_finished
         if not owner_finished:
             owner_finished = bool(owner.control([], 1, 0))
-        return owner_finished
+        return owner_finished or stop_requested()
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
               'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0}
     status_kept = threading.Event()
@@ -1369,7 +1369,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
             os.close(ready_fd)
             ready_fd = None
         listener.settimeout(1)
-        while not owner_exited():
+        while not finished():
             try:
                 connection, _ = listener.accept()
             except socket.timeout:
@@ -1388,7 +1388,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                               connected_at=time.time())
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
-                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE)).run(owner_exited)
+                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE)).run(finished)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass
@@ -1421,11 +1421,14 @@ def main(arguments):
     # drain 보고가 쓰는 ctypes(base.process_start)를 지금 불러 두지 않으면 그 뒤 첫 보고의 import가 실패해 중계기가
     # 끝나고 터미널 소켓이 지워진다. 중계기마다 0.3~0.6MiB와 3~4ms가 든다(12-01 측정, 3.10·3.14).
     import ctypes  # noqa: F401
-    # Logout and restarts send SIGTERM or SIGHUP; exiting through serve() removes the socket folder.
+    # 로그아웃과 재시작은 SIGTERM이나 SIGHUP을 보낸다. 처리기는 요청만 남기고, serve()와 Proxy.run()이 1초마다 보는
+    # 점검에서 그 요청을 보고 소켓 폴더를 지우며 끝난다. 처리기가 예외를 내면 CPython이 처리기를 부르는 바이트코드
+    # 사이, 곧 queue의 Condition.__enter__가 잠금을 잡은 직후를 끊어 그 잠금이 잡힌 채 남고 중계기가 멈췄다.
+    requests = []
     for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda *_: sys.exit(0))
+        signal.signal(number, lambda *_: requests.append(True))
     serve(arguments[0], arguments[1], float(arguments[2]), int(arguments[3]),
-          int(arguments[4]) if len(arguments) > 4 else None)
+          int(arguments[4]) if len(arguments) > 4 else None, stop_requested=lambda: bool(requests))
 
 
 if __name__ == "__main__":

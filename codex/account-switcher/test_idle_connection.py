@@ -91,7 +91,7 @@ class ProxyUpgradeTest(unittest.TestCase):
                 def find_spec(self, name, path=None, target=None):
                     raise ModuleNotFoundError(f'No module named {name!r}')
 
-            def serve(*arguments):
+            def serve(*arguments, **options):
                 sys.meta_path.insert(0, LibraryRemoved())
                 server, _ = socket.socketpair()
                 proxy = types.SimpleNamespace(upstream=types.SimpleNamespace(socket=server), drain_reported=False)
@@ -112,6 +112,32 @@ class ProxyUpgradeTest(unittest.TestCase):
             written = json.loads(report.read_text())
             self.assertEqual(result.stdout.split(), ['True', str(written['pid'])])
             self.assertTrue(written['pid_start'])
+
+
+class ProxySignalTest(unittest.TestCase):
+    def test_termination_signals_only_ask_the_proxy_to_stop(self):
+        """로그아웃과 재시작이 보내는 SIGTERM과 SIGHUP은 그만두라는 요청만 남기고 하던 일을 끊지 않는다. 처리기가 예외를
+        내면 queue의 Condition.__enter__가 잠금을 잡은 직후를 끊을 수 있어 그 잠금이 잡힌 채 남고, 중계기가 송신
+        대기열에 종료 표시를 넣다가 멈춰 소켓 폴더를 지우지 못했다(12-02 확인)."""
+        child = textwrap.dedent('''
+            import os, signal, sys
+            sys.path.insert(0, sys.argv[1])
+            import idle
+
+            def serve(*arguments, stop_requested=lambda: False):
+                for number in (signal.SIGTERM, signal.SIGHUP):
+                    os.kill(os.getpid(), number)
+                print('stop requested' if stop_requested() else 'no request', flush=True)
+
+            idle.serve = serve
+            idle.main(['server.sock', 'tui.sock', '900', str(os.getpid())])
+        ''')
+
+        result = subprocess.run([sys.executable, '-c', child, str(Path(__file__).parent)],
+                                capture_output=True, text=True, timeout=30)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'stop requested')
 
 
 class ProxyConnectionTest(unittest.TestCase):
@@ -336,6 +362,17 @@ class ProxyConnectionTest(unittest.TestCase):
         os.kill(proxy, signal.SIGTERM)
 
         self.assert_endpoint_removed()
+
+    def test_terminated_proxy_with_a_connected_terminal_closes_it_and_removes_its_socket_folder(self):
+        """터미널이 붙어 있는 동안 SIGTERM을 받아도 중계를 끝내고 터미널 연결을 닫은 뒤 소켓 폴더와 상태 파일을 지운다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        proxy = json.loads(self.endpoint.with_suffix('.json').read_text())['pid']
+
+        os.kill(proxy, signal.SIGTERM)
+
+        self.assert_endpoint_removed()
+        self.assert_disconnected(client)
 
     def test_new_proxy_removes_folders_left_by_proxies_that_no_longer_run(self):
         """새 프록시를 띄울 때 기록한 프록시 PID가 없는 codex-idle 폴더만 지운다."""
