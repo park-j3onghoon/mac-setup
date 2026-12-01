@@ -309,7 +309,16 @@ def shell_overrides():
         values["CMUX_CODEX_PID"] = str(os.getpid())
     values.update((name, os.environ[name]) for name in CONTEXT_VARIABLES if name in os.environ)
     return [part for name, value in values.items()
-            for part in ("-c", f'shell_environment_policy.set.{name}={json.dumps(value)}')]
+            for part in ("-c", f'shell_environment_policy.set.{name}={toml_string(value)}')]
+
+
+def toml_string(value):
+    """Codex reads a -c value as TOML. A TOML basic string escapes only the quote, the backslash and control
+    characters. json.dumps writes a character outside the BMP as a surrogate pair, which TOML rejects; Codex
+    0.172 then keeps the text between the outer quotes, so its escapes stay literal (config_override.rs)."""
+    return '"' + ''.join('\\' + char if char in '"\\' else
+                         f'\\u{ord(char):04x}' if char < ' ' or char == '\x7f' else char
+                         for char in value) + '"'
 
 
 def report_runtime_update(started_at=0):

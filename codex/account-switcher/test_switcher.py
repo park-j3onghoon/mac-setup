@@ -479,6 +479,23 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN", notice.getvalue())
         self.assertNotIn("hidden", notice.getvalue())
 
+    @unittest.skipIf(sys.version_info < (3, 11), 'tomllib은 3.11부터 표준 라이브러리에 있다')
+    def test_shell_context_values_reach_the_server_unchanged(self):
+        """터미널 경로에 이모지, 한글, 따옴표, 역슬래시, DEL이 있어도 서버가 -c 값을 TOML로 읽은 셸 변수는 터미널 값과 같다."""
+        import tomllib
+        terminal = {"PATH": '/Users/me/🐍 프로젝트/"v"\\bin:/usr/bin', "VIRTUAL_ENV": "/Users/me/🐍 프로젝트\x7f"}
+        with patch("service.ensure", return_value={"active": "company"}), \
+             patch.dict(launcher.os.environ, terminal, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                account_launch.launch_automatic([])
+
+        prefix = "shell_environment_policy.set."
+        sent = dict(argument.removeprefix(prefix).split("=", 1)
+                    for argument in run.call_args.args[1] if argument.startswith(prefix))
+        self.assertEqual({name: tomllib.loads(f"value = {value}")["value"] for name, value in sent.items()}, terminal)
+
     def test_codex_tool_commands_run_on_the_company_login_instead_of_the_shared_server(self):
         """자동 경로는 TUI 명령만 받고, Codex의 다른 하위 명령은 --remote 없이 회사 로그인으로 실행한다."""
         for arguments in (["execpolicy", "check", "rule"], ["git-credential", "get"],
