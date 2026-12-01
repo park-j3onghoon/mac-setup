@@ -48,6 +48,17 @@ def changed_file(path):
     return _cache[path][1]
 
 
+def request_usage(directory, state, deadline):
+    """감독에 즉시 사용량 조회를 요청하고 요청 시각을 돌려준다. 앞선 요청과 확인 시각보다 늘 늦은 시각을 쓴다."""
+    path = Path(directory) / 'usage-request.json'
+    with (Path(directory) / 'usage-request.lock').open('a') as lock:
+        lock_before(lock, deadline)
+        previous = max(state.get('usage_request_at', 0), load(path).get('requested_at', 0))
+        requested = max(time.time(), math.nextafter(previous, math.inf))
+        save({'requested_at': requested}, path)
+    return requested
+
+
 def preference():
     value = changed_file(RUNTIME / "preference.json")
     return value if isinstance(value, dict) and value.get("preferred") in ("company", "personal") else {}

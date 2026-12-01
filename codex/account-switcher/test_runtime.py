@@ -1611,7 +1611,7 @@ class MonitorTest(unittest.TestCase):
             root = Path(directory)
             with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
                     patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
-                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), patch('supervisor.prepare_home'), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
                     patch('supervisor.registered_accounts', side_effect=failure), \
                     patch('supervisor.threading', Mock(Event=Mock(return_value=stop), Thread=threading.Thread)), \
                     patch('supervisor.signal.signal'):
@@ -1647,11 +1647,11 @@ class MonitorTest(unittest.TestCase):
                 patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.recover_state", return_value={}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
-                patch("supervisor.prepare_home") as prepare:
+                patch("supervisor.run_runtimes") as start:
             code = supervisor.main()
 
         self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
-        prepare.assert_not_called()
+        start.assert_not_called()
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}

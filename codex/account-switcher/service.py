@@ -5,7 +5,6 @@ import errno
 import fcntl
 import os
 from pathlib import Path
-import plistlib
 import re
 import select
 import socket
@@ -16,7 +15,7 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, peer_process, prepare_home, process_start
-from state import RUNTIME, load, lock_before
+from state import RUNTIME, load, lock_before, request_usage
 
 
 LABEL = 'local.codex-account-switcher'
@@ -122,6 +121,7 @@ def publish_registration(destination, data):
 
 
 def install_registration(destination, watch):
+    import plistlib  # 등록할 때만 쓴다. exec, 상태 명령, 감독 시작은 약 2.6ms를 아낀다.
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
     # Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
@@ -203,27 +203,50 @@ def install_registration(destination, watch):
 
 
 def ensure(settings):
+    """감독이 로그인한 공유 서버를 쓸 수 있을 때의 상태. 이미 준비돼 있으면 launchctl과 공유 홈 준비 없이 돌려준다."""
+    state = load()
+    if serving(state):
+        return state
     started_at = time.time()
     deadline = time.monotonic() + 60
     prepare_home(config=settings.server_config)
     install_service(deadline=deadline)
+    requested = False
     while time.monotonic() < deadline:
         state = load()
-        if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
-            try:
-                with socket.socket(socket.AF_UNIX) as probe:
-                    probe.settimeout(.3)
-                    probe.connect(str(SOCKET))
-                    if matches_runtime(probe, state):
-                        return state
-            except OSError as error:
-                if not isinstance(error, TimeoutError) and error.errno not in (
-                        errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK):
-                    raise
+        if serving(state):
+            return state
         if state.get("status") == "failed" and state.get("updated_at", 0) >= started_at:
-            raise UsageUnavailable("Automatic account service could not start")
+            raise UsageUnavailable(f"Automatic account service could not start ({unready_reason(state)})")
+        if not requested and not state.get('active') and running(state):
+            # 첫 조회가 실패해 로그인 전인 서버는 다음 정기 조회(최대 60초)를 기다리지 않고 바로 다시 조회하게 한다.
+            request_usage(RUNTIME, state, deadline)
+            requested = True
         time.sleep(0.2)
-    raise UsageUnavailable("Automatic account service is not ready; saved logins are unchanged")
+    raise UsageUnavailable(f"Automatic account service is not ready ({unready_reason(state)}); saved logins are unchanged")
+
+
+def serving(state):
+    """감독이 공유 서버를 로그인한 채 돌리고 소켓의 상대가 그 서버인지."""
+    if not (state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain")
+            and SOCKET.exists() and running(state)):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(.3)
+            probe.connect(str(SOCKET))
+            return matches_runtime(probe, state)
+    except OSError as error:
+        if not isinstance(error, TimeoutError) and error.errno not in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK):
+            raise
+        return False
+
+
+def unready_reason(state):
+    """준비되지 않은 감독의 상태, 마지막 실패나 설정 오류, 계정별 조회 실패를 한 줄로."""
+    failure = state.get('settings_error') or state.get('last_failure')
+    return '; '.join([f"status {state.get('status', 'not started')}", *([failure] if failure else []),
+                      *(f'{name}: {error}' for name, error in state.get('errors', {}).items())])
 
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--finish-reload':

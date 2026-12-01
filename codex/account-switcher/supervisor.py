@@ -22,8 +22,7 @@ from switchcore.power import system_awake
 from policy import UsageUnavailable, choose, is_available, percent_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
-from runtime import Runtime, prepare_home, server_package_cache
-from service import process_start
+from runtime import Runtime, process_start, server_package_cache
 from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
                    preference, record, recover_state, save, snapshot, usage_history)
 
@@ -515,7 +514,6 @@ def main():
         signal.signal(signal.SIGINT, lambda *_: stop.set())
         profiles = {}
         try:
-            prepare_home(config=settings.server_config)
             remove_orphan_temporaries(RUNTIME)
             if 'active' in state:
                 state.setdefault('last_observed_active', state['active'])

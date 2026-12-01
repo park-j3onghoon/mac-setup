@@ -17,7 +17,7 @@ from rpc import version_from_initialize
 from runtime import raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usage_history
+from state import RUNTIME, load, lock_before, read_checkpoint, record, request_usage, save, usage_history
 from unix_ws import UnixWebSocket
 
 
@@ -392,12 +392,7 @@ def main(arguments):
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
             deadline = time.monotonic() + 150
-            request_path = RUNTIME / 'usage-request.json'
-            with (RUNTIME / 'usage-request.lock').open('a') as lock:
-                lock_before(lock, deadline)
-                previous = max(state.get('usage_request_at', 0), load(request_path).get('requested_at', 0))
-                requested = max(time.time(), math.nextafter(previous, math.inf))
-                save({'requested_at': requested}, request_path)
+            requested = request_usage(RUNTIME, state, deadline)
             # A request can arrive during an existing poll. Budget for both polls.
             next_health_check = time.monotonic() + 1
             while state.get('usage_request_at', 0) < requested:
