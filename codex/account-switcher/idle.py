@@ -419,6 +419,10 @@ class ClientSocket(UnixWebSocket):
 class ForwardQueue(queue.Queue):
     """Bound retained payloads without ever blocking the RPC reader."""
 
+    # The byte budget bounds memory; the count only guards against empty frames. Notifications of a few
+    # hundred bytes reach 4,096 in about 14 seconds while a terminal does not read (measured 2026-12-01).
+    max_items = 1 << 16
+
     def __init__(self, max_bytes=256 << 20):
         super().__init__()
         self.max_bytes = max_bytes
@@ -442,7 +446,7 @@ class ForwardQueue(queue.Queue):
 
     def _put(self, event):
         size = len(event[1]) if event[1] is not None else 0
-        if size and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= 4096):
+        if size and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= self.max_items):
             raise queue.Full
         self.queued_bytes += size
         self.thread_counts.update(self.owners(event))

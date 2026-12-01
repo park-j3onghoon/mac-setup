@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from idle import IdleThreads, Proxy
+from idle import ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 import state
 
@@ -662,6 +662,17 @@ class ProxyTest(unittest.TestCase):
         self.proxy.pending[request['id']].put({'result': {}})
         self.proxy.inspect_idle()
         self.assertEqual(json.loads(self.server.send.call_args.args[0])['id'], 99)
+
+    def test_many_small_notifications_within_the_byte_budget_keep_the_connection(self):
+        """TUI가 잠시 못 읽는 동안 작은 알림이 4,096개를 넘게 쌓여도 바이트 예산 안이면 끊지 않는다."""
+        outgoing = ForwardQueue(self.proxy.request_byte_limit // 2)
+        payload = json.dumps({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thread',
+                                                                              'delta': 'x' * 200}}).encode()
+
+        for _ in range(12000):
+            outgoing.put_nowait(('client', payload))
+
+        self.assertEqual(outgoing.qsize(), 12000)
 
     def test_slow_consumer_disconnects_at_byte_budget_without_blocking_reader(self):
         """소비자가 멈춰도 byte 상한에서 종료하며 내부 RPC reader를 막지 않는다."""
