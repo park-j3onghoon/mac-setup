@@ -233,6 +233,8 @@ class Profile:
                         raise
                     self._disconnect()
                     value = credentials(self.home)
+                    if isinstance(error, RpcRejected) and value['expires'] <= time.time():
+                        raise LoginExpired(f"The saved {self.name} login was refused a refresh") from error
                     if force or isinstance(error, RpcRejected) or value['expires'] <= time.time():
                         raise
                     self.failed_refresh = (original, time.monotonic() + 60, False)

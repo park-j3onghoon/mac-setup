@@ -65,16 +65,22 @@ def is_available(account, policy, now):
     return policy.available(account_usage(account), now)
 
 
-def choose(usages, preferred="company", policy=DEFAULT_POLICY):
-    """The profile to use from fresh used percentages; UsageUnavailable when the rule decides none."""
+def choose(usages, preferred="company", policy=DEFAULT_POLICY, *, unusable=()):
+    """The profile to use from fresh used percentages; UsageUnavailable when the rule decides none.
+
+    A profile in unusable has a saved login that cannot be used until someone signs in again, so
+    the rule passes over it like a profile at its limit and never picks it."""
     if preferred not in ("company", "personal"):
         raise UsageUnavailable("Unknown preferred account")
     order = ("personal", "company") if preferred == "personal" else ("company", "personal")
     now = time.time()
     readings = {name: to_usage(used, now) for name, used in usages.items()}
+    readings.update({name: to_usage(100.0, now) for name in unusable})
     target = policy.choose(order, None, readings, now).target
+    if target in unusable:
+        raise UsageUnavailable(f"Sign in to the {target} profile again; no other profile has plan capacity")
     if target is None:
-        missing = next((name for name in order if name not in usages), None)
+        missing = next((name for name in order if name not in readings), None)
         raise UsageUnavailable(f"Cannot verify {missing} plan usage" if missing else
                                "No profile has plan capacity")
     return target

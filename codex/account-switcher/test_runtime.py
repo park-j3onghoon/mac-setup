@@ -1159,6 +1159,18 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(state["active"], "company")
         self.assertEqual(state["status"], "degraded")
         self.assertEqual(state["accounts"]["company"]["windows"]["primary"]["resets_at"], 9999)
+        self.assertNotIn("reauthentication_required", state)
+
+    def test_unusable_preferred_login_moves_to_the_other_account_and_asks_for_sign_in(self):
+        """우선 계정의 저장 로그인을 쓸 수 없으면(파일 없음, 갱신 뒤에도 만료, 갱신 거부) 다른 계정으로 넘기고 다시 로그인하라고 남긴다."""
+        for error in ("LoginUnreadable", "LoginExpired"):
+            with self.subTest(error=error):
+                fresh = {"personal": usage(10, 9999, 1000)}
+
+                selected, state = self.run_monitor([(fresh, {"company": error})])
+
+                self.assertEqual(selected, ["personal"])
+                self.assertEqual(state["reauthentication_required"], ["company"])
 
 
 if __name__ == "__main__":

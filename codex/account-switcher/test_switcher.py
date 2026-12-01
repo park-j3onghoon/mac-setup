@@ -108,6 +108,17 @@ class LauncherTest(unittest.TestCase):
 
         self.assertIn("selected: unknown", output.getvalue())
 
+    def test_status_names_the_login_to_sign_in_again(self):
+        """감독이 다시 로그인해야 한다고 본 계정은 상태 명령에 로그인 명령과 함께 보인다."""
+        output = StringIO()
+        state = {"active": "personal", "status": "ready", "errors": {"company": "LoginExpired"},
+                 "reauthentication_required": ["company"]}
+        with patch("service.running", return_value=True), \
+             patch.object(launcher, "load", return_value=state), redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("company: sign in again with CODEX_ACCOUNT=company codex login", output.getvalue())
+
     def setUp(self):
         proxy_patch = patch.object(launcher, "start_proxy", return_value=SOCKET)
         self.proxy = proxy_patch.start()
@@ -188,7 +199,7 @@ class LauncherTest(unittest.TestCase):
         run.assert_called_once_with(["resume", "--last"], DEFAULT_SETTINGS)
 
     def test_full_company_falls_back_without_rewriting_credentials(self):
-        def sample(_state, _settings, *, observed_ids):
+        def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 90, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \

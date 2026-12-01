@@ -99,6 +99,9 @@ def show_status(settings=DEFAULT_SETTINGS):
         print("Some checks failed; recorded usage may be stale.")
     for name, reason in state.get('errors', {}).items():
         print(f"{name}: {reason}")
+    if is_running:
+        for name in state.get('reauthentication_required', []):
+            print(f"{name}: sign in again with CODEX_ACCOUNT={name} codex login")
     if state.get('invalid_continuation_count'):
         print(f"Continuations with unreadable checkpoints: {state['invalid_continuation_count']}")
     if state.get('uncertain_continuation_count'):
@@ -305,14 +308,16 @@ def profile_identities(homes, state, *, deadline=None, persist=True):
     return bindings, current
 
 
-def direct_usages(state, settings, *, observed_ids=None):
+def direct_usages(state, settings, *, observed_ids=None, unusable=None):
     homes = settings.homes
     deadline = time.monotonic() + 40
     bindings, current = profile_identities(homes, state, deadline=deadline)
     usages = {}
     for name in ('company', 'personal'):
         if name not in current:
-            raise UsageUnavailable(f'Saved {name} login is unavailable')
+            if unusable is not None:
+                unusable.append(name)
+            continue
         if bindings.get(name) != current[name]:
             raise UsageUnavailable(f'The saved {name} workspace needs registration')
         path = RUNTIME / f'direct-usage-{name}.json'
@@ -382,7 +387,7 @@ def main(arguments):
     if explicit != "auto":
         selected = explicit
     else:
-        usages, observed_ids = {}, {}
+        usages, observed_ids, unusable = {}, {}, []
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
@@ -413,12 +418,14 @@ def main(arguments):
                     if name not in state.get('errors', {}) and info.get('account_id'):
                         usages[name] = info['used_percent']
                         observed_ids[name] = info['account_id']
+                unusable = list(state.get('reauthentication_required', []))
                 if not usages and state.get('errors'):
                     raise UsageUnavailable('Fresh profile usage is unavailable')
         if not usages:
-            usages = direct_usages(state, settings, observed_ids=observed_ids)
-        summary = ", ".join(f"{name} {used:g}% used" for name, used in usages.items())
-        selected = choose(usages, policy=settings.policy)
+            usages = direct_usages(state, settings, observed_ids=observed_ids, unusable=unusable)
+        summary = ", ".join([*(f"{name} {used:g}% used" for name, used in usages.items()),
+                             *(f"{name} needs sign-in" for name in unusable)])
+        selected = choose(usages, policy=settings.policy, unusable=unusable)
         if observed_ids.get(selected) != credentials(settings.homes[selected])['chatgptAccountId']:
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)

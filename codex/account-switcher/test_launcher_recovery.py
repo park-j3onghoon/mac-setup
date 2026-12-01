@@ -117,14 +117,31 @@ class DirectSelectionTests(unittest.TestCase):
             launcher.direct_usages({}, self.settings)
         read.assert_not_called()
 
-    def test_needed_profile_must_have_a_readable_registered_login(self):
-        with patch.object(launcher, 'read_snapshot', return_value=self.sample('company', 94)):
-            (self.homes['personal'] / 'auth.json').write_text('{')
-            with self.assertRaisesRegex(UsageUnavailable, 'personal login is unavailable'):
-                launcher.direct_usages({}, self.settings)
-            (self.homes['company'] / 'auth.json').write_text('{')
-            with self.assertRaisesRegex(UsageUnavailable, 'company login is unavailable'):
-                launcher.direct_usages({}, self.settings)
+    def test_unreadable_preferred_login_is_passed_over_for_the_other_account(self):
+        """감독 없이 실행할 때도 읽을 수 없는 회사 로그인은 건너뛰고 개인 계정으로 실행한다."""
+        (self.homes['company'] / 'auth.json').write_text('{')
+        with patch.dict(os.environ, {}, clear=True), patch.object(launcher, 'raise_file_limit'), \
+                patch.object(launcher, 'load', return_value={}), \
+                patch.object(service, 'running', return_value=False), \
+                patch.object(launcher, 'read_snapshot', return_value=self.sample('personal', 4)) as read, \
+                patch.object(os, 'execve') as run, redirect_stderr(io.StringIO()):
+            launcher.main(['exec', 'hello'])
+
+        self.assertEqual([call.args[1] for call in read.call_args_list], [self.homes['personal']])
+        self.assertEqual(run.call_args.args[2]['CODEX_HOME'], str(self.homes['personal']))
+
+    def test_unusable_preferred_login_without_other_capacity_names_the_sign_in(self):
+        """회사 로그인을 쓸 수 없는데 개인 계정도 기준 이상이면 다시 로그인할 계정을 알리고 실행하지 않는다."""
+        (self.homes['company'] / 'auth.json').write_text('{')
+        with patch.dict(os.environ, {}, clear=True), patch.object(launcher, 'raise_file_limit'), \
+                patch.object(launcher, 'load', return_value={}), \
+                patch.object(service, 'running', return_value=False), \
+                patch.object(launcher, 'read_snapshot', return_value=self.sample('personal', 95)), \
+                patch.object(os, 'execve') as run, redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(UsageUnavailable, 'company'):
+                launcher.main(['exec', 'hello'])
+
+        run.assert_not_called()
 
     def test_direct_rejects_unregistered_workspace_change(self):
         with patch.object(launcher, 'read_snapshot', return_value=self.sample('company', 1)):

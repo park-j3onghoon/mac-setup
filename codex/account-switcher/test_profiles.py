@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from policy import UsageUnavailable
-from profiles import DEFAULT_SETTINGS, Profile, load_settings, registered_accounts
+from profiles import DEFAULT_SETTINGS, LoginExpired, Profile, load_settings, registered_accounts
+from rpc import RpcRejected
 from runtime import Runtime
 from switchcore.policy import PriorityPolicy
 
@@ -195,6 +196,19 @@ class ProfileTest(unittest.TestCase):
             profile.client = Mock(closed=False)
             with self.assertRaisesRegex(UsageUnavailable, 'rejected credential'):
                 profile.tokens(force=True)
+
+    def test_refused_refresh_of_an_expired_login_needs_a_new_sign_in(self):
+        """만료된 로그인의 갱신을 서버가 거부하면 일시 오류가 아니라 다시 로그인해야 하는 로그인으로 알린다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 0}
+        client = Mock(closed=False)
+        client.request.side_effect = RpcRejected('Codex account/read failed')
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)):
+            profile = Profile('company', Path('/unused'))
+            profile.client = client
+
+            with self.assertRaises(LoginExpired):
+                profile.usage()
 
     def test_failed_refresh_reconnects_on_next_usage_lookup(self):
         """갱신 요청이 실패한 연결을 버리고 다음 조회에서는 새 연결로 사용량을 읽는다."""

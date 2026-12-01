@@ -11,7 +11,8 @@ import time
 
 from switchcore.policy import StrictPriorityPolicy
 from policy import UsageUnavailable, choose, is_available
-from profiles import Profile, RegistrationMismatch, load_settings, registered_accounts
+from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
+                      registered_accounts)
 from runtime import Runtime, prepare_home, server_package_cache
 from service import process_start
 from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_windows, load, poll_delay,
@@ -20,6 +21,8 @@ from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_window
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
 IMMEDIATE_REQUEST_SECONDS = 120
+# 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
+LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 
 
 def collect(profiles):
@@ -237,9 +240,14 @@ def monitor(runtime, profiles, stop, state):
                 state['usage_request_at'] = manual
                 state['updated_at'] = time.time()
                 save(state)
+            reauthentication = sorted(name for name, error in errors.items() if error in LOGIN_UNUSABLE)
+            if reauthentication:
+                state['reauthentication_required'] = reauthentication
+            else:
+                state.pop('reauthentication_required', None)
             try:
                 desired = choose({name: value["used_percent"] for name, value in fresh.items()},
-                                 preferred=state["preferred"], policy=policy)
+                                 preferred=state["preferred"], policy=policy, unusable=reauthentication)
             except UsageUnavailable:
                 desired = None
             try:
