@@ -111,6 +111,9 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
+    if state.get('missing_methods'):
+        print("Server no longer has these experimental methods; idle checks use thread status only: "
+              + ", ".join(state['missing_methods']))
     warn_missing_shared_items(sys.stdout)
     return int(all(name in state.get('errors', {}) for name in settings.homes))
 

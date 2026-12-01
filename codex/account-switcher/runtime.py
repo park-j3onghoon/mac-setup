@@ -358,6 +358,7 @@ class Runtime:
         self.uncertain_periods = {}
         self.unloaded_periods = {}
         self.rejected_continuations = {}
+        self.missing_methods = set()
         self.continuation_error = None
         self.restore_error = None
         self.displaced_socket = None
@@ -622,8 +623,8 @@ class Runtime:
             if not quiet(thread) or thread.get("ephemeral"):
                 yield False
             params = {"threadId": thread_id}
-            yield not client.request("thread/backgroundTerminals/list", params)["data"]
-            yield not client.request("thread/queue/list", params)["data"]
+            yield not self.experimental_list(client.request, "thread/backgroundTerminals/list", params)
+            yield not self.experimental_list(client.request, "thread/queue/list", params)
             goal = client.request("thread/goal/get", params)["goal"]
             yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
 
@@ -758,9 +759,11 @@ class Runtime:
                 thread = inspect('thread/read', {**params, 'includeTurns': False}).get('thread', {})
                 # 언로드된 대화에는 놓을 구독이 없다.
                 released = thread.get('status', {}).get('type') == 'notLoaded'
-                if not released and quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
+                if (not released and quiet(thread)
+                        and not self.experimental_list(inspect, 'thread/backgroundTerminals/list', params)):
                     goal = inspect('thread/goal/get', params)['goal']
-                    if (not goal or goal.get('status') == 'complete') and not inspect('thread/queue/list', params)['data']:
+                    if ((not goal or goal.get('status') == 'complete')
+                            and not self.experimental_list(inspect, 'thread/queue/list', params)):
                         @contextmanager
                         def unchanged():
                             with self.activity_lock:
@@ -1098,12 +1101,12 @@ class Runtime:
                 and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
             self.settle(thread_id, client)
             return
-        if client.request('thread/queue/list', {'threadId': thread_id})['data']:
+        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}):
             return
         latest = newest_turn(client, thread_id)
         if self.continuation_changed or latest != turn:
             return
-        if client.request('thread/queue/list', {'threadId': thread_id})['data'] or self.continuation_changed:
+        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}) or self.continuation_changed:
             return
         self.uncertain_continuations[thread_id] = turn['id']
         self.uncertain_periods[thread_id] = period
@@ -1143,6 +1146,20 @@ class Runtime:
             self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+
+    def experimental_list(self, request, method, params):
+        """0.169.0·0.172.0의 실험 API 목록을 읽는다.
+
+        서버에서 그 메서드가 없어졌으면 빈 목록으로 보고 thread/read 상태와 턴 확인만으로 판단하며, 상태에
+        남겨 확인이 줄었음을 알린다.
+        """
+        try:
+            return request(method, params)['data']
+        except RpcRejected as error:
+            if not error.method_missing:
+                raise
+            self.missing_methods.add(method)
+            return []
 
     def settle(self, thread_id, client):
         """이어할 일이 없다고 확인한 대화는 그 대화의 활동이 관측되기 전까지 300초 동안 다시 읽지 않는다."""

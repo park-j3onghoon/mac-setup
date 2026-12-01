@@ -147,6 +147,15 @@ class LauncherTest(unittest.TestCase):
         stop.assert_called_once_with()
         self.assertIn('pid 4321', output.getvalue())
 
+    def test_status_names_experimental_methods_the_server_no_longer_has(self):
+        output = StringIO()
+        state = {"active": "company", "status": "ready", "missing_methods": ["thread/queue/list"]}
+        with patch("service.running", return_value=True), patch.object(launcher, "load", return_value=state), \
+                redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("thread/queue/list", output.getvalue())
+
     def test_launch_and_status_warn_about_missing_shared_items(self):
         """끊긴 공유 링크가 있으면 자동 실행과 상태 명령이 어떤 항목 없이 도는지 알린다."""
         launch, status = StringIO(), StringIO()

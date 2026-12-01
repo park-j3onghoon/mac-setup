@@ -337,6 +337,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state.pop('continuation_error', None)
         if isinstance(runtime.invalid_receipts, dict):
             state['invalid_continuation_count'] = len(runtime.invalid_receipts) + len(runtime.invalid_followups)
+        if isinstance(runtime.missing_methods, set):
+            state['missing_methods'] = sorted(runtime.missing_methods)
         uncertain = getattr(runtime, 'uncertain_continuations', {})
         if isinstance(uncertain, dict) and uncertain:
             state['uncertain_continuation_count'] = len(uncertain)

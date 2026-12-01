@@ -69,6 +69,7 @@ class RpcRejected(UsageUnavailable):
     no_history = False
     no_active_turn = False
     thread_missing = False
+    method_missing = False
 
 
 class RpcNotSent(UsageUnavailable):
@@ -229,6 +230,10 @@ class Rpc:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
                 rejected = RpcRejected(f"Codex {method} failed")
+                # 0.172.0 app-server는 모르는 메서드를 요청 해석 오류로 거절한다(바이너리 문자열 「Invalid request: 」,
+                # 「unknown variant `」, 2026-12-01 확인). 표준 JSON-RPC의 -32601도 같은 뜻으로 받는다.
+                rejected.method_missing = (message['error'].get('code') == -32601
+                                           or f'unknown variant `{method}`' in str(message['error'].get('message')))
                 if method == 'turn/interrupt':
                     rejected.no_active_turn = message['error'].get('message') == 'no active turn to interrupt'
                 if method == 'thread/read':

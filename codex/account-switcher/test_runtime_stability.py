@@ -196,6 +196,49 @@ class RuntimeStabilityTest(unittest.TestCase):
                 methods = [c.args[0] for c in client.request.call_args_list]
                 self.assertEqual('turn/start' in methods, continued)
 
+    def test_missing_queue_list_falls_back_to_the_turn_checks_and_is_reported(self):
+        """실험 API인 thread/queue/list가 없어진 서버에서도 최신 턴 확인으로 이어하기를 계속하고, 없어진 메서드를 남긴다."""
+        client = self.limited_client()
+        normal = client.request.side_effect
+        def without_queue(method, params, **kwargs):
+            if method == 'thread/queue/list':
+                missing = rpc.RpcRejected('Codex thread/queue/list failed')
+                missing.method_missing = True
+                raise missing
+            return normal(method, params, **kwargs)
+        client.request.side_effect = without_queue
+
+        self.rt.continue_thread('work', client)
+
+        self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
+        self.assertEqual(self.rt.missing_methods, {'thread/queue/list'})
+
+    def test_missing_background_terminal_list_falls_back_to_thread_status_in_cleanup(self):
+        """실험 API인 thread/backgroundTerminals/list가 없어지면 thread/read 상태로 쉬는 자기 구독을 놓고, 없어진 메서드를 남긴다."""
+        def answer(method, params=None, **kwargs):
+            if method == 'thread/backgroundTerminals/list':
+                missing = rpc.RpcRejected('Codex thread/backgroundTerminals/list failed')
+                missing.method_missing = True
+                raise missing
+            return {'thread': {'status': {'type': 'idle'}}, 'goal': None, 'data': []}
+        self.rt.client.request.side_effect = answer
+        self.rt.scanned_client = self.rt.client
+        self.rt.activity('thread/started', {'thread': {'id': 'child'}})
+
+        self.assertTrue(self.rt.release_subscriptions())
+
+        self.assertIn(('thread/unsubscribe', {'threadId': 'child'}),
+                      [c.args[:2] for c in self.rt.client.request.call_args_list])
+        self.assertEqual(self.rt.missing_methods, {'thread/backgroundTerminals/list'})
+
+    def test_usage_poll_reports_missing_experimental_methods(self):
+        self.rt.missing_methods.add('thread/queue/list')
+        saved = {}
+
+        self.monitor(saved, [{'company': 2}])
+
+        self.assertEqual(saved['missing_methods'], ['thread/queue/list'])
+
     def test_goal_that_keeps_a_limited_thread_paused_is_checked_first_and_remembered(self):
         """goal이 이어하기를 막는 한도 실패 대화는 경합 확인 전에 goal로 돌아오고, 다음 배치에서는 다시 읽지 않는다."""
         client = self.limited_client(goal={'status': 'paused', 'updatedAt': 300}, started_at=200)
