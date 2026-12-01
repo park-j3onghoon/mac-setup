@@ -123,9 +123,12 @@ class HomeTest(unittest.TestCase):
         from runtime import process_start
         finished = subprocess.Popen(['/usr/bin/true'])
         finished.wait()
+        running = subprocess.Popen(['/bin/sleep', '30'])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
         listing = subprocess.run(['/bin/ps', '-axo', 'pid=,uid='], capture_output=True, text=True, check=True).stdout
         root = next(pid for pid, uid in map(str.split, listing.splitlines()) if uid == '0' and int(pid) > 1)
-        pids = (os.getpid(), os.getppid(), int(root))
+        pids = (os.getpid(), running.pid, int(root))
         saved = [subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
                                 env={'LC_ALL': 'C', 'TZ': 'UTC'}, check=True).stdout.strip() for pid in pids]
 
