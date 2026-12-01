@@ -80,10 +80,32 @@ class UpdateTest(unittest.TestCase):
         self.signal.assert_not_called()
 
         self.threads.return_value = []
+        self.runtime.client.request.return_value = {"thread": {"status": {"type": "notLoaded"}}, "data": [], "goal": None}
         supervisor.check_upgrade(self.runtime, self.state)
         self.assertEqual(self.state["upgrade_status"], "draining")
         self.stage.assert_called_once()
         self.signal.assert_called_once_with(321, signal.SIGHUP)
+
+    def test_update_waiting_on_a_busy_thread_checks_that_thread_first(self):
+        """교체가 바쁜 대화 하나를 기다리는 동안 다음 점검은 그 대화부터 보고, 아직 바쁘면 다른 대화를 다시 읽지 않는다."""
+        quiet = {"status": {"type": "idle"}}
+        self.threads.return_value = [("first", quiet), ("second", quiet), ("busy", {"status": {"type": "active"}})]
+        busy = [True]
+        self.runtime.client.request.side_effect = lambda method, params: {
+            "thread/read": {"thread": {"status": {"type": "active" if busy[0] else "idle"}}},
+            "thread/goal/get": {"goal": None}}.get(method, {"data": []})
+
+        supervisor.check_upgrade(self.runtime, self.state)
+        self.runtime.client.request.reset_mock()
+        supervisor.check_upgrade(self.runtime, self.state)
+        recheck = [(call.args[0], call.args[1]["threadId"]) for call in self.runtime.client.request.call_args_list]
+        busy[0] = False
+        self.threads.return_value = [("first", quiet), ("second", quiet), ("busy", quiet)]
+        supervisor.check_upgrade(self.runtime, self.state)
+
+        self.assertEqual(recheck, [("thread/read", "busy")])
+        self.assertEqual(self.threads.call_count, 2)
+        self.assertEqual(self.state["upgrade_status"], "draining")
 
     def test_idle_thread_with_background_work_keeps_its_server(self):
         self.threads.return_value = [("t", {"status": {"type": "idle"}, "ephemeral": False})]

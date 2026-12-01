@@ -285,6 +285,10 @@ def all_idle(client, deadline=None, progress=None):
     return True
 
 
+def goal_allows_upgrade(goal):
+    return not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
+
+
 def newest_turn(client, thread_id):
     try:
         turns = client.request("thread/turns/list", {
@@ -347,6 +351,7 @@ class Runtime:
         self.prepared_upgrade = None
         self.upgrade_staging = None
         self.upgrade_inspection = None
+        self.upgrade_busy = None
         self.continuation_path = None
         self.next_subscription_scan = 0
         self.new_subscriptions = set()
@@ -578,14 +583,30 @@ class Runtime:
         return candidate
 
     def upgrade_checks(self, client):
+        if self.upgrade_busy is not None:
+            # 직전 점검에서 바빴던 대화를 먼저 본다. 아직 바쁘면 다른 대화를 처음부터 다시 읽지 않는다.
+            try:
+                thread = client.request('thread/read', {'threadId': self.upgrade_busy, 'includeTurns': False})
+            except (UsageUnavailable, OSError):
+                thread = None
+            if thread is not None:
+                yield from self.thread_upgrade_checks(client, self.upgrade_busy, thread.get('thread', {}))
+            self.upgrade_busy = None
         for thread_id, thread in loaded_threads(client):
-            if not quiet(thread) or thread.get("ephemeral"):
-                yield False
-            params = {"threadId": thread_id}
-            yield not client.request("thread/backgroundTerminals/list", params)["data"]
-            yield not client.request("thread/queue/list", params)["data"]
-            goal = client.request("thread/goal/get", params)["goal"]
-            yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
+            yield from self.thread_upgrade_checks(client, thread_id, thread)
+
+    def thread_upgrade_checks(self, client, thread_id, thread):
+        """대화 하나가 서버 교체를 막지 않는지 단계마다 알린다. 막는 단계에서 그 대화를 기억한다."""
+        params = {"threadId": thread_id}
+        steps = (lambda: quiet(thread) and not thread.get("ephemeral"),
+                 lambda: not client.request("thread/backgroundTerminals/list", params)["data"],
+                 lambda: not client.request("thread/queue/list", params)["data"],
+                 lambda: goal_allows_upgrade(client.request("thread/goal/get", params)["goal"]))
+        for step in steps:
+            safe = step()
+            if not safe:
+                self.upgrade_busy = thread_id
+            yield safe
 
     def finish_upgrade(self, serial):
         self.observe_account()
