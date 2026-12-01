@@ -173,7 +173,8 @@ class Anthropic:
             headers['Authorization'] = 'Bearer ' + token
         body = None if payload is None else json.dumps(payload).encode()
         connection, answered_at = self.kept.pop(url.hostname, (None, 0))
-        if connection is None or body is not None or time.monotonic() - answered_at > self.REUSE_SECONDS:
+        reused = connection is not None and body is None and time.monotonic() - answered_at <= self.REUSE_SECONDS
+        if not reused:
             if connection is not None:
                 connection.close()
             connection = self.connect(url.hostname)
@@ -190,8 +191,12 @@ class Anthropic:
             connection.request('GET' if body is None else 'POST', url.path, body=body, headers=headers)
             response = connection.getresponse()
             raw = response.read(RESPONSE_LIMIT + 1)
-        except (OSError, HTTPException):
+        except (OSError, HTTPException) as exc:
             connection.close()
+            if reused and isinstance(exc, ConnectionError):
+                # The server closed the kept connection while it sat idle (http.client.RemoteDisconnected is a
+                # ConnectionResetError). The lookup, a GET, goes again once on a new connection.
+                return self.request(path, token, payload, operation)
             raise ApiError(operation) from None
         if response.status >= 300 or len(raw) > RESPONSE_LIMIT or response.will_close:
             connection.close()

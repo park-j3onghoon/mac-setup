@@ -111,6 +111,25 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((connect.call_count, len(lookups.requests), refresh.requests[0][0]), (2, 2, 'POST'))
         self.assertNotIn('Connection', lookups.requests[0][3])
 
+    def test_lookup_on_a_connection_the_server_closed_goes_again_on_a_new_one(self):
+        """다시 쓰려던 연결을 서버가 이미 닫았으면 그 조회를 실패(60초 조회 제한)로 남기지 않고 새 연결로 한 번 더 보낸다.
+        새 연결에서 끊긴 조회는 다시 보내지 않는다."""
+        from http.client import RemoteDisconnected
+        api = Anthropic()
+        closed = FakeConnection(FakeResponse(body=b'{"a": 1}'), RemoteDisconnected('closed without response'))
+        fresh = FakeConnection(FakeResponse(body=b'{"b": 2}'))
+        broken = FakeConnection(ConnectionResetError('reset'))
+
+        with patch.object(api, 'connect', side_effect=[closed, fresh, broken]) as connect:
+            api.request('https://api.anthropic.com/api/oauth/usage', token='one', operation='usage')
+            answer = api.request('https://api.anthropic.com/api/oauth/profile', token='two', operation='profile')
+            api.kept.clear()
+            with self.assertRaises(ApiError):
+                api.request('https://api.anthropic.com/api/oauth/usage', token='three', operation='usage')
+
+        self.assertEqual((answer, closed.closed, len(fresh.requests)), ({'b': 2}, True, 1))
+        self.assertEqual((connect.call_count, len(broken.requests)), (3, 1))
+
     def test_rejects_non_anthropic_origin(self):
         """허용된 공급자 주소 밖으로 인증을 보내지 않는다."""
         # given

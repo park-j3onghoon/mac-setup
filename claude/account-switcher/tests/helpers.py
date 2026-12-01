@@ -119,7 +119,8 @@ class FakeResponse:
 
 
 class FakeConnection:
-    """http.client.HTTPSConnection answering the given responses in order and recording each request."""
+    """http.client.HTTPSConnection answering the given responses (or raising the given errors) in order and
+    recording each request."""
 
     def __init__(self, *responses, connect_error=None):
         self.responses, self.requests, self.connect_error = list(responses), [], connect_error
@@ -134,7 +135,10 @@ class FakeConnection:
         self.requests.append((method, path, body, headers))
 
     def getresponse(self):
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     def close(self):
         self.sock, self.closed = None, True
