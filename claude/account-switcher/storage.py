@@ -437,20 +437,28 @@ class LiveClaude:
             yield
 
     def read(self):
-        """The login item and account. The access token may be empty: Claude Code 2.1.332 empties it
-        when the server refuses its refresh token, until the next /login."""
-        blob = self.vault.read_active()
+        """The login item and account, for a caller that decides under Claude's locks what to write. The
+        access token may be empty: Claude Code 2.1.332 empties it when the server refuses its refresh token,
+        until the next /login."""
+        return self.parse(self.vault.read_active(), self.config.read_bytes())
+
+    def read_snapshot(self):
+        """read() taking Claude's locks only for the login item and the bytes of ~/.claude.json, which is
+        parsed after they are released (291 KB on 2026-12-01)."""
+        with self.locked():
+            blob, raw = self.vault.read_active(), self.config.read_bytes()
+        return self.parse(blob, raw)
+
+    def parse(self, blob, raw):
         if not isinstance(blob, dict) or not isinstance(blob.get('claudeAiOauth'), dict):
             raise SwitcherError('Default Claude subscription login was not found')
-        account = self.account()
+        account = self.account(raw)
         if not isinstance(account, dict) or not account.get('emailAddress'):
             raise SwitcherError('Default Claude account identity is missing')
         return blob, account
 
-    def account(self):
-        """oauthAccount of ~/.claude.json, parsed again only when the file's bytes changed: callers read it
-        under Claude's locks, and the file held 291 KB on 2026-12-01."""
-        raw = self.config.read_bytes()
+    def account(self, raw):
+        """oauthAccount of these ~/.claude.json bytes, parsed again only when they changed."""
         if raw != self.parsed_config[0]:
             config = json.loads(raw)
             if not isinstance(config, dict):
