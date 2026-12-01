@@ -399,6 +399,11 @@ def helper(session_id, pane, mode='--helper'):
                 if chain is not None:
                     restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
                 restart.transcript = transcript_hint(session_id, context.get('CLAUDE_SWITCHER_TRANSCRIPT'))
+                if restart.transcript is None:
+                    # A sweep passes no path; found once, the checks of hours of waiting read it directly
+                    # instead of searching every project folder.
+                    with suppress(SessionUnavailable):  # none yet: each check looks again
+                        restart.transcript = restart.transcript_path()
                 pid = context.get('CLAUDE_SWITCHER_REGISTRY_PID') or ''
                 if pid.isdecimal():
                     restart.registry_hint = {'pid': int(pid)}

@@ -181,6 +181,23 @@ class HookTests(unittest.TestCase):
 
                 self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
 
+    def test_a_helper_started_without_a_transcript_path_finds_it_once(self):
+        """sweep이 띄운 도우미는 대화 기록 경로를 받지 않아도 시작할 때 한 번 찾아 두고, 확인마다 projects 아래를 다시 찾지 않는다."""
+        home = Path(self.tmp.name).resolve() / 'home'
+        transcript = home / '.claude/projects/p/fixture.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}) + '\n')
+        seen = []
+
+        def run(restart):
+            seen.append(restart.transcript)
+            return 'no_switch'
+        with patch('refresh_hook.Path.home', return_value=home), \
+                patch.object(refresh.SelfRestart, 'run', autospec=True, side_effect=run):
+            refresh_hook.helper('fixture', 'surface')
+
+        self.assertEqual(seen, [transcript])
+
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""
         with patch.object(refresh_hook, 'SelfRestart') as restart, \
