@@ -1356,6 +1356,20 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed, runner.pressed), ('not_ready:background_work', ['/exit', '\x1b'], []))
 
+    def test_a_question_taller_than_the_lines_read_is_still_declined(self):
+        """12-01 재시작 검토 8: 화면이 읽는 60줄보다 높으면 `/exit` 질문의 제목이 읽은 줄 밖으로 밀린다. 제목 없이도 선택지와 「Enter to confirm」으로 질문을 알아보고, 목록 위쪽을 못 봤으니 예약 작업이 있을 수 있다고 보고 Esc로 닫는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question(*(f'  shell · job {n}' for n in range(70)))
+        question = '\n'.join(question.splitlines()[-60:])
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+
     def test_a_relaunched_session_keeps_what_the_cmux_wrapper_gave_its_process(self):
         """12-01 재시작 검토 9: cmux의 claude 래퍼는 훅이 부르는 cmux 경로, 다시 띄울 실행 정보, 자기 pid(exec로 Claude의 pid)를 환경으로 넘긴다. 다시 띄우는 명령은 옛 프로세스의 이 값을 넘기고, CMUX_CLAUDE_PID는 새 프로세스의 pid가 되게 한다. 쓰던 기록은 0600 파일에만 남는다."""
         fixture = self.fixture(status='waiting')

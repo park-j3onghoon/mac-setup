@@ -145,7 +145,8 @@ RESTART_REFUSED = 'Unknown command: /restart'
 BACKGROUND_REFUSAL = "Can't restart while work is running in the background"
 REMOTE_CONTROL_REFUSAL = "Can't restart while Remote Control is connected"
 OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't available")
-STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
+STOP_TASKS_OPTION = '1. Exit and stop tasks'  # the question's first choice, whichever it focuses
+STOP_TASKS_CHOICE = '❯ ' + STOP_TASKS_OPTION
 # The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
 # 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
 # as many items as the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc
@@ -252,9 +253,11 @@ def input_ready(screen):
 
 def asks_about_background_work(screen):
     """True while the `/exit` question about background work ends the screen with its 「Enter to confirm」
-    hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」."""
+    hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」. Its title
+    may be above the lines read, so its first choice tells it."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return BACKGROUND_QUESTION in lines and lines[-1].startswith('Enter to confirm')
+    return (bool(lines) and lines[-1].startswith('Enter to confirm')
+            and any(line.endswith(STOP_TASKS_OPTION) for line in lines))
 
 
 def offers_stop_tasks(screen):
