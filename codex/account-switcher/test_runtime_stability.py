@@ -286,6 +286,27 @@ class RuntimeStabilityTest(unittest.TestCase):
         runtime.preserve_server_package(release / 'bin/codex', self.home)
         self.assertEqual((cached / 'voice').read_bytes(), b'voice')
 
+    def test_package_requires_only_the_executables_its_manifest_declares(self):
+        """0.172.0 manifest가 선언한 entrypoint와 execServer만 요구해, 선언 없는 보조 실행 파일이 빠져도 보존한다."""
+        cases = {'undeclared helper missing': ('codex', 'codex-exec-server'),
+                 'declared exec server missing': ('codex', 'codex-code-mode-host')}
+        for number, (case, present) in enumerate(cases.items()):
+            with self.subTest(case):
+                release = self.home / f'Caskroom/codex/{number}.0'
+                (release / 'bin').mkdir(parents=True)
+                for name in present:
+                    (release / 'bin' / name).write_bytes(b'fixture')
+                    (release / 'bin' / name).chmod(0o700)
+                state.save({'layoutVersion': 1, 'entrypoint': 'bin/codex', 'execServer': 'bin/codex-exec-server'},
+                           release / 'codex-package.json')
+
+                if 'codex-exec-server' in present:
+                    cached = runtime.preserve_server_package(release / 'bin/codex', self.home)
+                    self.assertEqual(cached.read_bytes(), b'fixture')
+                else:
+                    with self.assertRaisesRegex(UsageUnavailable, 'incomplete executables'):
+                        runtime.preserve_server_package(release / 'bin/codex', self.home)
+
     def test_quiet_discovery_and_slow_subscription_checks_resume_at_next_phase(self):
         clock = [1000.]
         methods = []

@@ -302,7 +302,9 @@ class PackagedRuntimeTest(unittest.TestCase):
     def install(self, version):
         release = self.root / "Caskroom" / "codex" / version
         (release / "bin").mkdir(parents=True)
-        (release / "codex-package.json").write_text(json.dumps({"version": version}))
+        (release / "codex-package.json").write_text(json.dumps({
+            "layoutVersion": 1, "version": version, "entrypoint": "bin/codex",
+            "execServer": "bin/codex-exec-server"}))
         (release / "codex-resources").mkdir()
         (release / "codex-resources" / "version").write_text(version)
         cli = release / "bin" / "codex"
@@ -356,15 +358,15 @@ with socket.socket(socket.AF_UNIX) as server:
         restarted.finish_package_cleanup()
         self.assertEqual([p.name for p in (self.home / "app-server-packages").iterdir()], ["0.170.0"])
 
-    def test_missing_host_can_be_repaired_before_retrying_start(self):
-        """일부만 남은 Cask를 실행하거나 보관하면 같은 버전을 복구해도 도구가 계속 실패한다."""
+    def test_server_starts_without_an_undeclared_host_and_follows_the_repaired_cask(self):
+        """manifest가 선언하지 않은 host가 빠진 Cask로도 서버를 띄우고, Cask를 복구하면 같은 버전 보관본도 다시 만든다."""
         release = self.install("0.170.0")
         host = release / "bin" / "codex-code-mode-host"
-        host.rename(release / "saved-host")
-        with self.assertRaises(UsageUnavailable):
-            self.start_server()
+        host.rename(self.root / "saved-host")
+        self.start_server().stop()
 
-        (release / "saved-host").rename(host)
+        (self.root / "saved-host").rename(host)
+
         self.assertEqual(self.call_tool(self.start_server()), "0.170.0")
 
     def test_rollback_after_cleanup_interruption_uses_the_complete_package(self):

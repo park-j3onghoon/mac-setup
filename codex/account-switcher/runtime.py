@@ -138,19 +138,24 @@ def preserve_server_package(binary, home):
     release = installed.parent.parent
     packages.mkdir(mode=0o700, exist_ok=True)
     current = packages / release.name
-    executables = ('codex', 'codex-code-mode-host', 'codex-exec-server')
     manifest = '.switcher-checksums.json'
 
     def identity(package):
-        result = {}
-        for name in executables:
-            path = package / 'bin' / name
-            if not path.is_file() or not os.access(path, os.X_OK) or not path.stat().st_size:
+        # 0.169.0부터 Cask의 codex-package.json이 서버가 실행하는 파일(entrypoint, execServer)을 선언한다.
+        declared = load(package / 'codex-package.json')
+        for name in {f'bin/{installed.name}', *(declared[key] for key in ('entrypoint', 'execServer')
+                                                if isinstance(declared.get(key), str))}:
+            path = package / name
+            if not path.is_file() or not os.access(path, os.X_OK):
                 return None
+        result = {}
         for path in sorted(package.rglob('*')):
             if path == package / manifest or not path.is_file():
                 continue
             info = path.stat()
+            if info.st_mode & 0o111 and not info.st_size:
+                # 길이 0인 실행 파일은 복사나 설치가 중간에 끊긴 흔적이다.
+                return None
             result[str(path.relative_to(package))] = [
                 info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
         return result
