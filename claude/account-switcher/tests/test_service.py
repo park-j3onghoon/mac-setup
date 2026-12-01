@@ -472,9 +472,11 @@ class ServiceTests(unittest.TestCase):
         app = self.app
         app.api.profile_overrides['token-work'] = {
             'email': 'other@example.com', 'uuid': 'other'}
-        # when & then
-        with self.assertRaises(SwitcherError):
-            app.tick(apply=True, now=NOW)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['switched'], report['errors']['work@example.com']),
+                         (False, 'authentication_needs_attention'))
         self.assertEqual(app.vault.active_writes, 0)
 
     def test_native_refresh_during_preflight_prevents_overwrite(self):
