@@ -89,7 +89,9 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.restart.run(), 'restart_unconfirmed')
 
         self.fixture.register('idle', self.fixture.clock())
-        outcomes = [self.fixture.restart(self.runner).run() for _ in range(2)]
+        outcomes = [self.fixture.restart(self.runner).run()]
+        self.fixture.note(user_text(refresh.CONTINUE_PROMPT))  # as Claude Code records the typed prompt
+        outcomes.append(self.fixture.restart(self.runner).run())
 
         self.assertEqual(outcomes, ['restarted_and_continued', 'no_switch'])
         self.assertEqual(self.runner.typed, ['/restart', refresh.CONTINUE_PROMPT])

@@ -259,6 +259,11 @@ def limit_notice(entry):
             and isinstance(content, str) and bool(LIMIT_ERROR.search(content)))
 
 
+def entry_time(entry):
+    """When Claude Code wrote a transcript entry, in seconds (「2026-11-30T05:17:22.328Z」)."""
+    return datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
+
+
 def completed(entry):
     return bool(entry and entry['type'] == 'assistant' and not entry.get('isApiErrorMessage')
                 and (entry.get('message') or {}).get('stop_reason') in ('end_turn', 'stop_sequence'))
@@ -791,7 +796,9 @@ class SelfRestart:
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
                 and self.predates(last_switch(self.state))):
-            return self.continue_after_window()
+            return self.continue_limit_stop('continued_after_window')
+        if was_limited and self.started_after_stop():
+            return self.continue_limit_stop('continued_after_restart')
 
         def awaiting_switch():
             if self.needed():
@@ -831,7 +838,9 @@ class SelfRestart:
                 # 2026-11-25 02:46: subagents kept the session busy until the window passed in
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
-                return self.continue_after_window() if self.limited() else self.finish(pending, self.unready('not_ready'))
+                if self.limited():
+                    return self.continue_limit_stop('continued_after_window')
+                return self.finish(pending, self.unready('not_ready'))
             refusals = self.refusals()
             unfinished = self.unfinished_id()
             if unfinished:
@@ -1005,18 +1014,30 @@ class SelfRestart:
             return None
         return session
 
-    def continue_after_window(self):
-        """Continue a limit stop past the window without a restart: the session's own token
-        has expired, and Claude Code 2.1.331 renews it from the credential store, taking the
-        stored login when it differs from the one it held
-        (`tengu_oauth_token_refresh_race_resolved`). Once per stop, so a stop on the live account
-        too cannot loop through the hook."""
+    def started_after_stop(self):
+        """True when this session's process started after the latest switch and after its limit stop, so
+        it already holds the new account: a restart whose continue was put off, or a process the user or
+        cmux started again. Claude Code 2.1.333 also cancels its own continue at the reset when it
+        relaunches (「Automatic continue cancelled · Claude Code relaunched during the wait」)."""
+        since = last_switch(self.state)
+        session = self.session() if since is not None else None
+        if not session or session['startedAt'] < since * 1000:
+            return False
+        entry = last_entry(self.transcript_path())
+        return is_limit_error(entry) and entry_time(entry) * 1000 < session['startedAt']
+
+    def continue_limit_stop(self, outcome):
+        """Continue a limit stop without a restart, returning outcome once typed: past the window the
+        session's own token has expired, and Claude Code 2.1.331 renews it from the credential store,
+        taking the stored login when it differs from the one it held
+        (`tengu_oauth_token_refresh_race_resolved`); a process started after the switch holds the new
+        login already. Once per stop, so a stop on the live account too cannot loop through the hook."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
         if not self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
             return self.unready('continuation_deferred')
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
-            return 'continued_after_window'
+            return outcome
         return 'continuation_deferred'
 
     def type(self, text, only_if=None, *, once_for=None):
@@ -1098,8 +1119,7 @@ class SelfRestart:
             raise SessionUnavailable('Session transcript is being replaced') from None
         if not is_limit_error(entry):
             return None
-        stopped_at = datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
-        session = self.session() if self.clock() - stopped_at >= TASK_GRACE_SECONDS else None
+        session = self.session() if self.clock() - entry_time(entry) >= TASK_GRACE_SECONDS else None
         return dict(session, stop_tasks=True) if session and self.input_empty() else None
 
     def input_empty(self):

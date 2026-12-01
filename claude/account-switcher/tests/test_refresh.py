@@ -931,6 +931,25 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
         self.assertGreater(fixture.started_at(), next_switch)
 
+    def test_a_limit_stop_from_before_the_process_started_after_the_switch_is_continued_now(self):
+        """전환 뒤 새 계정으로 다시 뜬 세션(재시작 뒤 이어하기가 미뤄졌거나, 사용자나 cmux가 다시 띄움)의 대화 기록이 그 전 프로세스의 한도 오류로 끝나 있으면, 새 전환을 기다리지 않고 이어하기를 한 번 넣는다. 2.1.333은 재시작 때 한도 해제 뒤 자체 이어하기도 취소한다."""
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                fixture = SessionFixture(Path(self.tmp.name) / str(refused), status='waiting',
+                                         started_at=SWITCHED_AT + 300)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error(at=SWITCHED_AT - 100))
+                fixture.clock.now = SWITCHED_AT + 400
+                runner = FakeRunner(fixture)
+                restart = fixture.restart(runner)
+                if refused:  # the helper before could not restart the old process; the user did
+                    fixture.state.save(restart.receipt, {'phase': 'restart_refused', 'since': SWITCHED_AT,
+                                                         'session_id': SESSION})
+
+                outcome = restart.run()
+
+                self.assertEqual((outcome, runner.typed), ('continued_after_restart', [CONTINUE_PROMPT]))
+
     def test_limit_stopped_session_without_a_switch_is_left_alone(self):
         """한도에 멈췄어도 전환이 끝내 오지 않으면(두 계정 모두 한도 등) 다시 띄워도 같은 계정이므로 아무것도 넣지 않는다."""
         # given
