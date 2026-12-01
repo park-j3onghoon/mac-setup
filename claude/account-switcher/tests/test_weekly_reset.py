@@ -77,6 +77,21 @@ class WeeklyResetTests(unittest.TestCase):
         self.assertTrue(self.app.tick(apply=True, now=NOW + 2)['switched'])
         self.assertEqual(self.app.state.load('runtime')['active'], self.personal)
 
+    def test_fallback_login_problem_keeps_recording_the_active_account(self):
+        """회사 계정 저장 로그인의 소유자가 달라져도 주기를 예외로 끝내지 않고, 그 오류와 활성 계정 사용량을 계속 기록한다."""
+        self.readings['token-personal'][1] = Window('seven_day', 39, NOW + 3000)
+        self.app.tick(apply=True, now=NOW)
+        self.app.api.profile_overrides['token-work'] = {'email': 'other@example.com', 'uuid': 'uuid-other'}
+        restarted = type(self.app)(self.app.config, self.app.state, self.app.live, self.app.vault, self.app.api)
+        restarted.writer_daemon = True
+
+        report = restarted.tick(apply=True, now=NOW + 60)
+
+        runtime = self.app.state.load('runtime')
+        self.assertEqual((report['target'], runtime['observed_at'], runtime['sampled_at']), (None, NOW + 60, NOW + 60))
+        self.assertEqual(runtime['errors'], {self.work: 'authentication_needs_attention'})
+        self.assertEqual(runtime['usage'][self.personal]['checked_at'], NOW + 60)
+
     def test_a_pinned_account_authentication_error_does_not_select_the_other_account(self):
         from api import ApiError
         from unittest.mock import patch

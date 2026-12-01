@@ -616,8 +616,6 @@ class Switcher:
                 decision = Decision(other, 'active_reauthentication_required')
             else:
                 decision = Decision(None, 'active_authentication_unverified')
-        if apply and not preferred and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
-            raise SwitcherError('Fallback account ownership could not be verified')
         reauth = [name for name in self.accounts
                   if oauth_errors.get(name) in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')
                   or errors.get(name) == 'login_empty']
