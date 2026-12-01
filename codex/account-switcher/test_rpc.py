@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from policy import UsageUnavailable
 from rpc import Rpc
-from unix_ws import UnixWebSocket
+from unix_ws import UnixWebSocket, prepare_stream
 
 
 class Socket:
@@ -89,6 +89,7 @@ class RpcTest(unittest.TestCase):
         left, right = socket.socketpair()
         self.addCleanup(left.close)
         self.addCleanup(right.close)
+        prepare_stream(left)
         left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         client, original = connect()
         self.addCleanup(client.close)

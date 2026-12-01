@@ -13,6 +13,11 @@ import time
 
 
 WRITE_TIMEOUT = 30
+# macOS AF_UNIX stream은 보내는 쪽 송신 버퍼만큼만 한 번에 넘긴다(net.local.stream.sendspace 기본 8 KiB).
+SEND_BUFFER_BYTES = 1 << 20
+# 블로킹 소켓의 send가 버퍼가 비기를 기다리는 상한(struct timeval, 50ms). macOS의 AF_UNIX send는 빈 공간보다
+# 큰 쓰기에서 MSG_DONTWAIT을 무시하고 블록해서(2026-12-01 실측), 이 상한으로 쓰기 제한시간과 취소를 지킨다.
+SEND_WAIT = struct.pack('qi4x', 0, 50_000)
 
 
 @lru_cache(maxsize=256)
@@ -28,25 +33,30 @@ def wait_ready(objects, *, writing=False, timeout=None):
         return [key.fileobj for key, _ in selector.select(timeout)]
 
 
+def prepare_stream(connection):
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, SEND_WAIT)
+
+
 def write_all(connection, parts, deadline, cancel=None, guard=None):
+    """먼저 보내고 버퍼가 차 있을 때만 기다린다.
+
+    소켓은 블로킹 그대로 둬 수신 스레드가 recv 한 번으로 기다리게 하고, send는 prepare_stream의 SO_SNDTIMEO만큼만
+    블록한다. stdio 파이프 descriptor는 non-blocking이다.
+    """
     written = 0
     try:
-        if not isinstance(connection, int) and connection.getblocking():
-            connection.setblocking(False)
         for data in parts:
             remaining = memoryview(data)
             while remaining:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0 or cancel is not None and cancel.is_set():
                     raise TimeoutError('Codex transport write timed out')
-                if not wait_ready([connection], writing=True, timeout=min(.05, timeout) if cancel is not None else timeout):
-                    if cancel is not None:
-                        continue
-                    raise TimeoutError('Codex transport write timed out')
                 try:
                     with guard() if guard is not None else nullcontext():
                         count = os.write(connection, remaining) if isinstance(connection, int) else connection.send(remaining)
                 except BlockingIOError:
+                    wait_ready([connection], writing=True, timeout=min(.05, timeout) if cancel is not None else timeout)
                     continue
                 if not count:
                     raise OSError('Codex transport closed while writing')
@@ -102,6 +112,7 @@ class UnixWebSocket:
         self.lock = threading.Lock()
         self.buffer = b""
         try:
+            prepare_stream(self.socket)
             self.socket.settimeout(10)
             self._apply_deadline()
             self.socket.connect(str(path))
@@ -177,14 +188,8 @@ class UnixWebSocket:
         chunks = [buffered]
         remaining = count - len(buffered)
         while remaining:
-            try:
-                self._apply_deadline()
-                data = self.socket.recv(max(4096, min(65536, remaining)))
-            except BlockingIOError:
-                # Closing a descriptor in another thread can remove its kqueue registration.
-                timeout = min(1, max(0, self.deadline - time.monotonic())) if self.deadline else 1
-                wait_ready([self.socket], timeout=timeout)
-                continue
+            self._apply_deadline()
+            data = self.socket.recv(max(4096, min(65536, remaining)))
             if not data:
                 raise EOFError("Codex socket closed")
             chunks.append(data[:remaining])

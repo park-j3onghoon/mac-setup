@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from idle import ClientSocket, serve
-from unix_ws import UnixWebSocket
+from unix_ws import SEND_BUFFER_BYTES, UnixWebSocket
 
 
 class ProxyConnectionTest(unittest.TestCase):
@@ -93,6 +93,14 @@ class ProxyConnectionTest(unittest.TestCase):
             threading.Event().wait(.02)
         self.assertFalse(self.endpoint.exists(), "proxy outlived its terminal")
         self.assertFalse(self.endpoint.parent.exists())
+
+    def test_relay_connections_use_the_large_send_buffer(self):
+        """중계기가 받은 TUI 연결과 공유 서버 쪽 연결 모두 큰 송신 버퍼로 보낸다."""
+        client, server = self.connect()
+
+        sizes = [connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) for connection in (client, server)]
+
+        self.assertEqual(sizes, [SEND_BUFFER_BYTES] * 2)
 
     def test_server_restart_resumes_without_replaying_uncertain_submission(self):
         """서버 단절·접속 실패 뒤 같은 주소로 복구하고 전달한 입력을 재전송하지 않는다."""

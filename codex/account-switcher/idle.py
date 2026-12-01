@@ -23,7 +23,7 @@ import uuid
 from policy import UsageUnavailable
 from runtime import peer_process
 from state import DRAIN_REPORT, save
-from unix_ws import UnixWebSocket, read_handshake, wait_ready
+from unix_ws import UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
@@ -385,6 +385,7 @@ class ClientSocket(UnixWebSocket):
 
     def __init__(self, connection, owner_watch=None):
         self.socket, self.lock = connection, threading.Lock()
+        prepare_stream(connection)
         header, self.buffer = read_handshake(connection, owner_watch=owner_watch)
         try:
             headers = {name.lower().strip(): value.strip() for name, value in
