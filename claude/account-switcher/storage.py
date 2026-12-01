@@ -13,9 +13,12 @@ import threading
 import time
 
 
-# Claude Code touches a lock directory while it holds it (2.1.333 strings: "holder has not touched it for"),
-# and this switcher every second; one untouched for longer most likely lost its holder.
-ABANDONED_LOCK_SECONDS = 60
+# Claude Code 2.1.330-2.1.333 takes its lock directories with a bundled proper-lockfile, touches each every
+# 5 s while holding it (7.5 s for .storage-write.lock) and takes over one untouched for longer than `stale`
+# by removing it and creating it again: 60 s for .oauth_refresh.lock and ~/.claude.lock, 15 s for
+# .storage-write.lock and the library default 10 s for ~/.claude.json.lock. The longest of them takes
+# over no lock that a Claude session would not take over itself.
+STALE_LOCK_SECONDS = 60
 # Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
 # against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
 # open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
@@ -46,10 +49,6 @@ class UnreadableStateFile(ValueError):
 
 class RetryLater(SwitcherError):
     """A condition that clears by itself; a later poll tries the same step again."""
-
-
-class AbandonedLock(RetryLater):
-    """A Claude lock directory untouched for ABANDONED_LOCK_SECONDS; waiting a few seconds does not help."""
 
 
 def fingerprint(oauth):
@@ -244,9 +243,6 @@ def directory_locks(paths, timeout=5):
         try:
             for path in paths:
                 stack.enter_context(directory_lock(path, timeout=0))
-        except AbandonedLock:
-            stack.close()
-            raise
         except RetryLater:
             stack.close()
             if time.monotonic() >= deadline:
@@ -261,7 +257,8 @@ def directory_locks(paths, timeout=5):
 
 @contextmanager
 def directory_lock(path, timeout=5):
-    """Reclaim only our recorded directory after its kernel-held owner lock is released."""
+    """Reclaim our recorded directory once its kernel-held owner lock is released, and any directory untouched
+    for STALE_LOCK_SECONDS."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
     held = _owner_records.__dict__.setdefault('held', set())
@@ -353,13 +350,12 @@ def owned_directory_lock(path, timeout, owner_fd):
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
-            touched = touched_at(path)
-            if time.time() - touched > ABANDONED_LOCK_SECONDS:
-                # The last touch, unlike the time since, stays the same while the lock sits there, so the
-                # service reports and notifies one reason rather than a new one every poll.
-                since = time.strftime('%Y-%m-%d %H:%M', time.localtime(touched))
-                raise AbandonedLock(f'Claude lock untouched since {since}, its holder may be gone: {path}. '
-                                    'A Claude session reclaims it when it next refreshes; remove it if none runs')
+            if time.time() - touched_at(path) > STALE_LOCK_SECONDS:
+                try:
+                    path.rmdir()
+                except FileNotFoundError:
+                    pass
+                continue
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)

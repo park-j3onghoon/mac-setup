@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import os
-import re
 import tempfile
+import threading
 import time
 import subprocess
 import sys
@@ -138,17 +138,65 @@ class ApiTests(unittest.TestCase):
         with self.assertRaises(SwitcherError):
             api.request('https://api.anthropic.com.other.example/', token='test-secret')
 
-    def test_existing_claude_lock_is_never_stolen(self):
-        """Claude가 보유한 잠금을 오래됐다는 이유로 빼앗지 않는다."""
-        # given
+    def test_claude_lock_touched_within_its_stale_time_is_never_taken_over(self):
+        """Claude Code가 60초 안에 만진 잠금은 오래 쥐고 있어도 넘겨받지 않고, 기다린 뒤 바쁘다고 알린다."""
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / '.oauth_refresh.lock'
             path.mkdir()
-            # when & then
-            with self.assertRaises(SwitcherError):
+            touched = time.time() - 50
+            os.utime(path, (touched, touched))
+            before = path.stat()
+
+            with self.assertRaisesRegex(RetryLater, 'Claude is busy: lock=.oauth_refresh.lock'):
                 with directory_lock(path, timeout=0):
                     self.fail('must not enter')
-            self.assertTrue(path.is_dir())
+
+            after = path.stat()
+            self.assertEqual((after.st_ino, after.st_birthtime, after.st_mtime),
+                             (before.st_ino, before.st_birthtime, before.st_mtime))
+
+    def test_claude_lock_its_holder_keeps_touching_is_not_taken_over_while_waiting(self):
+        """주인이 계속 만지는 잠금은, 기다리는 동안 만지지 않았다면 60초를 넘겼을 때도 넘겨받지 않는다."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        path = Path(temporary.name) / '.oauth_refresh.lock'
+        path.mkdir()
+        created = path.stat()
+        stop = threading.Event()
+
+        def hold():
+            while not stop.wait(0.02):
+                os.utime(path)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(stop.set)
+        clock = time.time
+
+        with patch('storage.time.time', side_effect=lambda: clock() + 59.5), \
+                self.assertRaisesRegex(RetryLater, 'Claude is busy'):
+            with directory_lock(path, timeout=1):
+                self.fail('must not enter')
+
+        self.assertEqual((path.stat().st_ino, path.stat().st_birthtime), (created.st_ino, created.st_birthtime))
+
+    def test_claude_lock_untouched_past_its_stale_time_is_taken_over_at_once(self):
+        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금은 기다리지 않고 Claude Code처럼 지운 뒤 새로 잡는다."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / '.oauth_refresh.lock'
+            path.mkdir()
+            old = time.time() - 3 * 3600
+            os.utime(path, (old, old))
+            dead = path.stat()
+            started = time.monotonic()
+
+            with directory_lock(path):
+                inside = path.stat()
+
+            self.assertNotEqual((inside.st_ino, inside.st_birthtime), (dead.st_ino, dead.st_birthtime))
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertFalse(path.exists())
 
     def test_dead_switcher_lock_is_recovered_but_replacement_claude_lock_is_kept(self):
         """죽은 switcher의 잠금만 회수하며 같은 경로에 새로 생긴 Claude 잠금은 지킨다."""
@@ -172,23 +220,6 @@ class ApiTests(unittest.TestCase):
             with self.assertRaises(SwitcherError):
                 with directory_lock(path, timeout=0):
                     self.fail('must preserve the replacement lock')
-            self.assertTrue(path.is_dir())
-
-    def test_abandoned_claude_lock_is_reported_with_its_path_without_waiting(self):
-        """오래 손대지 않은 Claude 잠금(주인이 죽은 경우)은 빼앗지 않되, 5초를 기다리지 않고 그 상태와 정리할 경로를 알린다."""
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / '.oauth_refresh.lock'
-            path.mkdir()
-            old = time.time() - 3 * 3600
-            os.utime(path, (old, old))
-            started = time.monotonic()
-
-            with self.assertRaisesRegex(RetryLater, r'untouched since \d{4}-\d\d-\d\d \d\d:\d\d.*'
-                                        + re.escape(str(path))):
-                with directory_lock(path):
-                    self.fail('must not enter')
-
-            self.assertLess(time.monotonic() - started, 1)
             self.assertTrue(path.is_dir())
 
     def test_owner_record_failure_releases_the_new_directory_lock(self):
