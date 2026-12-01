@@ -328,6 +328,7 @@ class ServiceTests(unittest.TestCase):
         app = self.app
         first = app.tick(apply=True, now=NOW)
         app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
 
         second = app.tick(apply=True, now=NOW + 1)
 
@@ -657,7 +658,7 @@ class ServiceTests(unittest.TestCase):
         app.tick(apply=True, now=NOW)
         app.api.percent['token-personal'] = 0
         # when
-        report = app.tick(apply=True, now=NOW + 46)
+        report = app.tick(apply=True, now=NOW + 601)
         # then
         self.assertTrue(report['switched'])
         self.assertEqual(read_json(app.live.config)['oauthAccount']['emailAddress'],
@@ -669,6 +670,7 @@ class ServiceTests(unittest.TestCase):
         app = self.app
         app.tick(apply=True, now=NOW)
         app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
         # when
         report = app.tick(apply=True, now=NOW + 1)
         # then
@@ -698,6 +700,49 @@ class ServiceTests(unittest.TestCase):
         delay = app.next_delay(NOW)
         # then
         self.assertEqual(delay, 540)
+
+    def test_inactive_account_is_read_only_when_due(self):
+        """쉬는 계정은 결정에 필요하지 않으면 마지막 조회를 쓰고, 그 조회가 540초 넘었거나 초기화가 지났거나 대시보드가 지금 확인을 요청했을 때 다시 읽는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.api.usage = Mock(wraps=app.api.usage)
+        app.tick(apply=True, now=NOW)
+
+        def read_tokens(at):
+            app.api.usage.reset_mock()
+            app.tick(apply=True, now=at)
+            return sorted(call.args[0]['accessToken'] for call in app.api.usage.call_args_list)
+
+        self.assertEqual(read_tokens(NOW + 60), ['token-personal'])
+        self.assertEqual(app.state.load('runtime')['usage']['work@example.com']['checked_at'], NOW)
+        self.assertEqual(read_tokens(NOW + 541), ['token-personal', 'token-work'])
+        app.state.save('usage_request', {'requested_at': NOW + 600})
+        self.assertEqual(read_tokens(NOW + 601), ['token-personal', 'token-work'])
+
+    def test_inactive_account_is_read_again_once_its_window_resets(self):
+        """쉬는 계정의 마지막 조회에 있던 창이 초기화되면 540초 전이라도 다시 읽는다."""
+        from switchcore.quota import Usage, Window
+        app = self.app
+        app.api.usage = Mock(side_effect=lambda oauth, now: Usage(now, (Window('five_hour', 20, now + 100),
+                                                                        Window('seven_day', 10, now + 86400))))
+        app.tick(apply=True, now=NOW)
+        app.api.usage.reset_mock()
+
+        app.tick(apply=True, now=NOW + 101)
+
+        self.assertEqual(app.api.usage.call_count, 2)
+
+    def test_inactive_account_is_read_when_the_rule_may_move_to_it(self):
+        """지금 계정이 기준에 닿아 쉬는 계정으로 넘어갈 수 있으면 그 주기에 쉬는 계정을 새로 읽어 바로 넘긴다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 95
+
+        report = app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched']), ('work@example.com', True))
+        self.assertEqual(app.state.load('runtime')['usage']['work@example.com']['checked_at'], NOW + 60)
 
     def test_polls_wait_the_longest_interval_while_no_switch_can_happen(self):
         """계정 고정 중이거나, 다른 계정이 막혔거나 재로그인이 필요해 넘길 곳이 없으면 가장 긴 간격으로 조회한다."""

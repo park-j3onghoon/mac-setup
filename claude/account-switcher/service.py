@@ -561,8 +561,23 @@ class Switcher:
         settle_until = runtime.get('settle_until', 0)
         preference = self.preference()
         immediate = request_pending(preference, runtime)
+        preferred = self.account_key(preference.get('preferred'))
+        first = preferred or self.config['primary']
+        order = (first, next(candidate for candidate in self.accounts if candidate != first))
+        policy = self.pinned_policy if preferred else self.policy
+        other = next(key for key in self.accounts if key != email)
+        previous = runtime.get('usage', {})
+        last = saved_usage(previous.get(other))
         readings, errors, reading_tokens, stages, oauth_errors = {}, {}, {}, {}, {}
-        for candidate in self.accounts:
+        kept = None
+        for candidate in (email, other):
+            # The inactive account's last reading stands in unless the rule may move to it now.
+            if (candidate == other and apply and not immediate and active_error is None
+                    and self.last_reading_holds(previous.get(other), now)
+                    and policy.choose(order, email, dict(readings, **{other: replace(last, checked_at=now)}),
+                                      now).target != other):
+                kept = other
+                continue
             try:
                 if candidate == email and active_error:
                     raise active_error
@@ -615,15 +630,11 @@ class Switcher:
                 errors[candidate] = 'authentication_needs_attention'
             except SavedCredentialError:
                 errors[candidate] = 'saved_credential_unavailable'
-        preferred = self.account_key(preference.get('preferred'))
-        first = preferred or self.config['primary']
-        fallback = next(candidate for candidate in self.accounts if candidate != first)
         slept = clock() - now - (time.monotonic() - started) > SLEEP_GAP_SECONDS
         now = clock()
-        policy = self.pinned_policy if preferred else self.policy
-        decision = policy.choose((first, fallback), email, readings, now)
+        # An inactive account not read now still orders the earliest-reset rule by its weekly reset.
+        decision = policy.choose(order, email, {other: last, **readings} if last else readings, now)
         if active_error is not None:
-            other = next(key for key in self.accounts if key != email)
             replaceable = (isinstance(active_error, EmptyLogin)
                            or (active_error.status == 401 and self.vault.read(email) == active))
             if (replaceable and preferred in (None, other)
@@ -644,9 +655,10 @@ class Switcher:
                   'usage': {e: asdict(u) for e, u in readings.items()}, 'errors': errors,
                   'unrecognized_quota_windows': {e: names for e, u in readings.items()
                                                  if (names := unrecognized_windows(u))}}
-        previous = runtime.get('usage', {})
         for candidate in self.accounts:
-            if candidate not in report['usage'] and candidate in previous:
+            if candidate == kept:
+                report['usage'][candidate] = previous[candidate]
+            elif candidate not in report['usage'] and candidate in previous:
                 report['usage'][candidate] = dict(previous[candidate], stale=True)
         if not apply:
             self.state.save('last_observation', report)
@@ -687,6 +699,16 @@ class Switcher:
             runtime['switched'] = report['switched']
             self.state.save('runtime', runtime)
         return report
+
+    def last_reading_holds(self, entry, now):
+        """Whether the inactive account's last runtime reading can stand in for a new one: read without error
+        within LONGEST_POLL_SECONDS (the dashboard trusts a reading for 10 minutes), no window of it reset
+        since, and no dashboard 지금 확인 (usage_request.json) came after it."""
+        if not entry or entry.get('stale') or now - entry.get('checked_at', 0) >= LONGEST_POLL_SECONDS:
+            return False
+        if any(isinstance(w.get('resets_at'), (int, float)) and w['resets_at'] <= now for w in entry['windows']):
+            return False
+        return self.state.load('usage_request').get('requested_at', 0) <= entry['checked_at']
 
     def next_delay(self, now, observation=None):
         runtime = self.state.load('runtime') if observation is None else observation
