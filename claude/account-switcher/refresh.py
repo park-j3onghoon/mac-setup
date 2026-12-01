@@ -590,12 +590,15 @@ def process_start(pid, runner):
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
     """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
     switch every interactive session started before it, else each one whose last turn stopped at a
-    limit or an interruption that a helper can still continue. A turn end starts that helper; this finds
+    limit or an interruption that a helper can still continue, or whose handoff for the pending switch its
+    helper left open: a restart it never recorded the end of (it failed or was killed), or a continue of the
+    turn the restart cut that it put off. A turn end starts that helper; this finds
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
     restart window passed in its sleep, and an idle session has no next turn)."""
     from macos import process_environment
     config_home, now, found, registered = Path(config_home), time.time(), [], set()
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
+    switching = switch_pending(state, now) if switched_at is None else None
     for path in (config_home / 'sessions').glob('*.json'):
         try:
             entry = json.loads(path.read_text())
@@ -614,24 +617,29 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
                 # (no message sent) holds the old one too.
                 started = entry.get('startedAt')
                 mode = '--helper' if type(started) in (int, float) and 0 < started < switched_at * 1000 else None
-            if not mode:
+            if not (mode or switching):
                 continue
             environment = process_environment(pid)
             if (any(environment.get(key) for key in ALTERNATE_PROFILE_ENV)
                     or environment.get('TMUX') or environment.get('STY')):
                 continue
+            pane = terminal.pane_in(environment)
+            receipt = state.load_record(receipt_name(session_id, pane)) if pane and not mode else {}
+            if waits_for_restart(receipt, switching) or waits_to_continue(receipt, switching):
+                # The handoff may be one the switch's dispatch took up: a switch helper waits through the
+                # window and types only into the foreground, as that helper did.
+                mode = '--switch-helper'
             # A session managed_session.py reopened hands itself over; a separate Claude started
             # from inside it only inherits the variables.
             managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
                        or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
-            since = switch_pending(state, now) if managed and mode == '--resume' else None
-            if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
+            since = switching if managed and mode == '--resume' else None
+            if managed and (mode != '--resume' or since and entry.get('startedAt', 0) < since * 1000):
                 continue
-            pane = terminal.pane_in(environment)
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
                 mode = mode if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
-            elif pane and switched_at is None and switch_pending(state, now) is None:
+            elif pane and switched_at is None and switching is None:
                 # Past the window a continue goes in once; after that only a new switch can help.
                 mode = None if stop_counts(cache, counted, session_id, transcript, 'continue')[1] else mode
         except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
@@ -692,6 +700,19 @@ def stop_mode(state, session_id, last):
     if gave_up and gave_up['entry'] == last.get('uuid') and gave_up['since'] == last_switch(state):
         return None
     return mode
+
+
+def waits_for_restart(receipt, since):
+    """True for the receipt of a session whose helper took up its restart for the switch at since and has not
+    recorded how it ended."""
+    return receipt.get('phase') == 'waiting' and receipt.get('since') == since
+
+
+def waits_to_continue(receipt, since):
+    """True for the receipt of a session restarted for the switch at since whose helper put off the continue
+    of the turn the restart cut."""
+    return (receipt.get('phase') == 'restarted_continuation_deferred' and bool(receipt.get('unfinished'))
+            and receipt.get('since') == since)
 
 
 def stop_counts(cache, counted, session_id, transcript, prompt):
@@ -978,7 +999,7 @@ class SelfRestart:
         (2026-11-30 15:00)."""
         since = switch_pending(self.state, self.clock())
         receipt = self.state.load_record(self.receipt) if since is not None else {}
-        return receipt if receipt.get('phase') == 'waiting' and receipt.get('since') == since else {}
+        return receipt if waits_for_restart(receipt, since) else {}
 
     def needed(self):
         """True when the latest switch happened after this session's process started."""
@@ -989,9 +1010,14 @@ class SelfRestart:
         return bool(session and session.get('startedAt', 0) / 1000 < since)
 
     def run(self):
-        """Wait for the switch and a quiet moment, restart, and continue after a limit stop."""
+        """Wait for the switch and a quiet moment, restart, and continue after a limit stop. A wait to continue
+        without a restart ends when a newer switch comes (None), and the helper starts over for that switch:
+        holding the session, it made the switch's dispatch pass the session by."""
         try:
-            return self._run()
+            while True:
+                outcome = self._run()
+                if outcome:
+                    return outcome
         except SessionEnded as ended:
             return f'session_ended:{ended}'
 
@@ -1013,6 +1039,8 @@ class SelfRestart:
             return self.continue_limit_stop('continued_after_window')
         if was_limited and self.started_after_stop():
             return self.continue_limit_stop('continued_after_restart')
+        if not was_limited and waits_to_continue(saved, switch_pending(self.state, self.clock())):
+            return self.continue_deferred(saved)
 
         def awaiting_switch():
             if self.needed():
@@ -1092,6 +1120,33 @@ class SelfRestart:
             outcome = 'restarted_continuation_deferred'
         return self.finish(pending, outcome)
 
+    def continue_deferred(self, receipt):
+        """Type the continue a helper put off after restarting the session for the pending switch, once the
+        session is quiet with an empty input box, while the turn the restart cut is still the last one and no
+        continue went in for it. None when a newer switch comes first: the restart for it continues the
+        turn."""
+        unfinished = receipt['unfinished']
+
+        def still_cut():
+            return self.unfinished_id() == unfinished
+
+        def due():
+            since = switch_pending(self.state, self.clock())
+            if since != receipt['since']:
+                return 'switched' if since else 'continuation_deferred'
+            return self.ready() if still_cut() else 'continuation_superseded'
+
+        if self.state.load_record('continue-' + session_key(self.session_id)).get('entry') == unfinished:
+            return self.finish(receipt, 'continuation_already_tried')
+        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        if result == 'switched':
+            return None
+        if isinstance(result, str):
+            return self.finish(receipt, result)
+        if result and self.type(CONTINUE_PROMPT, only_if=still_cut, once_for=unfinished):
+            return self.finish(receipt, 'continued_after_restart')
+        return self.finish(receipt, self.unready('continuation_deferred'))
+
     def gave_up(self, outcome):
         """Keep the stop this helper waited on in vain, so the sweep starts no helper for it again until
         the transcript ends otherwise or a switch comes (a helper waits up to 8 hours and polls every 30
@@ -1106,8 +1161,10 @@ class SelfRestart:
         return outcome
 
     def finish(self, pending, outcome):
-        """Record how the wait for this switch ended, so no later helper takes it for a wait still on."""
-        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'], 'session_id': self.session_id})
+        """Record how the wait for this switch ended, so no later helper takes it for a wait still on, with
+        the turn the restart cut for a continue the sweep tries again (waits_to_continue)."""
+        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'],
+                                       'session_id': self.session_id, 'unfinished': pending.get('unfinished')})
         return outcome
 
     def unfinished_id(self):
@@ -1346,10 +1403,20 @@ class SelfRestart:
         session's own token has expired, and Claude Code 2.1.331 renews it from the credential store,
         taking the stored login when it differs from the one it held
         (`tengu_oauth_token_refresh_race_resolved`); a process started after the switch holds the new
-        login already. Once per stop, so a stop on the live account too cannot loop through the hook."""
+        login already. Once per stop, so a stop on the live account too cannot loop through the hook. None
+        when a newer switch comes first: the session may hold an older login, and the restart for that switch
+        continues the stop."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        if not self.wait(self.ready_or_stalled, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
+        since = last_switch(self.state)
+
+        def due():
+            return 'switched' if last_switch(self.state) != since else self.ready_or_stalled()
+
+        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        if result == 'switched':
+            return None
+        if not result:
             return self.gave_up(self.unready('continuation_deferred'))
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
             return outcome
