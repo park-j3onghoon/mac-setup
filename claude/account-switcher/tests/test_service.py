@@ -312,6 +312,35 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(app.state.load('runtime')['unrecognized_quota_windows'],
                          {'work@example.com': ['monthly_scoped:{}']})
 
+    def test_swap_holds_claude_storage_write_lock_from_read_to_write(self):
+        """계정 교체는 Claude Code 2.1.333의 저장소 쓰기 잠금(.storage-write.lock)을 로그인을 읽을 때부터 쓸 때까지 잡아, 같은 순간의 MCP 인증 저장과 덮어쓰지 않는다."""
+        app = self.app
+        lock = Path(app.live.home) / '.storage-write.lock'
+        held = []
+        write_active = app.vault.write_active
+
+        def record(value):
+            held.append(lock.is_dir())
+            write_active(value)
+
+        app.vault.write_active = record
+
+        self.assertTrue(app.tick(apply=True, now=NOW)['switched'])
+        self.assertEqual(held, [True])
+        self.assertFalse(lock.exists())
+
+    def test_swap_waits_for_claude_storage_write(self):
+        """Claude Code가 저장소 쓰기 잠금을 쥐고 있으면 교체하지 않고 다음 주기에 다시 시도한다."""
+        from storage import RetryLater
+        app = self.app
+        (Path(app.live.home) / '.storage-write.lock').mkdir()
+
+        with patch('storage.time.sleep'), patch('storage.time.monotonic', side_effect=range(100)):
+            with self.assertRaisesRegex(RetryLater, 'storage-write'):
+                app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.vault.active_writes, 0)
+
     def test_blocked_active_account_switches_to_the_other_one_past_the_threshold(self):
         """두 계정이 모두 기준 이상이어도 지금 계정이 100%로 막혔고 다른 계정은 막히지 않았으면 실제로 그 계정으로 바꾼다."""
         app = self.app

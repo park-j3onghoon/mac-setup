@@ -277,6 +277,13 @@ class LiveClaude:
                 stack.enter_context(directory_lock(path))
             yield
 
+    @contextmanager
+    def locked_for_write(self):
+        """locked(), plus the secure-storage lock Claude Code 2.1.333 alone holds for its own
+        read-modify-write of the login item (MCP tokens, overflow slots): ~/.claude/.storage-write.lock."""
+        with self.locked(), directory_lock(self.home / '.storage-write.lock'):
+            yield
+
     def read(self):
         """The login item and account. The access token may be empty: Claude Code 2.1.332 empties it
         when the server refuses its refresh token, until the next /login."""

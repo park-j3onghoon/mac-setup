@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from unittest.mock import patch
 
-from compatibility import MARKERS, check
+from compatibility import CONTRACT, MARKERS, check
 from helpers import make_app
 from macos import KeychainError, NativeKeychain
 from service import Switcher
@@ -30,7 +30,7 @@ class CompatibilityTests(unittest.TestCase):
     def test_patch_upgrade_is_accepted_when_native_login_and_storage_contract_match(self):
         report = check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
         self.assertEqual(report['version'], '2.1.324')
-        self.assertEqual(report['credential_contract'], 'verified')
+        self.assertEqual(report['credential_contract'], CONTRACT)
 
     def test_actual_storage_contract_change_stops_before_auth_access(self):
         self.binary.write_bytes(b'unrecognized implementation')
@@ -54,6 +54,26 @@ class CompatibilityTests(unittest.TestCase):
         again = check(str(self.binary), self.home, ('personal@example.com',), report, runner=runner)
         # then
         self.assertEqual((again, runner.call_count), (report, 0))
+
+    def test_binary_without_the_storage_write_lock_stops_before_auth_access(self):
+        """저장소 쓰기 잠금(.storage-write) 이름이 없는 Claude Code는 교체와 같은 순간의 쓰기를 막는 방식이 달라 멈춘다."""
+        self.binary.write_bytes(b'\0'.join(m for m in MARKERS if m != b'.storage-write'))
+
+        with self.assertRaises(SwitcherError):
+            check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
+
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_pass_checked_against_other_markers_is_checked_again(self):
+        """다른 표식 목록으로 통과한 결과(예: 이전 버전의 compatibility.json)는 같은 실행 파일이어도 다시 검사한다."""
+        report = check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
+        runner = Mock(side_effect=[Mock(stdout='2.1.324 (Claude Code)\n'), Mock(stdout=json.dumps(
+            {'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'personal@example.com'}))])
+
+        check(str(self.binary), self.home, ('personal@example.com',), dict(report, credential_contract='verified'),
+              runner=runner)
+
+        self.assertEqual(runner.call_count, 2)
 
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):

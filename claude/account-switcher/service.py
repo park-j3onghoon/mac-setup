@@ -217,7 +217,7 @@ class Switcher:
 
     def restore_enrollment(self, previous, unexpected):
         # Journal only the generation hash of the unexpected account, never its credentials.
-        with self.live.locked():
+        with self.live.locked_for_write():
             blob, account = self.live.read()
             if account != unexpected:
                 raise SwitcherError('Login changed after enrollment; restore using the official login')
@@ -238,7 +238,7 @@ class Switcher:
         # auth login provides no receipt linking an arbitrary third login to its child.
         # Keep it untouched unless the operator explicitly chooses the saved login.
         if restore:
-            with self.live.locked():
+            with self.live.locked_for_write():
                 latest, current = self.live.read()
                 if current != account or latest['claudeAiOauth'] != blob['claudeAiOauth']:
                     raise RetryLater('Login changed during enrollment recovery; retry later')
@@ -390,7 +390,7 @@ class Switcher:
                 return
             self.finish_enrollment_intent(journal)
             return
-        with self.live.locked():
+        with self.live.locked_for_write():
             blob, account = self.live.read()
             if 'restore' in journal:
                 self.finish_enrollment_restore(journal, blob, account)
@@ -466,7 +466,7 @@ class Switcher:
             policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
         if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
-        with self.state.lock('preference', blocking=True), self.live.locked():
+        with self.state.lock('preference', blocking=True), self.live.locked_for_write():
             if self.vault.read(target_email) != target:
                 raise RetryLater('Target credential changed before commit; retry on the next poll')
             blob, account = self.live.read()
