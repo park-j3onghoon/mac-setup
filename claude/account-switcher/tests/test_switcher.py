@@ -173,7 +173,8 @@ class KeychainHaltServiceTests(unittest.TestCase):
         from switcher import run_app_command
         commands = ((run_app_command, SimpleNamespace(command='measure-once')),
                     (run_state_command, SimpleNamespace(command='migrate-vault', from_state_dir=Path('/old'))),
-                    (run_state_command, SimpleNamespace(command='migrate-vault-security')))
+                    (run_state_command, SimpleNamespace(command='migrate-vault-security', revert=False,
+                                                        delete_old=False)))
         with self.app.state.lock('daemon'):
             for run_command, args in commands:
                 with self.subTest(command=args.command), self.assertRaises(LockBusy) as raised:
@@ -181,20 +182,66 @@ class KeychainHaltServiceTests(unittest.TestCase):
 
                 self.assertIn('stop the background service first', str(raised.exception))
 
-    def test_vault_migration_moves_saved_logins_to_security_items(self):
-        """migrate-vault-security는 보관본을 /usr/bin/security 항목으로 옮기고 옛 항목을 지우며, 그 뒤로는 새 항목만 쓴다."""
-        state = self.app.state
-        state.save('config', self.app.config)
+    def migrate(self, legacy, moved, *flags):
+        """Run migrate-vault-security with these flags over two in-memory vaults (old items, security items)."""
+        args = SimpleNamespace(command='migrate-vault-security', revert='--revert' in flags,
+                               delete_old='--delete-old' in flags)
+        with patch('switcher.Keychain'), patch('switcher.Vault', side_effect=lambda keychain, namespace,
+                                                    security_store=False: moved if security_store else legacy), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run_state_command(args, self.app.state)
+
+    def saved_vaults(self):
+        self.app.state.save('config', self.app.config)
         legacy, moved = MemoryVault(), MemoryVault()
         legacy.values = {email: self.app.vault.read(email) for email in self.app.accounts}
-        expected, moved.values = dict(legacy.values), {}
+        moved.values = {'__transaction__': {'stale': 'journal from an earlier try'}}
+        return legacy, moved
 
-        with patch('switcher.Keychain'), patch('switcher.Vault', side_effect=lambda keychain, namespace,
-                                                    security_store=False: moved if security_store else legacy):
-            run_state_command(SimpleNamespace(command='migrate-vault-security'), state)
+    def test_vault_migration_copies_logins_and_keeps_the_old_items(self):
+        """migrate-vault-security는 보관본을 /usr/bin/security 항목으로 복사하고 그 뒤 새 항목만 읽되, 옛 항목은 지우지 않는다."""
+        legacy, moved = self.saved_vaults()
+        expected = dict(legacy.values)
 
-        self.assertEqual((moved.values, legacy.values), (expected, {}))
-        self.assertTrue(security_store(state))
+        self.migrate(legacy, moved)
+
+        self.assertEqual((moved.values, legacy.values), (expected, expected))
+        self.assertTrue(security_store(self.app.state))
+
+    def test_vault_migration_without_every_registered_login_keeps_the_old_store(self):
+        """등록된 계정의 옛 보관본을 하나라도 찾지 못하면 저장소를 바꾸지 않고 무엇이 없는지 알린다."""
+        legacy, moved = self.saved_vaults()
+        del legacy.values['work@example.com']
+
+        with self.assertRaisesRegex(SwitcherError, 'work@example.com'):
+            self.migrate(legacy, moved)
+
+        self.assertFalse(security_store(self.app.state))
+        self.assertEqual(moved.values, {'__transaction__': {'stale': 'journal from an earlier try'}})
+
+    def test_vault_migration_reverts_with_the_logins_renewed_since(self):
+        """--revert는 그사이 서비스가 갱신한 새 항목을 옛 항목에 다시 맞춘 뒤(없어진 journal은 지우고) 옛 항목을 쓰게 한다."""
+        legacy, moved = self.saved_vaults()
+        self.migrate(legacy, moved)
+        moved.values['work@example.com'] = dict(moved.values['work@example.com'], renewed=True)
+        legacy.values['__transaction__'] = {'stale': 'journal the service finished'}
+
+        self.migrate(legacy, moved, '--revert')
+
+        self.assertEqual(legacy.values, moved.values)
+        self.assertFalse(security_store(self.app.state))
+
+    def test_old_vault_items_are_deleted_only_on_request(self):
+        """옛 항목은 --delete-old로만 지우고, 아직 옛 항목을 쓰는 동안에는 지우지 않는다."""
+        legacy, moved = self.saved_vaults()
+        with self.assertRaisesRegex(SwitcherError, 'still in use'):
+            self.migrate(legacy, moved, '--delete-old')
+        self.migrate(legacy, moved)
+
+        self.migrate(legacy, moved, '--delete-old')
+
+        self.assertEqual(legacy.values, {})
+        self.assertEqual(set(moved.values), set(self.app.accounts))
 
 
 class RecordSwitchTests(unittest.TestCase):

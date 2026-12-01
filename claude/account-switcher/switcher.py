@@ -57,8 +57,12 @@ def parser():
     for name in ('status', 'doctor', 'authorize', 'service-install', 'service-uninstall',
                  'measure-once', 'measure-status', 'monitor-status', 'resume', 'restore-enrollment'):
         commands.add_parser(name)
-    commands.add_parser('migrate-vault-security',
-                        help='move the saved logins to /usr/bin/security items any Python can read')
+    security = commands.add_parser(
+        'migrate-vault-security', help='copy the saved logins to /usr/bin/security items any Python can read')
+    step = security.add_mutually_exclusive_group()
+    step.add_argument('--revert', action='store_true', help='copy them back and read the old items again')
+    step.add_argument('--delete-old', action='store_true',
+                      help='delete the old items; no --revert after this')
     migration = commands.add_parser('migrate-vault')
     migration.add_argument('--from-state-dir', type=Path, required=True)
     monitor = commands.add_parser('monitor-start')
@@ -150,35 +154,74 @@ def security_store(state):
 
 
 def migrate_vault_security(state):
-    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE), then delete the
-    item the old Python owned. macOS may ask once per item here, with the operator present."""
+    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE) and read only those
+    from then on, once every registered account has one. The old items stay: --revert goes back and
+    --delete-old removes them. macOS may ask once per old item here, with the operator present."""
     with state.lock('daemon'), state.lock():
         if security_store(state):
             print('Saved logins already use /usr/bin/security items.')
             return
-        config = state.load('config')
-        if not config:
-            raise SwitcherError('Run init first')
-        keychain = Keychain(True)
-        namespace = vault_namespace(state)
-        legacy = Vault(keychain, namespace)
-        moved = Vault(keychain, namespace, security_store=True)
-        copied = []
-        for name in dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
-                                   '__transaction__')):
-            value = legacy.read(name)
-            if value is not None:
-                moved.write(name, value)
-                copied.append(name)
+        old, new, names = vault_stores(state)
+        values = {name: old.read(name) for name in names}
+        registered = [email for email, entry in state.load('roster').items() if entry.get('registered')]
+        missing = [email for email in registered if values.get(email) is None]
+        if missing:
+            raise SwitcherError('No saved login found to move for ' + ', '.join(missing)
+                                + '; the service keeps the old items')
+        mirror(values, new)
         state.save('vault_store', {'store': 'security', 'migrated_at': time.time()})
+    print('Copied the saved logins to /usr/bin/security items; the service reads only those now. '
+          'The old items stay: migrate-vault-security --revert goes back, --delete-old removes them.')
+
+
+def revert_vault_security(state):
+    """Put the /usr/bin/security items, which the service may have renewed since, back over the old items
+    and read those again."""
+    with state.lock('daemon'), state.lock():
+        if not security_store(state):
+            print('Saved logins already use the old items.')
+            return
+        old, new, names = vault_stores(state)
+        mirror({name: new.read(name) for name in names}, old)
+        state.save('vault_store', {'store': 'framework', 'reverted_at': time.time()})
+    print('The service reads the old saved logins again; the /usr/bin/security items stay unused.')
+
+
+def delete_old_vault_items(state):
+    """Delete the old items after migrate-vault-security; --revert has nothing to go back to after this."""
+    with state.lock('daemon'), state.lock():
+        if not security_store(state):
+            raise SwitcherError('The old saved logins are still in use; run migrate-vault-security first')
+        old, _, names = vault_stores(state)
         kept = []
-        for name in copied:
+        for name in names:
             try:
-                legacy.delete(name)
+                old.delete(name)
             except SavedCredentialError:
                 kept.append(name)
-    print(f'Moved {len(copied)} saved logins to /usr/bin/security items; the service reads only those now.'
-          + (f' Could not delete {len(kept)} old items; they are no longer read.' if kept else ''))
+    print('Deleted the old saved logins.'
+          + (f' Could not delete {len(kept)}; they are not read.' if kept else ''))
+
+
+def vault_stores(state):
+    """The old and the /usr/bin/security vault of this state directory, and every name either may hold."""
+    config = state.load('config')
+    if not config:
+        raise SwitcherError('Run init first')
+    keychain = Keychain(True)
+    namespace = vault_namespace(state)
+    names = list(dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
+                                '__transaction__')))
+    return Vault(keychain, namespace), Vault(keychain, namespace, security_store=True), names
+
+
+def mirror(values, vault):
+    """Make the vault hold exactly these values: a name without one (a finished journal) is deleted."""
+    for name, value in values.items():
+        if value is None:
+            vault.delete(name)
+        else:
+            vault.write(name, value)
 
 
 def build(state, allow_interaction=False):
@@ -823,6 +866,10 @@ def run_state_command(args, state):
     elif args.command == 'migrate-vault':
         with state.lock('daemon'), state.lock():
             vault_namespace(state, args.from_state_dir)
+    elif args.command == 'migrate-vault-security' and args.revert:
+        revert_vault_security(state)
+    elif args.command == 'migrate-vault-security' and args.delete_old:
+        delete_old_vault_items(state)
     elif args.command == 'migrate-vault-security':
         migrate_vault_security(state)
     elif args.command == 'resume':
