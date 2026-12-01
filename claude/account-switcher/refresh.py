@@ -44,12 +44,18 @@ RESUME_PROMPT = '잠자기, 연결 끊김이나 로그인 만료로 응답이 �
 # API errors that cut a turn without anyone deciding to stop (transcripts of 2026-11-10~24:
 # computer_slept 10, no_response 4, connection_failed 3, stream_idle_timeout 2). A usage limit
 # waits for the account switch and model_requires_usage_credits needs the user.
-INTERRUPTIONS = frozenset({'computer_slept', 'connection_failed', 'no_response',
+INTERRUPTIONS = frozenset({'computer_slept', 'connection_failed', 'no_response', 'request_timeout',
                            'stream_idle_timeout'})
+# Claude Code 2.1.333 gives a timeout the connection layer reports no apiError, only this text
+# (`Vqt`); earlier versions wrote every timeout so (2026-11-10 2.1.322: continued by hand 10 hours later).
+REQUEST_TIMED_OUT = 'Request timed out'
 # Claude Code 2.1.332 empties the stored login when its refresh token is rejected and ends the turn
 # with this error (「Login expired · Please run /login」); a resend works once any session signs in
 # again (2026-11-30 20:28: three sessions stopped; 2026-12-01 10:21: a resend was answered).
 LOGIN_ENDED = 'authentication_failed'
+# Claude Code 2.1.333 ends a turn whose refreshed login the Keychain refused to store (「can't save
+# to the Keychain. If locked, run `security unlock-keychain`」); a resend works once it can store.
+LOGIN_UNSAVED = 'oauth_refresh_store_refused'
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
@@ -259,11 +265,20 @@ def ended_with_limit_error(projects_dir, session_id, transcript=None):
     return is_limit_error(last_message(projects_dir, session_id, transcript))
 
 
+def is_api_error(entry):
+    return bool(entry and entry['type'] == 'assistant' and entry.get('isApiErrorMessage'))
+
+
 def is_interruption(entry):
-    """Sleep, a lost connection (Claude Code 2.1.330 `apiError`, 2026-11-23) or an ended login cut
-    the turn."""
-    return bool(entry and entry['type'] == 'assistant' and entry.get('isApiErrorMessage')
-                and (entry.get('apiError') in INTERRUPTIONS or entry.get('error') == LOGIN_ENDED))
+    """Sleep, a lost connection (Claude Code 2.1.330 `apiError`, 2026-11-23), a timeout or a login
+    that ended or could not be saved cut the turn."""
+    return is_api_error(entry) and (
+        entry.get('apiError') in INTERRUPTIONS or waits_for_login(entry)
+        or not entry.get('apiError') and message_text(entry).startswith(REQUEST_TIMED_OUT))
+
+
+def waits_for_login(entry):
+    return entry.get('error') == LOGIN_ENDED or entry.get('apiError') == LOGIN_UNSAVED
 
 
 def prompt_counts(path, prompt):
@@ -895,11 +910,13 @@ class SelfRestart:
             except FileNotFoundError:
                 self.transcript = None
                 raise SessionUnavailable('Session transcript is being replaced') from None
+            if is_api_error(entry) and not is_interruption(entry):
+                return f"resume_skipped:{entry.get('apiError') or entry.get('error')}"
             if not is_interruption(entry) or entry == self.last_resumed:
                 return 'resume_superseded'
             if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
                 return 'resume_gave_up'
-            if entry.get('error') == LOGIN_ENDED and not (self.session() and self.login_stored()):
+            if waits_for_login(entry) and not (self.session() and self.login_stored()):
                 return None
             return entry if system_awake(self.runner, unknown=False) and self.answerable() else None
 

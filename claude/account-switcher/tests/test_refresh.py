@@ -80,6 +80,21 @@ def login_expired(uuid='e0'):
                         'content': [{'type': 'text', 'text': 'Login expired · Please run /login'}]}}
 
 
+def login_unsaved(uuid='e0'):
+    """The error Claude Code 2.1.333 writes when the Keychain refuses its refreshed login."""
+    text = "Failed to refresh OAuth token: can't save to the Keychain. If locked, run `security unlock-keychain`."
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'invalid_request',
+            'apiError': 'oauth_refresh_store_refused', 'message': {
+                'model': '<synthetic>', 'stop_reason': 'stop_sequence', 'content': [{'type': 'text', 'text': text}]}}
+
+
+def timed_out(uuid='e0'):
+    """A request timeout the connection layer reports: Claude Code 2.1.333 gives it no apiError."""
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'server_error',
+            'message': {'model': '<synthetic>', 'stop_reason': 'stop_sequence',
+                        'content': [{'type': 'text', 'text': 'Request timed out'}]}}
+
+
 def stored_login(access_token):
     """`security find-generic-password -w` output for Claude's login item; 2.1.332 empties the
     tokens when it rejects a login."""
@@ -950,13 +965,47 @@ class ResumeTests(unittest.TestCase):
         return fixture
 
     def test_only_interruptions_are_resumed_and_limits_or_credits_are_left_to_the_user(self):
-        """잠자기, 연결 실패, 무응답, 스트림 멈춤, 로그인 만료만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
-        for kind in ('computer_slept', 'connection_failed', 'no_response', 'stream_idle_timeout'):
+        """잠자기, 연결 실패, 무응답, 요청 시간 초과, 스트림 멈춤, 로그인 만료, 로그인 저장 실패만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
+        for kind in ('computer_slept', 'connection_failed', 'no_response', 'request_timeout', 'stream_idle_timeout'):
             self.assertTrue(is_interruption(interruption(kind)), kind)
-        self.assertTrue(is_interruption(login_expired()))
+        for entry in (timed_out(), login_expired(), login_unsaved()):
+            self.assertTrue(is_interruption(entry), entry)
         for kind in ('usage_limit_reached', 'model_requires_usage_credits'):
             self.assertFalse(is_interruption(interruption(kind)), kind)
         self.assertFalse(is_interruption(tool_call()))
+
+    def test_a_turn_whose_login_the_keychain_refused_to_save_is_continued_once_it_can_save(self):
+        """2.1.333은 갱신한 로그인을 키체인이 저장하지 못하면(잠김) 턴을 끝낸다. 도우미는 키체인이 풀려 저장된 로그인을 읽을 수 있을 때까지 기다렸다가 이어하기 문구를 넣는다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_unsaved())
+        normal, typed_at = FakeRunner(fixture), []
+        unlocked_at = fixture.clock() + 3600
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                return stored_login('old-access')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock, locked_until=unlocked_at)
+        outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertGreaterEqual(typed_at[0], unlocked_at)
+
+    def test_an_error_the_helper_does_not_continue_is_logged_with_its_kind(self):
+        """이어하지 않는 API 오류로 끝난 턴은 그 오류 종류를 결과에 남겨, 정상 종료와 구별되게 한다."""
+        for entry, outcome in ((interruption('model_requires_usage_credits'), 'resume_skipped:model_requires_usage_credits'),
+                               (dict(interruption(), error='invalid_request', apiError=None), 'resume_skipped:invalid_request'),
+                               (user_text('계속해'), 'resume_superseded')):
+            with self.subTest(outcome=outcome):
+                fixture = self.fixture(user_text('작업해 줘'), entry)
+                runner = FakeRunner(fixture)
+
+                result = fixture.restart(runner).resume()
+
+                self.assertEqual((result, runner.typed), (outcome, []))
 
     def test_a_turn_cut_by_an_ended_login_is_continued_once_a_login_is_stored_again(self):
         """로그인 만료로 끊긴 턴은 Claude Code가 비운 로그인이 다시 저장될 때(어느 세션에서든 /login)까지 기다렸다가 이어하기 문구를 한 번 넣는다."""
