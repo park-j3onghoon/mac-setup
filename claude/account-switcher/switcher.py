@@ -45,9 +45,11 @@ def parser():
     root.add_argument('--state-dir', type=Path, default=DEFAULT_STATE)
     commands = root.add_subparsers(dest='command', required=True)
     init = commands.add_parser('init', help='create non-secret local settings')
-    init.add_argument('--primary', required=True)
-    init.add_argument('--fallback', required=True)
+    init.add_argument('--primary')
+    init.add_argument('--fallback')
     init.add_argument('--threshold', type=float, default=90)
+    init.add_argument('--refresh-executable', action='store_true',
+                      help='find the Claude Code executable again and keep the rest of the settings')
     for name in ('status', 'doctor', 'authorize', 'service-install', 'service-uninstall',
                  'measure-once', 'measure-status', 'monitor-status', 'resume', 'restore-enrollment'):
         commands.add_parser(name)
@@ -78,6 +80,16 @@ def initialize(args, state):
     executable = str(native) if native.is_file() else shutil.which('claude')
     if not executable:
         raise SwitcherError('Claude Code executable was not found')
+    if args.refresh_executable:
+        with state.lock(blocking=True):
+            config = state.load('config')
+            if not config:
+                raise SwitcherError('Run init with --primary and --fallback first')
+            state.save('config', dict(config, claude_executable=str(Path(executable).absolute())))
+        print('Updated the Claude Code executable. Restart the background service to use it.')
+        return
+    if not args.primary or not args.fallback:
+        raise SwitcherError('init needs --primary and --fallback')
     config = {'schema': 1, 'primary': email_key(args.primary), 'fallback': email_key(args.fallback),
               'threshold': args.threshold, 'poll_seconds': 60, 'settle_seconds': 45,
               'supported_version': AUDITED_VERSION,

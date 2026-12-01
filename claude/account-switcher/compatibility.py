@@ -36,6 +36,10 @@ def check(executable, config_home, accounts, previous=None, runner=None):
         raise IncompatibleLayout('Legacy Claude config layout needs a separate compatibility check')
     try:
         identity = binary_identity(executable)
+    except FileNotFoundError:
+        raise SwitcherError(f'Claude Code executable not found: {executable}. Point the configuration at '
+                            'the installed one: switcher.py init --refresh-executable') from None
+    try:
         path = Path(identity[0])
         if (previous and previous.get('binary_identity') == identity
                 and previous.get('credential_contract') == CONTRACT):

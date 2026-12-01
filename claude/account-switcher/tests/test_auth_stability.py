@@ -106,9 +106,23 @@ class AuthStabilityTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(SwitcherError):
                 validate_config(dict(self.app.config, **{key: name}))
 
+    def test_init_can_refresh_only_the_claude_executable(self):
+        """init --refresh-executable은 기존 설정에서 Claude 실행 파일 경로만 다시 찾아 고친다."""
+        self.state.save('config', dict(self.app.config, claude_executable='/gone/claude'))
+        (self.root / '.local/bin').mkdir(parents=True)
+        (self.root / '.local/bin/claude').write_text('')
+        args = switcher.parser().parse_args(['init', '--refresh-executable'])
+
+        with patch('switcher.Path.home', return_value=self.root), contextlib.redirect_stdout(io.StringIO()):
+            switcher.initialize(args, self.state)
+
+        self.assertEqual(self.state.load('config'),
+                         dict(self.app.config, claude_executable=str(self.root / '.local/bin/claude')))
+
     def test_configured_address_with_capitals_matches_the_login(self):
         """init에 대문자가 섞인 주소를 넣어도 설정에는 소문자로 남고, 같은 계정의 로그인을 설정 밖으로 보지 않는다."""
-        args = SimpleNamespace(primary='Personal@Example.com', fallback='work@example.com', threshold=95)
+        args = switcher.parser().parse_args(['init', '--primary', 'Personal@Example.com',
+                                             '--fallback', 'work@example.com', '--threshold', '95'])
         state = State(self.root / 'fresh-state')
         with patch('switcher.Path.home', return_value=self.root), \
                 patch('switcher.shutil.which', return_value=str(self.root / 'claude')), \

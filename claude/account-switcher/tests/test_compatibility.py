@@ -75,6 +75,19 @@ class CompatibilityTests(unittest.TestCase):
 
         self.assertEqual(runner.call_count, 2)
 
+    def test_missing_executable_names_its_path_and_does_not_halt(self):
+        """init이 기록한 실행 파일이 사라지면 원인 모를 호환성 실패(halt) 대신 그 경로와 고칠 명령을 알린다."""
+        from switcher import halts_keychain_work
+        missing = Path(self.tmp.name) / 'gone' / 'claude'
+
+        with self.assertRaises(SwitcherError) as raised:
+            check(str(missing), self.home, ('personal@example.com',), runner=self.runner)
+
+        self.assertIn(str(missing), str(raised.exception))
+        self.assertIn('init --refresh-executable', str(raised.exception))
+        self.assertFalse(halts_keychain_work(raised.exception, awake=lambda: True))
+        self.runner.assert_not_called()
+
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):
             check(str(self.binary), self.home, ('work@example.com',), runner=self.runner)
