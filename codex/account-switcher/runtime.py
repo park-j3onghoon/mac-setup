@@ -20,7 +20,7 @@ import time
 
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS
-from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
+from rpc import REQUEST_TIMEOUT, Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
 
 
@@ -230,7 +230,7 @@ def scan_request(client, method, params, deadline=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise UsageUnavailable('Idle scan budget exhausted')
-    result = client.request(method, params, timeout=min(30, remaining))
+    result = client.request(method, params, timeout=min(REQUEST_TIMEOUT, remaining))
     if time.monotonic() >= deadline:
         raise UsageUnavailable('Idle scan budget exhausted')
     return result

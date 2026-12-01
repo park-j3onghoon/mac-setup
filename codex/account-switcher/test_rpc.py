@@ -149,6 +149,23 @@ class RpcTest(unittest.TestCase):
         self.assertTrue(client.closed)
         self.assertLess(time.monotonic() - started, 1)
 
+    def test_budget_shortened_read_timeouts_keep_the_connection(self):
+        """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고, 기본 제한시간 초과 두 번은 닫는다."""
+        client, _ = connect()
+        self.addCleanup(client.close)
+
+        with patch('rpc.REQUEST_TIMEOUT', .1):
+            for _ in range(2):
+                with self.assertRaises(UsageUnavailable):
+                    client.request('thread/read', {'threadId': 'slow'}, timeout=.02)
+            budget_closed = client.closed
+            for _ in range(2):
+                with self.assertRaises(UsageUnavailable):
+                    client.request('thread/read', {'threadId': 'slow'}, timeout=.1)
+
+        self.assertFalse(budget_closed)
+        self.assertTrue(client.closed)
+
     def test_connection_declines_thread_event_notifications(self):
         """감독 연결은 알림을 읽지 않으므로, 하위 에이전트의 턴 전체 diff 같은 큰 알림을 받지 않겠다고 밝힌다."""
         client, socket = connect()

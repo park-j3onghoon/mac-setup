@@ -17,6 +17,7 @@ from policy import UsageUnavailable
 from unix_ws import UnixWebSocket, WRITE_TIMEOUT, write_all
 
 
+REQUEST_TIMEOUT = 30
 SERVER_REQUEST_LIMIT = 8
 HANDLER_CAPACITY = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT * 2)
 # The app-server subscribes every initialized connection to the threads it creates itself
@@ -185,7 +186,7 @@ class Rpc:
         finally:
             self.write_lock.release()
 
-    def request(self, method, params=None, timeout=30, *, cancel=None):
+    def request(self, method, params=None, timeout=REQUEST_TIMEOUT, *, cancel=None):
         deadline = time.monotonic() + timeout
         with self.lock:
             self.serial += 1
@@ -210,7 +211,8 @@ class Rpc:
                         if cancel is None or time.monotonic() >= deadline:
                             raise
             except queue.Empty as error:
-                if method.endswith(('/read', '/list', '/get')):
+                # 호출자의 남은 예산으로 줄인 제한시간을 넘긴 것은 서버가 멈췄다는 근거가 아니다.
+                if timeout >= REQUEST_TIMEOUT and method.endswith(('/read', '/list', '/get')):
                     with self.lock:
                         self.timeouts[method] = self.timeouts.get(method, 0) + 1
                         stalled = self.timeouts[method] >= 2
