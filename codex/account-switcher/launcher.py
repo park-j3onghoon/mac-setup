@@ -427,8 +427,9 @@ def main(arguments):
         # A previously started supervisor still consumes the single-file protocol.
         save(binding, RUNTIME / 'profile-registration.json')
         return 0
-    # Explicit CODEX_HOME always wins, including invocations from existing sessions.
-    if os.environ.get("CODEX_HOME"):
+    # An explicit CODEX_HOME wins. Automatic sessions' shells inherit the shared server's home, which
+    # holds no login, so codex run there chooses an account like any other.
+    if os.environ.get("CODEX_HOME") and Path(os.environ["CODEX_HOME"]) != RUNTIME:
         os.execv(str(BINARY), [str(BINARY), *arguments])
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
     local_provider = any(arg in ('--oss', '--local-provider') or arg.startswith('--local-provider=') for arg in options)

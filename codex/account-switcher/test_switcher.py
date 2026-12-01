@@ -197,6 +197,24 @@ class LauncherTest(unittest.TestCase):
                 launcher.main(["resume", "my-thread"])
         self.assertEqual(run.call_args.args[1][1:], ["resume", "my-thread"])
 
+    def test_codex_inside_an_automatic_session_chooses_a_saved_login(self):
+        """자동 세션의 셸이 물려받은 공유 서버 홈(로그인 없음)은 명시한 홈으로 보지 않고 계정을 고른다."""
+        def sample(_state, _settings, *, observed_ids):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 5, 'personal': 5}
+        with patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME)}, clear=True), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(launcher.os, "execv", side_effect=AssertionError("ran on the server home")), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["exec", "review this"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["exec", "review this"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
     def test_explicit_home_runs_even_with_broken_switcher_settings(self):
         """CODEX_HOME을 직접 준 실행은 전환기 설정을 읽지 않으므로 설정이 잘못돼도 막히지 않는다."""
         broken = UsageUnavailable("Invalid switcher setting: threshold (a number from 1 to 100)")
