@@ -327,6 +327,22 @@ class SwitcherBoundaryTest(unittest.TestCase):
         runtime.preserve_server_package(release / 'codex', self.home)
         self.assertEqual(cached.read_bytes(), b'original')
 
+    def test_new_release_is_preserved_by_cloning_without_hashing(self):
+        """새 버전 보관본은 원본과 사본을 해시하지 않고 만들며, 실행 파일과 리소스를 그대로 담는다."""
+        release = self.home / 'Caskroom/codex/2.0'
+        (release / 'bin').mkdir(parents=True)
+        (release / 'resources').mkdir()
+        (release / 'resources/voice').write_bytes(b'voice')
+        (release / 'bin/codex').write_bytes(b'server')
+        (release / 'bin/codex').chmod(0o755)
+
+        with patch.object(runtime.hashlib, 'sha256', side_effect=AssertionError('hashed the package')):
+            cached = runtime.preserve_server_package(release / 'bin/codex', self.home)
+
+        self.assertEqual((cached.read_bytes(), (cached.parents[1] / 'resources/voice').read_bytes()),
+                         (b'server', b'voice'))
+        self.assertTrue(os.access(cached, os.X_OK))
+
     def test_paused_goal_allows_update_but_active_goal_blocks(self):
         with patch.object(runtime, 'loaded_threads', return_value=[('t', {'status': {'type': 'idle'}})]):
             for status, safe in [('paused', True), ('active', False)]:

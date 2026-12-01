@@ -10,7 +10,6 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 import resource
 import select
-import shutil
 import signal
 import socket
 import struct
@@ -195,44 +194,29 @@ def preserve_server_package(binary, home):
                 info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
         return result
 
-    def digests(package, files):
-        result = {}
-        for name in files:
-            digest = hashlib.sha256()
-            with (package / name).open('rb') as stream:
-                for block in iter(lambda: stream.read(1 << 20), b''):
-                    digest.update(block)
-            result[name] = [digest.hexdigest(), (package / name).stat().st_mode]
-        return result
-
     cached, original = identity(current), identity(release)
     recorded = load(current / manifest)
-    expected = recorded.get('sha256')
-    if not isinstance(expected, dict):
-        expected = None
-    if original and expected and expected.keys() - original.keys():
-        original = None
-    if original and (not expected or original != recorded.get('source')):
-        expected = digests(release, original)
-    matches = cached and expected and (cached == recorded.get('cache') and expected == recorded.get('sha256')
-                                       or digests(current, cached) == expected)
-    if not matches:
-        if original is None:
-            raise UsageUnavailable(f"Codex package {release.name} has incomplete executables")
-        with tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
-            staging = Path(temporary)
-            staged = staging / "package"
-            shutil.copytree(release, staged)
-            copied = identity(staged)
-            if copied is None or digests(staged, copied) != expected or identity(release) != original:
-                raise UsageUnavailable(f"Codex package {release.name} changed during staging")
-            save({'sha256': expected, 'source': original, 'cache': identity(staged)}, staged / manifest)
-            if current.exists() or current.is_symlink():
-                current.rename(staging / 'replaced')
-            staged.rename(current)
-    elif original is not None and (recorded.get('source') != original or recorded.get('cache') != cached):
-        save({'sha256': expected, 'source': original, 'cache': cached}, current / manifest)
-
+    source = recorded.get('source')
+    # 기록한 그대로인 보관본은, 원본이 같거나 온전하지 않거나 기록보다 파일을 잃었으면(Homebrew가 지우는 중) 그대로 쓴다.
+    if cached and cached == recorded.get('cache') and (
+            original is None or original == source or isinstance(source, dict) and bool(source.keys() - original.keys())):
+        return current / "bin" / installed.name
+    if original is None:
+        raise UsageUnavailable(f"Codex package {release.name} has incomplete executables")
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
+        staging = Path(temporary)
+        staged = staging / "package"
+        # APFS clonefile로 블록을 공유해 복사한다. 다른 파일 시스템이면 cp가 일반 복사로 대신한다(man cp).
+        subprocess.run(['/bin/cp', '-c', '-R', str(release), str(staged)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=True)
+        copied = identity(staged)
+        sizes = {name: info[2] for name, info in original.items()}
+        if copied is None or {name: info[2] for name, info in copied.items()} != sizes or identity(release) != original:
+            raise UsageUnavailable(f"Codex package {release.name} changed during staging")
+        save({'source': original, 'cache': copied}, staged / manifest)
+        if current.exists() or current.is_symlink():
+            current.rename(staging / 'replaced')
+        staged.rename(current)
     return current / "bin" / installed.name
 
 
