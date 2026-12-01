@@ -495,8 +495,9 @@ class Proxy:
         self.held = deque()
         self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
-        # 수신 스레드 둘과 주 루프가 아래 상태를 이 잠금 아래에서만 읽고 쓴다. 수신 스레드는 메시지를 잠금 아래에서 바로
-        # 전달하고, 주 루프는 events로 깨어 1초 점검, 내부 응답, 붙잡은 메시지를 맡는다.
+        # 수신 스레드 둘과 주 루프는 프록시 상태(붙잡은 메시지, 응답 대기, 유휴 추적 등)를 이 잠금 아래에서만 읽고 쓴다.
+        # 수신 스레드는 메시지를 잠금 아래에서 바로 전달하고, 주 루프는 events로 깨어 1초 점검, 내부 응답, 붙잡은
+        # 메시지를 맡는다.
         self.state_lock = threading.Lock()
         self.events = queue.SimpleQueue()
         self.failure = None
