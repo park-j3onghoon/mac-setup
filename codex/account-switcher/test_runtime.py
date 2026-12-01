@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import resource
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -412,9 +413,11 @@ finally:
             popen.return_value.poll.return_value = 1
             with self.assertRaises(UsageUnavailable):
                 runtime.start()
-        self.assertEqual(popen.call_args.args[0][:7], [
+        arguments = popen.call_args.args[0]
+        self.assertEqual(arguments[:3] + arguments[4:8], [
             sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")), str(Path(sys.executable).resolve()),
             "app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+        self.assertEqual(popen.call_args.kwargs['pass_fds'], (int(arguments[3]),))
 
 
 # launchd의 ProcessType Background처럼 프로세스 종류를 DAEMON_BACKGROUND로 주고 같은 PID로 exec한다.
@@ -431,10 +434,13 @@ raise OSError(error, os.strerror(error))
 '''
 # 감독 자리에서 공유 서버 자리의 셸을 띄워 「Popen PID, 셸 PID, 셸 PRI, 셸이 띄운 명령의 PRI」를 출력한다.
 SUPERVISOR_STAND_IN = '''
-import subprocess, sys
+import os, subprocess, sys
 command = 'echo $$; /bin/ps -o pri= -p $$; /bin/sh -c "/bin/ps -o pri= -p \\\\$\\\\$"'
-server = subprocess.Popen([sys.executable, '-I', sys.argv[1], '/bin/sh', '-c', command],
-                          stdout=subprocess.PIPE, text=True)
+report, reported = os.pipe()
+server = subprocess.Popen([sys.executable, '-I', sys.argv[1], str(reported), '/bin/sh', '-c', command],
+                          stdout=subprocess.PIPE, text=True, pass_fds=(reported,))
+os.close(reported)
+os.close(report)
 print(server.pid, *server.stdout.read().split())
 server.wait()
 '''
@@ -481,6 +487,23 @@ class ServerPriorityTest(unittest.TestCase):
                 self.assertEqual(popen_pid, server_pid)
                 self.assertEqual((server_priority, command_priority), ("31", "31"))
 
+    def test_server_gets_the_default_handling_of_signals_python_ignores(self):
+        """Popen이 그러듯 공유 서버는 Python이 시작할 때 무시로 둔 SIGPIPE와 SIGXFSZ를 기본 처리로 받는다. 무시를
+        물려받은 셸은 그 신호를 스스로 보내도 살아남는다."""
+        helper = str(Path(__file__).with_name("normal_priority.py"))
+        for name in ('SIGPIPE', 'SIGXFSZ'):
+            with self.subTest(signal=name):
+                report, reported = os.pipe()
+                with os.fdopen(report, 'rb') as stream:
+                    server = subprocess.Popen(
+                        [sys.executable, '-I', helper, str(reported), '/bin/sh', '-c', f'kill -{name[3:]} $$; echo survived'],
+                        stdout=subprocess.PIPE, pass_fds=(reported,))
+                    os.close(reported)
+                    failure = stream.read()
+                output = server.communicate(timeout=20)[0]
+
+                self.assertEqual((failure, output, server.returncode), (b'', b'', -getattr(signal, name)))
+
 
 class PackagedRuntimeTest(unittest.TestCase):
     def test_existing_cache_missing_host_is_rebuilt_before_server_start(self):
@@ -505,6 +528,19 @@ class PackagedRuntimeTest(unittest.TestCase):
         (release / 'bin' / host.name).write_bytes(b'')
         preserve_server_package(self.binary, self.home)
         self.assertEqual(host.read_bytes(), good)
+
+    def test_server_that_cannot_be_executed_names_the_reason(self):
+        """공유 서버를 일반 우선순위로 exec하지 못하면 감독의 시작 실패에 그 이유가 남는다."""
+        self.install("0.170.0")
+        unusable = self.root / "codex-not-executable"
+        unusable.write_text("#!/bin/sh\n")
+        unusable.chmod(0o600)
+        runtime = Runtime({}, home=self.home, binary=self.binary, server_config=self.config)
+        self.addCleanup(runtime.stop)
+
+        with patch("runtime.preserve_server_package", return_value=unusable), \
+                self.assertRaisesRegex(UsageUnavailable, "did not start: .*Permission denied"):
+            runtime.start()
 
     def test_supervisor_disconnect_keeps_owned_server_available(self):
         """감독의 상태 저장 오류나 종료가 공유 서버의 대화와 도구를 종료하지 않는다."""

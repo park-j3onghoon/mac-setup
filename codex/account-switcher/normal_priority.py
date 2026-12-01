@@ -9,6 +9,7 @@ launchd는 감독을 Background 작업으로 띄우고 macOS는 그 프로세스
 
 import ctypes
 import os
+import signal
 import sys
 
 # <sys/resource.h>, <spawn.h>, xnu bsd/sys/spawn.h
@@ -20,6 +21,10 @@ POSIX_SPAWN_PROC_TYPE_DAEMON_STANDARD = 0x0300
 def exec_at_normal_priority(arguments):
     # `taskpolicy -b`처럼 물려받은 darwinbg는 이 프로세스 자신의 것이라 스스로만 풀 수 있다.
     os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+    # Python은 시작할 때 SIGPIPE와 SIGXFSZ를 무시로 두고 exec은 무시한 신호를 그대로 넘긴다.
+    # subprocess.Popen(restore_signals=True)처럼 기본 처리로 되돌려 서버와 그 명령이 물려받지 않게 한다.
+    for number in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(number, signal.SIG_DFL)
     libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     attributes = ctypes.c_void_p()
     libc.posix_spawnattr_init(ctypes.byref(attributes))
@@ -33,4 +38,12 @@ def exec_at_normal_priority(arguments):
 
 
 if __name__ == '__main__':
-    exec_at_normal_priority(sys.argv[1:])
+    # 첫 인자는 감독이 연 보고 파이프다. exec에 성공하면 닫히고(close-on-exec), 실패하면 이유를 쓰고 끝난다.
+    # 감독은 서버의 출력을 버리므로 이 파이프가 아니면 실패 이유가 남지 않는다.
+    report = int(sys.argv[1])
+    os.set_inheritable(report, False)
+    try:
+        exec_at_normal_priority(sys.argv[2:])
+    except Exception as error:
+        os.write(report, f'{type(error).__name__}: {error}'.encode())
+        raise SystemExit(1)
