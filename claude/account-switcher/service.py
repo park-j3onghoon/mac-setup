@@ -75,6 +75,13 @@ def validate_config(config):
             raise SwitcherError(str(error)) from error
 
 
+def backoff_deadline(account_limits, operation, now):
+    """The stored Retry-After deadline of an operation; 0 when now is before the request that set it,
+    which only a clock set back can cause."""
+    since = account_limits.get(operation + '_since')
+    return 0 if since is not None and now < since else account_limits.get(operation, 0)
+
+
 def request_pending(preference, runtime):
     """Whether a dashboard switch request (immediate) has not been carried out yet."""
     return preference.get('immediate') is True and preference.get('requested_at') != runtime.get('preference_at')
@@ -129,8 +136,7 @@ class Switcher:
 
     def request_metadata(self, email, operation, now, call, *args):
         now = time.time() if now is None else now
-        limits = self.state.load('api_backoff')
-        deadline = limits.get(email, {}).get(operation, 0)
+        deadline = backoff_deadline(self.state.load('api_backoff').get(email, {}), operation, now)
         if deadline > now:
             raise BackoffWait(operation, 429, deadline - now)
         # Wall-clock time, unlike time.monotonic, also counts a sleep before the answer arrived.
@@ -143,7 +149,8 @@ class Switcher:
                 with self.state.lock('api-backoff', blocking=True):
                     limits = self.state.load('api_backoff')
                     account_limits = limits.setdefault(email, {})
-                    account_limits[operation] = max(deadline, account_limits.get(operation, 0))
+                    if deadline > backoff_deadline(account_limits, operation, now):
+                        account_limits.update({operation: deadline, operation + '_since': now})
                     self.state.save('api_backoff', limits)
             raise
 
@@ -413,7 +420,7 @@ class Switcher:
             limits = self.state.load('api_backoff')
             now = time.time()
             owners = {self.account_key(entry['emailAddress']) for entry in allowed}
-            deadline = max(limits.get(owner, {}).get('profile', 0) for owner in owners)
+            deadline = max(backoff_deadline(limits.get(owner, {}), 'profile', now) for owner in owners)
             if deadline > now:
                 raise BackoffWait('profile', 429, deadline - now)
             actual = self.request_metadata('pending-recovery', 'profile', now, self.api.profile, oauth)
@@ -584,6 +591,8 @@ class Switcher:
                     raise RetryLater('Claude renewed its login; retry on the next poll')
                 self.backup_active(email, active)
         settle_until = runtime.get('settle_until', 0)
+        if settle_until - now > self.config['settle_seconds']:
+            settle_until = 0  # the clock went back after the swap
         preference = self.preference()
         immediate = request_pending(preference, runtime)
         preferred = self.account_key(preference.get('preferred'))
@@ -761,7 +770,7 @@ class Switcher:
                       and sampled_at <= reset):
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
-        deadlines = [limits.get(key, {}).get('usage', 0) for key in self.accounts]
+        deadlines = [backoff_deadline(limits.get(key, {}), 'usage', now) for key in self.accounts]
         waiting = [deadline for deadline in deadlines if deadline > now]
         if waiting and observation is None and request_pending(self.preference(), runtime):
             # The dashboard waits 45 seconds for a switch (usage.py SWITCH_TIMEOUT_SECONDS).

@@ -842,6 +842,30 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(report['errors'], {'personal@example.com': 'schema_changed',
                                             'work@example.com': 'backoff_wait'})
 
+    def test_clock_set_back_does_not_stretch_a_rate_limit_wait(self):
+        """시계를 되돌려도 저장한 조회 제한 기한은 받은 Retry-After보다 길게 기다리지 않는다."""
+        app = self.app
+        usage = app.api.usage
+        app.api.usage = rate_limited(usage, {'token-personal', 'token-work'}, 30)
+        app.tick(apply=True, now=NOW)
+        app.api.usage = usage
+
+        report = app.tick(apply=True, now=NOW - 7200)
+
+        self.assertEqual(report['errors'], {})
+        self.assertLessEqual(app.next_delay(NOW - 7200), 540)
+
+    def test_clock_set_back_does_not_stretch_the_credential_cache_wait(self):
+        """시계를 되돌려도 교체 뒤 인증 캐시 대기(settle)는 설정한 45초보다 길게 이어지지 않는다."""
+        app = self.app
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
+
+        report = app.tick(apply=True, now=NOW - 3600)
+
+        self.assertEqual((report['target'], report['switched']), ('personal@example.com', True))
+
     def test_one_rate_limited_account_does_not_pull_the_next_poll_forward(self):
         """한 계정만 조회 제한(Retry-After)을 받아도 백그라운드 조회는 정상 간격보다 앞당기지 않는다."""
         app = self.app
