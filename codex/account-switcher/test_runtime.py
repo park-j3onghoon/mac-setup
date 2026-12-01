@@ -118,6 +118,24 @@ class HomeTest(unittest.TestCase):
                 spawn.assert_not_called()
                 server.close()
 
+    def test_process_start_matches_saved_ps_values_without_running_ps(self):
+        """상태 파일에 남은 ps -o lstart 값과 같은 문자열을 ps 없이 만들고(다른 사용자의 프로세스 포함), 끝난 PID는 None이다."""
+        from runtime import process_start
+        finished = subprocess.Popen(['/usr/bin/true'])
+        finished.wait()
+        listing = subprocess.run(['/bin/ps', '-axo', 'pid=,uid='], capture_output=True, text=True, check=True).stdout
+        root = next(pid for pid, uid in map(str.split, listing.splitlines()) if uid == '0' and int(pid) > 1)
+        pids = (os.getpid(), os.getppid(), int(root))
+        saved = [subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
+                                env={'LC_ALL': 'C', 'TZ': 'UTC'}, check=True).stdout.strip() for pid in pids]
+
+        with patch('runtime.subprocess.run', side_effect=AssertionError('ran a subprocess')):
+            starts = [process_start(pid) for pid in pids]
+            gone = process_start(finished.pid)
+
+        self.assertEqual(starts, saved)
+        self.assertIsNone(gone)
+
     def test_reused_native_pid_is_not_a_live_runtime(self):
         """공유 서버 PID가 다른 프로세스에 재사용되면 살아 있다고 보지 않는다."""
         server = Runtime({})

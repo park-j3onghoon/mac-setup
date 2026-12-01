@@ -1,5 +1,6 @@
 """Own an isolated app-server; account changes stay in that server's memory."""
 
+import ctypes
 import os
 import hashlib
 import json
@@ -30,6 +31,12 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+SYSCTL = ctypes.CDLL(None, use_errno=True).sysctl
+SYSCTL.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+# macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
+# p_starttime(struct timeval)이다.
+KERN_PROC_PID = (1, 14, 1)
 # 자동 세션이 개인 홈(~/.codex)과 함께 쓰는 지침, 스킬, 훅, 실행 규칙이다.
 SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
 
@@ -43,16 +50,18 @@ class ActivityChanged(RpcNotSent):
 
 
 def process_start(pid):
-    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다."""
+    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다.
+
+    상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
+    sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
+    """
     if not isinstance(pid, int) or pid < 2:
         return None
-    try:
-        result = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)],
-                                capture_output=True, text=True, timeout=2, check=False,
-                                env={'LC_ALL': 'C', 'TZ': 'UTC'})
-    except (OSError, subprocess.TimeoutExpired):
+    info = ctypes.create_string_buffer(1024)
+    size = ctypes.c_size_t(len(info))
+    if SYSCTL((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    return time.asctime(time.gmtime(struct.unpack_from('q', info.raw)[0]))
 
 
 def peer_process(connection):
