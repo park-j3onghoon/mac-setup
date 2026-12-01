@@ -7,9 +7,15 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import threading
 import time
+
+# launchd는 감독의 stderr를 상태 폴더의 supervisor.log에 덧붙인다(service.py). 아래 import가 실패해 10초마다
+# 다시 떠도 그 파일이 1MiB를 넘겨 쌓이지 않도록 import보다 먼저 줄인다.
+if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).st_size > 1 << 20:
+    os.ftruncate(2, 0)
 
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
@@ -28,6 +34,10 @@ IMMEDIATE_REQUEST_SECONDS = 120
 STATE_REFRESH_SECONDS = 240
 # 새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 이 간격까지 늘려 다시 본다.
 UPGRADE_RETRY_LIMIT = 1800
+# 감독이 같은 이유로 거듭 실패하면 launchd가 다시 띄우는 간격을 10초에서 이 간격까지 늘린다.
+RESTART_LIMIT_SECONDS = 600
+# 앞선 실패가 이 시간 안이면 같은 이유의 연속 실패로 센다.
+FAILURE_STREAK_SECONDS = 900
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 # state.save()의 임시 파일 이름 .<JSON 파일 이름>-<pid>-<무작위>, 2026-11-19 이전 이름 .usage-<무작위>
@@ -476,32 +486,24 @@ def run_runtimes(profiles, stop, state, settings):
 
 
 def main():
+    """감독 한 번의 수명. 다시 띄워도 소용없는 설정 오류면 0으로 끝나 launchd가 다시 띄우지 않고
+    (KeepAlive SuccessfulExit=false), 그 밖에는 1로 끝나 launchd가 10초 뒤 다시 띄운다."""
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (RUNTIME / "supervisor.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            return 1
+        state = recover_state(STATE_FILE)
         try:
             settings = load_settings()
         except UsageUnavailable as error:
-            # launchd discards this process's output, so the status file carries the reason.
-            state = recover_state(STATE_FILE)
             state.update(status="failed", runtime_error=type(error).__name__, settings_error=str(error),
                          updated_at=time.time())
             save(state)
-            return
-        prepare_home(config=settings.server_config)
-        remove_orphan_temporaries(RUNTIME)
-        state = recover_state(STATE_FILE)
-        if 'active' in state:
-            state.setdefault('last_observed_active', state['active'])
-        state.update(status="starting", active=None, pid=os.getpid(),
-                     pid_start=process_start(os.getpid()), updated_at=time.time())
-        save(state)
+            return 0
         stop = threading.Event()
         heartbeat_path = RUNTIME / 'supervisor-heartbeat'
-        heartbeat_path.touch(mode=0o600)
         def heartbeat():
             while not stop.wait(25):
                 try:
@@ -509,27 +511,44 @@ def main():
                 except OSError:
                     pass
         pulse = threading.Thread(target=heartbeat, daemon=True)
-        pulse.start()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
         profiles = {}
         try:
+            prepare_home(config=settings.server_config)
+            remove_orphan_temporaries(RUNTIME)
+            if 'active' in state:
+                state.setdefault('last_observed_active', state['active'])
+            state.update(status="starting", active=None, pid=os.getpid(),
+                         pid_start=process_start(os.getpid()), updated_at=time.time())
+            save(state)
+            heartbeat_path.touch(mode=0o600)
+            pulse.start()
             bindings = registered_accounts(settings.homes, RUNTIME, state)
             profiles = {name: Profile(name, home, bindings_dir=RUNTIME, account_id=bindings.get(name))
                         for name, home in settings.homes.items()}
             run_runtimes(profiles, stop, state, settings)
         except Exception as error:
-            state.update(status="failed", runtime_error=type(error).__name__, updated_at=time.time())
+            failure = f'{type(error).__name__}: {error}'
+            repeated = (state.get('last_failure') == failure
+                        and 0 <= time.time() - state.get('last_failure_at', 0) < FAILURE_STREAK_SECONDS)
+            count = state.get('failure_count', 0) + 1 if repeated else 1
+            state.update(status="failed", runtime_error=type(error).__name__, last_failure=failure,
+                         last_failure_at=time.time(), failure_count=count, updated_at=time.time())
             save(state)
+            # launchd는 ThrottleInterval 10초 뒤 다시 띄운다. 같은 이유가 거듭되면 그 간격을 늘린다.
+            stop.wait(min(10 * 2 ** (count - 1), RESTART_LIMIT_SECONDS) - 10)
         finally:
             stop.set()
-            pulse.join()
+            if pulse.ident is not None:
+                pulse.join()
             for profile in profiles.values():
                 profile.close()
             if state.get("status") != "failed":
                 state.update(status="stopped", updated_at=time.time())
                 save(state)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

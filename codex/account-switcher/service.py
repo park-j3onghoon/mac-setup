@@ -132,10 +132,11 @@ def install_registration(destination, watch):
     configuration = {
         'Label': LABEL,
         'ProgramArguments': [str(python), str(Path(__file__).with_name('supervisor.py').resolve())],
-        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10,
+        # 감독은 다시 띄워도 소용없는 설정 오류에서만 0으로 끝나고 그때는 다시 띄우지 않는다.
+        'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
         'AbandonProcessGroup': True, 'ProcessType': 'Background',
         'EnvironmentVariables': {'PATH': '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'},
-        'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null',
+        'StandardOutPath': '/dev/null', 'StandardErrorPath': str(RUNTIME / 'supervisor.log'),
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
@@ -152,11 +153,18 @@ def install_registration(destination, watch):
         already_loaded = arguments == configuration['ProgramArguments'] and all(
             Path(path).is_file() for path in arguments)
         properties = re.search(r'^\s*properties = (.+)$', output, re.M)
-        stale = (saved != configuration or pending.exists() or properties is not None
-                 and 'keepalive' not in properties[1].lower().split(' | '))
-        if already_loaded and not stale:
-            return
+        # launchctl print는 KeepAlive {SuccessfulExit: false}를 properties가 아니라 semaphores의
+        # 「successful exit => 0」으로 보인다(macOS 26.5).
+        restarts = re.search(r'^\s*successful exit => 0\s*$', output, re.M)
+        stale = saved != configuration or pending.exists() or properties is not None and not restarts
         inactive = re.search(r'^\s*state = (?:not running|exited|waiting|spawn scheduled)\s*$', output, re.M)
+        if already_loaded and not stale:
+            if inactive and not job_pid(output):
+                # 설정 오류로 스스로 멈춘 감독은 launchd가 다시 띄우지 않으므로 이 실행이 띄운다.
+                result = launchctl('kickstart', target)
+                if result.returncode:
+                    raise UsageUnavailable(f'Could not start the stopped supervisor: status={result.returncode}')
+            return
         if already_loaded and (not inactive or job_pid(output)):
             # Reload only once launchd reports that the existing supervisor has exited.
             if not pending.exists():

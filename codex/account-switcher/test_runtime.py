@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from policy import DEFAULT_POLICY, UsageUnavailable
+from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
 from runtime import CONTINUE_PROMPT, Runtime, all_idle, prepare_home
 from state import accounts_to_read, load, poll_delay, record, save, snapshot
@@ -1602,6 +1603,42 @@ class MonitorTest(unittest.TestCase):
 
         runtime.select.assert_called_once_with('personal', force=False, reading=fresh['personal'])
 
+    def test_repeated_start_failure_is_recorded_and_restarted_less_and_less_often(self):
+        """시작 단계 실패는 이유를 상태에 남기고 1로 끝나 launchd가 다시 띄우게 하며, 같은 이유가 거듭되면 다시 띄우는 간격을 10초에서 늘린다."""
+        failure = UsageUnavailable('Cannot read checkpoint profile-bindings.json')
+        stop = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), patch('supervisor.prepare_home'), \
+                    patch('supervisor.registered_accounts', side_effect=failure), \
+                    patch('supervisor.threading', Mock(Event=Mock(return_value=stop), Thread=threading.Thread)), \
+                    patch('supervisor.signal.signal'):
+                codes = [supervisor.main() for _ in range(3)]
+            state = load(root / 'account-switcher.json')
+
+        self.assertEqual(codes, [1, 1, 1])
+        self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
+                         ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list if call.args[0] != 25], [0, 10, 30])
+
+    def test_supervisor_log_is_trimmed_before_its_imports(self):
+        """감독 코드가 import 단계에서 실패해 10초마다 다시 떠도 launchd가 덧붙이는 stderr 로그는 1MiB를 넘겨 쌓이지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy(Path(__file__).with_name('supervisor.py'), root / 'supervisor.py')
+            log = root / 'supervisor.log'
+            log.write_bytes(b'x' * (2 << 20))
+
+            with log.open('ab') as stderr:
+                result = subprocess.run([sys.executable, '-I', str(root / 'supervisor.py')],
+                                        stdin=subprocess.DEVNULL, stderr=stderr, timeout=20)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertLess(log.stat().st_size, 1 << 20)
+            self.assertIn(b'ModuleNotFoundError', log.read_bytes())
+
     def test_invalid_settings_stop_the_supervisor_with_the_reason_in_its_status(self):
         """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다."""
         reason = "Invalid switcher setting: threshold (a number from 1 to 100)"
@@ -1611,9 +1648,9 @@ class MonitorTest(unittest.TestCase):
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
                 patch("supervisor.prepare_home") as prepare:
-            supervisor.main()
+            code = supervisor.main()
 
-        self.assertEqual((saved[-1]["status"], saved[-1]["settings_error"]), ("failed", reason))
+        self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
         prepare.assert_not_called()
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
