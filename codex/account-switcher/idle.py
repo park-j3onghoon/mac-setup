@@ -929,7 +929,7 @@ class Proxy:
                 raise
             self.discoveries.pop(thread_id, None)
             parent = thread.get('parentThreadId')
-            if parent and parent not in self.idle.threads:
+            if parent and not self.owns(parent):
                 self.release_foreign(thread_id)
             elif parent and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
@@ -1159,7 +1159,7 @@ class Proxy:
         # 자식부터 회수한다. parent의 loaded 자식 검사가 끝날 때까지 parent는 유지된다.
         if method == "thread/started":
             parent = params["thread"].get("parentThreadId")
-            if parent and parent not in self.idle.threads:
+            if parent and not self.owns(parent):
                 self.release_foreign(params["thread"]["id"])
                 return
             if parent and params["thread"]["id"] not in self.idle.threads:
@@ -1172,6 +1172,13 @@ class Proxy:
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
+
+    def owns(self, thread_id):
+        """이 터미널이 추적하거나 지금 다시 여는(thread/resume 응답 전) 대화다. 재접속 직후에는 부모의 resume 응답보다
+        그 대화가 띄운 하위 에이전트의 알림이 먼저 올 수 있다."""
+        return thread_id in self.idle.threads or any(
+            method == 'thread/resume' and params.get('threadId') == thread_id
+            for method, params in self.client_requests.values())
 
     def release_foreign(self, thread_id):
         """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""

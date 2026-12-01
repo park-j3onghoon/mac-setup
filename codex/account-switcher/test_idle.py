@@ -374,6 +374,39 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(json.loads(self.client.send.call_args.args[0]), started)
         self.server.send.assert_not_called()
 
+    def test_sub_agent_of_a_thread_this_terminal_is_still_resuming_is_tracked_and_shown(self):
+        """재접속 직후처럼 터미널이 다시 여는 대화(thread/resume 응답 전)가 띄운 하위 에이전트는 남의 것으로 보지 않고
+        추적해 터미널에 전달한다."""
+        self.send_client({'id': 7, 'method': 'thread/resume', 'params': {'threadId': 'reconnected'}})
+        self.server.reset_mock()
+        started = {'method': 'thread/started', 'params': {'thread': {
+            'id': 'child', 'ephemeral': False, 'parentThreadId': 'reconnected'}}}
+
+        self.send_server(started)
+
+        self.assertEqual(self.proxy.idle.threads['child']['parent'], 'reconnected')
+        self.assertEqual(json.loads(self.client.send.call_args.args[0]), started)
+        self.server.send.assert_not_called()
+
+    def test_discovered_sub_agent_of_a_thread_this_terminal_is_still_resuming_is_tracked(self):
+        """처음 보는 하위 에이전트의 상태 알림도 그 부모를 터미널이 아직 다시 여는 중이면 조회 뒤 추적하고 구독을 놓지 않는다."""
+        self.proxy.initialized = True
+        self.send_client({'id': 7, 'method': 'thread/resume', 'params': {'threadId': 'reconnected'}})
+        self.send_server({'method': 'thread/status/changed', 'params': {
+            'threadId': 'child', 'status': {'type': 'idle'},
+        }})
+        self.proxy.inspect_idle()
+        request = json.loads(self.server.send.call_args.args[0])
+        self.server.reset_mock()
+
+        self.proxy.pending[request['id']].put({'result': {'thread': {
+            'id': 'child', 'ephemeral': False, 'parentThreadId': 'reconnected'}}})
+        self.proxy.inspect_idle()
+
+        self.assertEqual(self.proxy.idle.threads['child']['parent'], 'reconnected')
+        self.assertNotIn('thread/unsubscribe', [json.loads(call.args[0]).get('method')
+                                                for call in self.server.send.call_args_list])
+
     def test_draining_rejection_reaches_terminal_and_reports_its_server_once(self):
         """서버가 drain으로 새 턴을 거절하면 응답은 터미널에 그대로 전달하고, 그 서버를 감독에게 한 번만 알린다."""
         rejection = {"error": {"code": -32600, "message": "Server is draining; retry after reconnecting",
