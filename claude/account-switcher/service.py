@@ -505,9 +505,8 @@ class Switcher:
     def tick(self, apply=False, now=None):
         clock = time.time if now is None else (lambda: now)
         try:
+            # prepare_write checks halt.json before any write.
             with self.writer_operation() if apply else self.state.lock():
-                if apply:
-                    self.ensure_writer_enabled()
                 return self._tick_locked(apply, clock)
         except LockBusy:
             return {'observed_at': clock(), 'active': self.state.load('runtime').get('active'),
@@ -529,8 +528,10 @@ class Switcher:
                     'switch_threshold': self.config['threshold'],
                     'reason': 'waiting_for_retry_after'}
         if apply:
-            self.prepare_write(self.vault.read('__transaction__'))
-            runtime = self.state.load('runtime')
+            journal = self.vault.read('__transaction__')
+            self.prepare_write(journal)
+            if journal is not None:
+                runtime = self.state.load('runtime')
         elif self.vault.read('__transaction__') is not None:
             raise SwitcherError('A pending swap needs recovery; run once --apply')
         with self.live.locked():

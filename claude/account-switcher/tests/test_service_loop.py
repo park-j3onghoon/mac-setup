@@ -368,3 +368,18 @@ class ClaudeLockPriorityTests(unittest.TestCase):
                 inside = os.getpriority(self.PROCESS, 0)
 
             self.assertEqual((inside, os.getpriority(self.PROCESS, 0)), (0, 1))
+
+
+class PollReadTests(unittest.TestCase):
+    def test_a_normal_poll_reads_halt_and_runtime_twice_each(self):
+        """정상 주기 하나는 halt.json을 두 번(주기 앞, 쓰기 전), runtime.json을 두 번(주기 앞, 다음 대기 계산) 읽는다."""
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            app = make_app(folder)
+            app.api.percent['token-personal'] = 20
+            names = []
+            load = app.state.load
+            app.state.load = lambda name, *args: names.append(name) or load(name, *args)
+
+            tick_once(app, True, None)
+
+        self.assertEqual((names.count('halt'), names.count('runtime')), (2, 2))
