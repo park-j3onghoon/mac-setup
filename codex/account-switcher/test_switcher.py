@@ -355,6 +355,30 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
                 self.assertIn("company", notice.getvalue())
 
+    def test_session_store_commands_reach_the_automatic_sessions(self):
+        """archive·delete·unarchive·queue는 자동 세션 기록을 가진 공유 서버로 보낸다."""
+        with patch("service.ensure", return_value={"active": "company"}) as ensure, \
+             patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["-c", "model=chosen", "archive", "my-session"])
+
+        ensure.assert_called_once()
+        self.assertEqual(run.call_args.args[1][1:], [
+            "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(launcher.RUNTIME))
+
+    def test_session_store_command_for_a_chosen_account_uses_that_home(self):
+        """계정을 고른 archive는 그 계정 홈의 기록을 다룬다."""
+        with patch.dict(launcher.os.environ, {"CODEX_ACCOUNT": "company"}, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+            with self.assertRaises(SystemExit):
+                launcher.main(["archive", "my-session"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["archive", "my-session"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
         self.assertFalse(launcher.interactive(["--cd=/project", "exec", "do work"]))

@@ -33,7 +33,9 @@ SUBCOMMANDS = {
 TERMINAL = {"resume", "fork", "agents"}
 # Started on the account the usage rule selects; every other subcommand uses the company login.
 SELECTED = {"exec", "e", "review", "app-server"}
-MANAGEMENT = SUBCOMMANDS - TERMINAL - SELECTED
+# The shared server keeps the automatic sessions; these subcommands take their own --remote.
+SESSION_STORE = {"queue", "archive", "delete", "unarchive"}
+MANAGEMENT = SUBCOMMANDS - TERMINAL - SELECTED - SESSION_STORE
 # Codex Cloud tasks belong to one workspace, so browsing and applying them share the company login.
 CLOUD = {"cloud", "apply", "a"}
 # Shell commands keep the interpreter, cloud account and cluster this terminal selected. The server's
@@ -134,9 +136,9 @@ VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
                      "--local-provider", "--enable", "--disable"}
 
 
-def command_name(arguments):
+def command_position(arguments):
     skip = False
-    for argument in arguments:
+    for index, argument in enumerate(arguments):
         if skip:
             skip = False
         elif argument == "--":
@@ -144,8 +146,13 @@ def command_name(arguments):
         elif argument in VALUE_OPTIONS:
             skip = True
         elif not argument.startswith("-"):
-            return argument
+            return index
     return None
+
+
+def command_name(arguments):
+    position = command_position(arguments)
+    return None if position is None else arguments[position]
 
 
 def has_directory_option(arguments):
@@ -233,6 +240,19 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
                            *shell_overrides(), *arguments], environment)
+
+
+def launch_session_store(arguments, settings):
+    from service import ensure
+    from runtime import SOCKET
+    ensure(settings)
+    position = command_position(arguments)
+    name = arguments[position]
+    print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
+          f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
+    command = terminal_command(SOCKET)
+    os.execve(command[0], [*command, *arguments[:position + 1], "--remote", "unix://" + str(SOCKET),
+                           *arguments[position + 1:]], dict(os.environ, CODEX_HOME=str(RUNTIME)))
 
 
 def shell_overrides():
@@ -412,6 +432,8 @@ def main(arguments):
         if command_name(arguments) in CLOUD:
             print("[codex] company: Codex Cloud tasks use the company workspace. "
                   "Other: CODEX_ACCOUNT=personal codex cloud", file=sys.stderr)
+    if explicit == "auto" and command_name(arguments) in SESSION_STORE:
+        return launch_session_store(arguments, settings)
     if explicit == "auto" and interactive(arguments) and "--no-daemon" not in options:
         return launch_automatic(arguments, settings)
     if explicit != "auto":
@@ -458,7 +480,8 @@ def main(arguments):
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
-    if not local_provider and command_name(arguments) not in MANAGEMENT and not (home / "auth.json").is_file():
+    needs_login = command_name(arguments) in SELECTED or interactive(arguments)
+    if not local_provider and needs_login and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")
     environment = dict(os.environ, CODEX_HOME=str(home))
     os.execve(str(BINARY), [str(BINARY), *arguments], environment)
