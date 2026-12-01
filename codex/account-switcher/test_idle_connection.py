@@ -118,11 +118,23 @@ class ProxyConnectionTest(unittest.TestCase):
         self.listener.settimeout(3)
 
     def stop_owner(self):
+        try:
+            proxy = json.loads(self.endpoint.with_suffix('.json').read_text())['pid']
+        except (AttributeError, OSError, ValueError, KeyError):
+            proxy = None
         if self.owner.poll() is None:
             self.owner.stdin.close()
             self.owner.wait(timeout=5)
         self.owner.stdout.close()
         self.owner.stderr.close()
+        # The proxy follows its owner out and removes its own folder; let it finish before the test removes TMPDIR.
+        deadline = time.monotonic() + 5
+        while proxy and time.monotonic() < deadline:
+            try:
+                os.kill(proxy, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.02)
 
     def connect(self):
         client = UnixWebSocket(self.endpoint)
