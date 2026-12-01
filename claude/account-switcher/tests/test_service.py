@@ -825,6 +825,19 @@ class ServiceTests(unittest.TestCase):
         app.state.save('usage_request', {'requested_at': NOW + 600})
         self.assertEqual(read_tokens(NOW + 601), ['token-personal', 'token-work'])
 
+    def test_failed_fresh_read_never_switches_on_the_last_reading(self):
+        """넘어갈 수 있어 새로 읽은 쉬는 계정 조회가 실패하면, 90초 안의 지난 조회가 있어도 그 값으로 바꾸지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 95
+        app.api.usage = rate_limited(app.api.usage, {'token-work'}, 30)
+
+        report = app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched'], report['errors']),
+                         (None, False, {'work@example.com': 'http_429'}))
+
     def test_inactive_account_is_read_again_once_its_window_resets(self):
         """쉬는 계정의 마지막 조회에 있던 창이 초기화되면 540초 전이라도 다시 읽는다."""
         from switchcore.quota import Usage, Window

@@ -719,8 +719,10 @@ class Switcher:
             expiring[kept] = runtime['login_expires_soon'][kept]
         slept = clock() - now - (time.monotonic() - started) > SLEEP_GAP_SECONDS
         now = clock()
-        # An inactive account not read now still orders the earliest-reset rule by its weekly reset.
-        decision = policy.choose(order, email, {other: last, **readings} if last else readings, now)
+        # An inactive account not read now still orders the earliest-reset rule by its weekly reset. Dated
+        # 0, no rule takes that reading for a verified one: a switch uses only a reading from this cycle.
+        stored = {other: replace(last, checked_at=0)} if last else {}
+        decision = policy.choose(order, email, {**stored, **readings}, now)
         if active_error is not None:
             replaceable = (isinstance(active_error, EmptyLogin)
                            or (active_error.status == 401 and self.vault.read(email) == active))
