@@ -1074,12 +1074,16 @@ class Runtime:
                 return
         if (not turn or self.continued.get(thread_id) == turn['id'] or turn['status'] != 'failed'
                 or (turn.get('error') or {}).get('codexErrorInfo') != 'usageLimitExceeded'):
-            if turn and turn['status'] == 'completed' and not self.continuation_changed:
-                with self.activity_lock:
-                    if not self.continuation_changed:
-                        self.settled_threads[thread_id] = (client, time.monotonic() + 300)
+            if turn and turn['status'] == 'completed':
+                self.settle(thread_id, client)
             return
         if self.continuation_changed or self.rejected_continuations.get(thread_id) == [turn['id'], *period]:
+            return
+        goal = client.request('thread/goal/get', {'threadId': thread_id})['goal']
+        # 실패한 턴이 시작되기 전에 바뀐 goal 상태는 그 턴을 멈추라는 뜻이 아니다.
+        if (goal and goal['status'] not in ('active', 'usageLimited')
+                and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
+            self.settle(thread_id, client)
             return
         if client.request('thread/queue/list', {'threadId': thread_id})['data']:
             return
@@ -1087,11 +1091,6 @@ class Runtime:
         if self.continuation_changed or latest != turn:
             return
         if client.request('thread/queue/list', {'threadId': thread_id})['data'] or self.continuation_changed:
-            return
-        goal = client.request('thread/goal/get', {'threadId': thread_id})['goal']
-        # 실패한 턴이 시작되기 전에 바뀐 goal 상태는 그 턴을 멈추라는 뜻이 아니다.
-        if (goal and goal['status'] not in ('active', 'usageLimited')
-                and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
             return
         self.uncertain_continuations[thread_id] = turn['id']
         self.uncertain_periods[thread_id] = period
@@ -1131,6 +1130,12 @@ class Runtime:
             self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+
+    def settle(self, thread_id, client):
+        """이어할 일이 없다고 확인한 대화는 그 대화의 활동이 관측되기 전까지 300초 동안 다시 읽지 않는다."""
+        with self.activity_lock:
+            if not self.continuation_changed:
+                self.settled_threads[thread_id] = (client, time.monotonic() + 300)
 
     def profile_name(self, account):
         """이어하기 기록의 계정(workspace ID, 없으면 프로필 이름)을 가진 프로필."""

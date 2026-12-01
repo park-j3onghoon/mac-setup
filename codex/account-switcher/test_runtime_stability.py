@@ -195,6 +195,18 @@ class RuntimeStabilityTest(unittest.TestCase):
                 methods = [c.args[0] for c in client.request.call_args_list]
                 self.assertEqual('turn/start' in methods, continued)
 
+    def test_goal_that_keeps_a_limited_thread_paused_is_checked_first_and_remembered(self):
+        """goal이 이어하기를 막는 한도 실패 대화는 경합 확인 전에 goal로 돌아오고, 다음 배치에서는 다시 읽지 않는다."""
+        client = self.limited_client(goal={'status': 'paused', 'updatedAt': 300}, started_at=200)
+
+        self.rt.continue_thread('work', client)
+        first = [c.args[0] for c in client.request.call_args_list]
+        client.request.reset_mock()
+        self.rt.continue_thread('work', client)
+
+        self.assertEqual(first, ['thread/read', 'thread/turns/list', 'thread/goal/get'])
+        client.request.assert_not_called()
+
     def test_previous_receipt_stops_same_period_retry_after_restart(self):
         state.save({'work': {'turn_id': 'original', 'period': ['company', 0]}}, self.rt.continuation_path)
         self.rt.load_continuations()
