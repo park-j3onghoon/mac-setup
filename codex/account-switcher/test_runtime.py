@@ -1238,6 +1238,32 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(state["accounts"]["company"]["windows"]["primary"]["resets_at"], 9999)
         self.assertNotIn("reauthentication_required", state)
 
+    def test_stale_direct_sample_does_not_confirm_the_last_reset_again(self):
+        """감독이 멈춘 동안 exec가 남긴 오래된 직접 조회가 있어도 이미 확인한 초기화를 조회마다 다시 확인한 것으로 찍지 않는다."""
+        week, reset = 7 * 86400, 1_000_000
+
+        def sample(percent, resets, observed):
+            return snapshot({"accountId": "company", "rateLimits": {"primary": {
+                "usedPercent": percent, "resetsAt": resets, "windowDurationMins": 10080}}}, observed_at=observed)
+
+        clock = [reset + 3600]
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > reset + 3780
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 60)
+        runtime = Mock(active="company", policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        state = {"accounts": {"company": record(sample(50, reset - 1, reset - 60), sample(1, reset + week, reset + 5))}}
+        with tempfile.TemporaryDirectory() as directory:
+            save(sample(50, reset - 1, reset - week), Path(directory) / "direct-usage-company.json")
+            with patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.time.time", side_effect=lambda: clock[0]), \
+                 patch("supervisor.collect", side_effect=lambda _: ({"company": sample(10, reset + week, clock[0])}, {})), \
+                 patch("supervisor.poll_delay", return_value=60), patch("supervisor.save"), \
+                 patch("supervisor.preference", return_value={}):
+                monitor(runtime, {}, stop, state)
+
+        self.assertEqual(state["accounts"]["company"]["observed_at"], reset + 3780)
+        self.assertEqual(state["accounts"]["company"]["windows"]["primary"]["last_reset_confirmed_at"], reset + 5)
+
     def test_unusable_preferred_login_moves_to_the_other_account_and_asks_for_sign_in(self):
         """우선 계정의 저장 로그인을 쓸 수 없으면(파일 없음, 갱신 뒤에도 만료, 갱신 거부) 다른 계정으로 넘기고 다시 로그인하라고 남긴다."""
         for error in ("LoginUnreadable", "LoginExpired"):

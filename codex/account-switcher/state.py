@@ -126,6 +126,10 @@ def usage_history(account_id, supervisor_sample, direct_sample):
     if not saved:
         return direct_sample
     before, after = sorted((saved, direct_sample), key=lambda s: s.get('observed_at', 0))
+    if before is direct_sample:
+        # 감독 표본의 창이 더 새것이다. 지난 창을 든 직접 조회와 다시 비교하면 이미 확인한 초기화를
+        # 조회마다 새로 확인한 것으로 찍으므로, 오래된 직접 조회에서는 명시적 허용 값만 잇는다.
+        before = dict(before, windows={}, window_history={})
     after = dict(after, windows={k: dict(v) for k, v in after.get('windows', {}).items()})
     for field, blocked in (('ordinary_usage_allowed', False), ('spend_control_reached', True)):
         key = field + '_observed_at'
