@@ -1319,6 +1319,19 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed, runner.pressed),
                          ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
 
+    def test_a_question_that_focuses_stay_is_closed(self):
+        """12-01 재시작 검토 8: 백그라운드 전환을 거절한 뒤처럼 `/exit` 질문이 「Stay」에 초점을 두면, 도우미는 그 질문을 질문으로 알아보지 못해 2분을 기다리고 질문을 열어 둔 채 끝났다. 「Exit and stop tasks」가 골라져 있지 않으면 Esc로 닫는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question().replace('  ❯ 1. Exit and stop tasks', '    1. Exit and stop tasks')
+        question = question.replace('    3. Stay', '  ❯ 3. Stay')
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed), ('not_ready:background_work', ['/exit', '\x1b'], []))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()

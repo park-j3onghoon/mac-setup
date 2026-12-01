@@ -227,11 +227,16 @@ def input_ready(screen):
         r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
 
 
-def offers_stop_tasks(screen):
-    """True while the `/exit` question about background work ends the screen with its
-    「Enter to confirm」 hint and 「Exit and stop tasks」 selected."""
+def asks_about_background_work(screen):
+    """True while the `/exit` question about background work ends the screen with its 「Enter to confirm」
+    hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return STOP_TASKS_CHOICE in lines and lines[-1].startswith('Enter to confirm')
+    return BACKGROUND_QUESTION in lines and lines[-1].startswith('Enter to confirm')
+
+
+def offers_stop_tasks(screen):
+    """True while the `/exit` question about background work has 「Exit and stop tasks」 selected."""
+    return asks_about_background_work(screen) and STOP_TASKS_CHOICE in [line.strip() for line in screen.splitlines()]
 
 
 def lists_scheduled_task(screen):
@@ -1237,9 +1242,9 @@ class SelfRestart:
             if '+' in process_state(shell, self.runner)[0] and self.left(record):
                 return True
             screen = self.terminal.read_screen(self.pane, QUESTION_LINES)
-            if not offers_stop_tasks(screen):
+            if not asks_about_background_work(screen):
                 return None
-            if stop_tasks and not lists_scheduled_task(screen):
+            if stop_tasks and offers_stop_tasks(screen) and not lists_scheduled_task(screen):
                 self.terminal.press_enter(self.pane)
                 return None
             self.terminal.type_keys(self.pane, DECLINE_KEY)
