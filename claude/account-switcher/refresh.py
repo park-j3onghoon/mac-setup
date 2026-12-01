@@ -11,7 +11,6 @@ ends normally starts the count again.
 
 import contextlib
 from datetime import datetime
-import getpass
 import hashlib
 import json
 import os
@@ -22,9 +21,9 @@ import subprocess
 import time
 
 from launch_options import relaunch_command
-from macos import Keychain, KeychainError, NativeKeychain, process_arguments, system_awake
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
+# Each turn-end hook imports this module, so macos (ctypes) is imported where a helper uses it.
 
 DEFAULT_TERMINAL = 'cmux'
 ALTERNATE_PROFILE_ENV = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
@@ -834,6 +833,7 @@ class SelfRestart:
         """Exit the session and start it again from its shell with the command line of its process;
         True once the new process registers. A session exited here is quiet or stalled at a limit, so
         the `/exit` question about its background work gets 「Exit and stop tasks」."""
+        from macos import process_arguments
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
@@ -870,6 +870,7 @@ class SelfRestart:
             return 'session_ended'
 
     def _resume(self):
+        from macos import system_awake
         # The hook starts this helper as the turn fails, before Claude Code writes the error
         # entry (2026-11-24 11:17: the transcript still ended with the prompt), so look later.
         self.sleep(RESUME_GAP_SECONDS)
@@ -920,6 +921,8 @@ class SelfRestart:
     def login_stored(self):
         """True while Claude's stored login holds an access token. A locked Keychain counts as none:
         `security` would ask for its password."""
+        import getpass
+        from macos import Keychain, KeychainError, NativeKeychain
         try:
             if self.keychain is None:
                 self.keychain = Keychain(False)
