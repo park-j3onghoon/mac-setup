@@ -15,17 +15,18 @@
 
 ### 전환 규칙 `SwitchPolicy`
 
-- `choose(order, active, readings, now)`: 지금 쓸 계정. `order`는 우선 계정이 앞에 온 계정 이름 목록이고, `readings`는 이번 주기에 읽은 계정의 `quota.Usage`다. `Decision.target`이 None이면 바꾸지 않는다. Claude 서비스에서 수동 고정과 주간 자동 선택(`earliest-reset`)을 구분한다.
-- `available(usage, now)`: 그 계정으로 바꿔도 되는지. 두 전환기는 로그인을 바꾸기 직전에 이것으로 한 번 더 묻는다.
+- `choose(order, active, readings, now)`: 지금 쓸 계정. `order`는 우선 계정이 앞에 온 계정 이름 목록이고, `readings`는 이번 주기에 읽은 계정의 `quota.Usage`다. Claude 서비스는 이번 주기에 읽지 않은 쉬는 계정의 지난 조회를 조회 시각 0으로 넣는다. 규칙은 이 값을 확인된 조회로 보지 않고 `earliest-reset`의 순서에만 쓴다. `Decision.target`이 None이면 바꾸지 않는다. Claude 서비스에서 수동 고정과 주간 자동 선택(`earliest-reset`)을 구분한다.
+- `available(usage, now)`: 그 계정으로 바꿔도 되는지. 두 전환기는 로그인을 바꾸기 직전에 이것으로 한 번 더 묻는다. 막힌 지금 계정에서 넘길 때(`active_blocked`) Claude 서비스는 기준을 100%로 둔 `priority` 규칙으로 묻는다.
 - `poll_seconds(usage)`: 다음 사용량 조회까지의 초. 전환기는 `poll_interval(policy, usage)`로 물어 `LONGEST_POLL_SECONDS`(540초)를 넘지 않게 한다. 작업 대시보드가 상태 파일을 믿는 10분과 Claude 재시작 도우미가 전환을 기다리는 15분보다 짧아야 하기 때문이다.
+- `settled(order, active, readings, now)`: 한도가 초기화되기 전에는 어떤 조회도 `choose`의 답을 바꿀 수 없는지. 참이면 두 전환기는 `LONGEST_POLL_SECONDS`를 기다리고 한도가 초기화될 때마다 따로 깬다. `readings`에는 지금 계정이 아닌 계정의 지난 조회가 들 수 있다. 한도의 사용량은 초기화될 때까지 늘기만 하기 때문이다. 내장 규칙은 지금 계정이 확인된 조회로 기준 이상이고 다른 계정이 모두 넘겨받을 수 없는 선에 닿았을 때 참이다. 그 선은 `priority`가 100%이고(그 아래면 막힌 지금 계정을 넘겨받을 수 있다) `strict-priority`가 기준이다. Claude 서비스는 재로그인을 기다리는 계정을 빼고 묻는다. 계정 고정이 확인된 주기(`account_pinned`)에는 묻지 않고 가장 긴 간격을 쓴다.
 
 두 내장 규칙은 지금 두 전환기의 규칙을 그대로 옮긴 것이다. 조회 간격 계단은 같다. 기준까지 30%p 이상 남으면 540초, 15%p 이상 300초, 5%p 이상 120초, 그보다 가깝거나 사용량이 없으면 가장 짧은 간격이다(`POLL_TIERS`).
 
 | 경우 | `priority` | `strict-priority` |
 |---|---|---|
 | 우선 계정 사용량을 확인 못 함 | 지금 계정 유지 | 결정 없음 |
-| 모든 계정이 기준 이상 | 결정 없음 | 지금 계정(없으면 우선 계정) |
-| 조회 시각 | 90초 안의 조회만 믿음 | 보지 않음 |
+| 모든 계정이 기준 이상 | 결정 없음. 지금 계정이 100%이거나 잠겼으면 100% 미만이고 잠기지 않은 다른 계정 | 지금 계정(없으면 우선 계정) |
+| 조회 시각 | 90초 안의 조회만 믿음 | 90초 안이고 초기화 시각이 지나지 않은 조회만 믿음(아니면 결정 없음) |
 
 `priority`가 확인 못 한 우선 계정에서 지금 계정을 유지하는 이유는 Claude 사용량 API가 조회의 절반가량에 HTTP 429로 답해서다. 이걸 한도 도달로 읽었더니 1~2분마다 계정이 바뀌었다(2026-11-13, 36번).
 
@@ -35,9 +36,9 @@
 - `read_screen(pane, lines)`: 창의 마지막 줄들. 지금 못 읽으면 `TerminalUnavailable`을 낸다. 도우미는 기다리는 동안에는 이것을 「아직 준비 안 됨」으로 보고 다시 본다.
 - `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
 - `press_enter(pane)`: Enter만 누른다. 도우미는 `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때만 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
-- `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때 쓴다. 도우미는 `/exit` 뒤 zsh에 다시 띄울 명령을 넣을 때만 쓰고, 명령 앞에 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 키를 받지 않으면 `OSError`다.
+- `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때 쓴다. 도우미는 `/exit` 뒤 zsh에 다시 띄울 명령을 넣을 때와 `/exit`가 띄운 백그라운드 작업 선택창을 Esc로 닫을 때 쓴다. 명령 앞에는 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 키를 받지 않으면 `OSError`다.
 
-도우미는 입력창이 비었는지 마지막으로 확인한 직후에 `submit`을 부른다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남는다. 넣는 글은 코드 상수(`/restart`와 이어하기 지시)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다.
+도우미는 입력창이 비었는지 마지막으로 확인한 직후에 `submit`을 부른다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남는다. 넣는 글은 코드 상수(`/restart`, `/exit`, 이어하기 지시)와 셸이 창을 되찾은 뒤 넣는 그 세션 자신의 명령줄(따옴표로 감쌈)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다. 넣는 메서드 셋은 터미널이 요청을 거부해 아무것도 넣지 않았으면 `TerminalUnavailable`을 낸다. 넣었는지 확인하지 못했으면 다른 `OSError`를 낸다. 도우미는 `TerminalUnavailable`만 30초 동안 다시 시도한다.
 
 ## 로컬 설정
 
@@ -49,7 +50,7 @@
 {"policy": "priority", "terminal": "cmux"}
 ```
 
-서비스는 시작할 때 읽고, Stop 훅은 턴이 끝날 때마다 `terminal`을 읽는다. 훅이 모르는 터미널 이름을 만나면 아무것도 띄우지 않고 상태 폴더 `session-restarts.log`에 `config_error:terminal`을 남긴다. 파일 자체를 못 읽으면 다른 훅 오류처럼 아무것도 하지 않는다.
+서비스는 시작할 때 읽는다. `policy`가 틀리면 서비스는 시작하지 않는다. 훅만 쓰는 `terminal`이 틀리면 서비스는 시작하고 `service.log`와 `service_settings.json`의 `config_warnings`에 경고만 남긴다. Stop 훅은 턴이 끝날 때마다 `terminal`을 읽는다. 훅이 모르는 터미널 이름을 만나면 아무것도 띄우지 않고 상태 폴더 `session-restarts.log`에 `config_error:terminal`을 남긴다. 파일 자체를 못 읽으면 도우미를 띄우지 않고 `hook_error:<예외 이름>`을 남긴다. zsh의 관리 실행기는 파일을 못 읽거나 `terminal`이 틀리면 관리 없이 원래 CLI로 뜬다.
 
 ### Codex: `private/codex/account-switcher/config.json`
 
@@ -96,13 +97,13 @@ class TmuxTerminal:
         ...  # 그 창의 마지막 lines줄. 못 읽으면 TerminalUnavailable
 
     def submit(self, pane, text):
-        ...  # 글자와 Enter를 한 요청으로. 제출을 확인하지 못하면 OSError
+        ...  # 글자와 Enter를 한 요청으로. 거부되면 TerminalUnavailable, 제출을 확인하지 못하면 OSError
 
     def press_enter(self, pane):
-        ...  # Enter 하나. 키를 넣지 못하면 OSError
+        ...  # Enter 하나. 거부되면 TerminalUnavailable, 확인하지 못하면 OSError
 
     def type_keys(self, pane, keys):
-        ...  # 붙여 넣기 표시 없이 친 그대로 한 요청으로. 키를 넣지 못하면 OSError
+        ...  # 붙여 넣기 표시 없이 친 그대로 한 요청으로. 거부되면 TerminalUnavailable, 확인하지 못하면 OSError
 
 # switchcore/choices.py
 TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}
@@ -114,7 +115,7 @@ TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}
 
 switchcore 안에서는 상대 import만 쓰고 파일 경로를 만들지 않는다. Codex 폴더에 `policy.py`와 `usage.py`가 따로 있어서 맨이름 import는 폴더마다 다른 파일로 풀린다. 심링크로 불린 모듈의 `__file__`은 Codex 쪽 경로이고 `resolve()`하면 이 폴더라서, 파일 경로도 어느 쪽으로 만드느냐에 따라 달라진다. 그래서 switchcore 테스트는 두 전환기 폴더에서 모두 돌린다.
 
-Python 3.10에서도 돌아야 한다(3.11 이후 API를 쓰지 않는다). Claude 서비스는 `service-install`을 실행한 Python으로, Codex 감독은 감독을 설치한 `codex` 실행의 Python 버전으로, 훅과 Codex 실행기는 PATH의 `python3`로 돌아 버전이 서로 다를 수 있다. 테스트는 그 컴퓨터에서 쓰는 버전 모두로 돌린다.
+Python 3.10에서도 돌아야 한다(3.11 이후 API를 쓰지 않는다). Claude 서비스는 `service-install`을 실행한 Python으로, Codex 감독은 감독을 설치한 `codex` 실행의 Python 버전으로, Claude 훅은 `settings.json`의 훅 명령이 적은 Python으로, zsh의 Claude 관리 실행기는 `python@3.14`로, Codex 실행기는 PATH의 `python3`로 돌아 버전이 서로 다를 수 있다. 테스트는 그 컴퓨터에서 쓰는 버전 모두로 돌린다.
 
 ```sh
 cd "$HOME/git/mac-setup/claude/account-switcher"
