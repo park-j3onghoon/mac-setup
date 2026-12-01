@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import refresh
 import refresh_hook
 from refresh import SessionEnded, SessionUnavailable
 from storage import State, SwitcherError
@@ -333,6 +334,35 @@ class HookTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in start.call_args_list], launched)
                 if launched:
                     self.assertEqual(start.call_args.args[1]['CLAUDE_SWITCHER_REGISTRY_PID'], str(parent))
+
+    def test_torn_switch_records_do_not_stop_resuming_an_interrupted_turn(self):
+        """전환 기록이나 이 세션의 영수증이 비거나 잘려도 잠자기로 끊긴 턴의 이어하기 도우미는 띄운다."""
+        home = Path(self.tmp.name) / 'home'
+        (home / '.claude/projects/p').mkdir(parents=True)
+        (home / '.claude/sessions').mkdir(parents=True)
+        transcript = home / '.claude/projects/p/abc-123.jsonl'
+        transcript.write_text(json.dumps({'type': 'assistant', 'isApiErrorMessage': True, 'error': 'server_error',
+                                          'apiError': 'computer_slept', 'message': {'content': []}}) + '\n')
+        parent = os.getppid()
+        started = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(parent)], capture_output=True, text=True,
+                                 check=True, env={'LC_ALL': 'C', 'TZ': 'UTC'}).stdout.strip()
+        (home / '.claude/sessions' / f'{parent}.json').write_text(json.dumps({
+            'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
+            'startedAt': int(time.time() * 1000)}))
+        state = State(self.state_dir)
+        receipt = state.root / (refresh_hook.receipt_name('abc-123', 'S-1') + '.json')
+        switch = json.dumps({'since': time.time() - 60, 'generation': 1, 'notify_sessions': True})
+        for switch_record, receipt_record in (('', '{}'), (switch, '{')):
+            (state.root / 'session_refresh.json').write_text(switch_record)
+            receipt.write_text(receipt_record)
+            payload = {'session_id': 'abc-123', 'transcript_path': str(transcript)}
+            with self.subTest(switch_record=switch_record, receipt_record=receipt_record), \
+                    patch.object(refresh_hook, 'switch_pending', refresh.switch_pending), \
+                    patch('refresh_hook.Path.home', return_value=home), patch.object(refresh_hook, 'launch') as start, \
+                    patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                refresh_hook.hook()
+
+                self.assertEqual([call.args[0] for call in start.call_args_list], [['--resume', 'abc-123', 'S-1']])
 
     def test_an_unavailable_registration_starts_no_helper_and_is_logged(self):
         """훅이 등록에서 자기 세션을 확인하지 못하면 15초 뒤 session_ended로 끝날 도우미를 띄우지 않고 이유를 남긴다."""

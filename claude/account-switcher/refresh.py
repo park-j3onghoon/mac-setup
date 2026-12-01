@@ -98,7 +98,7 @@ RULE_MIN_DASHES = 10
 
 
 def record_switch(state, switched_at, generation=None):
-    previous = state.load(STATE)
+    previous = state.load_record(STATE)
     latest = previous.get('generation', 0)
     if generation is None:
         generation = latest + 1
@@ -111,7 +111,7 @@ def receipt_name(session_id, pane):
 
 
 def last_switch(state):
-    since = state.load(STATE).get('since')
+    since = state.load_record(STATE).get('since')
     return since if isinstance(since, (int, float)) else None
 
 
@@ -715,7 +715,7 @@ class SelfRestart:
         """This pane's receipt while it waits for the latest switch. A helper that dies while waiting
         leaves its receipt behind, and its gone process ended every helper of the next switch
         (2026-11-30 15:00)."""
-        receipt = self.state.load(self.receipt)
+        receipt = self.state.load_record(self.receipt)
         since = receipt.get('since')
         return receipt if (receipt.get('phase') == 'waiting' and type(since) in (int, float)
                            and since == last_switch(self.state)
@@ -740,7 +740,7 @@ class SelfRestart:
         pending = self.pending()
         if pending:
             return self.confirm(pending)
-        saved = self.state.load(self.receipt)
+        saved = self.state.load_record(self.receipt)
         if saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state):
             return 'restart_refused'
         was_limited = self.limited()
@@ -973,7 +973,7 @@ class SelfRestart:
         """Type text with Enter in one request when a last look finds the input box empty."""
         key = 'continue-' + hashlib.sha256(self.session_id.encode()).hexdigest()[:32] if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            if key and self.state.load(key).get('entry') == once_for:
+            if key and self.state.load_record(key).get('entry') == once_for:
                 return False
             if only_if and not only_if():
                 return False

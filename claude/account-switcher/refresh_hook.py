@@ -102,7 +102,6 @@ def start_helpers(payload, state):
     restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
     hint = transcript_hint(session_id, payload.get('transcript_path'))
     restart.transcript = hint
-    pending = restart.pending()
     # limited() first: needed() runs ps, which timed out when many sessions stopped at a
     # limit at once (2026-11-16 11:08).
     # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
@@ -114,7 +113,10 @@ def start_helpers(payload, state):
         limited = (isinstance(error, str) and bool(LIMIT_ERROR.search(error))
                    or restart.limited(retry_replacement=False))
         interrupted = not limited and (failed or restart.interrupted())
-        switching = pending or switch_pending(restart.state, time.time())
+        # The switch records come after the transcript: a torn one reads as no switch, and an
+        # interruption is resumed all the same.
+        switching = switch_pending(state, time.time())
+        pending = restart.pending() if switching else {}
         if not (limited or interrupted or switching):
             return
         registration = parent_registration(session_id)
@@ -311,7 +313,7 @@ def folder_changes(folder):
 
 def dispatch_switch(state):
     """Start a helper for each session started before a switch not dispatched yet; returns them."""
-    change = state.load('session_refresh')
+    change = state.load_record('session_refresh')
     since = change.get('since')
     if (not change.get('notify_sessions') or type(since) not in (int, float)
             or not 0 <= time.time() - since <= REFRESH_WINDOW_SECONDS

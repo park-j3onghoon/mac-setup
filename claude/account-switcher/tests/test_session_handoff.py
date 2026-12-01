@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -103,6 +104,36 @@ class HandoffTests(unittest.TestCase):
 
     def test_overlay_below_form_is_not_the_current_prompt(self):
         self.assertFalse(refresh.input_ready(screen() + '\nConfirm operation? [yes/no]'))
+
+    def test_a_torn_receipt_reads_as_none_and_the_helper_saves_it_again(self):
+        """비거나 잘린 영수증은 기록 없음으로 읽어 도우미가 재시작과 이어하기를 마치고, 영수증을 새로 저장한다."""
+        self.fixture.transcript(limit_error())
+        refresh.record_switch(self.fixture.state, SWITCHED_AT)
+        receipt = self.fixture.state.root / f'{self.restart.receipt}.json'
+        receipt.write_text('{')
+
+        outcome = self.restart.run()
+
+        self.assertEqual((outcome, self.runner.typed), ('restarted_and_continued', ['/restart', refresh.CONTINUE_PROMPT]))
+        self.assertEqual(json.loads(receipt.read_text())['phase'], 'restarted_and_continued')
+
+    def test_a_torn_continue_record_still_types_the_prompt_once(self):
+        """이어하기 1회 기록이 깨져 있어도 지시를 넣고 기록을 새로 남겨, 같은 끊김에 두 번 넣지 않는다."""
+        key = 'continue-' + hashlib.sha256(SESSION.encode()).hexdigest()[:32]
+        (self.fixture.state.root / f'{key}.json').write_text('{"entry": ')
+
+        typed = [self.restart.type(refresh.RESUME_PROMPT, once_for='e0') for _ in range(2)]
+
+        self.assertEqual((typed, self.runner.typed), ([True, False], [refresh.RESUME_PROMPT]))
+
+    def test_a_torn_switch_record_is_replaced_by_the_next_switch(self):
+        """전환 기록 파일이 깨져 있으면 전환 없음으로 읽고, 다음 전환이 새로 저장한다."""
+        (self.fixture.state.root / 'session_refresh.json').write_text('')
+        before = refresh.last_switch(self.fixture.state)
+
+        refresh.record_switch(self.fixture.state, SWITCHED_AT)
+
+        self.assertEqual((before, refresh.last_switch(self.fixture.state)), (None, SWITCHED_AT))
 
     def test_restart_seen_by_a_later_helper_is_continued_once(self):
         self.fixture.transcript(limit_error())
