@@ -2,21 +2,22 @@
 
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 import errno
 import json
 import math
 import socket
 import ssl
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import (Request, HTTPSHandler, HTTPRedirectHandler,
-                            ProxyHandler, build_opener)
+from urllib.parse import urlsplit
 
 from storage import SwitcherError
 from switchcore.quota import Usage, Window
 
 
+RESPONSE_LIMIT = 262144
+OAUTH_ERRORS = ('invalid_grant', 'invalid_client', 'invalid_request', 'invalid_scope',
+                'unsupported_grant_type', 'unauthorized_client')
 MODEL_LIMITS = ('seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps',
                 'seven_day_cowork', 'seven_day_omelette')
 # The window each known limits kind fills; a weekly_scoped window is named by its scope.
@@ -48,11 +49,6 @@ class SchemaChanged(ApiError):
     code = 'schema_changed'
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def epoch(value):
     if value is None:
         return None
@@ -61,6 +57,30 @@ def epoch(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError('Invalid timestamp')
     return float(value)
+
+
+def retry_seconds(value):
+    """A Retry-After header in seconds, never under 30; an HTTP date counts from now, anything else is 60."""
+    try:
+        retry = int(value)
+    except (ValueError, TypeError):
+        try:
+            retry = math.ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            retry = 60
+    return max(30, retry)
+
+
+def oauth_error_code(raw):
+    """The OAuth error code of a refused token refresh when it is a known one, never other server text."""
+    try:
+        body = json.loads(raw[:8192])
+    except ValueError:
+        return None
+    code = body.get('error') if isinstance(body, dict) else None
+    if isinstance(code, dict):
+        code = code.get('type')
+    return code if isinstance(code, str) and code in OAUTH_ERRORS else None
 
 
 def parse_usage(data, now):
@@ -131,61 +151,65 @@ def unrecognized_windows(usage):
 class Anthropic:
     ORIGINS = ('https://api.anthropic.com/', 'https://platform.claude.com/')
     CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
+    # A lookup reuses the previous lookup's connection to the same host for this long: a cycle reads both
+    # accounts back to back. A token refresh, whose lost answer costs a new login, gets a new connection.
+    REUSE_SECONDS = 30
 
     def __init__(self):
-        self.opener = build_opener(ProxyHandler({}), NoRedirect(),
-                                   HTTPSHandler(context=ssl.create_default_context()))
+        self.context = ssl.create_default_context()
+        self.kept = {}  # host -> (connection, time.monotonic() of its last answer)
+
+    def connect(self, host):
+        """A new connection. http.client reads no proxy settings and follows no redirect."""
+        return HTTPSConnection(host, timeout=5, context=self.context)
 
     def request(self, path, token=None, payload=None, operation='request'):
         if not path.startswith(self.ORIGINS):
             raise SwitcherError('Anthropic request origin is not allowed')
+        url = urlsplit(path)
         headers = {'User-Agent': 'local-claude-account-switcher/1',
                    'Content-Type': 'application/json', 'anthropic-beta': 'oauth-2025-04-20'}
         if token:
             headers['Authorization'] = 'Bearer ' + token
-        request = Request(path, data=None if payload is None else json.dumps(payload).encode(),
-                          headers=headers)
+        body = None if payload is None else json.dumps(payload).encode()
+        connection, answered_at = self.kept.pop(url.hostname, (None, 0))
+        if connection is None or body is not None or time.monotonic() - answered_at > self.REUSE_SECONDS:
+            if connection is not None:
+                connection.close()
+            connection = self.connect(url.hostname)
         try:
-            with self.opener.open(request, timeout=5) as response:
-                raw = response.read(262145)
-                if len(raw) > 262144:
-                    raise ApiError(operation + ' response too large')
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    raise SchemaChanged(operation + ' response schema')
-                return data
-        except HTTPError as exc:
-            value = exc.headers.get('Retry-After', '60')
-            try:
-                retry = int(value)
-            except (ValueError, TypeError):
-                try:
-                    retry = math.ceil(parsedate_to_datetime(value).timestamp() - time.time())
-                except (ValueError, TypeError, OverflowError, OSError):
-                    retry = 60
-            retry = max(30, retry)
-            oauth_error = None
-            if operation == 'token refresh' and exc.code == 400:
-                try:
-                    body = json.loads(exc.read(8192))
-                    code = body.get('error') if isinstance(body, dict) else None
-                    if isinstance(code, dict):
-                        code = code.get('type')
-                    if isinstance(code, str) and code in (
-                            'invalid_grant', 'invalid_client', 'invalid_request', 'invalid_scope',
-                            'unsupported_grant_type', 'unauthorized_client'):
-                        oauth_error = code
-                except (OSError, ValueError, HTTPException):
-                    pass
-            exc.close()
-            raise ApiError(operation, exc.code, retry, oauth_error) from None
-        except URLError as exc:
+            if connection.sock is None:
+                connection.connect()
+        except OSError as exc:
+            connection.close()
             error = ApiError(operation)
-            error.not_sent = (isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
-                              or getattr(exc.reason, 'errno', None) in (errno.ENETUNREACH, errno.EHOSTUNREACH))
+            error.not_sent = (isinstance(exc, (socket.gaierror, ConnectionRefusedError))
+                              or exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH))
             raise error from None
-        except (TimeoutError, OSError, ValueError, HTTPException):
+        try:
+            connection.request('GET' if body is None else 'POST', url.path, body=body, headers=headers)
+            response = connection.getresponse()
+            raw = response.read(RESPONSE_LIMIT + 1)
+        except (OSError, HTTPException):
+            connection.close()
             raise ApiError(operation) from None
+        if response.status >= 300 or len(raw) > RESPONSE_LIMIT or response.will_close:
+            connection.close()
+        else:
+            self.kept[url.hostname] = (connection, time.monotonic())
+        if response.status >= 300:
+            refused = operation == 'token refresh' and response.status == 400
+            raise ApiError(operation, response.status, retry_seconds(response.getheader('Retry-After', '60')),
+                           oauth_error_code(raw) if refused else None)
+        if len(raw) > RESPONSE_LIMIT:
+            raise ApiError(operation + ' response too large')
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ApiError(operation) from None
+        if not isinstance(data, dict):
+            raise SchemaChanged(operation + ' response schema')
+        return data
 
     def profile(self, oauth):
         data = self.request('https://api.anthropic.com/api/oauth/profile',

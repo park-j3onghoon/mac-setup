@@ -2,7 +2,6 @@ import hashlib
 import socket
 import tempfile
 from types import SimpleNamespace
-from urllib.error import URLError
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,7 +9,7 @@ from unittest.mock import Mock, patch
 from api import Anthropic, ApiError, parse_usage
 from macos import KeychainError
 import switcher
-from helpers import NOW, make_app
+from helpers import NOW, FakeConnection, make_app
 from storage import LockBusy, State, SwitcherError
 from switchcore.policy import StrictPriorityPolicy
 
@@ -112,7 +111,7 @@ class WriterConsistencyTests(unittest.TestCase):
 
     def test_definite_connect_failure_releases_rotation_reservation(self):
         api = Anthropic()
-        with patch.object(api.opener, 'open', side_effect=URLError(socket.gaierror())), \
+        with patch.object(api, 'connect', return_value=FakeConnection(connect_error=socket.gaierror())), \
                 patch.object(self.app.api, 'refresh', api.refresh), self.assertRaises(ApiError):
             self.app.refresh_inactive(self.standby, self.app.vault.read(self.standby), NOW)
         self.assertNotIn('rotation_pending', self.app.vault.read(self.standby))

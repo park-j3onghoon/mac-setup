@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-from io import BytesIO
 import os
 import re
 import tempfile
@@ -7,13 +6,11 @@ import time
 import subprocess
 import sys
 import unittest
-from urllib.error import HTTPError
-from urllib.request import Request
 from unittest.mock import patch
 
-from api import Anthropic, ApiError, NoRedirect, parse_usage
+from api import Anthropic, ApiError, parse_usage
 from switchcore.policy import PriorityPolicy
-from helpers import NOW
+from helpers import NOW, FakeConnection, FakeResponse
 from storage import RetryLater, SwitcherError, directory_lock
 from pathlib import Path
 
@@ -36,9 +33,8 @@ class ApiTests(unittest.TestCase):
         api = Anthropic()
         for code, expected in [('invalid_grant', 'invalid_grant'), ('unknown-private-value', None)]:
             with self.subTest(code=code):
-                error = HTTPError('https://platform.claude.com/v1/oauth/token', 400, '', {},
-                                  BytesIO(('{"error":"' + code + '"}').encode()))
-                with patch.object(api.opener, 'open', side_effect=error), self.assertRaises(ApiError) as ctx:
+                refused = FakeConnection(FakeResponse(400, ('{"error":"' + code + '"}').encode()))
+                with patch.object(api, 'connect', return_value=refused), self.assertRaises(ApiError) as ctx:
                     api.refresh({'refreshToken': 'fixture'}, NOW)
                 self.assertEqual(ctx.exception.oauth_error, expected)
                 self.assertNotIn(code, str(ctx.exception))
@@ -92,15 +88,28 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(PriorityPolicy(95, 60).available(reading, NOW))
 
     def test_redirect_does_not_forward_authorization(self):
-        """인증 요청이 다른 주소로 리다이렉트되면 따라가지 않는다."""
-        # given
-        request = Request('https://api.anthropic.com/api/oauth/usage',
-                          headers={'Authorization': 'Bearer test-secret'})
-        # when
-        redirected = NoRedirect().redirect_request(request, None, 302, '', {},
-                                                    'https://other.example/steal')
-        # then
-        self.assertIsNone(redirected)
+        """인증 요청이 다른 주소로 리다이렉트되면 따라가지 않고 실패로 본다."""
+        api = Anthropic()
+        redirect = FakeConnection(FakeResponse(302, b'', {'Location': 'https://other.example/steal'}))
+
+        with patch.object(api, 'connect', return_value=redirect) as connect, self.assertRaises(ApiError) as raised:
+            api.request('https://api.anthropic.com/api/oauth/usage', token='test-secret', operation='usage')
+
+        self.assertEqual((raised.exception.status, connect.call_count, len(redirect.requests)), (302, 1, 1))
+
+    def test_lookups_reuse_one_connection_and_a_refresh_gets_its_own(self):
+        """한 주기의 연이은 조회는 연결 하나를 다시 쓰고, 응답을 잃으면 재로그인이 필요한 토큰 갱신은 새 연결로 보낸다."""
+        api = Anthropic()
+        lookups = FakeConnection(FakeResponse(body=b'{"a": 1}'), FakeResponse(body=b'{"b": 2}'))
+        refresh = FakeConnection(FakeResponse(body=b'{"access_token": "fixture", "expires_in": 3600}'))
+
+        with patch.object(api, 'connect', side_effect=[lookups, refresh]) as connect:
+            api.request('https://api.anthropic.com/api/oauth/usage', token='one', operation='usage')
+            api.request('https://api.anthropic.com/api/oauth/profile', token='two', operation='profile')
+            api.refresh({'refreshToken': 'fixture-refresh'}, NOW)
+
+        self.assertEqual((connect.call_count, len(lookups.requests), refresh.requests[0][0]), (2, 2, 'POST'))
+        self.assertNotIn('Connection', lookups.requests[0][3])
 
     def test_rejects_non_anthropic_origin(self):
         """허용된 공급자 주소 밖으로 인증을 보내지 않는다."""

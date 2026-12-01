@@ -1,10 +1,9 @@
 from http.client import IncompleteRead
-from io import BytesIO
 import unittest
-from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError
+from unittest.mock import patch
 
 from api import Anthropic, ApiError, parse_usage, unrecognized_windows
+from helpers import FakeConnection, FakeResponse
 from switchcore.policy import PriorityPolicy
 from switchcore.quota import Usage, Window
 
@@ -43,16 +42,15 @@ class MetadataRegressionTests(unittest.TestCase):
 
     def test_server_backoff_is_a_lower_bound(self):
         api = Anthropic()
-        error = HTTPError('fixture', 429, 'retry', {'Retry-After': '7200'}, BytesIO())
-        with patch.object(api.opener, 'open', side_effect=error), self.assertRaises(ApiError) as raised:
+        limited = FakeConnection(FakeResponse(429, b'', {'Retry-After': '7200'}))
+        with patch.object(api, 'connect', return_value=limited), self.assertRaises(ApiError) as raised:
             api.request('https://api.anthropic.com/fixture')
         self.assertGreaterEqual(raised.exception.retry_after, 7200)
 
     def test_interrupted_chunked_transfer_is_a_metadata_error(self):
         api = Anthropic()
-        response = MagicMock()
-        response.__enter__.return_value.read.side_effect = IncompleteRead(b'')
-        with patch.object(api.opener, 'open', return_value=response), self.assertRaises(ApiError):
+        interrupted = FakeConnection(FakeResponse(error=IncompleteRead(b'')))
+        with patch.object(api, 'connect', return_value=interrupted), self.assertRaises(ApiError):
             api.request('https://api.anthropic.com/fixture')
 
     def test_polling_does_not_slow_as_the_threshold_approaches(self):
