@@ -2020,6 +2020,90 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((outcome, answering.typed), ('resume_not_ready', []))
 
 
+class ParkingTests(unittest.TestCase):
+    """12-01 P-010: 오래 기다리는 도우미는 PARK_SECONDS 뒤 기다림을 감시 프로세스에 맡기고 끝난다. 감시는 그 도우미가 하던
+    확인으로 깨울 때를 정하고, 깨운 도우미는 맡긴 자리에서 같은 기한으로 이어 가 기다리던 도우미와 같은 결과를 남긴다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def park(self, restart, run):
+        """What helper() keeps of the wait restart leaves to the watcher while run() goes on."""
+        restart.park_after = refresh.PARK_SECONDS
+        with self.assertRaises(refresh.Parked) as left:
+            run()
+        wait = left.exception
+        return json.loads(json.dumps({'site': wait.site, 'args': wait.site_args, 'deadline': wait.deadline,
+                                      'last_session': restart.last_session, 'last_resumed': restart.last_resumed}))
+
+    def take_up(self, fixture, runner, record):
+        """A helper the watcher woke for record, or the watcher's stand-in that checks it."""
+        restart = fixture.restart(runner)
+        restart.park_after = refresh.PARK_SECONDS
+        restart.parked, restart.last_session, restart.last_resumed = record, record['last_session'], record['last_resumed']
+        return restart
+
+    def test_a_restart_wait_is_left_to_the_watcher_and_taken_up_where_it_was(self):
+        """응답 중인 세션을 기다리는 도우미는 0, 3, 9, 21, 45, 75초에 보고 기다림을 맡긴다. 감시의 확인은 세션이 바쁜 동안은 깨우지 않고 쉬면 깨우며, 깨운 도우미는 그 기다림에서 이어 `/restart`를 넣는다."""
+        fixture = SessionFixture(self.tmp.name, status='busy')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'))
+        runner = FakeRunner(fixture)
+        started = fixture.clock()
+        helper = fixture.restart(runner)
+
+        record = self.park(helper, helper.run)
+        left_after = fixture.clock() - started
+        watcher = self.take_up(fixture, runner, record)
+        while_busy = watcher.parked_due(record)
+        fixture.register('idle', SWITCHED_AT - 600)
+        once_idle = watcher.parked_due(record)
+        outcome = self.take_up(fixture, runner, record).run()
+
+        self.assertEqual((record['site'], left_after, while_busy, once_idle), ('ready', 75, False, True))
+        self.assertEqual(record['deadline'], started + READY_TIMEOUT_SECONDS)
+        self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_parked_wait_ends_with_the_outcome_its_helper_would_have_logged(self):
+        """맡긴 기다림도 끝나는 때와 결과는 그대로다. 전환을 기다리던 한도 멈춤은 사용자가 이어 가면 session_ended:user_continued, 기한(8시간)이 지나면 no_switch로 끝나고, 감시는 그 둘에서 깨운다."""
+        for event, expected in (('user_continued', 'session_ended:user_continued'), ('deadline', 'no_switch')):
+            with self.subTest(event=event):
+                fixture = SessionFixture(Path(self.tmp.name) / event)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = FakeRunner(fixture)
+                helper = fixture.restart(runner)
+                record = self.park(helper, helper.run)
+                watcher = self.take_up(fixture, runner, record)
+                waiting = watcher.parked_due(record)
+                if event == 'user_continued':
+                    fixture.note(user_text('계속해 줘'))
+                    fixture.note(assistant_text('계속합니다.'))
+                else:
+                    fixture.clock.sleep(REFRESH_WINDOW_SECONDS)
+
+                due = watcher.parked_due(record)
+                outcome = self.take_up(fixture, runner, record).run()
+
+                self.assertEqual((record['site'], record['args'], waiting, due, outcome),
+                                 ('switch', {'was_limited': True}, False, True, expected))
+
+    def test_a_parked_resume_is_taken_up_without_the_gap_after_the_error(self):
+        """이어하기 도우미도 입력창 초안이 남아 있으면 기다림을 맡긴다. 감시가 깨운 도우미는 오류 뒤 30초를 다시 기다리지 않고 바로 이어하기 문구를 넣는다."""
+        fixture = SessionFixture(self.tmp.name)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+        runner = FakeRunner(fixture)
+        runner.screen_text = screen('❯ 아직 쓰는 중')
+        helper = fixture.restart(runner)
+        record = self.park(helper, helper.resume)
+        runner.screen_text = screen()
+        woke_at = fixture.clock()
+
+        outcome = self.take_up(fixture, runner, record).resume()
+
+        self.assertEqual((record['site'], outcome, runner.typed, fixture.clock()), ('resume', 'resumed', [RESUME_PROMPT], woke_at))
+
+
 class StuckSessionTests(unittest.TestCase):
     """훅이 다시 오지 않는 멈춘 세션을 찾는다(11-25 ai봇)."""
 

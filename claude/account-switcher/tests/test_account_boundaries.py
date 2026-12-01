@@ -285,11 +285,11 @@ class BoundaryTests(unittest.TestCase):
     def test_direct_stdio_mcp_servers_are_not_session_work(self):
         """Claude가 바로 띄운 stdio MCP 서버(`uv run …/mcp_server.py`와 그 python)는 입출력이 유닉스 소켓이면 작업으로 보지 않는다."""
         tree = {101: [(102, 'uv'), (103, 'caffeinate')], 102: [(104, 'python')]}
-        runner = Mock(side_effect=lambda command, **_: Mock(returncode=0, stdout=(
-            'python /fixture/mcp_server.py' if command[0] == '/bin/ps' else stdio(102, 104, kind='unix'))))
+        runner = Mock(return_value=Mock(returncode=0, stdout=stdio(102, 104, kind='unix')))
 
-        busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree, self.projects, NOW,
-                                       runner=runner)
+        with patch('macos.process_arguments', return_value=['python', '/fixture/mcp_server.py']):
+            busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree, self.projects, NOW,
+                                           runner=runner)
 
         self.assertFalse(busy)
 
@@ -303,12 +303,11 @@ class BoundaryTests(unittest.TestCase):
     def test_mcp_interpreter_is_identified_by_package_and_stdio(self):
         """node로 실행한 MCP 서버의 셸 래퍼도 작업이 없는 동안 재시작을 막지 않는다."""
         tree = {101: [(102, 'sh')], 102: [(103, 'node')]}
-        runner = Mock(side_effect=[
-            Mock(returncode=0, stdout='node /fixture/node_modules/example-mcp/server.js'),
-            Mock(returncode=0, stdout=stdio(102, 103))])
+        runner = Mock(return_value=Mock(returncode=0, stdout=stdio(102, 103)))
 
-        busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree,
-                                       self.projects, NOW, runner=runner)
+        with patch('macos.process_arguments', return_value=['node', '/fixture/node_modules/example-mcp/server.js']):
+            busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree,
+                                           self.projects, NOW, runner=runner)
 
         self.assertFalse(busy)
 
