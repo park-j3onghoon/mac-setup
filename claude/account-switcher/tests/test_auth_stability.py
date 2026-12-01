@@ -378,6 +378,23 @@ class AuthStabilityTests(unittest.TestCase):
             'checked_at': NOW - 1, 'windows': [{'percent': 10, 'resets_at': NOW}]}}})
         self.assertLessEqual(self.app.next_delay(NOW), 60)
 
+    def test_inactive_refresh_request_is_sent_outside_claude_locks(self):
+        """비활성 계정 갱신 요청은 Claude 잠금 밖에서 보내 그동안 Claude 세션의 갱신과 설정 저장을 막지 않고, 보내기 전에 rotation_pending을 남긴다."""
+        refresh = self.app.api.refresh
+        seen = []
+
+        def observe(oauth, now):
+            seen.append(((self.app.live.home / '.oauth_refresh.lock').exists(),
+                         'rotation_pending' in self.app.vault.read(self.fallback)))
+            return refresh(oauth, now)
+
+        self.app.api.refresh = observe
+
+        renewed = self.app.refresh_inactive(self.fallback, self.app.vault.read(self.fallback), NOW)
+
+        self.assertEqual(seen, [(False, True)])
+        self.assertEqual(self.app.vault.read(self.fallback), renewed)
+
     def test_busy_later_claude_lock_lets_the_earlier_ones_go_while_waiting(self):
         """뒤 잠금이 잠깐 바쁘면 앞 잠금을 놓고 몇 ms 간격부터 늘려 가며 다시 잡아, 그동안 Claude가 앞 잠금을 기다리지 않게 한다."""
         busy = Path(str(self.app.live.config) + '.lock')

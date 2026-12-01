@@ -346,17 +346,19 @@ class Switcher:
             if any(oauth.get(key) and oauth[key] == current['oauth'].get(key)
                    for key in ('accessToken', 'refreshToken')):
                 raise SwitcherError('Active and inactive credentials overlap; verify enrollment')
-            return self._rotate(email, current, now)
+            generation = refresh_generation(current)
+            if not generation:
+                raise SwitcherError('Inactive account needs a new Claude login: no refresh token')
+            self.vault.write(email, dict(current, rotation_pending=generation))
+        # Claude Code never refreshes this account's token (it is not the live login), so the request
+        # leaves Claude's locks free for its own refreshes and settings writes.
+        return self._rotate(email, current, generation, now)
 
-    def _rotate(self, email, bundle, now):
-        generation = refresh_generation(bundle)
-        if not generation:
-            raise SwitcherError('Inactive account needs a new Claude login: no refresh token')
-        self.vault.write(email, dict(bundle, rotation_pending=generation))
+    def _rotate(self, email, bundle, generation, now):
         try:
             oauth = self.request_metadata(email, 'token refresh', now, self.api.refresh, bundle['oauth'], now)
         except ApiError as error:
-            if generation and error.oauth_error == 'invalid_grant':
+            if error.oauth_error == 'invalid_grant':
                 self.vault.write(email, dict(bundle, rejected_refresh=generation))
             elif error.not_sent or (error.status and 400 <= error.status < 500 and error.status != 408):
                 self.vault.write(email, bundle)
