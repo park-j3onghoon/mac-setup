@@ -643,6 +643,10 @@ class Runtime:
         self.profiles[self.active].tokens()
         if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
+        # 대화를 하나씩 읽는 점검은 오래 걸릴 수 있고 감독은 터미널 대화의 새 턴을 보지 못한다. SIGHUP 직전에 다시
+        # 읽어, 그사이 시작된 턴이 drain 120초 뒤 끊기지 않게 교체를 미룬다(로그인 직전 재확인과 같다).
+        if not self.is_still_idle():
+            return False
         # Codex의 SIGHUP은 유휴 확인 도중 시작한 턴도 끝까지 기다린다.
         with self.activity_lock:
             if serial != self.activity_serial:

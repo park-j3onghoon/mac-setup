@@ -729,6 +729,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.binary = installed
         self.rt.pid, self.rt.pid_start = 20, 'fixture'
         self.rt.observe_account = Mock()
+        self.rt.is_still_idle = Mock(return_value=True)
         saved = {'runtime_version': '1'}
         observed = []
         def signal_sent(*args):
