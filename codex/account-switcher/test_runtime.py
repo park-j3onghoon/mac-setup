@@ -657,7 +657,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual([params["threadId"] for params in self.started()], ["parent"])
 
     def test_failed_thread_does_not_starve_later_continuations(self):
-        """앞 대화의 재개가 거절돼도 뒤 대화는 계속하며 거절된 요청만 재시도한다."""
+        """앞 대화의 재개가 거절돼도 배치는 실패하지 않고 뒤 대화를 계속하며, 거절된 대화는 같은 주기에 다시 보내지 않는다."""
         from rpc import RpcRejected
         self.answer({'bad': ('idle', LIMITED), 'good': ('idle', {
             'data': [dict(LIMITED['data'][0], id='turn-good')]})})
@@ -670,10 +670,10 @@ class ContinueTest(unittest.TestCase):
             return answer(method, params, **kwargs)
 
         self.runtime.client.request.side_effect = request
-        with self.assertRaises(UsageUnavailable):
-            self.runtime.continue_limited()
-        self.runtime.continue_limited()
-        self.assertEqual([value['threadId'] for value in self.started()], ['bad', 'good', 'bad'])
+        completed = [self.runtime.continue_batch(self.runtime.client) for _ in range(2)]
+
+        self.assertEqual(completed, [True, True])
+        self.assertEqual([value['threadId'] for value in self.started()], ['bad', 'good'])
 
     def test_continuation_batches_preserve_progress_at_the_time_budget(self):
         """예산 경계의 대화까지 다음 묶음에서 이어 처리해 어느 대화도 계속 누락되지 않는다."""

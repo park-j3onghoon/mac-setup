@@ -191,6 +191,26 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.continue_thread('work', client)
         self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
 
+    def test_rejected_continuation_is_not_resent_until_the_quota_period_or_account_changes(self):
+        """서버가 거절한 이어하기는 예외로 올리지 않고, 같은 실패 턴·계정·사용 주기로는 다시 보내지 않는다."""
+        client = self.limited_client()
+        normal = client.request.side_effect
+        def reject(method, params, **kwargs):
+            if method == 'turn/start':
+                raise rpc.RpcRejected('Codex turn/start failed')
+            return normal(method, params, **kwargs)
+        client.request.side_effect = reject
+
+        for _ in range(2):
+            self.rt.continue_thread('work', client)
+        self.rt.quota_periods['company'] = 3
+        self.rt.continue_thread('work', client)
+        self.rt.active = 'personal'
+        self.rt.continue_thread('work', client)
+
+        self.assertEqual([c.args[0] for c in client.request.call_args_list].count('turn/start'), 3)
+        self.assertEqual(state.load(self.rt.continuation_path), {})
+
     def test_unloaded_continuation_records_are_read_again_only_after_the_quota_period_changes(self):
         """언로드된 대화의 이어하기 기록은 사용 주기가 바뀔 때만 다시 읽고, 지난 주기의 실패 기록은 지운다."""
         self.rt.followups['followed'] = ['continuation', 'company', 0]

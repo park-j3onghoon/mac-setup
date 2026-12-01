@@ -331,6 +331,7 @@ class Runtime:
         self.uncertain_continuations = {}
         self.uncertain_periods = {}
         self.unloaded_periods = {}
+        self.rejected_continuations = {}
         self.continuation_error = None
         self.restore_error = None
         self.package_cleanup_error = None
@@ -1043,7 +1044,7 @@ class Runtime:
                     if not self.continuation_changed:
                         self.settled_threads[thread_id] = (client, time.monotonic() + 300)
             return
-        if self.continuation_changed:
+        if self.continuation_changed or self.rejected_continuations.get(thread_id) == [turn['id'], *period]:
             return
         if client.request('thread/queue/list', {'threadId': thread_id})['data']:
             return
@@ -1076,6 +1077,11 @@ class Runtime:
             self.continued.pop(thread_id, None)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+            if isinstance(error, RpcRejected):
+                # 서버가 같은 실패 턴·계정·사용 주기로 다시 받아 줄 근거가 없다. 서버 교체(drain) 같은
+                # 일시 거절도 있어 감독 메모리에만 두고, 새 서버나 감독 재시작 뒤에는 한 번 더 보낸다.
+                self.rejected_continuations[thread_id] = [turn['id'], *period]
+                return
             if isinstance(error, ActivityChanged):
                 return
             raise
