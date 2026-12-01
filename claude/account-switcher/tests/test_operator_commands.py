@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from api import ApiError
 from helpers import make_app
 from refresh import ALTERNATE_PROFILE_ENV
 from storage import State
@@ -137,6 +139,92 @@ class DamagedStateCommandTests(unittest.TestCase):
 
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(str(self.state.root / 'config.json'), result.stderr)
+
+
+class EnrollmentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app = make_app(temp.name)
+        self.primary, self.fallback = self.app.accounts
+        self.saved = self.app.vault.read(self.primary)
+
+    def reject(self, token):
+        profile = self.app.api.profile
+
+        def rejecting(oauth):
+            if oauth['accessToken'] == token:
+                raise ApiError('profile', 401)
+            return profile(oauth)
+
+        self.app.api.profile = rejecting
+
+    def official_login(self, *_, **__):
+        """`claude auth login` finishing in the browser as the fallback account."""
+        login = self.app.vault.read(self.fallback)
+        self.app.live.write_account(login['account'])
+        self.app.vault.active['claudeAiOauth'] = login['oauth']
+        return Mock(returncode=0)
+
+    def enroll(self):
+        with patch('switcher.subprocess.run', side_effect=self.official_login) as login, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as notes:
+            switcher.enroll(self.app, 'fallback')
+        return login, notes.getvalue()
+
+    def test_unsavable_current_login_still_opens_the_official_login(self):
+        """지금 로그인이 비었거나(accessToken '') 서버가 거절해도(profile 401) 재등록은 공식 로그인을 열고, 지금 계정의 보관본은 그대로 둔다."""
+        for damage in ('empty token', 'rejected token'):
+            with self.subTest(damage=damage):
+                self.setUp()
+                if damage == 'empty token':
+                    self.app.vault.active['claudeAiOauth'] = dict(self.saved['oauth'], accessToken='')
+                else:
+                    self.reject(self.saved['oauth']['accessToken'])
+
+                login, notes = self.enroll()
+
+                login.assert_called_once()
+                self.assertIn('could not be saved', notes)
+                self.assertEqual(self.app.vault.read(self.primary), self.saved)
+                self.assertEqual(self.app.state.load('roster')[self.fallback]['registered'], True)
+
+    def test_enrollment_waits_for_a_poll_holding_the_operation_lock(self):
+        """서비스 주기가 operation 잠금을 쥐고 있으면 재등록은 바로 실패하지 않고 풀릴 때까지 기다렸다 진행한다."""
+        poll = State(self.app.state.root).lock()
+        poll.__enter__()
+        waited = []
+
+        def sleep(seconds):
+            waited.append(seconds)
+            poll.__exit__(None, None, None)
+
+        with patch('switcher.time.sleep', side_effect=sleep):
+            login, _ = self.enroll()
+
+        self.assertEqual(len(waited), 1)
+        login.assert_called_once()
+
+    def test_capture_and_restore_wait_for_the_operation_lock_too(self):
+        """capture와 restore-enrollment도 operation 잠금을 기다린다."""
+        for command in ('capture', 'restore-enrollment'):
+            with self.subTest(command=command):
+                poll = State(self.app.state.root).lock()
+                poll.__enter__()
+                waited = []
+
+                def sleep(seconds):
+                    waited.append(seconds)
+                    poll.__exit__(None, None, None)
+
+                args = SimpleNamespace(command=command, role='primary')
+                with patch('switcher.time.sleep', side_effect=sleep), contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        switcher.run_app_command(args, self.app.state, self.app)
+                    except switcher.SwitcherError as error:
+                        self.assertEqual(str(error), 'No pending enrollment to restore')
+
+                self.assertEqual(len(waited), 1)
 
 
 if __name__ == '__main__':

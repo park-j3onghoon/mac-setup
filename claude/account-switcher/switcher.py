@@ -43,6 +43,7 @@ LABEL = 'local.claude-account-switcher'
 HALT_POLL_SECONDS = 300
 DEFAULT_STATE = Path(__file__).resolve().parents[2] / 'private/claude/account-switcher'
 ENROLL_SECONDS = 300
+OPERATION_WAIT_SECONDS = 30
 LOG_BYTES = 1024 * 1024
 RATE_LIMIT_JITTER = .1
 HEALTH_REFRESH_SECONDS = 3600
@@ -734,32 +735,75 @@ def run_state_command(args, state):
     return 0
 
 
+def waiting_writer_operation(app):
+    """The writer operation for a command run by hand. A service poll holds it through its HTTP
+    requests (up to 5 s each), so the command waits for it rather than failing."""
+    deadline = time.monotonic() + OPERATION_WAIT_SECONDS
+    while True:
+        operation = contextlib.ExitStack()
+        try:
+            operation.enter_context(app.writer_operation())
+            return operation
+        except LockBusy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.5)
+
+
+def save_current_login(app):
+    """Save the current login so that enrollment can restore it. None when it cannot be saved (an empty,
+    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays."""
+    try:
+        _, account = app.live.read()
+        return app.capture_locked(account['emailAddress'])
+    except (SwitcherError, KeychainError) as error:
+        current = read_json(app.live.config).get('oauthAccount', {}).get('emailAddress')
+        if current is not None and app.account_key(current) not in app.accounts:
+            raise
+        print(f'Current login could not be saved ({error}); its saved copy stays. '
+              'Continuing with the official login.', file=sys.stderr)
+        return None
+
+
 def enroll(app, role):
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
-    with app.writer_operation():
+    with waiting_writer_operation(app):
         app.prepare_write(app.vault.read('__transaction__'))
-        _, account = app.live.read()
-        previous = app.capture_locked(account['emailAddress'])
+        previous = save_current_login(app)
         expected = app.config[role]
+        # Without a saved login there is nothing to restore, so no recovery journal either.
         intent = {'enrollment': expected, 'previous': previous}
-        app.vault.write('__transaction__', intent)
+        if previous is not None:
+            app.vault.write('__transaction__', intent)
         try:
             result = subprocess.run([app.config['claude_executable'], 'auth', 'login',
                                      '--email', expected], timeout=ENROLL_SECONDS)
         except subprocess.TimeoutExpired:
-            app.finish_enrollment_intent(intent)
+            if previous is not None:
+                app.finish_enrollment_intent(intent)
             raise SwitcherError('Official Claude login timed out; retry enrollment') from None
         try:
-            actual = app.finish_enrollment_intent(intent)
+            actual = (app.finish_enrollment_intent(intent) if previous is not None
+                      else capture_new_login(app, expected))
         except KeychainError:
-            if account['emailAddress'] != expected:
+            if previous is None or previous['account']['emailAddress'] != expected:
                 record_switch(app.state, time.time())
             raise SwitcherError(
                 'Login completed. Run authorize once to enroll the newly saved Keychain login.') from None
         if result.returncode or actual != expected:
             raise SwitcherError(f'Login did not complete for {expected} or selected a different account')
     print(f'Enrolled {role} account. No logout was used.')
+
+
+def capture_new_login(app, expected):
+    """The account the official login left; saved when it is the expected one."""
+    with app.live.locked():
+        _, account = app.live.read()
+    actual = app.account_key(account['emailAddress'])
+    if actual == expected:
+        app.capture_locked(actual)
+    return actual
 
 
 def doctor(app):
@@ -829,16 +873,18 @@ def interpreter_status(command):
 def run_app_command(args, state, app):
     if args.command == 'authorize':
         # Only this explicit, manually invoked command may ask macOS for access.
-        _, account = app.live.read()
-        app.capture(account['emailAddress'])
+        with waiting_writer_operation(app):
+            _, account = app.live.read()
+            app.capture_locked(account['emailAddress'])
         print('Current account enrolled. Run doctor to verify access without a prompt.')
     elif args.command == 'capture':
-        app.capture(app.config[args.role])
+        with waiting_writer_operation(app):
+            app.capture_locked(app.config[args.role])
         print(f'Enrolled {args.role} account.')
     elif args.command == 'enroll':
         enroll(app, args.role)
     elif args.command == 'restore-enrollment':
-        with app.writer_operation():
+        with waiting_writer_operation(app):
             intent = app.vault.read('__transaction__')
             if not intent or not {'enrollment', 'restore'}.intersection(intent):
                 raise SwitcherError('No pending enrollment to restore')
