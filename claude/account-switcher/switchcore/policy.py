@@ -36,6 +36,12 @@ class SwitchPolicy(Protocol):
     def poll_seconds(self, usage: Usage | None) -> float:
         """Seconds until the next usage lookup, from the active account's last reading."""
 
+    def settled(self, order: Sequence[str], active: str | None, readings: Mapping[str, Usage],
+                now: float) -> bool:
+        """Whether no usage lookup before a window resets can change choose(); switchers then wait
+        LONGEST_POLL_SECONDS and wake for each reset separately. readings may hold older readings of
+        accounts other than the active one: a window only gains usage until it resets."""
+
 
 def poll_interval(policy: SwitchPolicy, usage: Usage | None) -> float:
     """Seconds until the next usage lookup under any rule, never past LONGEST_POLL_SECONDS."""
@@ -58,7 +64,8 @@ class PriorityPolicy:
     def choose(self, order, active, readings, now):
         primary, *fallbacks = order
         reading = readings.get(primary)
-        known_block = reading is not None and self.reached(reading, now, self.threshold)
+        known_block = (reading is not None and self.recent(reading, now)
+                       and self.reached(reading, now, self.threshold))
         if reading is None or (not self.verified(reading, now) and not known_block):
             return Decision(active, 'primary_unverified')
         if self.available(reading, now):
@@ -69,11 +76,24 @@ class PriorityPolicy:
                 return Decision(fallback, 'fallback_available')
         # Every account is past the threshold, which keeps the active one to avoid ping-pong; but an
         # active account at 100% or locked answers nothing while another may still have a few percent.
-        if readings.get(active) is not None and self.reached(readings[active], now, 100):
+        reading = readings.get(active)
+        if reading is not None and self.recent(reading, now) and self.reached(reading, now, 100):
             for name in order:
                 if name != active and readings.get(name) is not None and self.below(readings[name], now, 100):
                     return Decision(name, 'active_blocked')
         return Decision(None, 'no_verified_capacity')
+
+    def settled(self, order, active, readings, now):
+        reading = readings.get(active)
+        return (reading is not None and self.verified(reading, now) and not self.available(reading, now)
+                and all(name == active or (readings.get(name) is not None
+                                           and self.reached(readings[name], now, self.takeover_limit()))
+                        for name in order))
+
+    def takeover_limit(self):
+        """The usage percent at which an account other than the active one is no candidate at all:
+        below 100% choose() still moves an active account at 100% or locked to it (active_blocked)."""
+        return 100
 
     def available(self, usage, now):
         return self.below(usage, now, self.threshold)
@@ -85,17 +105,19 @@ class PriorityPolicy:
             for w in usage.windows)
 
     def reached(self, usage, now, limit):
-        """A recent reading with a window not yet reset that is locked or at `limit` percent."""
-        return 0 <= now - usage.checked_at <= self.max_age and any(
-            (w.blocked or (w.percent is not None and w.percent >= limit))
-            and (w.resets_at is None or w.resets_at > now) for w in usage.windows)
+        """A window not yet reset is locked or at `limit` percent."""
+        return any((w.blocked or (w.percent is not None and w.percent >= limit))
+                   and (w.resets_at is None or w.resets_at > now) for w in usage.windows)
+
+    def recent(self, usage, now):
+        return 0 <= now - usage.checked_at <= self.max_age
 
     def poll_seconds(self, usage):
         return _tiered_poll_seconds(usage, self.threshold, self.shortest_poll)
 
     def verified(self, usage, now):
         """A reading from the last max_age seconds that reports every window's percentage."""
-        return (bool(usage.windows) and 0 <= now - usage.checked_at <= self.max_age
+        return (bool(usage.windows) and self.recent(usage, now)
                 and all(w.percent is not None for w in usage.windows))
 
 
@@ -116,6 +138,9 @@ class StrictPriorityPolicy(PriorityPolicy):
             if self.available(reading, now):
                 return Decision(name, 'available')
         return Decision(active or order[0], 'all_at_threshold')
+
+    def takeover_limit(self):
+        return self.threshold
 
 
 

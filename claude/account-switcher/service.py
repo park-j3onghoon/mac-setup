@@ -13,7 +13,7 @@ from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
-from switchcore.policy import POLICIES, Decision, PriorityPolicy, poll_interval
+from switchcore.policy import LONGEST_POLL_SECONDS, POLICIES, Decision, PriorityPolicy, poll_interval
 from switchcore.quota import Usage, Window
 from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
@@ -693,7 +693,8 @@ class Switcher:
         # A failed lookup keeps the last windows (marked stale); they still tell how close the
         # account is, so 429 answers do not shrink the interval.
         active = saved_usage(runtime.get('usage', {}).get(runtime.get('active')))
-        wake = now + poll_interval(self.policy, active)
+        settled = runtime.get('reason') == 'account_pinned' or self.settled(runtime, now)
+        wake = now + (LONGEST_POLL_SECONDS if settled else poll_interval(self.policy, active))
         if runtime.get('reason') == 'slept_during_poll':
             wake = now
         if 'saved_credential_unavailable' in runtime.get('errors', {}).values():
@@ -719,3 +720,11 @@ class Switcher:
         # Metadata 429/network failures must not become a tight polling loop.
         wake = max(wake, runtime.get('retry_after', 0))
         return max(2, wake - now)
+
+    def settled(self, runtime, now):
+        """Whether no lookup before a window resets can change the automatic rule's decision. An account
+        waiting for a new login can take over only after the operator logs in."""
+        waiting = runtime.get('reauthentication_required', [])
+        readings = {email: saved_usage(value) for email, value in runtime.get('usage', {}).items()}
+        return self.policy.settled([e for e in self.accounts if e not in waiting], runtime.get('active'),
+                                   readings, now)

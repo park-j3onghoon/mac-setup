@@ -55,6 +55,15 @@ class StateTest(unittest.TestCase):
                 accounts = {"company": usage(percent, later, 100), "personal": usage(95, later, 100)}
                 self.assertEqual(poll_delay(accounts, active="company", now=100), seconds)
 
+    def test_every_account_past_the_threshold_waits_the_longest_interval(self):
+        """두 계정이 모두 기준 이상이면 초기화 전에는 결정이 바뀌지 않아 가장 긴 간격(그보다 이른 초기화는 그때)으로 조회한다."""
+        later = 10_000_000
+        accounts = {"company": usage(100, later, 100), "personal": usage(94, later, 100)}
+
+        delays = [poll_delay(accounts, active=active, now=100) for active in ("personal", "company")]
+
+        self.assertEqual(delays, [540, 540])
+
     def test_blocked_active_account_is_checked_again_at_the_shortest_interval(self):
         """사용 차단을 받은 지금 계정은 창 사용률이 낮아도 가장 짧은 간격으로 다시 본다."""
         later = 10_000_000

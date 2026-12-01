@@ -1,3 +1,4 @@
+import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -697,6 +698,38 @@ class ServiceTests(unittest.TestCase):
         delay = app.next_delay(NOW)
         # then
         self.assertEqual(delay, 540)
+
+    def test_polls_wait_the_longest_interval_while_no_switch_can_happen(self):
+        """계정 고정 중이거나, 다른 계정이 막혔거나 재로그인이 필요해 넘길 곳이 없으면 가장 긴 간격으로 조회한다."""
+        def pinned(app):
+            app.state.save('preference', {'preferred': 'personal@example.com', 'requested_at': NOW})
+
+        def other_blocked(app):
+            app.api.percent['token-work'] = 100
+
+        def other_needs_login(app):
+            saved = app.vault.read('work@example.com')
+            saved['rotation_pending'] = hashlib.sha256(saved['oauth']['refreshToken'].encode()).hexdigest()
+            app.vault.write('work@example.com', saved)
+
+        for case in (pinned, other_blocked, other_needs_login):
+            with self.subTest(case=case.__name__), tempfile.TemporaryDirectory() as folder:
+                app = make_app(folder)
+                app.api.percent['token-personal'] = 97
+                case(app)
+
+                app.tick(apply=True, now=NOW)
+
+                self.assertEqual(app.next_delay(NOW), 540)
+
+    def test_accounts_past_the_threshold_keep_short_polls_while_one_could_take_over(self):
+        """두 계정이 기준 이상이어도 다른 계정이 막히지 않았으면 지금 계정이 막히는 때를 잡도록 짧은 간격을 유지한다."""
+        app = self.app
+        app.api.percent.update({'token-personal': 97, 'token-work': 96})
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.next_delay(NOW), 60)
 
     def test_one_rate_limited_account_does_not_pull_the_next_poll_forward(self):
         """한 계정만 조회 제한(Retry-After)을 받아도 백그라운드 조회는 정상 간격보다 앞당기지 않는다."""

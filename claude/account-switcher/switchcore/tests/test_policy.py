@@ -102,6 +102,29 @@ class PolicyTests(unittest.TestCase):
 
                 self.assertEqual(result, Decision(None, 'no_verified_capacity'))
 
+    def test_lookups_settle_when_no_account_could_take_over_before_a_reset(self):
+        """지금 계정이 기준 이상이고 다른 계정은 100%나 잠금이면(그 전 조회여도 초기화 전이면) 초기화 전에는 결정이 바뀌지 않는다."""
+        policy = PriorityPolicy(95, 60)
+        cases = ((usage(97), usage(100, checked=NOW - 400), True),
+                 (usage(97), usage(20, weekly=96), False),
+                 (usage(20), usage(100), False),
+                 (usage(97, checked=NOW - 91), usage(100), False))
+        for active, other, expected in cases:
+            with self.subTest(active=active, other=other):
+                readings = {'personal': active, 'work': other}
+
+                result = policy.settled(('personal', 'work'), 'personal', readings, NOW)
+
+                self.assertEqual(result, expected)
+
+    def test_strict_priority_settles_once_every_account_is_past_the_threshold(self):
+        """strict-priority는 기준 이상 계정끼리 넘기지 않으므로 모든 계정이 기준 이상이면 초기화 전에는 결정이 바뀌지 않는다."""
+        readings = {'personal': usage(94), 'work': usage(91)}
+
+        result = StrictPriorityPolicy(90, 60).settled(('work', 'personal'), 'personal', readings, NOW)
+
+        self.assertTrue(result)
+
     def test_stale_primary_is_not_selected(self):
         """오래된 사용량으로 개인 계정이 비어 있다고 판단하지 않는다."""
         # given
