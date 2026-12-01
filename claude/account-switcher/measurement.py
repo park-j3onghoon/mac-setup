@@ -374,7 +374,7 @@ class Measurement:
         now = time.time() if now is None else now
         plan = self.state.load('monitoring')
         start = plan.get('starts_at')
-        enabled = not plan or (plan.get('status') != 'complete' and now < plan['ends_at'])
+        enabled = plan.get('status') == 'active' and now < plan['ends_at']
         changed = (self.plan_start != start and
                    (self.tokens.last_scan is not None or self.plan_start is not None
                     or (start is not None and self.previous.get('captured_at', now) < start)))

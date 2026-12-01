@@ -374,6 +374,13 @@ def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped
     return delay
 
 
+def prune_measurements(measurement):
+    try:
+        measurement.prune(time.time())
+    except (SwitcherError, OSError, ValueError) as exc:
+        log_line(monitoring_error=type(exc).__name__)
+
+
 def save_measurement_error(state, details):
     try:
         state.save('measurement_error', details)
@@ -577,10 +584,15 @@ def run(app, apply):
                             measuring.result()
                         except (OSError, ValueError, SwitcherError) as error:
                             log_line(measurement_error=type(error).__name__)
-                    overlap = threading.Event()
-                    measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
-                                               overlap=overlap, skipped=skipped)
-                    skipped = False
+                    measuring = None
+                    # Only monitor-start's plan measures; afterwards the 30-day files still expire.
+                    if app.state.load('monitoring').get('status') == 'active':
+                        overlap = threading.Event()
+                        measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
+                                                   overlap=overlap, skipped=skipped)
+                        skipped = False
+                    else:
+                        prune_measurements(measurement)
             except UnreadableStateFile as error:
                 set_aside(app.state, error)
 

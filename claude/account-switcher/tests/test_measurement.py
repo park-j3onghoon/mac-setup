@@ -183,6 +183,11 @@ class QuotaDeltaTests(unittest.TestCase):
         self.assertTrue(quota_deltas(snapshot(NOW, 98), snapshot(NOW + 60, 100))[0]['saturated'])
 
 
+def active_plan(state, start):
+    state.save('monitoring', {'schema': 1, 'status': 'active', 'starts_at': start,
+                              'ends_at': start + 14 * 86400, 'next_review_at': start + 86400})
+
+
 class MeasurementTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -190,8 +195,20 @@ class MeasurementTests(unittest.TestCase):
         self.state = State(Path(self.tmp.name) / 'state')
         self.projects = Path(self.tmp.name) / 'projects'
         self.projects.mkdir()
+        active_plan(self.state, NOW - 60)
         self.meter = Measurement(self.state, self.projects)
         self.meter.tokens = TokenTail(self.projects, NOW)
+
+    def test_nothing_is_measured_without_a_monitoring_plan(self):
+        """관측 계획이 없으면(monitor-start 전, monitoring.json 삭제) 대화 기록을 훑지 않고 측정 행도 쓰지 않는다."""
+        (self.state.root / 'monitoring.json').unlink()
+        self.meter.tokens = Mock()
+
+        row = self.meter.record(snapshot(NOW, 70), NOW)
+
+        self.assertIsNone(row)
+        self.meter.tokens.sample.assert_not_called()
+        self.assertFalse((self.state.root / 'measurements').exists())
 
     def test_history_pairs_tokens_and_usage_without_saving_content(self):
         self.meter.record(snapshot(NOW, 70), NOW)

@@ -59,13 +59,15 @@ class ServiceLoopTests(unittest.TestCase):
             return None, delay, log or PollLog()
 
         folder = StateFolder(self.mac, events)
+        self.measure = Mock(return_value=delay)
         with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
                 patch('switcher.time.time', side_effect=lambda: self.mac.wall), \
                 patch('switcher.time.monotonic', side_effect=lambda: self.mac.monotonic), \
                 patch('switcher.system_awake', side_effect=lambda: self.mac.awake), \
                 patch('switcher.StateChanges', return_value=contextlib.nullcontext(folder)), \
-                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \
-                patch('switcher.measure_and_review', return_value=delay):
+                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement') as measurement, \
+                patch('switcher.measure_and_review', self.measure):
+            self.measurement = measurement.return_value
             run(self.app, True)
         return [at - 1000 for at in self.ticks]
 
@@ -123,6 +125,18 @@ class ServiceLoopTests(unittest.TestCase):
         ticks = self.run_service(2, [(1030, self.write('halt', {}))], delay=300, log=PollLog(halted=True))
 
         self.assertEqual(ticks, [0, 30])
+
+    def test_measurement_runs_only_while_a_monitoring_plan_is_active(self):
+        """관측 계획이 없거나 끝났으면 주기마다 측정과 보고서 확인을 하지 않고 하루 한 번 오래된 기록만 지우며, 진행 중인 계획에서만 측정한다."""
+        for plan, measured in (({}, False), ({'status': 'complete'}, False), ({'status': 'active'}, True)):
+            with self.subTest(plan=plan):
+                self.ticks.clear()
+                self.app.state.save('monitoring', plan)
+
+                self.run_service(3, delay=60)
+
+                self.assertEqual(self.measure.called, measured)
+                self.assertEqual(self.measurement.prune.called, not measured)
 
     def test_new_preference_wakes_polling_but_preserves_retry_after(self):
         """새 ID 요청은 대기를 깨우되 서버가 정한 재시도 시각까지 기다린다."""
