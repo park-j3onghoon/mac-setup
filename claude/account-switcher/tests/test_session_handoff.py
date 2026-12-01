@@ -35,6 +35,18 @@ class HandoffTests(unittest.TestCase):
         self.assertLess(len(row), 8192)
         self.assertTrue(refresh.is_limit_error(json.loads(row)))
 
+    def test_a_large_record_full_of_escapes_is_skimmed_without_the_tokenizer(self):
+        """코드나 JSON이 든 큰 레코드는 API 오류 레코드가 아니면 토크나이저를 거치지 않고, 이스케이프가 32KB 읽기 경계에 걸려도 구조와 앞부분을 그대로 남긴다."""
+        head = '<task-notification>'
+        body = head + 'x' * (32768 - 60) + '"\\' + 'y' * 70000 + 'code "a\\\\b"\n' * 9000
+        raw = json.dumps({'type': 'user', 'promptSource': 'system', 'message': {'content': body}}).encode()
+
+        with patch('refresh.project', side_effect=AssertionError('tokenized a record with no API error')):
+            row = refresh.compact_record(io.BytesIO(raw), 0, len(raw))
+
+        content = json.loads(row)['message']['content']
+        self.assertEqual((content, len(row) < 8192), (body[:4096].split('\\', 1)[0], True))
+
     def test_duplicate_registrations_require_the_source_process(self):
         path = self.fixture.home / 'sessions' / '101.json'
         twin = json.loads(path.read_text())

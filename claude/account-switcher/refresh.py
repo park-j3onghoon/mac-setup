@@ -144,6 +144,7 @@ USER_STOP = '[Request interrupted by user'
 PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your message',
                 'Run /rewind to go back')
 RULE_MIN_DASHES = 10
+STRING_BODY = re.compile(br'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 
 
 def record_switch(state, switched_at, generation=None):
@@ -445,18 +446,20 @@ def compact_record(stream, start, end):
     stream.seek(start)
     if end - start <= 32768:
         return stream.read(end - start)
-    try:
-        projected = project(stream, end - start, error_record=True)
-        if projected.get('isApiErrorMessage') and projected.get('type') == 'assistant':
-            return json.dumps(projected).encode()
-    except (ValueError, UnicodeError):
-        pass
+    # Only an API error record has the key; tokenizing every large record for it cost 1 s per MB.
+    if contains(stream, start, end, b'"isApiErrorMessage"'):
+        stream.seek(start)
+        try:
+            projected = project(stream, end - start, error_record=True)
+            if projected.get('isApiErrorMessage') and projected.get('type') == 'assistant':
+                return json.dumps(projected).encode()
+        except (ValueError, UnicodeError):
+            pass
     stream.seek(start)
     result = bytearray()
     inside = escaped = False
     literal = bytearray()
     truncated = False
-    delimiters = re.compile(br'["\\]')
     while stream.tell() < end:
         data = stream.read(min(32768, end - stream.tell()))
         if not data:
@@ -481,12 +484,13 @@ def compact_record(stream, start, end):
                 pos += 1
                 escaped = False
                 continue
-            mark = delimiters.search(data, pos)
-            stop = mark.start() if mark else len(data)
+            # One C match skips the string body with its escapes up to the closing quote, the end of the
+            # chunk, or a backslash that ends the chunk (a Python step per escape cost 22~42 ms per MB).
+            stop = STRING_BODY.match(data, pos).end()
             room = 4096 - len(literal)
             literal.extend(data[pos:min(stop, pos + room)])
             truncated |= stop - pos > room
-            if not mark:
+            if stop == len(data):
                 break
             pos = stop + 1
             if data[stop] == 92:
@@ -506,6 +510,18 @@ def compact_record(stream, start, end):
                 result.append(34)
                 inside = False
     return result
+
+
+def contains(stream, start, end, needle):
+    """True when the bytes from start to end hold needle, read 32 KB at a time."""
+    stream.seek(start)
+    carried = b''
+    while stream.tell() < end:
+        chunk = carried + stream.read(min(32768, end - stream.tell()))
+        if needle in chunk:
+            return True
+        carried = chunk[1 - len(needle):]
+    return False
 
 
 def live_session(config_home, session_id, runner=subprocess.run, prior=None, ancestors=None, same_process=None):
