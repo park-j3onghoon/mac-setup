@@ -21,11 +21,9 @@ from unix_ws import UnixWebSocket
 class ProxyStartTest(unittest.TestCase):
     def test_proxy_process_returns_memory_freed_after_a_large_message(self):
         """프록시는 큰 메시지를 중계한 뒤 비운 메모리를 붙잡지 않도록 macOS malloc 절약 모드로 시작한다."""
-        with tempfile.TemporaryDirectory(prefix="idle-start-", dir="/tmp") as directory, \
-                patch.dict(os.environ, {"TMPDIR": directory}), \
-                patch("idle.subprocess.Popen", side_effect=OSError("not started")) as spawn, \
+        with patch("idle.subprocess.Popen", side_effect=OSError("not started")) as spawn, \
                 self.assertRaises(OSError):
-            start_proxy(Path(directory) / "server.sock", 900)
+            start_proxy(Path("/unused/server.sock"), 900)
 
         self.assertEqual(spawn.call_args.kwargs["env"]["MallocSpaceEfficient"], "1")
 
