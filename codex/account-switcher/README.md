@@ -68,6 +68,13 @@ CODEX_ACCOUNT=personal codex     # 개인 고정, 자동 전환 없음
   하위 에이전트(`parentThreadId`가 있는 대화)는 건너뛴다. 서버가 하위 에이전트의
   `turn/start`를 오류로 거부하고, 부모가 이어서 하면서 하위 에이전트를 다시 움직인다
   (0.169.0, 2026-11-18 실측).
+- 자동 터미널의 프록시는 한도 소진으로 턴이 실패하면 감독에 사용량 재조회를 요청한다.
+  여러 탭에서 동시에 실패하면 15초 안의 미처리 요청을 합친다. 실행 중인 일을 보호하는 기존
+  유휴 전환 규칙을 사용한다.
+- cmux에서 연 자동 세션은 계정 전환 후에도 남아 있는 Codex의 한도 증액 또는 크레딧
+  요청 창을 닫는다. 한 감시 프로세스가 전경의 자동 Codex 세션들을 찾아 공유 서버에
+  현재 계정과 잔여량을 확인한 뒤 화면 하단의 해당 창에만 Esc를 보낸다.
+  이미 열린 자동 세션에도 적용되며 이 처리는 작업을 다시 제출하지 않는다.
 - 감독이 서버와 맺은 연결은 알림을 하나도 받지 않는다(`initialize`의
   `optOutNotificationMethods`). 서버는 자기가 만든 대화(하위 에이전트)를 그때 붙어 있는
   모든 연결에 구독시킨다(0.169.0 소스 `app-server/src/lib.rs`). 2026-11-18에는 한 턴에서
@@ -129,6 +136,15 @@ Codex 서버는 SIGHUP을 받으면 새 턴 접수를 닫고 실행 중인 턴�
 `codex --account-status`에서 적용 상태를 확인할 수 있다. Claude 전환기는 기존 설치
 심링크를 따라 새 바이너리의 호환성을 확인한다. 두 명령의 zsh 연결은
 `mac/ai-cli-update.zsh`이며 Oh My Zsh custom 디렉터리에 심링크로 설치한다.
+
+launchd가 매일 06:17에 `codex update`를 한 번 실행한다(`daily_update.py`). 그 시각에 맥이
+잠들어 있었으면 깨어날 때 실행한다. Claude는 네이티브 설치의 자동 업데이트가 따로 받는다.
+
+```sh
+python3 ~/git/mac-setup/codex/account-switcher/daily_update.py   # 설치하거나 다시 설치한다 (로그: ~/Library/Logs/codex-update.log)
+launchctl print gui/$(id -u)/local.codex-update | grep -E 'runs|last exit code'   # 실행 횟수와 마지막 종료 코드
+launchctl bootout gui/$(id -u)/local.codex-update && rm ~/Library/LaunchAgents/local.codex-update.plist   # 제거
+```
 
 실행기와 새 공유 서버 시작 경로에서 열린 파일 soft limit을 4096까지 높인다.
 `--no-daemon`과 명시적인 `CODEX_HOME`도 실행기를 통과하면 적용된다.

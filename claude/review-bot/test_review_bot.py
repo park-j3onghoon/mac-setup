@@ -33,9 +33,9 @@ class Crash(Exception):
     """봇 프로세스가 그 자리에서 죽은 것처럼 실행을 끊는다."""
 
 
-def pull_request(number=7, head=HEAD, state='OPEN'):
-    return {'number': number, 'headRefOid': head, 'url': f'https://github.com/{REPO}/pull/{number}', 'state': state,
-            'title': f'PR {number}'}
+def pull_request(number=7, head=HEAD, state='OPEN', repo=REPO):
+    return {'number': number, 'headRefOid': head, 'url': f'https://github.com/{repo}/pull/{number}', 'state': state,
+            'title': f'PR {number}', 'repository': {'nameWithOwner': repo}}
 
 
 def search_node(pull, requester, requested_at, fork=False):
@@ -43,7 +43,7 @@ def search_node(pull, requester, requested_at, fork=False):
     events = [{'createdAt': '2026-11-01T00:00:00Z', 'actor': {'login': requester}, 'requestedReviewer': {}},
               {'createdAt': requested_at, 'actor': {'login': requester}, 'requestedReviewer': {'login': 'me'}}]
     return {'number': pull['number'], 'title': pull['title'], 'url': pull['url'], 'headRefOid': pull['headRefOid'],
-            'isCrossRepository': fork, 'repository': {'nameWithOwner': REPO}, 'timelineItems': {'nodes': events}}
+            'isCrossRepository': fork, 'repository': pull['repository'], 'timelineItems': {'nodes': events}}
 
 
 class ReviewBotTest(unittest.TestCase):
@@ -88,6 +88,7 @@ class ReviewBotTest(unittest.TestCase):
         self.crashes_after_post = False
         self.sent = []
         self.fetch_pages = self.patch('fetch_review_request_pages', mock.Mock(side_effect=self.search_pages))
+        self.patch('fetch_pull_review_pages', self.pull_review_pages)
         self.patch('now', lambda: self.now)
         self.patch('view_pull_request', lambda repo, number: dict(self.pulls[number]))
         self.patch('current_login', lambda: 'me')
@@ -116,6 +117,13 @@ class ReviewBotTest(unittest.TestCase):
         nodes = [search_node(self.pulls[number], **request) for number, request in self.requests.items()]
         chunks = [nodes[start:start + self.page_size] for start in range(0, len(nodes), self.page_size)] or [[]]
         return [{'data': {'search': {'nodes': chunk}}} for chunk in chunks]
+
+    def pull_review_pages(self, repo, number):
+        pull = self.pulls[number]
+        timeline = search_node(pull, **self.requests[number])['timelineItems'] if number in self.requests else {'nodes': []}
+        reviewers = [{'requestedReviewer': {'login': 'me'}}] if number in self.requests else []
+        node = {**pull, 'isDraft': False, 'timelineItems': timeline, 'reviewRequests': {'nodes': reviewers}}
+        return [{'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': node}}}]
 
     def pause(self, seconds):
         """기다리는 동안 시계를 돌리고, 읽기 요청이 와 있으면 계정 전환기처럼 두 계정을 읽어 runtime.json에 쓴다."""
@@ -158,13 +166,14 @@ class ReviewBotTest(unittest.TestCase):
             return review_bot.main(['--state-dir', str(self.state_dir), *args])
 
     def run_bot(self, auto=False):
-        return self.bot('run', '--requester', 'alice', '--requester', 'bob', *(('--auto-repo', REPO) if auto else ()))
+        return self.bot('run', *(('--auto-repo', REPO) if auto else ()))
 
     def state(self):
         return json.loads((self.state_dir / 'state.json').read_text())
 
     def entry(self, number=7):
-        return self.state()['prs'][f'{REPO}#{number}']
+        repo = self.pulls[number]['repository']['nameWithOwner']
+        return self.state()['prs'][f'{repo}#{number}']
 
     def test_draft_repo_request_becomes_a_draft_without_writing_to_github(self):
         """초안 레포 요청은 GitHub에 아무것도 올리지 않고, 초안 결과와 이어 받을 세션을 기록한다."""
@@ -188,6 +197,133 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual([review['commit_id'] for review in self.sent], [HEAD])
         self.assertEqual((entry['status'], entry['reviewUrl']), ('posted', REVIEW_URL))
         self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
+
+    def test_installed_requester_policy_keeps_both_senders_on_the_dashboard_and_posts_others(self):
+        waiting = self.requests.pop(7)
+        self.bot('install', '--draft-requester', 'Alice', '--draft-requester', 'Bob')
+        for number, sender, repo in ((7, 'ALICE', REPO), (8, 'bob', 'acme/tools'),
+                                     (9, 'charlie', 'acme/tools'), (10, None, REPO)):
+            self.pulls[number] = pull_request(number, repo=repo)
+            self.requests[number] = {**waiting, 'requester': sender}
+        args = self.register.call_args.args[0]['ProgramArguments'][2:]
+
+        review_bot.main(args)
+        review_bot.main(args)
+
+        for number in (7, 8, 10):
+            entry = self.entry(number)
+            self.assertEqual((entry['mode'], entry['status']), ('draft', 'draft'))
+            self.assertEqual(review_bot.read_draft(Path(entry['runDir']))['comments'], self.draft['comments'])
+            self.assertTrue(entry['session'])
+        self.assertEqual((self.entry(9)['mode'], self.entry(9)['status']), ('auto', 'posted'))
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_requester_policy_posts_a_critical_review_as_comments_only(self):
+        self.draft.update(event='COMMENT', body='수정이 필요합니다.')
+        self.result_line = '초안 · COMMENT · CRITICAL 1 · INFO 0'
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+        self.assertEqual(self.entry()['status'], 'posted')
+
+    def test_unposted_auto_draft_from_a_dashboard_requester_waits_after_reconfiguration(self):
+        with mock.patch.object(review_bot, 'submit_review', side_effect=Crash()), self.assertRaises(Crash):
+            self.run_bot(auto=True)
+
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertFalse(self.sent)
+        self.assertEqual((self.entry()['mode'], self.entry()['status']), ('draft', 'draft'))
+        self.assertFalse((Path(self.entry()['runDir']) / 'submission.json').exists())
+        self.run_claude.assert_called_once()
+
+    def test_uncertain_submission_from_a_dashboard_requester_only_waits_for_verification(self):
+        self.send_failures = [Crash()]
+        with self.assertRaises(Crash):
+            self.run_bot(auto=True)
+
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual((self.entry()['mode'], self.entry()['status']), ('draft', 'draft'))
+        self.assertTrue((Path(self.entry()['runDir']) / 'submission.json').is_file())
+
+    def test_new_direct_request_during_review_is_routed_to_its_sender_even_in_the_same_second(self):
+        def replace_request(*args):
+            self.requests[7]['requester'] = 'bob'
+            return self.claude(*args)
+
+        self.run_claude.side_effect = replace_request
+        self.bot('run', '--draft-requester', 'bob')
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertFalse(self.sent)
+        entry = self.entry()
+        self.assertEqual((entry['requester'], entry['status'], entry['mode']), ('bob', 'draft', 'draft'))
+
+    def test_dashboard_requester_gets_a_full_draft_when_requesting_an_already_reviewed_commit(self):
+        self.bot('run', '--draft-requester', 'bob')
+        self.requests[7] = {'requester': 'bob', 'requested_at': REQUESTED_AGAIN_AT}
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        entry = self.entry()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual((entry['requester'], entry['mode'], entry['status'], entry['since']), ('bob', 'draft', 'draft', None))
+        self.assertTrue((Path(entry['runDir']) / 'review.json').is_file())
+
+    def test_recovery_keeps_a_dashboard_rerequest_after_an_older_approval_on_the_same_commit(self):
+        self.bot('run', '--draft-requester', 'bob')
+        self.requests[7] = {'requester': 'bob', 'requested_at': REQUESTED_AGAIN_AT}
+        with mock.patch.object(review_bot, 'finish', side_effect=Crash()), self.assertRaises(Crash):
+            self.bot('run', '--draft-requester', 'bob')
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual((self.entry()['requester'], self.entry()['status']), ('bob', 'draft'))
+
+    def test_approval_with_a_critical_finding_is_withheld(self):
+        self.result_line = '초안 · APPROVE · CRITICAL 1 · INFO 0'
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertFalse(self.sent)
+        self.assertEqual(self.entry()['status'], 'failed')
+
+    def test_withdrawn_direct_request_cannot_post_even_with_its_request_event_in_history(self):
+        pages = self.pull_review_pages(REPO, 7)
+        pull = pages[0]['data']['repository']['pullRequest']
+        pull['reviewRequests']['nodes'] = [{'requestedReviewer': {}}]
+        self.patch('fetch_pull_review_pages', lambda repo, number: pages)
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertFalse(self.sent)
+        self.assertEqual(self.entry()['status'], 'skipped')
+
+    def test_reviewer_on_second_page_can_receive_an_automatic_review(self):
+        pages = self.pull_review_pages(REPO, 7)
+        other = self.pull_review_pages(REPO, 7)[0]
+        other['data']['repository']['pullRequest']['reviewRequests']['nodes'] = [{'requestedReviewer': {'login': 'other'}}]
+        self.patch('fetch_pull_review_pages', lambda repo, number: [other, *pages])
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_sender_change_on_the_page_containing_the_reviewer_stops_submission(self):
+        first = self.pull_review_pages(REPO, 7)[0]
+        second = self.pull_review_pages(REPO, 7)[0]
+        first['data']['repository']['pullRequest']['reviewRequests']['nodes'] = [{'requestedReviewer': {}}]
+        second['data']['repository']['pullRequest']['timelineItems']['nodes'][-1]['actor']['login'] = 'bob'
+        self.patch('fetch_pull_review_pages', lambda repo, number: [first, second])
+
+        self.bot('run', '--draft-requester', 'bob')
+
+        self.assertFalse(self.sent)
 
     def test_review_session_writes_only_its_run_folder_and_has_no_github_write_command(self):
         """모델 세션은 정한 경로만 읽고, 리뷰 폴더 아래에만 쓰고, GitHub에 쓰는 명령을 받지 못한다."""
@@ -534,10 +670,23 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.run_claude.call_count, review_bot.MAX_ATTEMPTS + 1)
         self.assertEqual((entry['request'], entry['status'], entry['attempts']), (REQUESTED_AGAIN_AT, 'failed', 1))
 
-    def test_requests_from_other_people_are_neither_reviewed_nor_recorded(self):
+    def test_explicit_requester_filter_skips_other_senders(self):
         """정한 사람이 아닌 사람이 보낸 요청은 리뷰하지 않고 기록도 남기지 않는다."""
-        self.requests[7]['requester'] = 'someone'
+        self.pulls[8] = pull_request(8)
+        self.requests[8] = {'requester': 'bob', 'requested_at': REQUESTED_AT}
 
+        self.bot('run', '--requester', 'alice')
+
+        self.assertEqual(list(self.state()['prs']), [f'{REPO}#7'])
+        self.assertEqual(self.entry(7)['status'], 'draft')
+
+    def test_search_result_without_a_direct_request_to_me_is_skipped(self):
+        pages = self.search_pages()
+        events = pages[0]['data']['search']['nodes'][0]['timelineItems']['nodes']
+        events[-1]['requestedReviewer'] = {'login': 'another-reviewer'}
+        self.fetch_pages.side_effect = lambda: pages
+
+        self.bot('install')
         self.run_bot()
 
         self.run_claude.assert_not_called()
@@ -773,11 +922,11 @@ class ReviewBotTest(unittest.TestCase):
 
     def test_first_install_skips_waiting_requests_and_reinstall_keeps_records(self):
         """처음 설치할 때 기다리던 요청은 리뷰하지 않고, 다시 설치하면 그사이 온 요청도 그대로 리뷰한다."""
-        self.bot('install', '--requester', 'alice')
+        self.bot('install')
         self.run_bot()
         self.pulls[8] = pull_request(8)
         self.requests[8] = {'requester': 'alice', 'requested_at': REQUESTED_AGAIN_AT}
-        self.bot('install', '--requester', 'alice')
+        self.bot('install')
 
         self.run_bot()
 
@@ -785,6 +934,19 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.entry(8)['status'], 'draft')
         self.assertEqual(self.run_claude.call_count, 1)
         self.assertEqual(self.register.call_count, 2)
+
+    def test_reinstall_without_requester_filter_reviews_pending_requests_from_any_sender(self):
+        self.requests[7]['requester'] = 'bob'
+        self.pulls[8] = pull_request(8)
+        self.requests[8] = {'requester': 'charlie', 'requested_at': REQUESTED_AGAIN_AT}
+        self.bot('install', '--requester', 'alice')
+
+        self.bot('install')
+        launch_args = self.register.call_args.args[0]['ProgramArguments']
+        review_bot.main(launch_args[2:])
+
+        self.assertEqual((self.entry(7)['requester'], self.entry(7)['status']), ('bob', 'draft'))
+        self.assertEqual((self.entry(8)['requester'], self.entry(8)['status']), ('charlie', 'draft'))
 
     def test_first_install_removes_records_from_the_old_commit_based_bot(self):
         """처음 설치할 때 요청 시각이 없는 옛 꼴 기록을 지운다."""
@@ -816,6 +978,26 @@ class ReviewBotTest(unittest.TestCase):
 
         self.run_claude.assert_not_called()
 
+    def test_reinstall_applies_its_policy_after_the_current_run_releases_the_lock(self):
+        self.bot('install')
+        self.register.reset_mock()
+        flock, attempted = fcntl.flock, threading.Event()
+
+        def acquire(handle, operation):
+            attempted.set()
+            return flock(handle, operation)
+
+        with review_bot.hold_lock(self.state_dir):
+            with mock.patch.object(fcntl, 'flock', side_effect=acquire):
+                worker = threading.Thread(target=self.bot, args=('install', '--draft-requester', 'alice'))
+                worker.start()
+                self.assertTrue(attempted.wait(2))
+                self.register.assert_not_called()
+        worker.join(2)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.register.call_args.args[0]['ProgramArguments'][-2:], ['--draft-requester', 'alice'])
+
     def test_notifies_once_when_github_lookups_keep_failing(self):
         """GitHub 조회가 연속으로 실패하면 정한 횟수째에 한 번만 알린다."""
         self.fetch_pages.side_effect = subprocess.CalledProcessError(1, ['gh'], stderr='HTTP 401: Bad credentials')
@@ -824,6 +1006,23 @@ class ReviewBotTest(unittest.TestCase):
             self.run_bot()
 
         self.notify.assert_called_once()
+
+
+class GitHubReviewTest(unittest.TestCase):
+    def test_posts_every_comment_with_its_range_and_without_local_draft_metadata(self):
+        line = {'path': 'app.py', 'line': 3, 'side': 'RIGHT', 'body': '코멘트'}
+        span = {**line, 'line': 9, 'start_line': 7, 'start_side': 'RIGHT'}
+        draft = {'repo': REPO, 'number': 7, 'base_commit': NEW_HEAD,
+                 'commit_id': HEAD, 'event': 'APPROVE', 'body': 'LGTM!',
+                 'comments': [{**line, 'number': 1, 'severity': 'INFO'}, {**span, 'number': 2}]}
+        response = subprocess.CompletedProcess([], 0, json.dumps({'html_url': REVIEW_URL}), '')
+
+        with mock.patch.object(review_bot, 'run_command', return_value=response) as transport:
+            url = review_bot.send_review(REPO, 7, draft)
+
+        self.assertEqual(url, REVIEW_URL)
+        self.assertEqual(json.loads(transport.call_args.kwargs['input']),
+                         {'commit_id': HEAD, 'event': 'APPROVE', 'body': 'LGTM!', 'comments': [line, span]})
 
 
 if __name__ == '__main__':
