@@ -76,6 +76,17 @@ class SavedLoginAccessTests(unittest.TestCase):
         self.assertIn('migrate-vault-security', str(raised.exception))
         self.assertIsInstance(raised.exception, SavedCredentialError)
 
+    def test_security_item_errors_name_the_saved_login(self):
+        """security 항목 보관본의 오류는 Claude 로그인 항목(Native Claude credential)이 아니라 어느 보관본인지 적는다."""
+        vault = Vault(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture',
+                      security_store=True)
+
+        with patch('macos.subprocess.run', return_value=Mock(returncode=51, stdout=b'')), \
+                self.assertRaises(KeychainError) as raised:
+            vault.read('work@example.com')
+
+        self.assertEqual(str(raised.exception), 'Saved login of work@example.com read failed: status=51')
+
     def test_security_store_keeps_saved_logins_in_items_security_owns(self):
         """옮긴 보관본은 /usr/bin/security로 쓰고 읽고 지우며, 없는 항목은 오류가 아니라 없음이다."""
         value = {'oauth': {'accessToken': 'fixture-token'}, 'account': {'emailAddress': 'a@example.com'}}

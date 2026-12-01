@@ -280,6 +280,21 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.assertEqual(legacy.values, moved.values)
         self.assertFalse(security_store(self.app.state))
 
+    def test_denied_read_during_migration_tells_what_to_do_now(self):
+        """옮기는 중 옛 보관본 읽기를 거부당하면 지금 실행 중인 migrate-vault-security를 실행하라고 하지 않고, 아무것도
+        옮기지 않았으니 허용하며 다시 실행하라고 알린다."""
+        legacy, moved = self.saved_vaults()
+        legacy.read = Mock(side_effect=SavedCredentialDenied(
+            'Keychain read denied or unavailable: status=-25293; this Python lost access to the saved logins. '
+            'Stop the service, run switcher.py migrate-vault-security, then start the service'))
+
+        with self.assertRaises(SwitcherError) as raised:
+            self.migrate(legacy, moved)
+
+        self.assertIn('nothing moved', str(raised.exception))
+        self.assertNotIn('Stop the service', str(raised.exception))
+        self.assertFalse(security_store(self.app.state))
+
     def test_old_vault_items_are_deleted_only_on_request(self):
         """옛 항목은 --delete-old로만 지우고, 아직 옛 항목을 쓰는 동안에는 지우지 않는다."""
         legacy, moved = self.saved_vaults()

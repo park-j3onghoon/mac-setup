@@ -24,7 +24,7 @@ import time
 
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
-from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
+from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError, TransientKeychainError,
                    UnusableLoginError, Vault, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
                      fingerprint, read_json)
@@ -166,7 +166,12 @@ def migrate_vault_security(state):
             print('Saved logins already use /usr/bin/security items.')
             return
         old, new, names = vault_stores(state)
-        values = {name: old.read(name) for name in names}
+        try:
+            values = {name: old.read(name) for name in names}
+        except SavedCredentialDenied as error:
+            raise SwitcherError('macOS denied reading an old saved login, so nothing moved. Run '
+                                'migrate-vault-security again and allow each prompt, or run it with the Python '
+                                'that made the saved logins') from error
         registered = [email for email, entry in state.load('roster').items() if entry.get('registered')]
         missing = [email for email in registered if values.get(email) is None]
         if missing:
@@ -192,7 +197,8 @@ def revert_vault_security(state):
 
 
 def delete_old_vault_items(state):
-    """Delete the old items after migrate-vault-security; --revert has nothing to go back to after this."""
+    """Delete the old items after migrate-vault-security; --revert has nothing to go back to after this.
+    Run by a Python other than the one that made them, macOS may ask once per item here too."""
     with state.lock('daemon'), state.lock():
         if not security_store(state):
             raise SwitcherError('The old saved logins are still in use; run migrate-vault-security first')
@@ -204,7 +210,8 @@ def delete_old_vault_items(state):
             except SavedCredentialError:
                 kept.append(name)
     print('Deleted the old saved logins.'
-          + (f' Could not delete {len(kept)}; they are not read.' if kept else ''))
+          + (f' Could not delete {len(kept)}; they are not read, and Keychain Access can delete them '
+             f'({Vault.SERVICE}).' if kept else ''))
 
 
 def vault_stores(state):

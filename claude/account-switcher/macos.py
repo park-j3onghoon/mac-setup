@@ -346,7 +346,8 @@ class Vault:
     def item(self, name):
         account = f'{self.namespace}:{name}'
         if self.security_store:
-            return NativeKeychain(self.keychain, account, service=self.SECURITY_SERVICE)
+            return NativeKeychain(self.keychain, account, service=self.SECURITY_SERVICE,
+                                  label=f'Saved login of {name}', relogin='enroll that account again')
         return FrameworkItem(self.keychain, self.SERVICE, account)
 
     def saved_item(self, operation, *args):
@@ -381,8 +382,11 @@ class NativeKeychain:
     Python opens are not inherited anyway (PEP 446).
     """
 
-    def __init__(self, keychain, username, runner=None, *, service=None):
+    def __init__(self, keychain, username, runner=None, *, service=None, label='Native Claude credential',
+                 relogin='log in to Claude again'):
+        """label names the item in errors and relogin says how to replace an unreadable one."""
         self.service = CLAUDE_SERVICE if service is None else service
+        self.label, self.relogin = label, relogin
         for name in (self.service, username):
             if not name or not name.isprintable() or any(c in name for c in ('"', '\\')):
                 raise KeychainError('Unsupported name for the Keychain command')
@@ -397,7 +401,7 @@ class NativeKeychain:
     def read(self):
         value = self.find()
         if value is None:
-            raise UnusableLoginError('Native Claude credential item is missing; log in to Claude again')
+            raise UnusableLoginError(f'{self.label} item is missing; {self.relogin}')
         return value
 
     def find(self):
@@ -412,19 +416,19 @@ class NativeKeychain:
                 return None
             if result.returncode:
                 self.require_unlocked()
-                raise KeychainError(f'Native Claude credential read failed: status={result.returncode}')
+                raise KeychainError(f'{self.label} read failed: status={result.returncode}')
             if len(result.stdout) > MAX_CREDENTIAL_BYTES:
-                raise UnusableLoginError('Native Claude credential data exceeds the reader limit')
+                raise UnusableLoginError(f'{self.label} data exceeds the reader limit')
             value = json.loads(result.stdout)
             if not isinstance(value, dict):
-                raise UnusableLoginError('Native Claude credential schema changed')
+                raise UnusableLoginError(f'{self.label} schema changed')
             return value
         except ValueError:
-            raise UnusableLoginError('Native Claude credential is not JSON; log in to Claude again') from None
+            raise UnusableLoginError(f'{self.label} is not JSON; {self.relogin}') from None
         except subprocess.TimeoutExpired:
-            raise KeychainError('Native Claude credential read timed out') from None
+            raise KeychainError(f'{self.label} read timed out') from None
         except (OSError, subprocess.SubprocessError):
-            raise TransientKeychainError('Native Claude credential reader could not run') from None
+            raise TransientKeychainError(f'{self.label} reader could not run') from None
 
     def delete(self):
         try:
@@ -440,7 +444,7 @@ class NativeKeychain:
 
     def write(self, value):
         if not isinstance(value, dict) or not isinstance(value.get('claudeAiOauth'), dict):
-            raise KeychainError('Native Claude credential schema changed')
+            raise KeychainError(f'{self.label} schema changed')
         self.write_item(value)
 
     def write_item(self, value):
@@ -448,7 +452,7 @@ class NativeKeychain:
             self.require_unlocked()
             raw = json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
             if len(raw) > MAX_CREDENTIAL_BYTES:
-                raise KeychainError('Native Claude credential data exceeds the writer limit')
+                raise KeychainError(f'{self.label} data exceeds the writer limit')
             data = raw.hex()
             command = (f'add-generic-password -U -a "{self.username}" '
                        f'-s "{self.service}" -X "{data}"\n')
@@ -463,8 +467,8 @@ class NativeKeychain:
                                      check=False, close_fds=False)
             if result.returncode:
                 self.require_unlocked()
-                raise KeychainError('Native Claude credential update failed')
+                raise KeychainError(f'{self.label} update failed')
             if self.read() != value:
-                raise KeychainError('Native Claude credential read-back verification failed')
+                raise KeychainError(f'{self.label} read-back verification failed')
         except (OSError, ValueError, subprocess.SubprocessError):
-            raise KeychainError('Native Claude credential update failed') from None
+            raise KeychainError(f'{self.label} update failed') from None
