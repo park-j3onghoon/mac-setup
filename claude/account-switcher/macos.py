@@ -11,6 +11,7 @@ import sys
 
 CLAUDE_SERVICE = 'Claude Code-credentials'
 SECURITY = '/usr/bin/security'
+SECURITY_ITEM_NOT_FOUND = 44  # errSecItemNotFound (-25300) as `security` exits
 # Claude Code 2.1.323 passes the command to `security -i` on stdin up to this length,
 # and passes it as arguments beyond it ("exceeds security -i stdin limit; using argv").
 SECURITY_STDIN_LIMIT = 4032
@@ -28,6 +29,11 @@ class SavedCredentialError(KeychainError):
 
 class TransientKeychainError(KeychainError):
     """The default user keychain is temporarily locked or unavailable."""
+
+
+class UnusableLoginError(KeychainError):
+    """Claude's login item is absent, oversized or not a JSON object: `security` read it without a prompt.
+    /logout and some Claude Code versions delete the item; it returns with the next login."""
 
 
 def system_awake(runner=subprocess.run, *, unknown=True):
@@ -325,17 +331,23 @@ class NativeKeychain:
                                   '-s', self.service, '-a', self.username, '-w'],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                                  check=False)
+            if result.returncode == SECURITY_ITEM_NOT_FOUND:
+                raise UnusableLoginError('Native Claude credential item is missing; log in to Claude again')
             if result.returncode:
                 self.require_unlocked()
                 raise KeychainError(f'Native Claude credential read failed: status={result.returncode}')
             if len(result.stdout) > MAX_CREDENTIAL_BYTES:
-                raise KeychainError('Native Claude credential data exceeds the reader limit')
+                raise UnusableLoginError('Native Claude credential data exceeds the reader limit')
             value = json.loads(result.stdout)
             if not isinstance(value, dict):
-                raise KeychainError('Native Claude credential schema changed')
+                raise UnusableLoginError('Native Claude credential schema changed')
             return value
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise KeychainError('Native Claude credential read failed') from None
+        except ValueError:
+            raise UnusableLoginError('Native Claude credential is not JSON; log in to Claude again') from None
+        except subprocess.TimeoutExpired:
+            raise KeychainError('Native Claude credential read timed out') from None
+        except (OSError, subprocess.SubprocessError):
+            raise TransientKeychainError('Native Claude credential reader could not run') from None
 
     def write(self, value):
         if not isinstance(value, dict) or not isinstance(value.get('claudeAiOauth'), dict):

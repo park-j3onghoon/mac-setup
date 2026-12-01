@@ -20,9 +20,22 @@ from storage import SwitcherError, read_json
 TOKEN_FIELDS = ('input_tokens', 'cache_creation_input_tokens',
                 'cache_read_input_tokens', 'output_tokens')
 MAX_LINE_BYTES = 1 << 20
+USAGE_MARKERS = (b'"usage"', b'"assistant"')  # every assistant usage record holds both
+MARKER_OVERLAP = max(map(len, USAGE_MARKERS)) - 1
 MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
 SAMPLE_BYTES = 8 << 20
 SAMPLE_SECONDS = .25
+LIVE_COLD_SECONDS = 120  # a quiet transcript of a session in ~/.claude/sessions
+IDLE_COLD_SECONDS = 1800  # any other old transcript, and a full directory rescan
+LATEST_ROW_BYTES = 1 << 16  # a row holds counters and readings only, a few KB
+SUMMED_GROUP_FIELDS = ('intervals', 'saturated_intervals', 'active_token_intervals', 'positive_active_intervals',
+                       'opus55_only_intervals', 'positive_opus55_intervals')
+DAY_TALLIES = {}  # (path, inode, size, mtime_ns) of a day file -> its tally
+
+
+def transcript_session(path):
+    """The session a transcript belongs to: <session>.jsonl, or <session>/subagents/<agent>.jsonl."""
+    return path.parent.parent.name if path.parent.name == 'subagents' else path.stem
 
 
 class TokenTail:
@@ -30,6 +43,9 @@ class TokenTail:
 
     def __init__(self, projects, started_at=None):
         self.projects = Path(projects)
+        self.registry = self.projects.parent / 'sessions'
+        self.registry_identity = None
+        self.live = set()
         self.started_at = time.time() if started_at is None else started_at
         self.last_scan = None
         self.files = {}
@@ -48,10 +64,15 @@ class TokenTail:
         errors = 0
         while stack:
             directory = stack.pop()
+            cached = self.directories.get(directory)
+            if cached is not None and now < self.next_discovery and not self.watched(directory):
+                visited.add(directory)
+                stack.extend(cached[1])
+                paths.extend(cached[2])
+                continue
             try:
                 info = directory.stat()
                 identity = (info.st_dev, info.st_ino, info.st_mtime_ns)
-                cached = self.directories.get(directory)
                 if cached is None or cached[0] != identity or now >= self.next_discovery:
                     children, files = [], []
                     with os.scandir(directory) as entries:
@@ -71,8 +92,35 @@ class TokenTail:
                 errors += 1
         self.directories = {path: value for path, value in self.directories.items() if path in visited}
         if now >= self.next_discovery:
-            self.next_discovery = now + 600
+            self.next_discovery = now + IDLE_COLD_SECONDS
         return paths, errors
+
+    def watched(self, directory):
+        """Whether a sample looks at this folder: the projects folder, every project folder (new
+        transcripts appear there) and the folders of live sessions."""
+        parts = directory.relative_to(self.projects).parts
+        return len(parts) < 2 or parts[1] in self.live
+
+    def watch_sessions(self, now):
+        """Re-read the live sessions when ~/.claude/sessions changed, and look at once at the quiet
+        transcripts of sessions that went live: a resumed conversation appends to its old file."""
+        try:
+            identity = self.registry.stat().st_mtime_ns
+        except OSError:
+            identity = None
+        if identity == self.registry_identity:
+            return
+        self.registry_identity = identity
+        live = set()
+        for path in self.registry.glob('*.json') if identity is not None else ():
+            try:
+                live.add(read_json(path).get('sessionId'))
+            except (OSError, ValueError, SwitcherError):
+                continue
+        started, self.live = live - self.live, live
+        for path, (_, checkpoint) in self.cold.items():
+            if transcript_session(path) in started:
+                self.cold[path] = (now, checkpoint)
 
     def reset(self, now):
         self.__init__(self.projects, now)
@@ -81,6 +129,7 @@ class TokenTail:
         baseline = self.last_scan is None
         cutoff = max(self.started_at - 900, now - 7200)
         counts = defaultdict(lambda: dict.fromkeys(TOKEN_FIELDS + ('requests',), 0))
+        self.watch_sessions(now)
         paths, errors = self.discover(now)
         if not errors:
             present = set(paths)
@@ -125,7 +174,8 @@ class TokenTail:
                             checkpoint = (identity, info.st_size, bool(end and not end.endswith(b'\n')),
                                           hashlib.sha256(end).digest())
                     newly_discovered = not baseline and cold is None
-                    self.cold[path] = (now if old or newly_discovered else now + 120, checkpoint)
+                    quiet = LIVE_COLD_SECONDS if transcript_session(path) in self.live else IDLE_COLD_SECONDS
+                    self.cold[path] = (now if old or newly_discovered else now + quiet, checkpoint)
                     continue
                 if (not cold and path not in self.retry_files
                         and info.st_mtime < (self.started_at - 900 if baseline else self.last_scan - 2)):
@@ -167,13 +217,19 @@ class TokenTail:
                             break
                         projected = None
                         if len(line) > MAX_LINE_BYTES and not discarding and line.lstrip().startswith(b'{'):
+                            found = {marker for marker in USAGE_MARKERS if marker in line}
                             while not line.endswith(b'\n') and (limit is None or stream.tell() < limit):
+                                carried = line[-MARKER_OVERLAP:]
                                 line = stream.readline(32768 if limit is None else min(32768, limit - stream.tell()))
                                 if not line:
                                     break
+                                found.update(marker for marker in USAGE_MARKERS if marker in carried + line)
                             if not line.endswith(b'\n'):
                                 break
                             end = stream.tell()
+                            if len(found) < len(USAGE_MARKERS):
+                                offset = end
+                                continue
                             stream.seek(start)
                             try:
                                 projected = project(stream, end - start, TOKEN_FIELDS)
@@ -256,6 +312,23 @@ class TokenTail:
                 'basis': 'newly_observed_cumulative_counter_increments'}
 
 
+class ConfigLogin:
+    """~/.claude.json's oauthAccount as first read. The file is about 300 KB, so a later comparison
+    parses it again only after its inode, size or modification time changed."""
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = self.stat()
+        self.account = read_json(path).get('oauthAccount', {})
+
+    def stat(self):
+        info = os.stat(self.path)
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def changed(self):
+        return self.stat() != self.identity and read_json(self.path).get('oauthAccount') != self.account
+
+
 def observe(app):
     """Metadata-only fallback while the account writer's compatibility guard is closed."""
     started = time.time()
@@ -265,7 +338,8 @@ def observe(app):
     except (SwitcherError, ValueError, OSError):
         threshold = None
     with app.writer_operation():
-        account = read_json(app.live.config).get('oauthAccount', {})
+        login = ConfigLogin(app.live.config)
+        account = login.account
         email = app.account_key(account.get('emailAddress'))
         if email not in app.accounts:
             raise SwitcherError('Current login is outside the measurement roster')
@@ -273,7 +347,7 @@ def observe(app):
             blob = app.vault.read_active_for_measurement()
         except KeychainError:
             blob = None
-        if read_json(app.live.config).get('oauthAccount') != account:
+        if login.changed():
             raise SwitcherError('Login changed during measurement; retry later')
         active = ({'account': account, 'oauth': blob['claudeAiOauth']}
                   if isinstance(blob, dict) and isinstance(blob.get('claudeAiOauth'), dict) else None)
@@ -295,15 +369,14 @@ def observe(app):
                     if time.time() < settle_until:
                         errors[candidate] = 'inactive_token_needs_refresh'
                         continue
-                    if read_json(app.live.config).get('oauthAccount') != account:
+                    if login.changed():
                         raise SwitcherError('Login changed during measurement; retry later')
                     bundle = app.refresh_inactive(candidate, bundle, time.time(), measurement=True)
                 app.verify_identity(bundle)
                 if (candidate == email and active and app.vault.read(email) != active
                         and not app.state.load('halt')):
                     current = app.vault.read_active_for_measurement()
-                    if (current and current.get('claudeAiOauth') == active['oauth']
-                            and read_json(app.live.config).get('oauthAccount') == account):
+                    if current and current.get('claudeAiOauth') == active['oauth'] and not login.changed():
                         app.backup_active(email, active)
                 reading = app.read_usage(candidate, bundle['oauth'], time.time())
                 readings[candidate] = asdict(reading)
@@ -312,7 +385,7 @@ def observe(app):
                 retry[candidate] = exc.retry_after
             except (SwitcherError, KeychainError):
                 errors[candidate] = 'authentication_needs_attention'
-        changed = read_json(app.live.config).get('oauthAccount') != account
+        changed = login.changed()
     return {'observed_at': started, 'active': email, 'switched': False,
             'usage': readings, 'errors': errors, 'identity_changed': changed,
             'retry_after_seconds': min(retry.values()) if len(retry) == len(app.accounts) else 0,
@@ -353,11 +426,26 @@ def quota_deltas(previous, current):
 
 
 def latest_sample(state):
-    try:
-        latest = state.load('measurement_latest')
-        return latest if isinstance(latest.get('captured_at'), (float, int)) else {}
-    except (SwitcherError, OSError, ValueError):
+    """The last complete row of the newest measurement file; a crash can leave its final line torn."""
+    days = sorted(path for path in (state.root / 'measurements').glob('????-??-??.jsonl')
+                  if not path.is_symlink())
+    if not days:
         return {}
+    try:
+        with days[-1].open('rb') as stream:
+            end = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, end - LATEST_ROW_BYTES))
+            lines = stream.read().split(b'\n')[:-1]
+    except OSError:  # measurement history must never keep the service from starting
+        return {}
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and type(row.get('captured_at')) in (float, int):
+            return row
+    return {}
 
 
 class Measurement:
@@ -374,7 +462,7 @@ class Measurement:
         now = time.time() if now is None else now
         plan = self.state.load('monitoring')
         start = plan.get('starts_at')
-        enabled = not plan or (plan.get('status') != 'complete' and now < plan['ends_at'])
+        enabled = plan.get('status') == 'active' and now < plan['ends_at']
         changed = (self.plan_start != start and
                    (self.tokens.last_scan is not None or self.plan_start is not None
                     or (start is not None and self.previous.get('captured_at', now) < start)))
@@ -504,7 +592,6 @@ class Measurement:
         self.appended = None
         self.pending = None
         self.previous = row
-        self.state.save('measurement_latest', row)
         return row
 
     def prune(self, now):
@@ -514,19 +601,20 @@ class Measurement:
         directory = self.state.root / 'measurements'
         if directory.is_symlink():
             raise SwitcherError('Measurement directory must not be a symlink')
-        plan = self.state.load('monitoring')
-        cutoff = now - 30 * 86400
-        if plan.get('status') == 'active':
-            cutoff = min(cutoff, plan['starts_at'])
-        for old in directory.glob('*.jsonl'):
-            if old.is_symlink():
-                continue
+        days = {}
+        for path in directory.glob('*.jsonl'):
             try:
-                written_day = datetime.strptime(old.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                days[path] = datetime.strptime(path.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
             except ValueError:
                 continue
-            if written_day.timestamp() + 86400 <= cutoff:
-                old.unlink(missing_ok=True)
+        # Count the 30 days back from the newest record, so a clock jumping ahead removes nothing at once.
+        cutoff = min(now, max(days.values(), default=now) + 86400) - 30 * 86400
+        plan = self.state.load('monitoring')
+        if plan.get('status') == 'active':
+            cutoff = min(cutoff, plan['starts_at'])
+        for path, written in days.items():
+            if written + 86400 <= cutoff and not path.is_symlink():
+                path.unlink(missing_ok=True)
         self.pruned_day = day
 
 
@@ -577,10 +665,7 @@ def valid_sample(row):
 
 def summarize(state, since=None, until=None):
     """Observed maxima only; rounded quota snapshots do not prove a future safety bound."""
-    groups = {}
-    thresholds = set()
-    count, paired, first, last = 0, 0, None, None
-    failed, empty, token_read_errors, long_gaps, malformed = 0, 0, 0, 0, 0
+    total = new_tally()
     first_day = datetime.fromtimestamp(since, timezone.utc).date().isoformat() if since is not None else None
     last_day = datetime.fromtimestamp(until, timezone.utc).date().isoformat() if until is not None else None
     for path in sorted((state.root / 'measurements').glob('*.jsonl')):
@@ -592,70 +677,121 @@ def summarize(state, since=None, until=None):
             continue
         if path.is_symlink():
             continue
-        with path.open('rb') as stream:
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    malformed += 1
-                    continue
-                if not valid_sample(row):
-                    malformed += 1
-                    continue
-                at = row['captured_at']
-                if (since is not None and at < since) or (until is not None and at >= until):
-                    continue
-                if type(row.get('switch_threshold')) in (int, float) and 0 < row['switch_threshold'] <= 100:
-                    thresholds.add(row['switch_threshold'])
-                count += 1
-                failed += bool(row.get('errors'))
-                empty += not bool(row.get('usage'))
-                token_read_errors += row.get('tokens', {}).get('read_errors', 0)
-                long_gaps += (row.get('token_interval_seconds') or 0) > 180
-                first = row['captured_at'] if first is None else min(first, row['captured_at'])
-                last = max(last or 0, row['captured_at'])
-                for d in row.get('quota_deltas', []):
-                    if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
-                        continue
-                    checked_at = row.get('usage', {}).get(d['account'], {}).get('checked_at', at)
-                    if since is not None and checked_at - d['seconds'] < since:
-                        continue
-                    key = (d['account'], d['window'])
-                    group = groups.setdefault(key, {'account': key[0], 'window': key[1],
-                                                    'intervals': 0, 'saturated_intervals': 0,
-                                                    'active_token_intervals': 0,
-                                                    'positive_active_intervals': 0,
-                                                    'opus55_only_intervals': 0,
-                                                    'positive_opus55_intervals': 0,
-                                                    'max_delta_pp': None, 'max_interval': None})
-                    group['intervals'] += 1
-                    group['saturated_intervals'] += int(d['saturated'])
-                    if group['max_delta_pp'] is None or d['delta_pp'] > group['max_delta_pp']:
-                        group['max_delta_pp'] = d['delta_pp']
-                        group['max_interval'] = {'captured_at': row['captured_at'],
-                                                 'seconds': d['seconds'],
-                                                 'start_percent': d['start_percent'],
-                                                 'end_percent': d['end_percent'],
-                                                 'tokens': row['tokens']['by_model']
-                                                 if row['token_account_estimate'] == d['account'] else None}
-                    local = row['tokens']['by_model']
-                    active_tokens = (row['token_account_estimate'] == d['account']
-                                     and any(sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0
-                                             for v in local.values()))
-                    if active_tokens:
-                        paired += 1
-                        group['active_token_intervals'] += 1
-                        group['positive_active_intervals'] += int(d['delta_pp'] > 0 and not d['saturated'])
-                        opus_only = all(name.startswith('claude-opus-5-5') for name, v in local.items()
-                                        if sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0)
-                        group['opus55_only_intervals'] += int(opus_only)
-                        group['positive_opus55_intervals'] += int(opus_only and d['delta_pp'] > 0
-                                                                  and not d['saturated'])
-    return {'samples': count, 'switch_thresholds': sorted(thresholds), 'first_at': first, 'last_at': last,
-            'paired_account_window_intervals': paired, 'windows': list(groups.values()),
-            'quality': {'failed_samples': failed, 'empty_usage_samples': empty, 'malformed_rows': malformed,
-                        'token_read_errors': token_read_errors, 'gaps_over_180_seconds': long_gaps},
+        add_tally(total, day_tally(path, since, until))
+    return {'samples': total['count'], 'switch_thresholds': sorted(total['thresholds']),
+            'first_at': total['first'], 'last_at': total['last'],
+            'paired_account_window_intervals': total['paired'], 'windows': list(total['groups'].values()),
+            'quality': {'failed_samples': total['failed'], 'empty_usage_samples': total['empty'],
+                        'malformed_rows': total['malformed'], 'token_read_errors': total['token_read_errors'],
+                        'gaps_over_180_seconds': total['long_gaps']},
             'latest': latest_sample(state),
             'error': state.load('measurement_error'),
             'note': 'Observed quota deltas over the actual polling intervals; not an exact rolling 60s maximum. '
                     'Token counts are local log-counter increments, account attribution is approximate.'}
+
+
+def day_tally(path, since, until):
+    """The tally of one measurement file. A day wholly inside the period does not depend on it, so it is
+    parsed once per process: every daily review covers the plan from its start."""
+    try:
+        start = datetime.strptime(path.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return tally_rows(path, since, until)
+    # A delta reaches back up to MAX_MEASUREMENT_INTERVAL before its row.
+    if ((since is not None and start - 2 * MAX_MEASUREMENT_INTERVAL < since)
+            or (until is not None and start + 86400 > until)):
+        return tally_rows(path, since, until)
+    info = path.stat()
+    key = (path, info.st_ino, info.st_size, info.st_mtime_ns)
+    if key not in DAY_TALLIES:
+        DAY_TALLIES[key] = tally_rows(path, None, None)
+    return DAY_TALLIES[key]
+
+
+def new_tally():
+    return {'groups': {}, 'thresholds': set(), 'count': 0, 'paired': 0, 'first': None, 'last': None,
+            'failed': 0, 'empty': 0, 'token_read_errors': 0, 'long_gaps': 0, 'malformed': 0}
+
+
+def tally_rows(path, since, until):
+    tally = new_tally()
+    groups = tally['groups']
+    with path.open('rb') as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                tally['malformed'] += 1
+                continue
+            if not valid_sample(row):
+                tally['malformed'] += 1
+                continue
+            at = row['captured_at']
+            if (since is not None and at < since) or (until is not None and at >= until):
+                continue
+            if type(row.get('switch_threshold')) in (int, float) and 0 < row['switch_threshold'] <= 100:
+                tally['thresholds'].add(row['switch_threshold'])
+            tally['count'] += 1
+            tally['failed'] += bool(row.get('errors'))
+            tally['empty'] += not bool(row.get('usage'))
+            tally['token_read_errors'] += row.get('tokens', {}).get('read_errors', 0)
+            tally['long_gaps'] += (row.get('token_interval_seconds') or 0) > 180
+            tally['first'] = at if tally['first'] is None else min(tally['first'], at)
+            tally['last'] = max(tally['last'] or 0, at)
+            for d in row.get('quota_deltas', []):
+                if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
+                    continue
+                checked_at = row.get('usage', {}).get(d['account'], {}).get('checked_at', at)
+                if since is not None and checked_at - d['seconds'] < since:
+                    continue
+                key = (d['account'], d['window'])
+                group = groups.setdefault(key, {'account': key[0], 'window': key[1],
+                                                'intervals': 0, 'saturated_intervals': 0,
+                                                'active_token_intervals': 0,
+                                                'positive_active_intervals': 0,
+                                                'opus55_only_intervals': 0,
+                                                'positive_opus55_intervals': 0,
+                                                'max_delta_pp': None, 'max_interval': None})
+                group['intervals'] += 1
+                group['saturated_intervals'] += int(d['saturated'])
+                if group['max_delta_pp'] is None or d['delta_pp'] > group['max_delta_pp']:
+                    group['max_delta_pp'] = d['delta_pp']
+                    group['max_interval'] = {'captured_at': row['captured_at'],
+                                             'seconds': d['seconds'],
+                                             'start_percent': d['start_percent'],
+                                             'end_percent': d['end_percent'],
+                                             'tokens': row['tokens']['by_model']
+                                             if row['token_account_estimate'] == d['account'] else None}
+                local = row['tokens']['by_model']
+                active_tokens = (row['token_account_estimate'] == d['account']
+                                 and any(sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0
+                                         for v in local.values()))
+                if active_tokens:
+                    tally['paired'] += 1
+                    group['active_token_intervals'] += 1
+                    group['positive_active_intervals'] += int(d['delta_pp'] > 0 and not d['saturated'])
+                    opus_only = all(name.startswith('claude-opus-5-5') for name, v in local.items()
+                                    if sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0)
+                    group['opus55_only_intervals'] += int(opus_only)
+                    group['positive_opus55_intervals'] += int(opus_only and d['delta_pp'] > 0
+                                                              and not d['saturated'])
+    return tally
+
+
+def add_tally(total, part):
+    """Add a later file's tally; on equal maxima the earlier row stays, as in one pass over the files."""
+    for key, group in part['groups'].items():
+        mine = total['groups'].get(key)
+        if mine is None:
+            total['groups'][key] = dict(group)
+            continue
+        for field in SUMMED_GROUP_FIELDS:
+            mine[field] += group[field]
+        if group['max_delta_pp'] is not None and (mine['max_delta_pp'] is None
+                                                  or group['max_delta_pp'] > mine['max_delta_pp']):
+            mine['max_delta_pp'], mine['max_interval'] = group['max_delta_pp'], group['max_interval']
+    total['thresholds'] |= part['thresholds']
+    for field in ('count', 'paired', 'failed', 'empty', 'token_read_errors', 'long_gaps', 'malformed'):
+        total[field] += part[field]
+    total['first'] = min((t for t in (total['first'], part['first']) if t is not None), default=None)
+    total['last'] = max((t for t in (total['last'], part['last']) if t is not None), default=None)

@@ -3,14 +3,15 @@
 
 import argparse
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import plistlib
+import random
 import re
+import select
+import shlex
 import shutil
 import signal
 import stat
@@ -21,15 +22,12 @@ import threading
 from threading import Event
 import time
 
-from api import Anthropic, ApiError
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
-from macos import Keychain, KeychainError, SavedCredentialError, TransientKeychainError, Vault, system_awake
-from measurement import Measurement, observe, summarize
-from monitoring import review_if_due, start as start_monitoring
-from refresh import ALTERNATE_PROFILE_ENV, record_switch
-from service import Switcher, refresh_generation
-from storage import LiveClaude, LockBusy, State, SwitcherError, email_key, fingerprint, read_json
+from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
+                   UnusableLoginError, Vault, system_awake)
+from storage import (LiveClaude, LockBusy, State, SwitcherError, UnreadableStateFile, email_key, fingerprint,
+                     read_json)
 
 
 AUDITED_VERSION = '2.1.323'
@@ -37,7 +35,13 @@ LABEL = 'local.claude-account-switcher'
 HALT_POLL_SECONDS = 300
 DEFAULT_STATE = Path(__file__).resolve().parents[2] / 'private/claude/account-switcher'
 ENROLL_SECONDS = 300
+OPERATION_WAIT_SECONDS = 30
+EX_TEMPFAIL = 75  # sysexits.h: a temporary failure; retrying later may succeed
 LOG_BYTES = 1024 * 1024
+RATE_LIMIT_JITTER = .1
+HEALTH_REFRESH_SECONDS = 3600
+CHECK_SECONDS = 10  # how soon a wake from sleep, the end of a dark wake or a stop is noticed
+SLEEP_GAP_SECONDS = 5
 
 
 def parser():
@@ -65,6 +69,7 @@ def parser():
 
 
 def check_environment():
+    from refresh import ALTERNATE_PROFILE_ENV
     present = [name for name in ALTERNATE_PROFILE_ENV if os.environ.get(name)]
     if present:
         raise SwitcherError('Default subscription profile required; unset: ' + ', '.join(present))
@@ -126,6 +131,9 @@ def vault_namespace(state, previous_root=None):
 
 
 def build(state, allow_interaction=False):
+    # Imported here: status, resume and the other state commands need no HTTP or TLS modules.
+    from api import Anthropic
+    from service import Switcher
     config = state.load('config')
     namespace = vault_namespace(state)
     vault = Vault(Keychain(allow_interaction), namespace)
@@ -146,22 +154,40 @@ def show_status(state):
 def halts_keychain_work(exc, awake=system_awake):
     """A failed Keychain read can mean a prompt in every Claude session; never retry it on a timer.
 
-    The compatibility check also fails when it runs in a dark wake: on 2026-11-14 14:37 the
-    first check of a freshly updated Claude Code ran one second into a lid-closed wake, with no
-    prompt (no SecurityAgent), and halted the service for a day. That case retries instead.
+    A dark wake shows no prompt: on 2026-11-14 14:37 the first compatibility check of a freshly
+    updated Claude Code ran one second into a lid-closed wake, with no prompt (no SecurityAgent),
+    and halted the service for a day. Failures there retry on the next poll instead, as do a
+    missing or unparsable login item, which `security` reports without a prompt.
     """
-    if isinstance(exc, (SavedCredentialError, TransientKeychainError)):
+    if isinstance(exc, (SavedCredentialError, TransientKeychainError, UnusableLoginError)):
         return False
-    if isinstance(exc, (KeychainError, IncompatibleLayout)):
+    if isinstance(exc, IncompatibleLayout):
         return True
-    return str(exc) == COMPATIBILITY_FAILURE and awake()
+    return (isinstance(exc, KeychainError) or str(exc) == COMPATIBILITY_FAILURE) and awake()
 
 
 def halt_on_writer_error(app, apply, exc):
-    if apply and halts_keychain_work(exc):
-        app.state.save('halt', {'observed_at': time.time(),
-                                'error_type': type(exc).__name__, 'reason': str(exc)})
-        print(json.dumps({'halted': str(exc)}), flush=True)
+    """Whether this error halted the writer."""
+    if not (apply and halts_keychain_work(exc, awake=system_awake)):
+        return False
+    app.state.save('halt', {'observed_at': time.time(),
+                            'error_type': type(exc).__name__, 'reason': str(exc)})
+    log_line(halted=str(exc))
+    return True
+
+
+def log_line(**fields):
+    print(json.dumps({'observed_at': time.time(), **fields}), flush=True)
+
+
+def notify(title, message):
+    """A macOS notification; failing to show one leaves only a log line."""
+    try:
+        subprocess.run(['/usr/bin/osascript', '-e', 'on run argv', '-e',
+                        'display notification (item 2 of argv) with title (item 1 of argv)',
+                        '-e', 'end run', title, message], capture_output=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log_line(notification_error=type(exc).__name__)
 
 
 def measurement_deadline(state):
@@ -172,55 +198,136 @@ def measurement_deadline(state):
             raise ValueError('Invalid measurement retry deadline')
         return error, value
     except (SwitcherError, OSError, ValueError, OverflowError) as exc:
-        print(json.dumps({'measurement_state_error': type(exc).__name__}), flush=True)
+        log_line(measurement_state_error=type(exc).__name__)
         return {}, 0
 
 
-def tick_once(app, apply, last_outcome):
-    """Return (report, delay, outcome). While halted, nothing reads Claude's login item."""
+class PollLog:
+    """What the service last reported, so service.log, switcher_health.json and runtime.json change with it."""
+
+    def __init__(self, *, halted=False):
+        self.outcome = self.health = None
+        self.health_at = 0
+        self.problem = True  # runtime.json may hold a blocked_reason; unknown when the service starts
+        self.halted = halted
+
+
+def tick_once(app, apply, log):
+    """Return (report, delay, log). While halted, nothing reads Claude's login item."""
+    log = log or PollLog()
     health = 'switcher_health' if apply else 'observer_health'
     halt = app.state.load('halt')
     if halt:
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
             'threshold': app.config['threshold']})
-        return None, HALT_POLL_SECONDS, last_outcome
+        log.health, log.halted = None, True
+        report_problem(app, log, f"halted: {halt.get('reason')}")
+        return None, HALT_POLL_SECONDS, log
     try:
         report = app.tick(apply=apply)
     except (SwitcherError, KeychainError, OSError, ValueError) as exc:
         # Every admitted exception has a credential-free message.
         outcome = (type(exc).__name__, str(exc))
-        if outcome != last_outcome:
-            print(json.dumps({'error': type(exc).__name__, 'message': str(exc)}), flush=True)
+        if outcome != log.outcome:
+            log_line(error=type(exc).__name__, message=str(exc))
+        log.outcome, log.health = outcome, None
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        halt_on_writer_error(app, apply, exc)
-        return None, max(60, getattr(exc, 'retry_after', 0)), outcome
-    app.state.save(health, {
-        'observed_at': time.time(), 'state': 'running',
-        'reason': report['reason'], 'threshold': app.config['threshold'],
-        'error_stages': report.get('error_stages', {}),
-        'reauthentication_required': report.get('reauthentication_required', []),
-        'compatibility': getattr(app, 'compatibility', {})})
+        log.halted = halt_on_writer_error(app, apply, exc)
+        report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
+        if isinstance(exc, UnreadableStateFile):
+            set_aside(app.state, exc)
+        return None, max(60, getattr(exc, 'retry_after', 0)), log
+    log.halted = False
+    save_running_health(app, health, report, log)
+    clear_problem(app, log)
     outcome = (report['active'], report['target'], report['reason'],
                report['switched'], tuple(sorted(report['errors'].items())),
                tuple(report.get('reauthentication_required', ())))
-    if outcome != last_outcome:
+    if outcome != log.outcome:
         print(json.dumps({k: report[k] for k in (
             'observed_at', 'active', 'target', 'reason', 'switched', 'errors')}
                          | {'reauthentication_required': report.get('reauthentication_required', [])}), flush=True)
+    log.outcome = outcome
     if report['reason'] == 'waiting_for_retry_after':
-        return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), outcome
+        return report, max(2, app.state.load('runtime')['retry_after'] - time.time()), log
     if report['reason'] == 'waiting_for_operation':
-        return report, 5, outcome
+        return report, 5, log
     delay = app.next_delay(time.time()) if apply else app.next_delay(time.time(), report)
-    return report, delay, outcome
+    if 'http_429' in report['errors'].values():
+        delay += random.uniform(0, RATE_LIMIT_JITTER * delay)
+    return report, delay, log
+
+
+def set_aside(state, error):
+    """Move a damaged state file to <name>.corrupt so the next poll starts it afresh. A read precedes
+    every write of these files, so the service could never replace one itself. config.json holds the
+    operator's settings and stays for the operator."""
+    if error.path.parent != state.root or error.path.name == 'config.json':
+        raise error
+    os.replace(error.path, error.path.with_name(error.path.name + '.corrupt'))
+    log_line(state_file_set_aside=error.path.name)
+
+
+def save_running_health(app, name, report, log):
+    """Only halted and blocked polls need a fresh observed_at (the dashboard compares it with its requests);
+    a running record is written when it changes, and hourly for the monitoring review's period check."""
+    record = {'state': 'running', 'reason': report['reason'], 'threshold': app.config['threshold'],
+              'error_stages': report.get('error_stages', {}),
+              'reauthentication_required': report.get('reauthentication_required', []),
+              'compatibility': getattr(app, 'compatibility', {})}
+    now = time.time()
+    if record != log.health or now - log.health_at >= HEALTH_REFRESH_SECONDS:
+        app.state.save(name, {'observed_at': now, **record})
+        log.health, log.health_at = record, now
+
+
+def report_problem(app, log, reason):
+    """While polls stop, the service keeps the dashboard online with the reason (runtime.json) and
+    notifies once per new reason. Only the service does: a manual run is not what the dashboard shows."""
+    if not getattr(app, 'writer_daemon', False):
+        return
+    now = time.time()
+    try:
+        with app.state.lock():
+            runtime = app.state.load('runtime')
+            new = runtime.get('blocked_reason') != reason
+            runtime.update(observed_at=now, blocked_reason=reason,
+                           blocked_since=now if new else runtime.get('blocked_since', now))
+            app.state.save('runtime', runtime)
+    except LockBusy:
+        return
+    log.problem = True
+    if new:
+        advice = ('원인을 고친 뒤 switcher.py resume을 실행하세요.' if reason.startswith('halted: ')
+                  else '원인이 풀리면 다음 조회에서 저절로 이어 갑니다.')
+        notify('Claude 계정 자동 전환 멈춤', f'{reason}. {advice}')
+
+
+def clear_problem(app, log):
+    if not (getattr(app, 'writer_daemon', False) and log.problem):
+        return
+    try:
+        with app.state.lock():
+            runtime = app.state.load('runtime')
+            reason, since = runtime.pop('blocked_reason', None), runtime.pop('blocked_since', None)
+            if reason is not None:
+                app.state.save('runtime', runtime)
+    except LockBusy:
+        return
+    log.problem = False
+    if reason is not None:
+        log_line(resolved=reason, lasted_seconds=round(time.time() - since))
 
 
 def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped=False):
     """Return the next delay. Measurement uses no-UI reads and encrypted saved bundles."""
+    from api import ApiError
+    from measurement import observe
+    from monitoring import review_if_due
     error, retry_at = measurement_deadline(app.state)
     remaining = max(app.state.load('runtime').get('retry_after', 0),
                     retry_at) - time.time()
@@ -254,7 +361,7 @@ def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped
                 save_measurement_error(app.state, {})
         except (SwitcherError, OSError, ValueError) as exc:
             # Measurement failures must not interrupt an account swap.
-            print(json.dumps({'measurement_error': type(exc).__name__}), flush=True)
+            log_line(measurement_error=type(exc).__name__)
             save_measurement_error(app.state, {'observed_at': time.time(), 'stage': 'record',
                                                'type': type(exc).__name__,
                                                'retry_at': error.get('retry_at', 0)})
@@ -262,15 +369,22 @@ def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped
         review_if_due(app.state, max_reports=1)
         measurement.prune(time.time())
     except (SwitcherError, OSError, ValueError) as exc:
-        print(json.dumps({'monitoring_error': type(exc).__name__}), flush=True)
+        log_line(monitoring_error=type(exc).__name__)
     return delay
+
+
+def prune_measurements(measurement):
+    try:
+        measurement.prune(time.time())
+    except (SwitcherError, OSError, ValueError) as exc:
+        log_line(monitoring_error=type(exc).__name__)
 
 
 def save_measurement_error(state, details):
     try:
         state.save('measurement_error', details)
     except (SwitcherError, OSError, ValueError) as exc:
-        print(json.dumps({'measurement_state_error': type(exc).__name__}), flush=True)
+        log_line(measurement_state_error=type(exc).__name__)
 
 
 def rotate_logs(state):
@@ -278,6 +392,8 @@ def rotate_logs(state):
     for name in ('service.log', 'service-error.log'):
         path = state.root / name
         try:
+            if path.stat().st_size <= LOG_BYTES:
+                continue
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             continue
@@ -328,16 +444,107 @@ def reading_requested(app, since):
     return not isinstance(value, bool) and isinstance(value, (int, float)) and value > since
 
 
+def requested_preference(app):
+    try:
+        return app.preference()
+    except SwitcherError:
+        return None
+
+
+def poll_requested_at(app, requested, since, halted):
+    """When a dashboard request (a new preference.json, a usage_request.json after `since`) or a resume
+    that emptied halt.json lets the next poll start; None without one."""
+    if app.state.load('halt'):
+        return None  # A halted service keeps its backoff even when a request is pending.
+    if halted:
+        return time.time()
+    if requested_preference(app) == requested and not reading_requested(app, since):
+        return None
+    return max(time.time(), app.state.load('runtime').get('retry_after', 0))
+
+
+class Wakefulness:
+    """Whether the Mac is fully awake. pmset is asked only after a sleep: a dark wake follows one."""
+
+    def __init__(self, awake):
+        self.awake = awake
+        self.confirmed = False
+        self.wall, self.monotonic = time.time(), time.monotonic()
+
+    def woke_from_sleep(self):
+        """Whether the Mac slept since the last look: the wall clock ran ahead of the monotonic one."""
+        wall, monotonic = time.time(), time.monotonic()
+        slept = (wall - self.wall) - (monotonic - self.monotonic) > SLEEP_GAP_SECONDS
+        self.wall, self.monotonic = wall, monotonic
+        self.confirmed = self.confirmed and not slept
+        return slept
+
+    def fully_awake(self):
+        self.woke_from_sleep()
+        self.confirmed = self.confirmed or self.awake()
+        return self.confirmed
+
+
+class StateChanges:
+    """Wakes the service when a file in the state folder is replaced: preference.json and usage_request.json
+    from the dashboard, halt.json from resume (kqueue NOTE_WRITE on the folder). Without kqueue every
+    wait ends as a possible change."""
+
+    def __init__(self, folder):
+        self.queue = None
+        if hasattr(select, 'kqueue'):
+            self.folder = os.open(folder, os.O_EVTONLY)
+            self.queue = select.kqueue()
+            self.queue.control([select.kevent(self.folder, select.KQ_FILTER_VNODE,
+                                              select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.queue is not None:
+            self.queue.close()
+            os.close(self.folder)
+
+    def wait(self, timeout, stopping):
+        if self.queue is None:
+            stopping.wait(timeout)
+            return True
+        return bool(self.queue.control(None, 1, timeout))
+
+
+def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, halted):
+    """Return when the next poll may start: `delay` has passed on the monotonic or the wall clock, or the
+    Mac woke from sleep, and the Mac is fully awake. The monotonic clock stops while the Mac sleeps, and
+    a dark wake (lid closed) serves no session. A dashboard request or a resume starts it regardless."""
+    wall_due, monotonic_due = time.time() + delay, time.monotonic() + delay
+    due, asked_at = False, None
+    while not stopping.is_set():
+        due = due or power.woke_from_sleep() or time.time() >= wall_due or time.monotonic() >= monotonic_due
+        if asked_at is not None and time.time() >= asked_at:
+            return
+        if due and power.fully_awake():
+            return
+        timeout = CHECK_SECONDS if due else min(CHECK_SECONDS, wall_due - time.time(),
+                                                monotonic_due - time.monotonic())
+        if asked_at is not None:
+            timeout = min(timeout, asked_at - time.time())
+        if changes.wait(max(0, timeout), stopping):
+            asked_at = poll_requested_at(app, requested, ticked_at, halted)
+
+
 def run(app, apply):
+    from concurrent.futures import ThreadPoolExecutor
+    from measurement import Measurement
     stopping = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopping.set())
-    last_outcome = None
     measurement = Measurement(app.state, Path(app.config['config_home']) / 'projects')
     mode_lock = (app.state.lock('claude-account-writer', directory=writer_directory(app))
                  if apply else app.state.lock('observer'))
     with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()), \
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor:
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor, \
+            StateChanges(app.state.root) as changes:
         measuring = None
         overlap = None
         skipped = False
@@ -353,49 +560,70 @@ def run(app, apply):
             'mode': 'apply' if apply else 'observe',
             'poll_seconds': app.config['poll_seconds'],
             'supported_version': app.config['supported_version']})
+        power = Wakefulness(system_awake)
+        log, delay, requested, ticked_at = PollLog(), 0, requested_preference(app), time.time()
         while not stopping.is_set():
-            if apply:
-                try:
-                    rotate_logs(app.state)
-                except OSError as exc:
-                    print(json.dumps({'log_rotation_error': type(exc).__name__}), flush=True)
-            if time.monotonic() >= next_lock_cleanup:
-                app.state.prune_restart_locks()
-                next_lock_cleanup = time.monotonic() + 3600
             try:
-                requested = app.preference()
-            except SwitcherError:
-                requested = None
-            ticked_at = time.time()
-            if measuring is not None and not measuring.done():
-                overlap.set()
-                skipped = True
-            report, delay, last_outcome = tick_once(app, apply, last_outcome)
-            if apply and (measuring is None or measuring.done()):
-                if measuring is not None:
+                wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, log.halted)
+                if stopping.is_set():
+                    break
+                if apply:
                     try:
-                        measuring.result()
-                    except (OSError, ValueError, SwitcherError) as error:
-                        print(json.dumps({'measurement_error': type(error).__name__}), flush=True)
-                overlap = threading.Event()
-                measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
-                                           overlap=overlap, skipped=skipped)
-                skipped = False
-            deadline = time.monotonic() + delay
-            while not stopping.is_set() and time.monotonic() < deadline:
-                try:
-                    changed = app.preference() != requested
-                except SwitcherError:
-                    changed = False
-                if changed or reading_requested(app, ticked_at):
-                    # A halted service must keep its backoff even when a request is pending.
-                    if (not app.state.load('halt')
-                            and time.time() >= app.state.load('runtime').get('retry_after', 0)):
-                        break
-                stopping.wait(min(2, max(0, deadline - time.monotonic())))
+                        rotate_logs(app.state)
+                    except OSError as exc:
+                        log_line(log_rotation_error=type(exc).__name__)
+                if time.monotonic() >= next_lock_cleanup:
+                    app.state.prune_restart_locks()
+                    next_lock_cleanup = time.monotonic() + 3600
+                requested = requested_preference(app)
+                ticked_at = time.time()
+                if measuring is not None and not measuring.done():
+                    overlap.set()
+                    skipped = True
+                report, delay, log = tick_once(app, apply, log)
+                if apply and (measuring is None or measuring.done()):
+                    if measuring is not None:
+                        try:
+                            measuring.result()
+                        except (OSError, ValueError, SwitcherError) as error:
+                            log_line(measurement_error=type(error).__name__)
+                    measuring = None
+                    # Only monitor-start's plan measures; afterwards the 30-day files still expire.
+                    if app.state.load('monitoring').get('status') == 'active':
+                        overlap = threading.Event()
+                        measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
+                                                   overlap=overlap, skipped=skipped)
+                        skipped = False
+                    else:
+                        prune_measurements(measurement)
+            except UnreadableStateFile as error:
+                set_aside(app.state, error)
+
+
+def hook_state_dir():
+    """The state folder the Stop hooks and the zsh launcher read (refresh_hook.state_dir)."""
+    return Path(os.environ.get('ACCOUNT_SWITCHER_STATE_DIR') or DEFAULT_STATE).resolve()
+
+
+def metadata_refusal(app, report):
+    """Why service installation stops: each account's error, and when to retry if only rate limits remain."""
+    limits = app.state.load('api_backoff')
+    errors = {email: report['errors'].get(email, 'no_usage_reading') for email in app.accounts
+              if email in report['errors'] or email not in report['usage']}
+    message = ('Both account metadata checks must succeed before service installation: '
+               + ', '.join(f'{email}={error}' for email, error in errors.items()))
+    deadlines = [limits.get(email, {}).get(report['error_stages'].get(email, 'usage'), 0)
+                 for email in errors if errors[email] == 'http_429']
+    if len(deadlines) == len(errors) and min(deadlines) > time.time():
+        message += f"; retry service-install after {time.strftime('%H:%M:%S', time.localtime(max(deadlines)))}"
+    return message
 
 
 def install_service(app):
+    import plistlib
+    if app.state.root.resolve() != hook_state_dir():
+        raise SwitcherError(f'The Stop hooks and the zsh launcher read {hook_state_dir()}; install the service '
+                            'from that state directory or set ACCOUNT_SWITCHER_STATE_DIR for them first')
     roster = app.state.load('roster')
     if not all(roster.get(e, {}).get('registered') for e in app.accounts):
         raise SwitcherError('Enroll both accounts before installing the background service')
@@ -415,7 +643,7 @@ def install_service(app):
                 app.refresh_inactive(email, saved, time.time())
         report = app.tick(apply=False)
     if report['errors'] or set(report['usage']) != set(app.accounts):
-        raise SwitcherError('Both account metadata checks must succeed before service installation')
+        raise SwitcherError(metadata_refusal(app, report))
     directory = Path.home() / 'Library/LaunchAgents'
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f'{LABEL}.plist'
@@ -499,6 +727,7 @@ def uninstall_service(state):
 
 
 def _remove_service(state, destination):
+    import plistlib
     if not destination.exists() or destination.is_symlink():
         raise SwitcherError('Owned service plist was not found')
     with destination.open('rb') as stream:
@@ -523,9 +752,11 @@ def run_state_command(args, state):
     elif args.command == 'status':
         show_status(state)
     elif args.command == 'measure-status':
+        from measurement import summarize
         print(json.dumps(summarize(state), indent=2))
     elif args.command == 'monitor-start':
-        print(json.dumps(start_monitoring(state, args.days), indent=2))
+        from monitoring import start
+        print(json.dumps(start(state, args.days), indent=2))
     elif args.command == 'monitor-status':
         print(json.dumps(state.load('monitoring'), indent=2))
     elif args.command == 'service-uninstall':
@@ -535,33 +766,71 @@ def run_state_command(args, state):
             vault_namespace(state, args.from_state_dir)
     elif args.command == 'resume':
         # Clear a Keychain halt only after confirming `security find-generic-password` works.
-        print(json.dumps({'cleared': state.load('halt') or None}, indent=2))
+        try:
+            cleared = state.load('halt') or None
+        except UnreadableStateFile as error:
+            cleared = str(error)
+        print(json.dumps({'cleared': cleared}, indent=2))
         state.save('halt', {})
     else:
         return None
     return 0
 
 
+def waiting_writer_operation(app):
+    """The writer operation for a command run by hand. A service poll holds it through its HTTP
+    requests (up to 5 s each), so the command waits for it rather than failing."""
+    deadline = time.monotonic() + OPERATION_WAIT_SECONDS
+    while True:
+        operation = contextlib.ExitStack()
+        try:
+            operation.enter_context(app.writer_operation())
+            return operation
+        except LockBusy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.5)
+
+
+def save_current_login(app):
+    """Save the current login so that enrollment can restore it. None when it cannot be saved (an empty,
+    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays."""
+    try:
+        _, account = app.live.read()
+        return app.capture_locked(account['emailAddress'])
+    except (SwitcherError, KeychainError) as error:
+        current = read_json(app.live.config).get('oauthAccount', {}).get('emailAddress')
+        if current is not None and app.account_key(current) not in app.accounts:
+            raise
+        print(f'Current login could not be saved ({error}); its saved copy stays. '
+              'Continuing with the official login.', file=sys.stderr)
+        return None
+
+
 def enroll(app, role):
+    from refresh import record_switch
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
-    with app.writer_operation():
+    with waiting_writer_operation(app):
         app.prepare_write(app.vault.read('__transaction__'))
-        _, account = app.live.read()
-        previous = app.capture_locked(account['emailAddress'])
+        previous = save_current_login(app)
         expected = app.config[role]
+        # Without a saved login there is nothing to restore, so no recovery journal either.
         intent = {'enrollment': expected, 'previous': previous}
-        app.vault.write('__transaction__', intent)
+        if previous is not None:
+            app.vault.write('__transaction__', intent)
         try:
             result = subprocess.run([app.config['claude_executable'], 'auth', 'login',
                                      '--email', expected], timeout=ENROLL_SECONDS)
         except subprocess.TimeoutExpired:
-            app.finish_enrollment_intent(intent)
+            if previous is not None:
+                app.finish_enrollment_intent(intent)
             raise SwitcherError('Official Claude login timed out; retry enrollment') from None
         try:
-            actual = app.finish_enrollment_intent(intent)
+            actual = (app.finish_enrollment_intent(intent) if previous is not None
+                      else capture_new_login(app, expected))
         except KeychainError:
-            if account['emailAddress'] != expected:
+            if previous is None or previous['account']['emailAddress'] != expected:
                 record_switch(app.state, time.time())
             raise SwitcherError(
                 'Login completed. Run authorize once to enroll the newly saved Keychain login.') from None
@@ -570,14 +839,28 @@ def enroll(app, role):
     print(f'Enrolled {role} account. No logout was used.')
 
 
+def capture_new_login(app, expected):
+    """The account the official login left; saved when it is the expected one."""
+    with app.live.locked():
+        _, account = app.live.read()
+    actual = app.account_key(account['emailAddress'])
+    if actual == expected:
+        app.capture_locked(actual)
+    return actual
+
+
 def doctor(app):
+    """Exit 0 when everything is verified, 1 when something is broken and EX_TEMPFAIL (75) when only
+    the profile server could not answer now (429, network, a saved token that expired meanwhile)."""
+    from service import refresh_generation
     app.check_version()
     blob, account = app.live.read()
+    unverified = {}
     try:
         if app.account_key(account['emailAddress']) not in app.accounts:
             raise SwitcherError('Active account is outside the roster')
-        app.verify_identity({'oauth': blob['claudeAiOauth'], 'account': account})
-        live_verified = True
+        live_verified = owner_verified(app, {'oauth': blob['claudeAiOauth'], 'account': account},
+                                       account['emailAddress'], unverified)
     except (SwitcherError, KeychainError, ValueError):
         live_verified = False
     registered = {}
@@ -591,29 +874,87 @@ def doctor(app):
             if (app.account_key(bundle['account'].get('emailAddress')) != email
                     or not bundle['account'].get('accountUuid') or not refresh_generation(bundle)):
                 raise SwitcherError('Incomplete saved credential')
-            app.verify_identity(bundle)
+            registered[email] = owner_verified(app, bundle, email, unverified)
         except (SwitcherError, KeychainError, ValueError):
             registered[email] = False
-        else:
-            registered[email] = True
+    arguments = installed_service_arguments()
+    interpreters = {path: interpreter_status(path) for path in service_interpreters(app, arguments)}
+    state_dir = {'service': arguments[arguments.index('--state-dir') + 1] if '--state-dir' in arguments else None,
+                 'hooks': str(hook_state_dir())}
     print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
-                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered}, indent=2))
-    return 0 if live_verified and all(registered.values()) else 1
+                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered,
+                      'unverified': unverified, 'interpreters': interpreters, 'state_dir': state_dir}, indent=2))
+    checks = [live_verified, *registered.values()]
+    if (False in checks or set(interpreters.values()) - {'ok'}
+            or state_dir['service'] not in (None, state_dir['hooks'])):
+        return 1
+    return EX_TEMPFAIL if None in checks else 0
+
+
+def owner_verified(app, bundle, email, unverified):
+    """True when the profile server confirms the token's owner; None, with the reason in `unverified`,
+    when it cannot answer now. A broken or foreign token still raises."""
+    from api import ApiError
+    try:
+        app.verify_identity(bundle)
+    except ApiError as error:
+        unverified[email] = f'http_{error.status}' if error.status else 'metadata_unavailable'
+        if error.retry_after:
+            unverified[email] += f', retry in {math.ceil(error.retry_after)} s'
+        return None
+    return True
+
+
+def installed_service_arguments():
+    import plistlib
+    plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
+    if not plist.is_file():
+        return []
+    with plist.open('rb') as stream:
+        return plistlib.load(stream).get('ProgramArguments', [])
+
+
+def service_interpreters(app, arguments):
+    """The Python that launchd starts the service with and the ones Claude runs refresh_hook.py with."""
+    paths = arguments[:1]
+    settings = Path(app.config['config_home']) / 'settings.json'
+    if settings.is_file():
+        for groups in read_json(settings).get('hooks', {}).values():
+            for group in groups:
+                paths += [shlex.split(hook['command'])[0] for hook in group.get('hooks', [])
+                          if 'refresh_hook.py' in hook.get('command', '')]
+    return paths
+
+
+def interpreter_status(command):
+    """A Homebrew Python installed only as another formula's dependency leaves with `brew autoremove`."""
+    path = shutil.which(command)
+    if path is None:
+        return 'missing'
+    for folder in Path(path).resolve().parents:
+        receipt = folder / 'INSTALL_RECEIPT.json'
+        if receipt.is_file():
+            if read_json(receipt).get('installed_on_request'):
+                return 'ok'
+            return f'removable by brew autoremove; run: brew tab --installed-on-request {folder.parent.name}'
+    return 'ok'
 
 
 def run_app_command(args, state, app):
     if args.command == 'authorize':
         # Only this explicit, manually invoked command may ask macOS for access.
-        _, account = app.live.read()
-        app.capture(account['emailAddress'])
+        with waiting_writer_operation(app):
+            _, account = app.live.read()
+            app.capture_locked(account['emailAddress'])
         print('Current account enrolled. Run doctor to verify access without a prompt.')
     elif args.command == 'capture':
-        app.capture(app.config[args.role])
+        with waiting_writer_operation(app):
+            app.capture_locked(app.config[args.role])
         print(f'Enrolled {args.role} account.')
     elif args.command == 'enroll':
         enroll(app, args.role)
     elif args.command == 'restore-enrollment':
-        with app.writer_operation():
+        with waiting_writer_operation(app):
             intent = app.vault.read('__transaction__')
             if not intent or not {'enrollment', 'restore'}.intersection(intent):
                 raise SwitcherError('No pending enrollment to restore')
@@ -633,6 +974,7 @@ def run_app_command(args, state, app):
             raise
         print(json.dumps(report, indent=2))
     elif args.command == 'measure-once':
+        from measurement import Measurement, observe
         with state.lock('daemon'):
             measurement = Measurement(state, Path(app.config['config_home']) / 'projects')
             now = time.time()
@@ -671,7 +1013,7 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (SwitcherError, KeychainError) as exc:
+    except (SwitcherError, KeychainError, UnreadableStateFile) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):

@@ -13,13 +13,14 @@ from macos import KeychainError, SavedCredentialError
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
-from switchcore.policy import POLICIES, Decision, poll_interval
+from switchcore.policy import LONGEST_POLL_SECONDS, POLICIES, Decision, poll_interval
 from switchcore.quota import Usage, Window
 from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
 
 DEFAULT_POLICY_NAME = 'priority'
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
+RATE_LIMIT_QUIET_SECONDS = 600
 
 
 def matches_identity(account, actual):
@@ -65,6 +66,12 @@ def validate_config(config):
             pick(kind, config.get(kind, default), choices)
         except ValueError as error:
             raise SwitcherError(str(error)) from error
+
+
+def rate_limit_streak(limits, operation, now):
+    """Server 429 answers in a row for one account's operation; ten quiet minutes forgive one."""
+    quiet = now - limits.get(operation + '_429_at', now)
+    return max(0, limits.get(operation + '_429s', 0) - int(quiet // RATE_LIMIT_QUIET_SECONDS))
 
 
 def saved_usage(value):
@@ -113,22 +120,43 @@ class Switcher:
 
     def request_metadata(self, email, operation, now, call, *args):
         now = time.time() if now is None else now
-        limits = self.state.load('api_backoff')
-        deadline = limits.get(email, {}).get(operation, 0)
+        limits = self.state.load('api_backoff').get(email, {})
+        deadline = limits.get(operation, 0)
         if deadline > now:
             raise ApiError(operation, 429, deadline - now)
         started = time.monotonic()
         try:
-            return call(*args)
+            result = call(*args)
         except ApiError as exc:
             if exc.retry_after and exc.status != 401:
-                deadline = now + (time.monotonic() - started) + exc.retry_after
                 with self.state.lock('api-backoff', blocking=True):
                     limits = self.state.load('api_backoff')
                     account_limits = limits.setdefault(email, {})
+                    deadline = now + (time.monotonic() - started) + exc.retry_after
+                    if exc.status == 429:
+                        streak = rate_limit_streak(account_limits, operation, now) + 1
+                        account_limits.update({operation + '_429s': streak, operation + '_429_at': now})
+                        deadline = max(deadline, now + self.rate_limit_spacing(streak))
                     account_limits[operation] = max(deadline, account_limits.get(operation, 0))
                     self.state.save('api_backoff', limits)
             raise
+        if operation + '_429s' in limits:
+            with self.state.lock('api-backoff', blocking=True):
+                limits = self.state.load('api_backoff')
+                account_limits = limits.setdefault(email, {})
+                streak = rate_limit_streak(account_limits, operation, now)
+                if streak:
+                    account_limits[operation] = now + self.rate_limit_spacing(streak)
+                else:
+                    for key in (operation + '_429s', operation + '_429_at'):
+                        account_limits.pop(key, None)
+                self.state.save('api_backoff', limits)
+        return result
+
+    def rate_limit_spacing(self, streak):
+        """60 s polls of one token alternated 200 and 429 (2026-11-30: 104 of 210 reads), while reads
+        120 s apart passed. Each 429 in a row doubles the spacing: 120, 240, 480 s, then the longest poll."""
+        return min(LONGEST_POLL_SECONDS, self.config['poll_seconds'] * 2 ** streak)
 
     def read_usage(self, email, oauth, now):
         return self.request_metadata(email, 'usage', now, self.api.usage, oauth, now)
@@ -477,9 +505,8 @@ class Switcher:
     def tick(self, apply=False, now=None):
         clock = time.time if now is None else (lambda: now)
         try:
+            # prepare_write checks halt.json before any write.
             with self.writer_operation() if apply else self.state.lock():
-                if apply:
-                    self.ensure_writer_enabled()
                 return self._tick_locked(apply, clock)
         except LockBusy:
             return {'observed_at': clock(), 'active': self.state.load('runtime').get('active'),
@@ -501,8 +528,10 @@ class Switcher:
                     'switch_threshold': self.config['threshold'],
                     'reason': 'waiting_for_retry_after'}
         if apply:
-            self.prepare_write(self.vault.read('__transaction__'))
-            runtime = self.state.load('runtime')
+            journal = self.vault.read('__transaction__')
+            self.prepare_write(journal)
+            if journal is not None:
+                runtime = self.state.load('runtime')
         elif self.vault.read('__transaction__') is not None:
             raise SwitcherError('A pending swap needs recovery; run once --apply')
         with self.live.locked():

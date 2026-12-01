@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from helpers import NOW, make_app
 from macos import KeychainError, Vault
 from measurement import Measurement, TokenTail, observe, quota_deltas, summarize
-from storage import State
+from storage import State, read_json
+from transcript_usage import project
 
 
 def event(key, at, output=3, cached=10, content='private conversation text'):
@@ -153,6 +154,20 @@ class TokenTailTests(unittest.TestCase):
 
         self.assertEqual(counts['requests'], 1)
 
+    def test_large_record_without_usage_is_skipped_without_tokenizing(self):
+        """1MB 넘는 줄이라도 usage와 assistant가 없는 기록(도구 결과 등)은 토크나이저로 훑지 않고 건너뛴다."""
+        self.tail.sample(self.now)
+        result = {'type': 'user', 'timestamp': event('x', self.now)['timestamp'],
+                  'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'x' * (2 << 20)}]}}
+        self.append('tool.jsonl', [result, event('after', self.now + 10)], self.now + 10)
+
+        with patch('measurement.project', wraps=project) as projected:
+            counts = self.tail.sample(self.now + 10)
+
+        projected.assert_not_called()
+        self.assertEqual(counts['by_model']['claude-opus-5-5']['requests'], 1)
+        self.assertEqual(counts['read_errors'], 0)
+
     def test_deleted_and_inactive_file_offsets_expire_without_losing_resumed_usage(self):
         """삭제·2시간 비활성 파일 offset은 지우고 다시 쓰인 오래된 대화의 새 요청은 센다."""
         removed = self.append('removed.jsonl', [event('a', self.now)], self.now)
@@ -166,6 +181,61 @@ class TokenTailTests(unittest.TestCase):
         self.append('old.jsonl', [event('c', self.now + 7202)], self.now + 7202)
         counts = self.tail.sample(self.now + 7202)['by_model']['claude-opus-5-5']
         self.assertEqual(counts['requests'], 1)
+
+
+class ColdTranscriptTests(unittest.TestCase):
+    """측정 중 지금 쓰이지 않는 과거 대화 기록은 드물게 확인하고, 세션 레지스트리에 다시 올라온 대화만 바로 본다."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.projects, self.sessions = root / 'projects', root / 'sessions'
+        (self.projects / 'project').mkdir(parents=True)
+        self.sessions.mkdir()
+        self.now = time.time()
+        self.old = self.projects / 'project' / 'old-session.jsonl'
+        self.old.write_text(json.dumps(event('a', self.now - 9000)) + '\n')
+        os.utime(self.old, (self.now - 9000, self.now - 9000))
+        self.tail = TokenTail(self.projects, self.now)
+        self.tail.sample(self.now)
+
+    def stats_of_old(self, at):
+        old, stat = self.old, Path.stat
+        with patch.object(Path, 'stat', autospec=True,
+                          side_effect=lambda path, **kwargs: stat(path, **kwargs)) as stats:
+            result = self.tail.sample(at)
+        return sum(call.args[0] == old for call in stats.call_args_list), result
+
+    def test_transcript_of_no_live_session_is_checked_every_half_hour(self):
+        """레지스트리에 없는 대화의 오래된 기록은 2분이 아니라 30분마다 stat한다."""
+        checks = [self.stats_of_old(self.now + offset)[0] for offset in (130, 600, 1810)]
+
+        self.assertEqual(checks, [0, 0, 1])
+
+    def test_folders_of_quiet_sessions_wait_for_the_full_rescan(self):
+        """레지스트리에 없는 대화의 subagents 폴더는 표본마다 stat하지 않고 30분마다의 전체 재탐색에서만 본다."""
+        agents = self.projects / 'project' / 'old-session' / 'subagents'
+        agents.mkdir(parents=True)
+        self.tail.sample(self.now + 1)
+        stat = Path.stat
+        with patch.object(Path, 'stat', autospec=True,
+                          side_effect=lambda path, **kwargs: stat(path, **kwargs)) as stats:
+            self.tail.sample(self.now + 60)
+
+        self.assertNotIn(agents, [call.args[0] for call in stats.call_args_list])
+
+    def test_resumed_session_is_checked_at_once_and_counted(self):
+        """과거 대화가 다시 열려 레지스트리에 오르면 다음 표본에서 바로 그 기록의 새 요청을 센다."""
+        (self.sessions / '4242.json').write_text(json.dumps({'pid': 4242, 'sessionId': 'old-session'}))
+        with self.old.open('a') as stream:
+            stream.write(json.dumps(event('b', self.now + 50)) + '\n')
+        os.utime(self.old, (self.now + 50, self.now + 50))
+
+        checks, result = self.stats_of_old(self.now + 60)
+
+        self.assertEqual(checks, 1)
+        self.assertEqual(result['by_model']['claude-opus-5-5']['requests'], 1)
 
 
 class QuotaDeltaTests(unittest.TestCase):
@@ -183,6 +253,11 @@ class QuotaDeltaTests(unittest.TestCase):
         self.assertTrue(quota_deltas(snapshot(NOW, 98), snapshot(NOW + 60, 100))[0]['saturated'])
 
 
+def active_plan(state, start):
+    state.save('monitoring', {'schema': 1, 'status': 'active', 'starts_at': start,
+                              'ends_at': start + 14 * 86400, 'next_review_at': start + 86400})
+
+
 class MeasurementTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -190,8 +265,36 @@ class MeasurementTests(unittest.TestCase):
         self.state = State(Path(self.tmp.name) / 'state')
         self.projects = Path(self.tmp.name) / 'projects'
         self.projects.mkdir()
+        active_plan(self.state, NOW - 60)
         self.meter = Measurement(self.state, self.projects)
         self.meter.tokens = TokenTail(self.projects, NOW)
+
+    def test_next_process_resumes_from_the_last_complete_row_without_a_second_file(self):
+        """측정 행은 날짜 파일에만 한 번 쓰고(fsync 한 번), 다음 프로세스는 그 파일의 마지막 완성 줄에서 이어 간다."""
+        self.meter.record(snapshot(NOW, 70), NOW)
+        with patch('measurement.os.fsync', wraps=os.fsync) as synced:
+            row = self.meter.record(snapshot(NOW + 60, 73), NOW + 60)
+        path = next((self.state.root / 'measurements').glob('*.jsonl'))
+        with path.open('a') as stream:
+            stream.write('{"captured_at": 1')
+
+        resumed = Measurement(self.state, self.projects)
+
+        self.assertEqual(synced.call_count, 1)
+        self.assertFalse((self.state.root / 'measurement_latest.json').exists())
+        self.assertEqual(resumed.previous, row)
+        self.assertEqual(summarize(self.state)['latest'], row)
+
+    def test_nothing_is_measured_without_a_monitoring_plan(self):
+        """관측 계획이 없으면(monitor-start 전, monitoring.json 삭제) 대화 기록을 훑지 않고 측정 행도 쓰지 않는다."""
+        (self.state.root / 'monitoring.json').unlink()
+        self.meter.tokens = Mock()
+
+        row = self.meter.record(snapshot(NOW, 70), NOW)
+
+        self.assertIsNone(row)
+        self.meter.tokens.sample.assert_not_called()
+        self.assertFalse((self.state.root / 'measurements').exists())
 
     def test_history_pairs_tokens_and_usage_without_saving_content(self):
         self.meter.record(snapshot(NOW, 70), NOW)
@@ -235,6 +338,40 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(summarize(self.state)['windows'], [])
 
 
+class MeasurementRetentionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = State(Path(tmp.name) / 'state')
+        self.directory = self.state.root / 'measurements'
+        self.directory.mkdir()
+        self.meter = Measurement(self.state, Path(tmp.name) / 'projects')
+
+    def write_day(self, at):
+        day = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d')
+        (self.directory / f'{day}.jsonl').write_text('{}\n')
+        return day
+
+    def kept(self):
+        return sorted(path.stem for path in self.directory.glob('*.jsonl'))
+
+    def test_clock_jumping_a_month_ahead_keeps_the_recent_records(self):
+        """시계가 30일 넘게 앞으로 가도 마지막 기록 날짜 기준 30일 안의 측정 기록은 한 주기에 지우지 않는다."""
+        days = [self.write_day(NOW - offset * 86400) for offset in (40, 20, 0)]
+
+        self.meter.prune(NOW + 45 * 86400)
+
+        self.assertEqual(self.kept(), days[1:])
+
+    def test_records_older_than_thirty_days_still_expire(self):
+        """시계가 정상이면 30일 지난 측정 기록은 지금처럼 지운다."""
+        days = [self.write_day(NOW - offset * 86400) for offset in (40, 20, 0)]
+
+        self.meter.prune(NOW)
+
+        self.assertEqual(self.kept(), days[1:])
+
+
 class ObserverTests(unittest.TestCase):
     def test_unchanged_credentials_skip_backup_but_refresh_token_changes_are_saved(self):
         """접근 토큰이 같아도 갱신 토큰 변경은 저장하고 동일한 인증정보의 반복 저장은 생략한다."""
@@ -267,6 +404,21 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(app.vault.active_writes, 0)
             self.assertEqual(result['source'], 'measurement_only')
             self.assertEqual(set(result['usage']), set(app.accounts))
+
+    def test_unchanged_claude_config_is_parsed_once_and_a_login_change_is_still_seen(self):
+        """측정 조회는 ~/.claude.json이 그대로면 한 번만 파싱하고, 조회 중 로그인이 바뀌면 지금처럼 알아챈다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            app.vault.read_active_for_measurement = app.vault.read_active
+            config = app.live.config
+            with patch('measurement.read_json', wraps=read_json) as parsed, patch('measurement.time.time', return_value=NOW):
+                observe(app)
+                once = [call.args[0] for call in parsed.call_args_list].count(config)
+                app.api.before_usage = lambda: app.live.write_account(app.vault.read('work@example.com')['account'])
+                changed = observe(app)['identity_changed']
+
+            self.assertEqual(once, 1)
+            self.assertTrue(changed)
 
     def test_native_reader_refuses_to_open_a_prompt_without_existing_grant(self):
         keychain = Mock()

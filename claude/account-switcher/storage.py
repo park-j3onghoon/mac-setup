@@ -20,6 +20,14 @@ class LockBusy(SwitcherError):
     """A different process currently owns the requested lock."""
 
 
+class UnreadableStateFile(ValueError):
+    """A state file that is not a JSON object. State files hold no secrets, so the message names it."""
+
+    def __init__(self, path):
+        super().__init__(f'State file is not a JSON object: {path}')
+        self.path = Path(path)
+
+
 def fingerprint(oauth):
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:
@@ -85,7 +93,12 @@ class State:
         path = self.root / f'{name}.json'
         if path.is_symlink():
             raise SwitcherError('State files must not be symlinks')
-        return read_json(path) if path.exists() else ({} if default is None else default)
+        if not path.exists():
+            return {} if default is None else default
+        try:
+            return read_json(path)
+        except (ValueError, SwitcherError):
+            raise UnreadableStateFile(path) from None
 
     def load_record(self, name):
         """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
@@ -267,6 +280,23 @@ def owned_directory_lock(path, timeout, owner_fd):
             pass
 
 
+PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG = 4, 0x1000  # <sys/resource.h>; os.PRIO_DARWIN_* needs Python 3.12
+
+
+@contextmanager
+def normal_priority():
+    """Run at normal priority while holding Claude Code's locks. launchd's Background ProcessType made
+    /usr/bin/security about 3 times slower (14 to 45 ms), and Claude sessions wait on these locks meanwhile."""
+    background = os.getpriority(PRIO_DARWIN_PROCESS, 0) == 1
+    if background:
+        os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+    try:
+        yield
+    finally:
+        if background:
+            os.setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+
+
 class LiveClaude:
     def __init__(self, config_home, config_path, vault):
         self.home = Path(config_home).expanduser().resolve()
@@ -276,6 +306,7 @@ class LiveClaude:
     @contextmanager
     def locked(self):
         with ExitStack() as stack:
+            stack.enter_context(normal_priority())
             for path in (self.home / '.oauth_refresh.lock',
                          Path(str(self.home) + '.lock'),
                          Path(str(self.config) + '.lock')):
