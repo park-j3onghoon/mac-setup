@@ -26,8 +26,8 @@ from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
 from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
                    UnusableLoginError, Vault, system_awake)
-from storage import (LiveClaude, LockBusy, State, SwitcherError, UnreadableStateFile, email_key, fingerprint,
-                     read_json)
+from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
+                     fingerprint, read_json)
 
 
 AUDITED_VERSION = '2.1.323'
@@ -910,7 +910,9 @@ def waiting_writer_operation(app):
 
 def save_current_login(app):
     """Save the current login so that enrollment can restore it. None when it cannot be saved (an empty,
-    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays."""
+    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays.
+    A failure that may pass stops enrollment instead: the official login would drop the newest refresh
+    token, which only the current login holds."""
     try:
         _, account = app.live.read()
         return app.capture_locked(account['emailAddress'])
@@ -918,9 +920,21 @@ def save_current_login(app):
         current = read_json(app.live.config).get('oauthAccount', {}).get('emailAddress')
         if current is not None and app.account_key(current) not in app.accounts:
             raise
+        if may_pass(error):
+            raise SwitcherError(f'Current login could not be saved yet ({error}); '
+                                'retry enrollment later') from error
         print(f'Current login could not be saved ({error}); its saved copy stays. '
               'Continuing with the official login.', file=sys.stderr)
         return None
+
+
+def may_pass(error):
+    """Whether a failure says nothing about the login itself: a rate limit, no answer, a server error, a
+    lock or a locked Keychain."""
+    from api import ApiError, BackoffWait
+    if isinstance(error, ApiError):
+        return isinstance(error, BackoffWait) or not error.status or error.status == 429 or error.status >= 500
+    return isinstance(error, (RetryLater, LockBusy, TransientKeychainError))
 
 
 def enroll(app, role):

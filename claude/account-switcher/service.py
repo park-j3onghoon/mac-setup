@@ -283,7 +283,7 @@ class Switcher:
         with self.live.locked():
             current, current_account = self.live.read()
             if current['claudeAiOauth'] != bundle['oauth'] or current_account != account:
-                raise SwitcherError('Claude login changed during enrollment; retry capture')
+                raise RetryLater('Claude login changed during enrollment; retry capture')
             self.vault.write(expected_email, bundle)
         roster = self.state.load('roster')
         roster[expected_email] = {'registered': True, 'captured_at': time.time()}
