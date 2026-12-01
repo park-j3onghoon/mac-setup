@@ -87,6 +87,9 @@ WAIT_STEP_SECONDS = 3
 # helpers of the 2026-11-30 12:21 switch finished within 24 seconds, and one that gave up on a slow
 # read-screen left its session on the old account for 2.6 hours.
 RETRY_SECONDS = 30
+# How long a registered process ps confirmed is taken for the same process without asking ps again. A
+# process that exits drops its registry file, so only one that crashed is found this much later.
+CONFIRM_SECONDS = 600
 # A session stopped at a limit ends no later turn to retry from (Claude Code waits for the reset
 # itself), so past READY_TIMEOUT_SECONDS its helper goes on looking for the restart window, less often.
 LIMIT_WAIT_STEP_SECONDS = 30
@@ -502,11 +505,12 @@ def compact_record(stream, start, end):
     return result
 
 
-def live_session(config_home, session_id, runner=subprocess.run, prior=None, ancestors=None):
+def live_session(config_home, session_id, runner=subprocess.run, prior=None, ancestors=None, same_process=None):
     """This interactive session's registry entry while its pid still belongs to the same process.
 
     `ps -p` gets one pid: with all 15 registered pids it took 0.16 s of system time, with one
     under 0.01 s (2026-11-16)."""
+    same_process = same_process or (lambda pid, started: process_start(pid, runner) == started)
     unreadable = False
     registry = Path(config_home) / 'sessions'
     pids = [prior['pid']] if prior else ancestors
@@ -526,7 +530,7 @@ def live_session(config_home, session_id, runner=subprocess.run, prior=None, anc
         if (entry.get('sessionId') != session_id or entry.get('kind') != 'interactive'
                 or type(entry.get('pid')) is not int or str(entry['pid']) != path.stem):
             continue
-        if process_start(entry['pid'], runner) == entry.get('procStart'):
+        if same_process(entry['pid'], entry.get('procStart')):
             if prior and prior.get('procStart', entry['procStart']) != entry['procStart']:
                 continue
             if pids is not None and not unreadable:
@@ -824,12 +828,13 @@ class SelfRestart:
         self.first_lookup = self.monotonic()
         self.last_resumed = None
         self.last_failure = None
+        self.confirmed = {}
         self.receipt = receipt_name(session_id, pane)
         self.relaunching = 'relaunch-' + self.receipt.removeprefix('handoff-')
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
-                               self.last_session or self.registry_hint, self.ancestors)
+                               self.last_session or self.registry_hint, self.ancestors, self.same_process)
         if session:
             self.last_session = session
         else:
@@ -840,6 +845,18 @@ class SelfRestart:
             if process_start(self.last_session['pid'], self.runner) != self.last_session['procStart']:
                 raise SessionEnded('gone')
         return session
+
+    def same_process(self, pid, proc_start):
+        """True while pid is the process that registered with proc_start. While the registry keeps the
+        pair, ps confirms it once per CONFIRM_SECONDS (a waiting helper asked every 30 seconds, 3.5 ms
+        each, twice in some polls)."""
+        now = self.monotonic()
+        if now - self.confirmed.get((pid, proc_start), now - CONFIRM_SECONDS) < CONFIRM_SECONDS:
+            return True
+        same = process_start(pid, self.runner) == proc_start
+        if same:
+            self.confirmed[(pid, proc_start)] = now
+        return same
 
     def limited(self, *, retry_replacement=True):
         def check():
@@ -1193,7 +1210,7 @@ class SelfRestart:
         def ready_while_pending():
             if switch_pending(self.state, self.clock()) is None:
                 raise WindowPassed
-            return self.ready() or self.stalled()
+            return self.ready_or_stalled()
         expires = since + REFRESH_WINDOW_SECONDS
         try:
             session = self.wait(ready_while_pending,
@@ -1225,7 +1242,7 @@ class SelfRestart:
         login already. Once per stop, so a stop on the live account too cannot loop through the hook."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        if not self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
+        if not self.wait(self.ready_or_stalled, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
             return self.gave_up(self.unready('continuation_deferred'))
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
             return outcome
@@ -1273,10 +1290,13 @@ class SelfRestart:
             self.sleep(WAIT_STEP_SECONDS)
 
     def wait(self, check, timeout, step=WAIT_STEP_SECONDS):
-        """Check immediately, then back off to 30 seconds; every check reads fresh state."""
+        """Check immediately, then back off to 30 seconds; every check reads fresh state. In between, look
+        every WAIT_STEP_SECONDS at the files a switch or the session's turn end rewrites and check at once
+        when one changed: a helper saw them up to 29 seconds late (a median 14)."""
         deadline = self.monotonic() + timeout
         while True:
             self.last_failure = None
+            seen = self.signals()
             try:
                 result = check()
                 if result:
@@ -1287,8 +1307,24 @@ class SelfRestart:
                 self.last_failure = type(error).__name__
             if self.monotonic() >= deadline:
                 return None
-            self.sleep(min(step, max(0, deadline - self.monotonic())))
+            due = min(self.monotonic() + step, deadline)
+            while self.monotonic() < due:
+                self.sleep(min(WAIT_STEP_SECONDS, due - self.monotonic()))
+                if self.signals() != seen:
+                    break
             step = min(step * 2, LIMIT_WAIT_STEP_SECONDS)
+
+    def signals(self):
+        """When the switch record and this session's registry file last changed: the service rewrites
+        the one on a switch, Claude Code the other when the session's status changes."""
+        pid = (self.last_session or self.registry_hint or {}).get('pid')
+        stamps = []
+        for path in (self.state.root / f'{STATE}.json', self.config_home / 'sessions' / f'{pid}.json'):
+            try:
+                stamps.append(path.stat().st_mtime_ns)
+            except FileNotFoundError:
+                stamps.append(None)
+        return stamps
 
     def unready(self, outcome):
         """outcome, with the error of the last look when that look failed rather than found the session
@@ -1299,6 +1335,13 @@ class SelfRestart:
         """The quiet session when its own current prompt is visible and empty, else None."""
         session = self.quiet_session()
         return session if session and self.input_empty() else None
+
+    def ready_or_stalled(self):
+        """ready() or stalled() with one look at the screen: both need an empty input box."""
+        session = self.quiet_session()
+        if session:
+            return session if self.input_empty() else None
+        return self.stalled()
 
     def stalled(self):
         """The session marked `stop_tasks` once it has stood at a limit for TASK_GRACE_SECONDS with

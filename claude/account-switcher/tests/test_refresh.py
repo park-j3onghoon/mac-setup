@@ -754,6 +754,58 @@ class SelfRestartTests(unittest.TestCase):
         snapshots = [call for call in runner.call_args_list if '-ax' in call.args[0]]
         self.assertLessEqual(len(snapshots), 30)
 
+    def test_a_waiting_helper_asks_ps_for_its_process_start_once_in_ten_minutes(self):
+        """기다리는 도우미는 레지스트리가 같은 프로세스를 가리키는 동안 그 시작 시각을 30초마다 ps로 다시 묻지 않는다."""
+        fixture = self.fixture()
+        runner = Mock(wraps=FakeRunner(fixture, children='201 101 /bin/zsh\n'))
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual(outcome, 'not_ready')
+        starts = [call for call in runner.call_args_list if call.args[0][:3] == ['/bin/ps', '-o', 'lstart=']]
+        self.assertLessEqual(len(starts), 3)
+
+    def test_a_limit_stop_with_a_draft_reads_the_screen_once_a_poll(self):
+        """한도에 멈추고 10분이 지났는데 입력창에 초안이 있으면, 한 번의 확인에서 화면을 한 번만 읽는다(전에는 ready와 stalled가 같은 화면을 두 번 읽음)."""
+        fixture = self.fixture()
+        stopped_at = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 60
+        fixture.clock.now = stopped_at + TASK_GRACE_SECONDS + 1
+        fixture.transcript(user_text('작업해 줘'), limit_error(at=stopped_at))
+        runner = Mock(wraps=FakeRunner(fixture))
+        runner._mock_wraps.screen_text = screen('❯ 아직 쓰는 중')
+
+        outcome = fixture.restart(runner).run()
+
+        reads = [call for call in runner.call_args_list if call.args[0][1:2] == ['read-screen']]
+        polls = [call for call in runner.call_args_list if '-ax' in call.args[0]]
+        self.assertEqual((outcome, len(reads)), ('continuation_deferred', len(polls)))
+
+    def test_a_switch_or_a_turn_end_is_seen_within_seconds_while_the_helper_waits(self):
+        """기다리는 도우미는 비싼 확인을 30초까지 늦춰도, 전환 기록과 세션 레지스트리 파일은 3초마다 보고 바뀌면 바로 확인한다(전에는 전환과 턴 끝을 최대 29초 늦게 봤다)."""
+        for event in ('switch', 'turn_end'):
+            with self.subTest(event=event):
+                started = SWITCHED_AT + 30 if event == 'switch' else SWITCHED_AT - 600
+                fixture = SessionFixture(Path(self.tmp.name) / event, status='busy', started_at=started)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error() if event == 'switch' else user_text('정리해 줘'))
+                happens = fixture.clock() + (25 if event == 'switch' else 8) * 60 + 7
+                if event == 'switch':
+                    fixture.register('waiting', started)
+                    fixture.clock.at(happens, lambda: record_switch(fixture.state, happens))
+                else:
+                    fixture.clock.at(happens, lambda: fixture.register('idle', started))
+                normal, typed_at = FakeRunner(fixture), []
+
+                def runner(argv, **kwargs):
+                    if argv[1:3] == ['rpc', 'terminal.paste']:
+                        typed_at.append(fixture.clock())
+                    return normal(argv, **kwargs)
+
+                fixture.restart(runner).run()
+
+                self.assertEqual(normal.typed[0], '/restart')
+                self.assertLessEqual(typed_at[0] - happens, 3)
+
     def test_limit_stopped_session_waits_for_background_work_that_ends_within_ten_minutes(self):
         """한도에 멈춘 뒤 10분 안에 끝나는 백그라운드 셸은 기다렸다가 `/restart`로 다시 띄우고 이어서 넣는다."""
         fixture = self.fixture(status='waiting')
