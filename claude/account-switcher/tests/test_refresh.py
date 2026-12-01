@@ -337,6 +337,25 @@ class FakeTerminal:
         self.typed.append((pane, keys))
 
 
+def deferred_continue_fixture(root):
+    """A session restarted in SURFACE for the switch at SWITCHED_AT whose helper could not type the continue
+    of the tool turn the restart cut (tool_call() 't0') within two minutes, as its receipt records it."""
+    fixture = SessionFixture(root, started_at=SWITCHED_AT + 30)
+    record_switch(fixture.state, SWITCHED_AT)
+    fixture.transcript(user_text('작업해 줘'), tool_call())
+    fixture.state.save(refresh.receipt_name(SESSION, SURFACE), {
+        'phase': 'restarted_continuation_deferred', 'since': SWITCHED_AT, 'session_id': SESSION,
+        'unfinished': 't0'})
+    return fixture
+
+
+def found_by_sweep(fixture):
+    """What the watcher's 1-minute sweep finds at the fixture's time, every session running in SURFACE."""
+    with patch('refresh.time.time', return_value=fixture.clock()), \
+            patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+        return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock())
+
+
 class InputReadyTests(unittest.TestCase):
     def test_an_error_hint_in_the_prompt_is_not_a_draft(self):
         """API 오류 뒤 빈 입력창에 흐리게 뜨는 안내는 초안이 아니다. 실제 화면은 ❯ 뒤에 줄바꿈 없는 공백이 온다."""
@@ -1205,6 +1224,73 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
 
+    def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
+        """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
+        fixture = self.fixture()
+        fixture.transcript(user_text('작업해 줘'), tool_call())
+        runner = FakeRunner(fixture)
+
+        def draft_after_restart(argv, **kwargs):
+            result = runner(argv, **kwargs)
+            if '/restart' in runner.typed:
+                runner.screen_text = screen('❯ 잠깐')
+            return result
+
+        first = fixture.restart(draft_after_restart).run()
+        runner.screen_text = screen()
+
+        due = found_by_sweep(fixture)
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((first, due, outcome), ('restarted_continuation_deferred',
+                                                 [(SESSION, SURFACE, 101, '--helper')], 'continued_after_restart'))
+        self.assertEqual((runner.typed, found_by_sweep(fixture)), (['/restart', CONTINUE_PROMPT], []))
+
+    def test_a_put_off_continue_is_dropped_once_it_went_in_or_the_turn_moved_on(self):
+        """미룬 이어하기는 그 턴에 이미 넣었거나(이어하기 1회 기록) 사용자가 다른 메시지를 보내 대화 끝이 바뀌었으면, 세션이 쉬고 입력창이 비어도 넣지 않고 영수증을 정리해 1분 점검이 다시 찾지 않는다."""
+        for case, expected in (('typed', 'continuation_already_tried'),
+                               ('moved_on', 'continuation_superseded')):
+            with self.subTest(case=case):
+                fixture = deferred_continue_fixture(Path(self.tmp.name) / case)
+                if case == 'typed':
+                    fixture.state.save('continue-' + refresh.session_key(SESSION), {'entry': 't0'})
+                else:
+                    fixture.note(dict(user_text('다른 것부터 해 줘'), uuid='u1'))
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed, found_by_sweep(fixture)), (expected, [], []))
+
+    def test_a_switch_while_a_put_off_continue_waits_restarts_the_session_before_the_continue(self):
+        """미룬 이어하기를 기다리는 도우미(입력창 초안)가 세션을 맡고 있으면 새 전환의 분배가 그 세션을 건너뛴다. 도우미가 새 전환의 재시작을 먼저 하고 이어하기를 넣어, 이어간 턴이 새 계정으로 돈다."""
+        fixture = deferred_continue_fixture(self.tmp.name)
+        runner = FakeRunner(fixture)
+        runner.screen_text = screen('❯ 잠깐')
+        next_switch = fixture.clock() + 20 * 60
+
+        def switch_and_clear_the_draft():
+            record_switch(fixture.state, next_switch)
+            runner.screen_text = screen()
+
+        fixture.clock.at(next_switch, switch_and_clear_the_draft)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+        self.assertGreater(fixture.started_at(), next_switch)
+
+    def test_a_put_off_continue_not_typed_by_the_end_of_the_window_is_dropped(self):
+        """세션이 전환 기간(8시간)이 끝날 때까지 바쁘면 미룬 이어하기를 넣지 않고 continuation_deferred로 끝낸다."""
+        fixture = deferred_continue_fixture(self.tmp.name)
+        fixture.register('busy', SWITCHED_AT + 30)
+        runner = FakeRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('continuation_deferred', []))
+        self.assertGreater(fixture.clock(), SWITCHED_AT + REFRESH_WINDOW_SECONDS)
+
     def test_options_new_in_claude_code_2_1_333_survive_a_relaunch(self):
         """2.1.333의 새 실행 옵션 하나 때문에 다시 띄우기를 통째로 포기하지 않는다. 2.1.333 자신의 재시작처럼 값 옵션과 플래그는 그대로 넘기고, 디버그 출력과 시작할 세션을 고르는 옵션은 --resume이 대신하므로 뺀다."""
         arguments = [CLAUDE, '--plugin-url', 'https://plugins.example/a.zip', '--betas', 'beta-a', 'beta-b',
@@ -1777,6 +1863,22 @@ class StuckSessionTests(unittest.TestCase):
         found = self.found(fixture=fixture, window_open=False)
 
         self.assertEqual((skipped, found), ([], [(SESSION, SURFACE, 101, '--helper')]))
+
+    def test_a_put_off_continue_is_found_in_its_own_pane_while_its_switch_is_pending(self):
+        """재시작 뒤 이어하기를 미룬 세션은 영수증을 남긴 창에서, 그 전환 기간 안에만 찾는다. 관리 실행기, tmux, 다른 프로필 세션은 한도 멈춤처럼 뺀다."""
+        fixture = deferred_continue_fixture(self.tmp.name)
+        surface = f'CMUX_SURFACE_ID={SURFACE}'
+        for environment, window_open, expected in (
+                (surface, True, [(SESSION, SURFACE, 101, '--helper')]),
+                (surface, False, []),
+                ('CMUX_SURFACE_ID=ANOTHER-PANE', True, []),
+                (f'{surface} MAC_SETUP_MANAGED_CLAUDE_PID=101', True, []),
+                (f'{surface} TMUX=/private/tmp/tmux-501/default,1,0', True, []),
+                (f'{surface} CLAUDE_CONFIG_DIR=/custom', True, [])):
+            with self.subTest(environment=environment, window_open=window_open):
+                found = self.found(fixture=fixture, environment=environment, window_open=window_open)
+
+                self.assertEqual(found, expected)
 
 if __name__ == '__main__':
     unittest.main()

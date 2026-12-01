@@ -590,7 +590,8 @@ def process_start(pid, runner):
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
     """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
     switch every interactive session started before it, else each one whose last turn stopped at a
-    limit or an interruption that a helper can still continue. A turn end starts that helper; this finds
+    limit or an interruption that a helper can still continue, or whose helper restarted it for the pending
+    switch and put off the continue of the turn the restart cut. A turn end starts that helper; this finds
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
     restart window passed in its sleep, and an idle session has no next turn)."""
     from macos import process_environment
@@ -615,12 +616,16 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
                 # (no message sent) holds the old one too.
                 started = entry.get('startedAt')
                 mode = '--helper' if type(started) in (int, float) and 0 < started < switched_at * 1000 else None
-            if not mode:
+            if not (mode or switching):
                 continue
             environment = process_environment(pid)
             if (any(environment.get(key) for key in ALTERNATE_PROFILE_ENV)
                     or environment.get('TMUX') or environment.get('STY')):
                 continue
+            pane = terminal.pane_in(environment)
+            receipt = state.load_record(receipt_name(session_id, pane)) if pane and not mode else {}
+            if waits_to_continue(receipt, switching):
+                mode = '--helper'
             # A session managed_session.py reopened hands itself over; a separate Claude started
             # from inside it only inherits the variables.
             managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
@@ -628,7 +633,6 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             since = switching if managed and mode == '--resume' else None
             if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
                 continue
-            pane = terminal.pane_in(environment)
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
                 mode = mode if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
@@ -693,6 +697,13 @@ def stop_mode(state, session_id, last):
     if gave_up and gave_up['entry'] == last.get('uuid') and gave_up['since'] == last_switch(state):
         return None
     return mode
+
+
+def waits_to_continue(receipt, since):
+    """True for the receipt of a session restarted for the switch at since whose helper put off the continue
+    of the turn the restart cut."""
+    return (receipt.get('phase') == 'restarted_continuation_deferred' and bool(receipt.get('unfinished'))
+            and receipt.get('since') == since)
 
 
 def stop_counts(cache, counted, session_id, transcript, prompt):
@@ -1014,6 +1025,10 @@ class SelfRestart:
             return self.continue_limit_stop('continued_after_window')
         if was_limited and self.started_after_stop():
             return self.continue_limit_stop('continued_after_restart')
+        if not was_limited and waits_to_continue(saved, switch_pending(self.state, self.clock())):
+            outcome = self.continue_deferred(saved)
+            if outcome:
+                return outcome
 
         def awaiting_switch():
             if self.needed():
@@ -1093,6 +1108,33 @@ class SelfRestart:
             outcome = 'restarted_continuation_deferred'
         return self.finish(pending, outcome)
 
+    def continue_deferred(self, receipt):
+        """Type the continue a helper put off after restarting the session for the pending switch, once the
+        session is quiet with an empty input box, while the turn the restart cut is still the last one and no
+        continue went in for it. None when a newer switch comes first: this helper holds the session, so the
+        switch's dispatch passed it by, and the restart for that switch continues the turn."""
+        unfinished = receipt['unfinished']
+
+        def still_cut():
+            return self.unfinished_id() == unfinished
+
+        def due():
+            since = switch_pending(self.state, self.clock())
+            if since != receipt['since']:
+                return 'switched' if since else 'continuation_deferred'
+            return self.ready() if still_cut() else 'continuation_superseded'
+
+        if self.state.load_record('continue-' + session_key(self.session_id)).get('entry') == unfinished:
+            return self.finish(receipt, 'continuation_already_tried')
+        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        if result == 'switched':
+            return None
+        if isinstance(result, str):
+            return self.finish(receipt, result)
+        if result and self.type(CONTINUE_PROMPT, only_if=still_cut, once_for=unfinished):
+            return self.finish(receipt, 'continued_after_restart')
+        return self.finish(receipt, self.unready('continuation_deferred'))
+
     def gave_up(self, outcome):
         """Keep the stop this helper waited on in vain, so the sweep starts no helper for it again until
         the transcript ends otherwise or a switch comes (a helper waits up to 8 hours and polls every 30
@@ -1107,8 +1149,10 @@ class SelfRestart:
         return outcome
 
     def finish(self, pending, outcome):
-        """Record how the wait for this switch ended, so no later helper takes it for a wait still on."""
-        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'], 'session_id': self.session_id})
+        """Record how the wait for this switch ended, so no later helper takes it for a wait still on, with
+        the turn the restart cut for a continue the sweep tries again (waits_to_continue)."""
+        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'],
+                                       'session_id': self.session_id, 'unfinished': pending.get('unfinished')})
         return outcome
 
     def unfinished_id(self):
