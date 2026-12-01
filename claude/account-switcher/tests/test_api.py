@@ -164,7 +164,8 @@ class ApiTests(unittest.TestCase):
             os.utime(path, (old, old))
             started = time.monotonic()
 
-            with self.assertRaisesRegex(RetryLater, 'untouched for 10800 s.*' + re.escape(str(path))):
+            with self.assertRaisesRegex(RetryLater, r'untouched since \d{4}-\d\d-\d\d \d\d:\d\d.*'
+                                        + re.escape(str(path))):
                 with directory_lock(path):
                     self.fail('must not enter')
 

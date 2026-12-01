@@ -116,6 +116,26 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.quiet.__enter__()
         self.addCleanup(self.quiet.__exit__, None, None, None)
 
+    def test_abandoned_claude_lock_is_announced_once(self):
+        """주인이 죽어 남은 Claude 잠금은 그대로 있는 동안 주기마다 같은 이유라, 알림을 한 번만 띄운다."""
+        import os
+        self.app.writer_daemon = True
+        lock = self.app.live.home / '.oauth_refresh.lock'
+        lock.mkdir()
+        touched = NOW - 120
+        os.utime(lock, (touched, touched))
+        shown, clock = [], [NOW]
+        log = None
+
+        with patch('switcher.notify', side_effect=lambda title, message: shown.append(message)), \
+                patch('storage.time.time', side_effect=lambda: clock[0]):
+            for _ in range(3):
+                _, _, log = tick_once(self.app, True, log)
+                clock[0] += 60
+
+        self.assertEqual(len(shown), 1)
+        self.assertIn(str(lock), shown[0])
+
     def test_keychain_error_during_tick_saves_a_halt(self):
         """주기 실행 중 키체인 오류가 나면 halt를 남겨 다음 주기부터 로그인 정보를 읽지 않게 한다."""
         # given
