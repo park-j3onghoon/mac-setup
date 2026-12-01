@@ -877,7 +877,11 @@ class Proxy:
             detail = response['error'].get('message', '')
             gone = detail in (f'thread not found: {target}', f'no rollout found for thread id {target}',
                               'thread no longer available')
-            retry_closing = ('is closing; retry' in detail and now < self.wake_retry_limits.get(target, now))
+            # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다(지금까지 기다린 시간 + 0.1초).
+            # 다음 재시도가 재시도 창을 넘으면 그 resume은 이미 지난 기한으로 나가므로 지금 그만둔다.
+            limit = self.wake_retry_limits.get(target, now)
+            retry_at = now + (now - (limit - WAKE_RETRY_SECONDS)) + .1
+            retry_closing = 'is closing; retry' in detail and retry_at < limit
             retry_timeout = timed_out and target not in self.retried_timeouts
             if retry_timeout:
                 self.retried_timeouts.add(target)
@@ -885,10 +889,7 @@ class Proxy:
                 self.retried_timeouts.discard(target)
             for owner in owners:
                 if retry_closing:
-                    # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다
-                    # (지금까지 기다린 시간 + 0.1초).
-                    started = self.wake_retry_limits[target] - WAKE_RETRY_SECONDS
-                    self.wakeups[owner] = now + (now - started) + .1
+                    self.wakeups[owner] = retry_at
                     continue
                 if retry_timeout:
                     self.wakeups[owner] = now + 5

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import base
-from idle import ForwardQueue, IdleThreads, Proxy
+from idle import WAKE_RETRY_SECONDS, ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 from runtime import Runtime
 
@@ -636,6 +636,28 @@ class ProxyTest(unittest.TestCase):
             self.proxy.advance_wakes(now)
 
         self.assertEqual(delays, [.1, .2, .4, .8])
+
+    def test_resume_refused_for_the_whole_retry_window_gives_up_inside_it(self):
+        """서버가 대화를 닫는 중이라며 계속 거절하면 두 배 간격의 다음 재시도가 30초 창을 넘기기 전에 멈추고 붙잡은
+        turn/start에 오류로 답한다. 이미 지난 기한으로 resume을 보내지 않는다."""
+        self.proxy.idle.sleeping.add('thread')
+        self.send_client({'id': 41, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
+        now, time_left = 100.0, []
+        self.proxy.advance_wakes(now)
+        while True:
+            request_id, deadline = self.proxy.wake_requests['thread']
+            time_left.append(deadline - now)
+            self.proxy.pending[request_id].put({'error': {'message': 'thread thread is closing; retry'}})
+            self.proxy.advance_wakes(now)
+            if 'thread' not in self.proxy.wakeups:
+                break
+            now = self.proxy.wakeups['thread']
+            self.proxy.advance_wakes(now)
+
+        self.assertGreater(min(time_left), 0)
+        self.assertLess(now, 100.0 + WAKE_RETRY_SECONDS)
+        self.assertEqual(json.loads(self.client.send.call_args.args[0])['id'], 41)
+        self.assertIn('error', json.loads(self.client.send.call_args.args[0]))
 
     def test_quiet_terminal_retries_a_scheduled_resume_without_waiting_for_the_next_tick(self):
         """다른 트래픽이 없어도 예약한 resume 재시도를 1초 점검까지 미루지 않는다."""
