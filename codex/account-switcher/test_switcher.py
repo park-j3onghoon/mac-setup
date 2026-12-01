@@ -320,6 +320,20 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["exec", "review this"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
 
+    def test_commands_that_skip_account_selection_do_not_pass_on_the_shared_server_home(self):
+        """자동 세션의 셸은 공유 서버의 CODEX_HOME을 물려받는다. 그 셸에서 실행한 codex --oss, --help, --remote는 계정을
+        고르지 않으므로 그 홈을 넘기지 않고, 터미널에서 실행한 것과 같은 홈을 쓴다."""
+        for arguments in (["--oss", "exec", "hi"], ["--help"], ["--remote", "ws://127.0.0.1:1"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME), "LANG": "C"}, clear=True), \
+                 patch.object(launcher.os, "execv", side_effect=AssertionError("ran on the shared server home")), \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2], {"LANG": "C"})
+
     def test_explicit_home_runs_even_with_broken_switcher_settings(self):
         """CODEX_HOME을 직접 준 실행은 전환기 설정을 읽지 않으므로 설정이 잘못돼도 막히지 않는다."""
         broken = UsageUnavailable("Invalid switcher setting: threshold (a number from 1 to 100)")

@@ -49,7 +49,10 @@ def main(arguments):
     if (local_provider and os.environ.get('CODEX_ACCOUNT', 'auto') == 'auto'
             or any(arg in ("--help", "-h", "--version", "-V", "--remote") or arg.startswith("--remote=")
                    for arg in options)):
-        os.execv(str(BINARY), [str(BINARY), *arguments])
+        # These run without choosing an account, so they must not keep the shared server's home that an
+        # automatic session's shell inherited; they use the home a plain terminal would.
+        environment = {name: value for name, value in os.environ.items() if name != "CODEX_HOME"}
+        os.execve(str(BINARY), [str(BINARY), *arguments], environment)
     from account_launch import launch
     return launch(arguments, options, local_provider)
 
