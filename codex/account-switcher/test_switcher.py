@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -153,17 +154,35 @@ class LauncherTest(unittest.TestCase):
         """서비스가 꺼져 있어도 다음 실행에서 선택할 개인 계정을 표시한다."""
         output = StringIO()
         ids = {name: name for name in ('company', 'personal')}
-        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}, "account_id": name}
-                     for name, percent in zip(ids, (76, 0))]
+        snapshots = {DEFAULT_SETTINGS.homes[name]: {"used_percent": percent, "observed_at": 100, "windows": {},
+                                                    "account_id": name}
+                     for name, percent in zip(ids, (76, 0))}
         with patch("service.running", return_value=False), \
              patch.object(launcher, "load", return_value={"preferred": "personal"}), \
              patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
-             patch.object(launcher, "read_snapshot", side_effect=snapshots), \
+             patch.object(launcher, "read_snapshot", side_effect=lambda _binary, home: snapshots[home]), \
              redirect_stdout(output):
             launcher.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
         self.assertIn("next selection: personal", output.getvalue())
+
+    def test_stopped_service_status_reads_both_logins_at_once(self):
+        """감독이 멈췄을 때 상태 명령은 두 계정을 차례로가 아니라 동시에 조회한다."""
+        ids = {name: name for name in ('company', 'personal')}
+        both = threading.Barrier(2, timeout=5)
+        def lookup(_binary, home):
+            both.wait()
+            name = next(key for key, value in DEFAULT_SETTINGS.homes.items() if value == home)
+            return {"used_percent": 10, "observed_at": 100, "windows": {}, "account_id": name}
+        output = StringIO()
+        with patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
+             patch.object(launcher, "read_snapshot", side_effect=lookup), \
+             redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("company: 10% used", output.getvalue())
+        self.assertIn("personal: 10% used", output.getvalue())
 
     CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
                   "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',

@@ -10,6 +10,7 @@ import time
 
 from policy import UsageUnavailable
 from profiles import ANSWER_GRACE, credentials, saved_token, usage_account
+from rpc import NOTIFICATIONS
 from state import snapshot
 
 
@@ -57,11 +58,12 @@ def read_snapshot(binary, profile, timeout=20):
 def receive_usage(process, timeout, login_saved):
     send(process, "initialize", 1, {
         "clientInfo": {"name": "codex-account-launcher", "version": "1.0.0"},
+        "capabilities": {"optOutNotificationMethods": NOTIFICATIONS},
     })
     deadline = time.monotonic() + timeout
     waiting = False
     usage = None
-    buffer = b""
+    buffer = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
@@ -79,9 +81,11 @@ def receive_usage(process, timeout, login_saved):
                 block = os.read(key.fd, 65536)
                 if not block:
                     raise UsageUnavailable("Usage query exited before returning a result")
+                search = len(buffer)
                 buffer += block
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
+                start = 0
+                while (end := buffer.find(b"\n", search)) != -1:
+                    line, start, search = buffer[start:end], end + 1, end + 1
                     answer = handle_message(process, line)
                     if answer is None:
                         continue
@@ -93,6 +97,7 @@ def receive_usage(process, timeout, login_saved):
                     # usage_account needs this connection's account/read to name the login.
                     usage = result
                     send(process, "account/read", 3, {"refreshToken": False})
+                del buffer[:start]
     raise UsageUnavailable("Usage lookup timed out; no account was selected")
 
 

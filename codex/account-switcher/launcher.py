@@ -59,11 +59,13 @@ def show_status(settings=DEFAULT_SETTINGS):
         except (UsageUnavailable, OSError) as error:
             bindings, identities = {}, {}
             state['errors'] = dict.fromkeys(settings.homes, type(error).__name__)
-        for name, home in settings.homes.items():
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            readings = {name: pool.submit(read_snapshot, BINARY, home) for name, home in settings.homes.items()
+                        if name not in state['errors']}
+        for name, reading in readings.items():
             try:
-                if name in state['errors']:
-                    continue
-                current = read_snapshot(BINARY, home)
+                current = reading.result()
                 if (not identities.get(name) or current.get('account_id') != identities[name]
                         or bindings.get(name) != identities[name]):
                     raise RegistrationMismatch('Saved login needs registration')
