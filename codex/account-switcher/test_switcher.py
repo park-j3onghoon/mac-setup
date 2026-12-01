@@ -120,6 +120,16 @@ class LauncherTest(unittest.TestCase):
         settings_patch = patch.object(launcher, "load_settings", return_value=DEFAULT_SETTINGS)
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
+        # A launcher path a test leaves unpatched must not reach the running supervisor's files.
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        for name, value in (("RUNTIME", Path(runtime.name)), ("load", lambda *_: {})):
+            isolation = patch.object(launcher, name, value)
+            isolation.start()
+            self.addCleanup(isolation.stop)
+        running = patch("service.running", return_value=False)
+        running.start()
+        self.addCleanup(running.stop)
 
     def test_automatic_terminal_gets_idle_proxy_and_can_opt_out(self):
         """새 자동 터미널은 15분 회수 proxy를 사용하고 0으로 기존 직접 연결을 선택한다."""
@@ -328,6 +338,22 @@ class LauncherTest(unittest.TestCase):
                 automatic.assert_not_called()
                 self.assertEqual(run.call_args.args[1][1:], arguments)
                 self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
+    def test_cloud_tasks_and_their_apply_use_the_same_announced_account(self):
+        """codex cloud와 apply는 사용률과 관계없이 같은 회사 계정을 쓰고 그 계정을 알린다."""
+        for arguments in (["cloud"], ["apply", "task-1"]):
+            notice = StringIO()
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher, "direct_usages") as query, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(notice):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                query.assert_not_called()
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+                self.assertIn("company", notice.getvalue())
 
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))

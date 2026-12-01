@@ -32,8 +32,10 @@ SUBCOMMANDS = {
 # Terminal subcommands that accept --remote, so they can use the shared server.
 TERMINAL = {"resume", "fork", "agents"}
 # Started on the account the usage rule selects; every other subcommand uses the company login.
-SELECTED = {"exec", "e", "review", "cloud", "app-server"}
+SELECTED = {"exec", "e", "review", "app-server"}
 MANAGEMENT = SUBCOMMANDS - TERMINAL - SELECTED
+# Codex Cloud tasks belong to one workspace, so browsing and applying them share the company login.
+CLOUD = {"cloud", "apply", "a"}
 # Shell commands keep the interpreter, cloud account and cluster this terminal selected. The server's
 # TRACE log records each command's environment, so names marking secrets are never passed.
 CONTEXT_VARIABLES = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
@@ -407,6 +409,9 @@ def main(arguments):
         raise UsageUnavailable("CODEX_ACCOUNT must be auto, company, or personal")
     if command_name(arguments) in MANAGEMENT and explicit == "auto":
         explicit = "company"
+        if command_name(arguments) in CLOUD:
+            print("[codex] company: Codex Cloud tasks use the company workspace. "
+                  "Other: CODEX_ACCOUNT=personal codex cloud", file=sys.stderr)
     if explicit == "auto" and interactive(arguments) and "--no-daemon" not in options:
         return launch_automatic(arguments, settings)
     if explicit != "auto":
