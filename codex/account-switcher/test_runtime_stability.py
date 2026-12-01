@@ -692,7 +692,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         report = {'pid': 20, 'pid_start': 'fixture', 'observed_at': 1000}
         saved = {}
 
-        self.monitor(saved, [{'company': 2}] * 3, files={base.DRAIN_REPORT: report})
+        self.monitor(saved, [{'company': 2}] * 3, files={supervisor.DRAIN_REPORT: report})
 
         self.assertEqual(saved['upgrade_status'], 'drain_timeout')
         self.rt.interrupt_running_turns.assert_called_once_with()
@@ -706,7 +706,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         report = {'pid': 20, 'pid_start': 'fixture', 'observed_at': 1000 - 300}
         saved = {}
 
-        self.monitor(saved, [{'company': 2}] * 2, files={base.DRAIN_REPORT: report})
+        self.monitor(saved, [{'company': 2}] * 2, files={supervisor.DRAIN_REPORT: report})
 
         self.assertEqual((saved['upgrade_status'], saved['drain_started_at']), ('draining', 1000))
         self.rt.interrupt_running_turns.assert_not_called()
@@ -717,7 +717,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         report = {'pid': 20, 'pid_start': 'earlier process', 'observed_at': 0}
         saved = {}
 
-        self.monitor(saved, [{'company': 2}], files={base.DRAIN_REPORT: report})
+        self.monitor(saved, [{'company': 2}], files={supervisor.DRAIN_REPORT: report})
 
         self.assertNotIn('upgrade_status', saved)
         self.rt.interrupt_running_turns.assert_not_called()

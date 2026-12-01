@@ -45,9 +45,15 @@ class SynchronousExecutor:
 
 
 def isolate_supervisor(test):
-    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset)와 작업 스레드 순서에 따라 달라지지 않게 한다."""
+    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset), 작업 스레드 순서, 실제 ~/.codex-auto 요청 파일에 따라
+    달라지지 않게 한다."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    runtime = Path(folder.name)
     for patcher in (patch('supervisor.system_awake', return_value=True),
-                    patch('supervisor.USAGE_LOOKUPS', SynchronousExecutor())):
+                    patch('supervisor.USAGE_LOOKUPS', SynchronousExecutor()),
+                    patch('supervisor.RUNTIME', runtime),
+                    patch('supervisor.DRAIN_REPORT', runtime / 'runtime-draining.json')):
         patcher.start()
         test.addCleanup(patcher.stop)
 
@@ -1306,7 +1312,7 @@ class SwitchingTest(unittest.TestCase):
                         'workspaceRouting': {'chatgptAccountId': logins[-1][0] if logins else 'company'}}
             if method == 'account/login/start':
                 mark = json.loads(gate.read_text())
-                logins.append((params['chatgptAccountId'], 0 < mark['expires_at'] - time.time() <= 10))
+                logins.append((params['chatgptAccountId'], 0 < mark['expires_at'] - time.time() <= SWITCH_HOLD_SECONDS))
                 return {}
             if method == 'account/rateLimits/read':
                 return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 95}}}
