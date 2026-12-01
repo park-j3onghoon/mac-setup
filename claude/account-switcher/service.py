@@ -200,6 +200,19 @@ class Switcher:
             return self.capture_locked(expected_email)
 
     def capture_locked(self, expected_email):
+        bundle = self.save_login(expected_email)
+        expected_email = self.account_key(expected_email)
+        runtime = self.state.load('runtime')
+        last_verified = runtime.get('verified_active', runtime.get('active'))
+        if last_verified in self.accounts and last_verified != expected_email:
+            record_switch(self.state, time.time())
+        runtime.update(active=expected_email, verified_active=expected_email,
+                       settle_until=time.time() + self.config['settle_seconds'])
+        self.state.save('runtime', runtime)
+        return bundle
+
+    def save_login(self, expected_email):
+        """Verify the current Claude login belongs to this roster account and keep it in the vault."""
         expected_email = self.account_key(expected_email)
         if expected_email not in self.accounts:
             raise SwitcherError('Account is not in the configured two-account roster')
@@ -220,23 +233,19 @@ class Switcher:
         roster = self.state.load('roster')
         roster[expected_email] = {'registered': True, 'captured_at': time.time()}
         self.state.save('roster', roster)
-        runtime = self.state.load('runtime')
-        last_verified = runtime.get('verified_active', runtime.get('active'))
-        if last_verified in self.accounts and last_verified != expected_email:
-            record_switch(self.state, time.time())
-        runtime.update(active=expected_email, verified_active=expected_email,
-                       settle_until=time.time() + self.config['settle_seconds'])
-        self.state.save('runtime', runtime)
         return bundle
 
-    def restore_enrollment(self, previous, unexpected):
+    def restore_enrollment(self, previous, unexpected, *, sessions_kept=False):
+        """Put the saved previous login back. sessions_kept: open sessions still hold that login, so the
+        return records no session restart."""
         # Journal only the generation hash of the unexpected account, never its credentials.
         with self.live.locked_for_write():
             blob, account = self.live.read()
             if account != unexpected:
                 raise SwitcherError('Login changed after enrollment; restore using the official login')
             journal = {'restore': previous, 'unexpected_account': account, 'switched_at': time.time(),
-                       'unexpected_generation': oauth_generation(blob['claudeAiOauth'])}
+                       'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
+                       'sessions_kept': sessions_kept}
             self.vault.write('__transaction__', journal)
             self.finish_enrollment_restore(journal, blob, account)
 
@@ -245,9 +254,15 @@ class Switcher:
             blob, account = self.live.read()
         email = self.account_key(account['emailAddress'])
         expected, previous = journal['enrollment'], journal['previous']
-        if email in (expected, self.account_key(previous['account']['emailAddress'])):
+        if email == self.account_key(previous['account']['emailAddress']):
             self.capture_locked(email)
             self.vault.delete('__transaction__')
+            return email
+        if email == expected:
+            # Open sessions still hold the previous login; moving them to the enrolled account would
+            # restart them twice once the rule moves back after the credential cache settles.
+            self.save_login(email)
+            self.restore_enrollment(previous, account, sessions_kept=True)
             return email
         # auth login provides no receipt linking an arbitrary third login to its child.
         # Keep it untouched unless the operator explicitly chooses the saved login.
@@ -281,7 +296,9 @@ class Switcher:
         if 'switched_at' not in journal:
             journal['switched_at'] = time.time()
             self.vault.write('__transaction__', journal)
-        if journal.get('generation') or self.state.load('session_refresh').get('since', 0) < journal['switched_at']:
+        if not journal.get('sessions_kept') and (
+                journal.get('generation')
+                or self.state.load('session_refresh').get('since', 0) < journal['switched_at']):
             record_switch(self.state, journal['switched_at'], journal.get('generation'))
         self.vault.delete('__transaction__')
 

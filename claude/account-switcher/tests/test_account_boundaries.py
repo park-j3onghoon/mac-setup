@@ -114,7 +114,8 @@ class BoundaryTests(unittest.TestCase):
         with patch('switcher.subprocess.run', side_effect=login), redirect_stdout(io.StringIO()):
             enroll(self.app, 'fallback')
 
-        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.fallback)
+        self.assertEqual(self.app.vault.read(self.fallback)['account']['emailAddress'], self.fallback)
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.primary)
 
     def test_restart_validates_native_layout_before_restoring_a_third_account(self):
         """브라우저의 제3 계정 상태에서 프로세스를 다시 시작해도 호환성 확인 뒤 A를 복원한다."""
