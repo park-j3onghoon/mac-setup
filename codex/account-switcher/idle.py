@@ -868,9 +868,12 @@ class Proxy:
                 self.discoveries[thread_id] = time.monotonic() + 5
                 raise
             self.discoveries.pop(thread_id, None)
-            if thread.get('parentThreadId') and thread_id not in self.idle.threads:
+            parent = thread.get('parentThreadId')
+            if parent and parent not in self.idle.threads:
+                self.release_foreign(thread_id)
+            elif parent and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
-            elif not thread.get('parentThreadId'):
+            elif not parent:
                 if len(self.external_roots) >= self.request_limit:
                     self.external_roots.pop(next(iter(self.external_roots)))
                 self.external_roots[thread_id] = time.monotonic() + 300
@@ -1081,6 +1084,9 @@ class Proxy:
         # 자식부터 회수한다. parent의 loaded 자식 검사가 끝날 때까지 parent는 유지된다.
         if method == "thread/started":
             parent = params["thread"].get("parentThreadId")
+            if parent and parent not in self.idle.threads:
+                self.release_foreign(params["thread"]["id"])
+                return
             if parent and params["thread"]["id"] not in self.idle.threads:
                 self.idle.track(params, {}, time.monotonic())
         elif (method == "thread/status/changed" and thread_id not in self.idle.threads
@@ -1091,6 +1097,12 @@ class Proxy:
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
+
+    def release_foreign(self, thread_id):
+        """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""
+        self.serial += 1
+        self.send('server', json.dumps({'id': self.prefix + str(self.serial), 'method': 'thread/unsubscribe',
+                                        'params': {'threadId': thread_id}}).encode())
 
     def report_drain(self):
         # Codex는 drain을 클라이언트에 알리지 않는다. 새 턴을 거절한 이 응답이 감독이 drain을 알 유일한 신호다.

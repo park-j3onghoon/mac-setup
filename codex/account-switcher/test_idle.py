@@ -340,6 +340,30 @@ class ProxyTest(unittest.TestCase):
         self.assertNotIn('child', self.proxy.idle.sleeping)
         self.client.send.assert_not_called()
 
+    def test_another_terminals_sub_agent_is_released_without_reaching_this_terminal(self):
+        """다른 터미널 대화의 하위 에이전트는 시작 알림을 받자마자 구독을 놓고 추적하거나 전달하지 않는다."""
+        started = {'method': 'thread/started', 'params': {'thread': {
+            'id': 'foreign-child', 'ephemeral': False, 'parentThreadId': 'other-terminal'}}}
+
+        self.send_server(started)
+
+        released = json.loads(self.server.send.call_args.args[0])
+        self.assertEqual((released['method'], released['params']), ('thread/unsubscribe', {'threadId': 'foreign-child'}))
+        self.assertTrue(released['id'].startswith(self.proxy.prefix))
+        self.assertNotIn('foreign-child', self.proxy.idle.threads)
+        self.client.send.assert_not_called()
+
+    def test_own_sub_agent_is_tracked_and_shown(self):
+        """이 터미널 대화의 하위 에이전트는 지금처럼 추적하고 터미널에 전달한다."""
+        started = {'method': 'thread/started', 'params': {'thread': {
+            'id': 'own-child', 'ephemeral': False, 'parentThreadId': 'thread'}}}
+
+        self.send_server(started)
+
+        self.assertEqual(self.proxy.idle.threads['own-child']['parent'], 'thread')
+        self.assertEqual(json.loads(self.client.send.call_args.args[0]), started)
+        self.server.send.assert_not_called()
+
     def test_draining_rejection_reaches_terminal_and_reports_its_server_once(self):
         """서버가 drain으로 새 턴을 거절하면 응답은 터미널에 그대로 전달하고, 그 서버를 감독에게 한 번만 알린다."""
         rejection = {"error": {"code": -32600, "message": "Server is draining; retry after reconnecting",
