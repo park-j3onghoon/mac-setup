@@ -28,7 +28,7 @@ from macos import Keychain, KeychainError, SavedCredentialError, TransientKeycha
 from measurement import Measurement, observe, summarize
 from monitoring import review_if_due, start as start_monitoring
 from refresh import ALTERNATE_PROFILE_ENV, record_switch
-from service import Switcher, refresh_generation
+from service import Switcher, config_warnings, refresh_generation
 from storage import LiveClaude, LockBusy, State, SwitcherError, email_key, fingerprint, read_json
 
 
@@ -400,11 +400,14 @@ def run(app, apply):
                 stream.truncate()
                 json.dump({'state_dir': str(app.state.root.resolve()), 'pid': os.getpid()}, stream)
         next_lock_cleanup = 0
+        warnings = config_warnings(app.config)
+        if warnings:
+            print(json.dumps({'config_warnings': warnings}), flush=True)
         app.state.save('service_settings' if apply else 'observer_settings', {
             'loaded_at': time.time(), 'threshold': app.config['threshold'],
             'mode': 'apply' if apply else 'observe',
             'poll_seconds': app.config['poll_seconds'],
-            'supported_version': app.config['supported_version']})
+            'supported_version': app.config['supported_version'], 'config_warnings': warnings})
         while not stopping.is_set():
             if apply:
                 try:

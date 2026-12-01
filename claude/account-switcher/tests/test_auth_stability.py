@@ -102,9 +102,23 @@ class AuthStabilityTests(unittest.TestCase):
         self.assertNotIn('policy', self.app.config)
         validate_config(self.app.config)
         validate_config(dict(self.app.config, policy='strict-priority', terminal='cmux'))
-        for key, name in (('policy', 'rules.py:Mine'), ('terminal', 'tmux')):
-            with self.subTest(key=key), self.assertRaises(SwitcherError):
-                validate_config(dict(self.app.config, **{key: name}))
+        with self.assertRaises(SwitcherError):
+            validate_config(dict(self.app.config, policy='rules.py:Mine'))
+
+    def test_hook_only_terminal_setting_warns_without_stopping_the_service(self):
+        """서비스가 쓰지 않는 terminal 값이 틀리면 서비스는 그대로 시작하고, 시작 기록에 경고를 남긴다(훅은 config_error를 남긴다)."""
+        config = dict(self.app.config, terminal='tmux')
+        app = type(self.app)(config, self.state, self.app.live, self.app.vault, self.app.api)
+        stop = Mock()
+        stop.is_set.return_value = True
+
+        with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            switcher.run(app, True)
+
+        self.assertEqual(self.state.load('service_settings')['config_warnings'],
+                         ['Invalid switcher setting: terminal=tmux (choose from: cmux)'])
+        self.assertIn('config_warnings', output.getvalue())
 
     def test_init_can_refresh_only_the_claude_executable(self):
         """init --refresh-executable은 기존 설정에서 Claude 실행 파일 경로만 다시 찾아 고친다."""

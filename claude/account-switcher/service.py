@@ -67,12 +67,20 @@ def validate_config(config):
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or not low <= value <= high):
             raise SwitcherError(f'Invalid switcher setting: {key}')
-    for kind, choices, default in (('policy', CLAUDE_POLICIES, DEFAULT_POLICY_NAME),
-                                   ('terminal', TERMINALS, DEFAULT_TERMINAL)):
-        try:
-            pick(kind, config.get(kind, default), choices)
-        except ValueError as error:
-            raise SwitcherError(str(error)) from error
+    try:
+        pick('policy', config.get('policy', DEFAULT_POLICY_NAME), CLAUDE_POLICIES)
+    except ValueError as error:
+        raise SwitcherError(str(error)) from error
+
+
+def config_warnings(config):
+    """Problems in settings only the turn-end hook reads: they stop the hook (config_error:terminal in
+    session-restarts.log), never the service."""
+    try:
+        pick('terminal', config.get('terminal', DEFAULT_TERMINAL), TERMINALS)
+    except ValueError as error:
+        return [str(error)]
+    return []
 
 
 def backoff_deadline(account_limits, operation, now):
