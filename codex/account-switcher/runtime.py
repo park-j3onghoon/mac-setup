@@ -356,7 +356,9 @@ class Runtime:
         self.upgrade_inspection = None
         self.continuation_path = None
         self.next_subscription_scan = 0
+        self.scanned_client = None
         self.new_subscriptions = set()
+        self.held_subscriptions = set()
         self.release_retries = {}
         self.release_progress = {}
         self.settled_threads = {}
@@ -682,14 +684,22 @@ class Runtime:
             return self.client.request(method, params, timeout=remaining)
 
         if not self.release_ids:
-            if self.release_cursor or time.monotonic() >= self.next_subscription_scan:
+            # 이 연결이 구독하는 대화는 연결 중에 서버가 만든 하위 대화뿐이고 그 알림으로 모인다.
+            # loaded 전체 스캔은 놓친 구독이 없는지 연결마다 한 번만 확인한다.
+            if self.release_cursor or self.scanned_client is not self.client:
+                if not self.release_cursor:
+                    self.held_subscriptions.clear()
                 page = self.client.request('thread/loaded/list', {'cursor': self.release_cursor}, timeout=2)
                 self.release_ids.extend(page.get('data', []))
                 self.release_cursor = page.get('nextCursor')
                 if not self.release_cursor:
-                    self.next_subscription_scan = time.monotonic() + 600
+                    self.scanned_client = self.client
+            elif time.monotonic() >= self.next_subscription_scan:
+                self.release_ids.extend(self.held_subscriptions)
+                self.next_subscription_scan = time.monotonic() + 600
             with self.activity_lock:
                 self.release_ids.extend(self.new_subscriptions)
+                self.held_subscriptions |= self.new_subscriptions
                 self.new_subscriptions.clear()
             now = time.monotonic()
             self.release_ids.extend(key for key, retry in self.release_retries.items() if now >= retry)
@@ -708,9 +718,12 @@ class Runtime:
                     completed[method] = request(method, arguments)
                 return completed[method]
 
+            released = False
             try:
                 thread = inspect('thread/read', {**params, 'includeTurns': False}).get('thread', {})
-                if quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
+                # 언로드된 대화에는 놓을 구독이 없다.
+                released = thread.get('status', {}).get('type') == 'notLoaded'
+                if not released and quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
                     goal = inspect('thread/goal/get', params)['goal']
                     if (not goal or goal.get('status') == 'complete') and not inspect('thread/queue/list', params)['data']:
                         @contextmanager
@@ -722,14 +735,12 @@ class Runtime:
                         if self.activity_serial == stamp[2]:
                             with guard_request('thread/unsubscribe', unchanged):
                                 request('thread/unsubscribe', params)
+                            released = True
             except CleanupBudgetReached:
                 return False
-            except RpcRejected as error:
-                if not error.thread_missing:
-                    self.release_ids.popleft()
-                    self.release_progress.pop(thread_id, None)
-                    self.release_retries[thread_id] = time.monotonic() + 5
-                    raise
+            except RpcRejected:
+                # 서버가 대화를 내렸다는 확정 응답이라 같은 질문을 다시 보내도 결과가 같다.
+                released = True
             except (UsageUnavailable, OSError):
                 self.release_ids.popleft()
                 if time.monotonic() < deadline:
@@ -739,6 +750,8 @@ class Runtime:
             self.release_retries.pop(thread_id, None)
             self.release_ids.popleft()
             self.release_progress.pop(thread_id, None)
+            if released:
+                self.held_subscriptions.discard(thread_id)
         return not self.release_ids and not self.release_cursor and not self.release_retries
 
     def take_limit_failure(self):

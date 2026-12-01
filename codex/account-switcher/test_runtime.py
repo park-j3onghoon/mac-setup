@@ -452,6 +452,69 @@ class IdleTest(unittest.TestCase):
                     if call.args[0] == "thread/unsubscribe"]
         self.assertEqual(releases, ["idle"])
 
+    def test_cleanup_does_not_retry_threads_the_server_no_longer_loads(self):
+        """언로드된 하위 대화는 놓을 구독이 없으므로 notLoaded 응답이나 그 대화의 거절 뒤 다시 묻지 않는다."""
+        unloaded = RpcRejected('Codex thread/backgroundTerminals/list failed')
+        cases = {
+            'read reports notLoaded': {'thread/read': {'thread': {'status': {'type': 'notLoaded'}}}},
+            'unloaded between read and check': {'thread/read': {'thread': {'status': {'type': 'idle'}}},
+                                                'thread/backgroundTerminals/list': unloaded},
+            'read rejected without rollout': {'thread/read': RpcRejected('Codex thread/read failed')},
+        }
+        for case, answers in cases.items():
+            with self.subTest(case):
+                runtime = Runtime({})
+                runtime.client = Mock(closed=False)
+                def answer(method, params=None, **kwargs):
+                    if method == 'thread/loaded/list':
+                        return {'data': []}
+                    result = answers[method]
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                runtime.client.request.side_effect = answer
+                runtime.activity('thread/started', {'thread': {'id': 'child'}})
+
+                completed = [runtime.release_subscriptions() for _ in range(3)]
+
+                self.assertEqual(completed, [True] * 3)
+                self.assertEqual(runtime.release_retries, {})
+                self.assertEqual([call.args[0] for call in runtime.client.request.call_args_list
+                                  if call.args[0] != 'thread/loaded/list'], list(answers))
+
+    def test_periodic_cleanup_checks_only_its_own_subscriptions_it_could_not_release(self):
+        """전체 loaded 스캔은 연결마다 한 번이고, 10분 주기에는 바빠서 못 놓은 자기 구독만 다시 확인한다."""
+        clock = [1000]
+        busy = {'child': True}
+        runtime = Runtime({})
+        runtime.client = Mock(closed=False)
+        def answer(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal', 'child']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if busy.get(params['threadId']) else 'idle'}}}
+            if method == 'thread/goal/get':
+                return {'goal': None}
+            if method == 'thread/unsubscribe':
+                return {'status': 'unsubscribed'}
+            return {'data': []}
+        runtime.client.request.side_effect = answer
+        runtime.activity('thread/started', {'thread': {'id': 'child'}})
+        with patch('runtime.time.monotonic', side_effect=lambda: clock[0]):
+            while not runtime.release_subscriptions():
+                pass
+            first = [call.args for call in runtime.client.request.call_args_list]
+            runtime.client.request.reset_mock()
+            busy['child'] = False
+            clock[0] += 600
+            while not runtime.release_subscriptions():
+                pass
+            second = [call.args for call in runtime.client.request.call_args_list]
+
+        self.assertEqual([args[0] for args in first].count('thread/loaded/list'), 1)
+        self.assertEqual({args[1]['threadId'] for args in second}, {'child'})
+        self.assertEqual(second[-1], ('thread/unsubscribe', {'threadId': 'child'}))
+
     def test_all_pages_are_checked(self):
         client = Mock()
         client.request.side_effect = [
