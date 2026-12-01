@@ -254,7 +254,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     next_limit_check = 0
     while not stop.is_set():
         if not runtime.running():
-            if state.get("upgrade_status") in DRAIN_STATUSES or state.get('socket_recovery'):
+            # drain을 확인하는 중(verifying_drain)에 끝난 서버도 이전 감독이 보낸 drain을 마친 것이라 새 서버로 바꾼다.
+            if state.get("upgrade_status") in (*DRAIN_STATUSES, 'verifying_drain') or state.get('socket_recovery'):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()

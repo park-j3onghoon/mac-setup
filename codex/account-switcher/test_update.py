@@ -231,6 +231,27 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(result, [['active', 'turn']])
         self.assertIn('lost', self.runtime.drain_errors)
 
+    def test_server_that_exits_while_its_drain_is_verified_is_replaced_not_failed(self):
+        """drain 신호를 보냈는지 남기지 않은 옛 감독의 상태(drain_signal_sent 없음)로 이어받은 서버가 drain을 마치고
+        끝나면 비정상 종료로 보지 않고 새 서버로 바꾼다."""
+        old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")
+        old.client.version, new.client.version = "0.169.0", "0.170.0"
+        old.running.return_value = False
+        old.recover_missing_socket.return_value = False
+        state = {"runtime_pid": 101, "runtime_pid_start": "old", "upgrade_status": "draining",
+                 "restore_account": "personal", "runtime_version": "0.169.0"}
+        started, watch = [], supervisor.monitor
+        def monitor(runtime, profiles, stop, state, first_usage):
+            started.append((runtime.pid, state.get("upgrade_status")))
+            return False if runtime is new else watch(runtime, profiles, stop, state, first_usage)
+
+        with patch("supervisor.Runtime", side_effect=[old, new]), patch("supervisor.save"), \
+                patch("supervisor.collect", return_value=({}, {})), patch.object(supervisor, "monitor", side_effect=monitor):
+            supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
+
+        self.assertEqual(started, [(101, "verifying_drain"), (202, None)])
+        new.start.assert_called_once_with(restore_account="personal")
+
     def test_replacement_gets_the_account_of_the_drained_server(self):
         old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")
         old.client.version, new.client.version = "0.169.0", "0.170.0"
