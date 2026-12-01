@@ -21,8 +21,7 @@ import threading
 import time
 import uuid
 
-from policy import UsageUnavailable
-from state import DRAIN_REPORT, save
+from base import DRAIN_REPORT, UsageUnavailable, peer_process, save
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -40,7 +39,7 @@ WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
 STATUS_TOUCH_SECONDS = 6 * 3600
 SOURCE_REVISION = hashlib.sha256(b''.join(
-    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py')
+    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py', 'base.py')
 )).hexdigest()
 DIFF_HEADER = re.compile(br'^\s*\{\s*"method"\s*:\s*"turn/diff/updated"\s*,\s*"params"\s*:\s*\{'
                          br'\s*"threadId"\s*:\s*"([\w.-]{1,128})"\s*,'
@@ -1216,12 +1215,6 @@ class Proxy:
             if not self.owner_counts[owner]:
                 del self.owner_counts[owner]
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
-
-
-def peer_process(connection):
-    # runtime brings profiles, rpc and concurrent.futures into every proxy; only a drain report needs it.
-    from runtime import peer_process as verified_peer
-    return verified_peer(connection)
 
 
 def remove_stale_proxies(base):

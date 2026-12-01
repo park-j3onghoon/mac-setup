@@ -1,6 +1,5 @@
 """Own an isolated app-server; account changes stay in that server's memory."""
 
-import ctypes
 import os
 import hashlib
 import json
@@ -12,13 +11,13 @@ import select
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
+from base import peer_process, process_start
 from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
@@ -32,12 +31,6 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
-SYSCTL = ctypes.CDLL(None, use_errno=True).sysctl
-SYSCTL.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
-                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
-# macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
-# p_starttime(struct timeval)이다.
-KERN_PROC_PID = (1, 14, 1)
 # 자동 세션이 개인 홈(~/.codex)과 함께 쓰는 지침, 스킬, 훅, 실행 규칙이다.
 SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
 # 감독이 이만큼 안에 읽은 대상 계정 값은 로그인 직전에 다시 조회하지 않는다.
@@ -52,32 +45,6 @@ class CleanupBudgetReached(Exception):
 
 class ActivityChanged(RpcNotSent):
     """New local activity invalidated the check before the write."""
-
-
-def process_start(pid):
-    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다.
-
-    상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
-    sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
-    """
-    if not isinstance(pid, int) or pid < 2:
-        return None
-    info = ctypes.create_string_buffer(1024)
-    size = ctypes.c_size_t(len(info))
-    if SYSCTL((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
-        return None
-    return time.asctime(time.gmtime(struct.unpack_from('q', info.raw)[0]))
-
-
-def peer_process(connection):
-    # Darwin의 LOCAL_PEERPID=2, LOCAL_PEERCRED=1은 연결한 상대의 커널 정보를 돌려준다.
-    pid = connection.getsockopt(0, 2)
-    credentials = connection.getsockopt(0, socket.LOCAL_PEERCRED, 128)
-    _, uid = struct.unpack_from('II', credentials)
-    started = process_start(pid)
-    if uid != os.getuid() or not started:
-        raise UsageUnavailable('Automatic runtime socket owner could not be verified')
-    return pid, started
 
 
 def drain_shared_server(path=SOCKET):

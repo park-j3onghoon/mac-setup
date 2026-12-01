@@ -5,9 +5,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import base
 from idle import ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
-import state
 
 
 class Transport:
@@ -376,7 +376,7 @@ class ProxyTest(unittest.TestCase):
                 self.send_client({"id": request_id, "method": "turn/start", "params": {"threadId": "thread"}})
                 self.send_server(dict(rejection, id=request_id))
 
-        save.assert_called_once_with({"pid": 20, "pid_start": "fixture", "observed_at": 1000}, state.DRAIN_REPORT)
+        save.assert_called_once_with({"pid": 20, "pid_start": "fixture", "observed_at": 1000}, base.DRAIN_REPORT)
         self.assertEqual(json.loads(self.client.send.call_args.args[0]), dict(rejection, id=8))
 
     def test_user_request_is_forwarded_while_idle_query_has_no_reply(self):

@@ -21,6 +21,7 @@ import time
 if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).st_size > 1 << 20:
     os.ftruncate(2, 0)
 
+from base import DRAIN_REPORT
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
 from policy import UsageUnavailable, choose, is_available, percent_available
@@ -28,7 +29,7 @@ from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismat
                       registered_accounts)
 from runtime import Runtime, missing_link_targets, process_start, server_package_cache
 from service import source_revision
-from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
+from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
                    preference, record, recover_state, save, snapshot, usage_history)
 
 
@@ -46,7 +47,7 @@ RESTART_LIMIT_SECONDS = 600
 FAILURE_STREAK_SECONDS = 900
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
-# state.save()의 임시 파일 이름 .<JSON 파일 이름>-<pid>-<무작위>, 2026-11-19 이전 이름 .usage-<무작위>
+# base.save()의 임시 파일 이름 .<JSON 파일 이름>-<pid>-<무작위>, 2026-11-19 이전 이름 .usage-<무작위>
 SAVE_TEMPORARY = re.compile(r'\.(?:.+?\.json-(?P<pid>\d+)|usage)-\w+')
 # 감독 루프가 조회 응답(계정당 최대 20~28초)을 기다리지 않도록 조회는 이 상주 작업자에서 돈다.
 # 조회 한 번(collect)과 그 안의 계정별 조회 두 건이 함께 돌 자리다.

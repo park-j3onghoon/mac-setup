@@ -187,7 +187,7 @@ class HomeTest(unittest.TestCase):
             listener.bind(str(server.socket))
             listener.listen(1)
             with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
-                    patch('runtime.process_start', return_value='peer-start', create=True), \
+                    patch('base.process_start', return_value='peer-start'), \
                     patch('runtime.subprocess.Popen') as spawn:
                 rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},
                     'workspaceRouting': {'chatgptAccountId': 'company'}}
@@ -208,7 +208,7 @@ class HomeTest(unittest.TestCase):
             listener.bind(str(server.socket))
             listener.listen(1)
             with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
-                    patch('runtime.process_start', return_value='peer-start'), \
+                    patch('base.process_start', return_value='peer-start'), \
                     patch('runtime.subprocess.Popen') as spawn:
                 rpc.return_value.closed = False
                 rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},

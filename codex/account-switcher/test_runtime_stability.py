@@ -14,6 +14,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import base
 import profiles
 import rpc
 import runtime
@@ -688,7 +689,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         report = {'pid': 20, 'pid_start': 'fixture', 'observed_at': 1000}
         saved = {}
 
-        self.monitor(saved, [{'company': 2}] * 3, files={state.DRAIN_REPORT: report})
+        self.monitor(saved, [{'company': 2}] * 3, files={base.DRAIN_REPORT: report})
 
         self.assertEqual(saved['upgrade_status'], 'drain_timeout')
         self.rt.interrupt_running_turns.assert_called_once_with()
@@ -700,7 +701,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         report = {'pid': 20, 'pid_start': 'earlier process', 'observed_at': 0}
         saved = {}
 
-        self.monitor(saved, [{'company': 2}], files={state.DRAIN_REPORT: report})
+        self.monitor(saved, [{'company': 2}], files={base.DRAIN_REPORT: report})
 
         self.assertNotIn('upgrade_status', saved)
         self.rt.interrupt_running_turns.assert_not_called()

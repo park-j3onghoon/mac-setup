@@ -1,0 +1,81 @@
+"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 상태 폴더 위치, 오류, 원자적 저장, 프로세스 확인.
+
+중계기는 자동 터미널마다 새 Python으로 뜨므로 이 모듈은 표준 라이브러리만 import한다(12-01 점검 P-082).
+"""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import time
+
+
+RUNTIME = Path.home() / ".codex-auto"
+STATE_FILE = RUNTIME / "account-switcher.json"
+DRAIN_REPORT = RUNTIME / "runtime-draining.json"
+# macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
+# p_starttime(struct timeval)이다.
+KERN_PROC_PID = (1, 14, 1)
+
+
+class UsageUnavailable(ValueError):
+    pass
+
+
+def save(value, path=STATE_FILE, *, durable=False):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-{os.getpid()}-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            if durable and hasattr(fcntl, 'F_FULLFSYNC'):
+                fcntl.fcntl(stream.fileno(), fcntl.F_FULLFSYNC)
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+            if durable and hasattr(fcntl, 'F_FULLFSYNC'):
+                fcntl.fcntl(directory, fcntl.F_FULLFSYNC)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def peer_process(connection):
+    # Darwin의 LOCAL_PEERPID=2, LOCAL_PEERCRED=1은 연결한 상대의 커널 정보를 돌려준다.
+    pid = connection.getsockopt(0, 2)
+    credentials = connection.getsockopt(0, socket.LOCAL_PEERCRED, 128)
+    _, uid = struct.unpack_from('II', credentials)
+    started = process_start(pid)
+    if uid != os.getuid() or not started:
+        raise UsageUnavailable('Automatic runtime socket owner could not be verified')
+    return pid, started
+
+
+def process_start(pid):
+    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다.
+
+    상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
+    sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
+    """
+    # ctypes는 import에 중계기마다 약 3ms와 0.4MiB가 들어(12-01 측정) 중계기는 drain을 보고할 때만 불러온다.
+    import ctypes
+    if not isinstance(pid, int) or pid < 2:
+        return None
+    sysctl = ctypes.CDLL(None, use_errno=True).sysctl
+    sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                       ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    info = ctypes.create_string_buffer(1024)
+    size = ctypes.c_size_t(len(info))
+    if sysctl((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
+        return None
+    return time.asctime(time.gmtime(struct.unpack_from('q', info.raw)[0]))
