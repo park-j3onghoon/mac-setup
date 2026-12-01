@@ -438,6 +438,7 @@ class Runtime:
         requests reach every connection anyway (app-server/src/outgoing_message.rs in 0.169.0).
         """
         self.active = None
+        self.must_observe_account = False
         if self.client is None or self.client.closed:
             if self.client:
                 self.client.close()
@@ -731,6 +732,8 @@ class Runtime:
             turn = params.get('turn') or {}
             if method == 'turn/completed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
                 self.limit_failure = True
+            if method == 'account/updated':
+                self.must_observe_account = True
             if owner:
                 if method in ('thread/started', 'turn/completed') or (method == 'thread/status/changed'
                         and params.get('status', {}).get('type') in QUIET):
@@ -785,7 +788,6 @@ class Runtime:
     def select(self, name, *, force=False):
         if self.client.closed or self.must_observe_account:
             self.observe_account()
-            self.must_observe_account = False
         if name == self.active:
             if self.idle_job is not None and not self.idle_pending:
                 self.idle_job = None

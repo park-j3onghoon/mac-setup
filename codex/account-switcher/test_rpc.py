@@ -52,6 +52,7 @@ class RpcTest(unittest.TestCase):
         declined = client.websocket.sent[0]['params']['capabilities']['optOutNotificationMethods']
         self.assertIn('turn/diff/updated', declined)
         self.assertNotIn('thread/status/changed', declined)
+        self.assertNotIn('account/updated', declined)
         client.websocket.incoming.put(json.dumps({'method': 'thread/status/changed',
                                                   'params': {'status': {'type': 'active'}}}).encode())
         self.assertTrue(received.wait(1))

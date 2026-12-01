@@ -846,6 +846,23 @@ class SwitchingTest(unittest.TestCase):
             self.runtime.select("personal")
         self.assertIsNone(self.runtime.active)
 
+    def test_logout_announced_by_the_server_is_read_before_trusting_the_cached_account(self):
+        """다른 터미널의 /logout으로 서버 계정이 바뀌었다는 알림을 받으면 다음 선택에서 서버 계정을 다시 읽는다."""
+        def request(method, params=None, **kwargs):
+            if method == 'account/read':
+                return {'account': None}
+            if method == 'thread/loaded/list':
+                return {'data': ['work']}
+            return {'thread': {'status': {'type': 'active'}}}
+        self.runtime.client.request.side_effect = request
+        self.runtime.activity('account/updated', {'authMode': None})
+
+        changed = self.runtime.select('company')
+
+        self.assertFalse(changed)
+        self.assertIsNone(self.runtime.active)
+        self.assertIn('account/read', [call.args[0] for call in self.runtime.client.request.call_args_list])
+
     def test_token_refresh_cannot_select_an_unknown_workspace(self):
         with self.assertRaises(UsageUnavailable):
             self.runtime.refresh({"previousAccountId": "other"})

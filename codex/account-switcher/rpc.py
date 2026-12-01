@@ -23,8 +23,8 @@ HANDLER_CAPACITY = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT * 2)
 # The app-server subscribes every initialized connection to the threads it creates itself
 # (sub-agents; app-server/src/lib.rs in 0.169.0). On 2026-11-18 one sub-agent's turn/diff/updated,
 # the whole diff of a turn that added 84 MB of files, passed the 16 MiB frame limit and ended the
-# reader. This client reads no notifications, so it declines every method that
-# `codex app-server generate-json-schema` lists for 0.169.0.
+# reader. A client declines every method that `codex app-server generate-json-schema` lists for
+# 0.169.0 except the small ones its notification callback observes.
 NOTIFICATIONS = (
     "account/gatewayOAuth/changed", "account/login/completed", "account/rateLimits/updated",
     "account/updated", "app/list/updated", "autoApprovalReview/strictReviewRequired",
@@ -55,6 +55,11 @@ NOTIFICATIONS = (
     "thread/tokenUsage/updated", "thread/unarchived", "turn/completed", "turn/diff/updated",
     "turn/moderationMetadata", "turn/plan/updated", "turn/started", "warning",
     "windows/worldWritableWarning", "windowsSandbox/setupCompleted",
+)
+# 유휴 판단과, 다른 연결의 로그인·로그아웃으로 바뀐 서버 계정을 알아채는 데 쓰는 작은 알림이다.
+OBSERVED_NOTIFICATIONS = (
+    "account/updated", "thread/status/changed", "thread/started", "turn/started", "thread/queue/changed",
+    "thread/goal/updated", "thread/goal/cleared", "turn/completed",
 )
 
 
@@ -127,10 +132,7 @@ class Rpc:
                 "clientInfo": {"name": "codex-account-switcher", "version": "2.0.0"},
                 "capabilities": {"experimentalApi": True,
                                  "optOutNotificationMethods": [method for method in NOTIFICATIONS
-                                     if not notification or method not in (
-                                         'thread/status/changed', 'thread/started', 'turn/started',
-                                         'thread/queue/changed', 'thread/goal/updated', 'thread/goal/cleared',
-                                         'turn/completed')]},
+                                     if not notification or method not in OBSERVED_NOTIFICATIONS]},
             }, cancel=cancel)
             self.version = version_from_initialize(result)
             self.send({"method": "initialized"})
