@@ -20,6 +20,8 @@ from storage import SwitcherError, read_json
 TOKEN_FIELDS = ('input_tokens', 'cache_creation_input_tokens',
                 'cache_read_input_tokens', 'output_tokens')
 MAX_LINE_BYTES = 1 << 20
+USAGE_MARKERS = (b'"usage"', b'"assistant"')  # every assistant usage record holds both
+MARKER_OVERLAP = max(map(len, USAGE_MARKERS)) - 1
 MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
 SAMPLE_BYTES = 8 << 20
 SAMPLE_SECONDS = .25
@@ -168,13 +170,19 @@ class TokenTail:
                             break
                         projected = None
                         if len(line) > MAX_LINE_BYTES and not discarding and line.lstrip().startswith(b'{'):
+                            found = {marker for marker in USAGE_MARKERS if marker in line}
                             while not line.endswith(b'\n') and (limit is None or stream.tell() < limit):
+                                carried = line[-MARKER_OVERLAP:]
                                 line = stream.readline(32768 if limit is None else min(32768, limit - stream.tell()))
                                 if not line:
                                     break
+                                found.update(marker for marker in USAGE_MARKERS if marker in carried + line)
                             if not line.endswith(b'\n'):
                                 break
                             end = stream.tell()
+                            if len(found) < len(USAGE_MARKERS):
+                                offset = end
+                                continue
                             stream.seek(start)
                             try:
                                 projected = project(stream, end - start, TOKEN_FIELDS)

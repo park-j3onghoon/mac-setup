@@ -13,6 +13,7 @@ from helpers import NOW, make_app
 from macos import KeychainError, Vault
 from measurement import Measurement, TokenTail, observe, quota_deltas, summarize
 from storage import State
+from transcript_usage import project
 
 
 def event(key, at, output=3, cached=10, content='private conversation text'):
@@ -152,6 +153,20 @@ class TokenTailTests(unittest.TestCase):
         counts = self.tail.sample(self.now + 60)['by_model']['claude-opus-5-5']
 
         self.assertEqual(counts['requests'], 1)
+
+    def test_large_record_without_usage_is_skipped_without_tokenizing(self):
+        """1MB 넘는 줄이라도 usage와 assistant가 없는 기록(도구 결과 등)은 토크나이저로 훑지 않고 건너뛴다."""
+        self.tail.sample(self.now)
+        result = {'type': 'user', 'timestamp': event('x', self.now)['timestamp'],
+                  'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'x' * (2 << 20)}]}}
+        self.append('tool.jsonl', [result, event('after', self.now + 10)], self.now + 10)
+
+        with patch('measurement.project', wraps=project) as projected:
+            counts = self.tail.sample(self.now + 10)
+
+        projected.assert_not_called()
+        self.assertEqual(counts['by_model']['claude-opus-5-5']['requests'], 1)
+        self.assertEqual(counts['read_errors'], 0)
 
     def test_deleted_and_inactive_file_offsets_expire_without_losing_resumed_usage(self):
         """삭제·2시간 비활성 파일 offset은 지우고 다시 쓰인 오래된 대화의 새 요청은 센다."""
