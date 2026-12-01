@@ -7,7 +7,7 @@ import json
 import math
 import time
 
-from api import ApiError, unrecognized_windows
+from api import ApiError, BackoffWait, unrecognized_windows
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout, binary_identity, check as check_compatibility
 from macos import KeychainError, SavedCredentialError, system_awake
@@ -132,7 +132,7 @@ class Switcher:
         limits = self.state.load('api_backoff')
         deadline = limits.get(email, {}).get(operation, 0)
         if deadline > now:
-            raise ApiError(operation, 429, deadline - now)
+            raise BackoffWait(operation, 429, deadline - now)
         # Wall-clock time, unlike time.monotonic, also counts a sleep before the answer arrived.
         started = time.time()
         try:
@@ -415,7 +415,7 @@ class Switcher:
             owners = {self.account_key(entry['emailAddress']) for entry in allowed}
             deadline = max(limits.get(owner, {}).get('profile', 0) for owner in owners)
             if deadline > now:
-                raise ApiError('profile', 429, deadline - now)
+                raise BackoffWait('profile', 429, deadline - now)
             actual = self.request_metadata('pending-recovery', 'profile', now, self.api.profile, oauth)
             recovered = next((entry for entry in (account, *allowed) if matches_identity(entry, actual)), None)
             if recovered is None:
@@ -646,7 +646,7 @@ class Switcher:
                 stages[candidate] = exc.operation
                 if exc.oauth_error:
                     oauth_errors[candidate] = exc.oauth_error
-                errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'
+                errors[candidate] = exc.code
             except EmptyLogin:
                 errors[candidate] = 'login_empty'
             except RetryLater:

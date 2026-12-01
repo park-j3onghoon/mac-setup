@@ -154,6 +154,17 @@ class KeychainHaltServiceTests(unittest.TestCase):
         # then
         self.assertEqual(self.app.state.load('halt'), {})
 
+    def test_changed_usage_response_shape_shows_the_service_as_blocked(self):
+        """사용량 응답 형식이 바뀌면 주기 결과는 기록하되, 코드를 고쳐야 하는 문제라 서비스 상태를 blocked로 알린다."""
+        self.app.tick = Mock(return_value={'active': 'personal@example.com', 'target': None, 'switched': False,
+                                           'reason': 'primary_unverified', 'observed_at': NOW,
+                                           'errors': {'personal@example.com': 'schema_changed'}})
+        self.app.next_delay = Mock(return_value=60)
+
+        tick_once(self.app, True, None)
+
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'blocked')
+
     def test_denied_saved_logins_block_without_halting(self):
         """Python이 바뀌어 보관본을 거부당하면 승인창 위험이 없어 halt하지 않고, 재승인이 필요한 오류로 따로 남긴 채 다시 시도한다."""
         self.app.tick = Mock(side_effect=SavedCredentialDenied('run switcher.py migrate-vault-security'))

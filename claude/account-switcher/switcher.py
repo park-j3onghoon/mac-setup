@@ -236,8 +236,10 @@ def tick_once(app, apply, last_outcome):
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
         halt_on_writer_error(app, apply, exc)
         return None, max(60, getattr(exc, 'retry_after', 0)), outcome
+    # A response shape this code cannot read needs a code change, so it shows like a blocked service.
+    changed = 'schema_changed' in report['errors'].values()
     app.state.save(health, {
-        'observed_at': time.time(), 'state': 'running',
+        'observed_at': time.time(), 'state': 'blocked' if changed else 'running',
         'reason': report['reason'], 'threshold': app.config['threshold'],
         'error_stages': report.get('error_stages', {}),
         'reauthentication_required': report.get('reauthentication_required', []),

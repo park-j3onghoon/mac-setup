@@ -823,6 +823,25 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(app.next_delay(NOW), 60)
 
+    def test_error_codes_tell_a_self_imposed_wait_and_a_changed_response_apart(self):
+        """스스로 기다린 조회는 backoff_wait, 읽을 수 없는 응답 형식은 schema_changed로 남겨 서버 429와 연결 실패와 구분한다."""
+        from api import SchemaChanged
+        app = self.app
+        app.state.save('api_backoff', {'work@example.com': {'usage': NOW + 30}})
+        usage = app.api.usage
+
+        def changed_shape(oauth, now):
+            if oauth['accessToken'] == 'token-personal':
+                raise SchemaChanged('usage schema')
+            return usage(oauth, now)
+
+        app.api.usage = changed_shape
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['errors'], {'personal@example.com': 'schema_changed',
+                                            'work@example.com': 'backoff_wait'})
+
     def test_one_rate_limited_account_does_not_pull_the_next_poll_forward(self):
         """한 계정만 조회 제한(Retry-After)을 받아도 백그라운드 조회는 정상 간격보다 앞당기지 않는다."""
         app = self.app

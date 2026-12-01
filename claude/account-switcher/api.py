@@ -32,6 +32,21 @@ class ApiError(SwitcherError):
         self.retry_after = retry_after
         self.not_sent = False
 
+    @property
+    def code(self):
+        """The failure as runtime.json errors name it: the server's HTTP status, else no answer."""
+        return f'http_{self.status}' if self.status else 'metadata_unavailable'
+
+
+class BackoffWait(ApiError):
+    """A lookup the switcher did not send because the server's Retry-After has not passed."""
+    code = 'backoff_wait'
+
+
+class SchemaChanged(ApiError):
+    """An answer in a shape this code cannot read; it stays until the code changes."""
+    code = 'schema_changed'
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -55,7 +70,7 @@ def parse_usage(data, now):
         if window is None:
             continue
         if not isinstance(window, dict) or 'utilization' not in window:
-            raise ApiError('usage schema')
+            raise SchemaChanged('usage schema')
         windows.append(Window(name, window['utilization'], epoch(window.get('resets_at')),
                               window.get('locked_reason') not in (None, '')))
     # Legacy model limits and the newer scoped weekly windows are both binding, and so is a
@@ -67,26 +82,26 @@ def parse_usage(data, now):
             continue
         if window is not None:
             if not isinstance(window, dict) or 'utilization' not in window:
-                raise ApiError('model quota schema')
+                raise SchemaChanged('model quota schema')
             windows.append(Window(name, window['utilization'], epoch(window.get('resets_at')),
                                   window.get('locked_reason') not in (None, '')))
     limits = data.get('limits', [])
     if not isinstance(limits, list):
-        raise ApiError('scoped quota schema')
+        raise SchemaChanged('scoped quota schema')
     for limit in limits:
         if not isinstance(limit, dict):
-            raise ApiError('scoped quota schema')
+            raise SchemaChanged('scoped quota schema')
         kind = limit.get('kind')
         if kind not in LIMIT_KINDS and not reported(limit, 'percent'):
             continue
         if 'percent' not in limit:
-            raise ApiError('scoped quota schema')
+            raise SchemaChanged('scoped quota schema')
         scope = json.dumps(limit.get('scope', {}), sort_keys=True)
         name = LIMIT_KINDS.get(kind) or (scope if kind == 'weekly_scoped' else f'{kind}:{scope}')
         windows.append(Window(name, limit['percent'], epoch(limit.get('resets_at')),
                               limit.get('locked_reason') not in (None, '')))
     if not windows:
-        raise ApiError('usage schema: no quota windows')
+        raise SchemaChanged('usage schema: no quota windows')
     combined = {}
     for window in windows:
         previous = combined.get(window.name)
@@ -137,7 +152,7 @@ class Anthropic:
                     raise ApiError(operation + ' response too large')
                 data = json.loads(raw)
                 if not isinstance(data, dict):
-                    raise ApiError(operation + ' response schema')
+                    raise SchemaChanged(operation + ' response schema')
                 return data
         except HTTPError as exc:
             value = exc.headers.get('Retry-After', '60')
@@ -177,7 +192,7 @@ class Anthropic:
                             oauth['accessToken'], operation='profile')
         account = data.get('account', {})
         if not isinstance(account, dict) or not account.get('email') or not account.get('uuid'):
-            raise ApiError('profile schema')
+            raise SchemaChanged('profile schema')
         organization = data.get('organization')
         return dict(account, organizationUuid=(organization.get('uuid')
                     if isinstance(organization, dict) else None))
@@ -188,7 +203,7 @@ class Anthropic:
         try:
             return parse_usage(data, now)
         except (TypeError, ValueError, OverflowError):
-            raise ApiError('usage schema') from None
+            raise SchemaChanged('usage schema') from None
 
     def refresh(self, oauth, now):
         refresh_token = oauth.get('refreshToken')
@@ -201,7 +216,7 @@ class Anthropic:
         if (not isinstance(data.get('access_token'), str) or not data['access_token']
                 or isinstance(ttl, bool) or not isinstance(ttl, (int, float))
                 or not math.isfinite(ttl) or ttl <= 0):
-            raise ApiError('token refresh schema')
+            raise SchemaChanged('token refresh schema')
         result = dict(oauth)
         result.update(accessToken=data['access_token'], expiresAt=(now + ttl) * 1000)
         if data.get('refresh_token'):
