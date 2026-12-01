@@ -23,7 +23,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded,  # noqa: E402
-                     SessionUnavailable, hook_ancestors, receipt_name, stuck_sessions, switch_pending)
+                     SessionUnavailable, hook_ancestors, is_interruption, is_limit_error, last_message, receipt_name,
+                     stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -99,10 +100,10 @@ def start_helpers(payload, state):
         except (FileNotFoundError, ValueError):
             managed = {}
         managed_session |= managed.get('sessionId') == session_id
-    restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
+    config_home = Path.home() / '.claude'
+    restart = SelfRestart(state, config_home, session_id, pane, terminal)
     hint = transcript_hint(session_id, payload.get('transcript_path'))
-    restart.transcript = hint
-    # limited() first: needed() runs ps, which timed out when many sessions stopped at a
+    # The transcript first: needed() runs ps, which timed out when many sessions stopped at a
     # limit at once (2026-11-16 11:08).
     # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
     # transcript still ended with the prompt). Its own error text tells a limit stop, and any
@@ -110,9 +111,9 @@ def start_helpers(payload, state):
     failed = payload.get('hook_event_name') == 'StopFailure'
     error = payload.get('last_assistant_message') if failed else None
     try:
-        limited = (isinstance(error, str) and bool(LIMIT_ERROR.search(error))
-                   or restart.limited(retry_replacement=False))
-        interrupted = not limited and (failed or restart.interrupted())
+        entry = last_turn_entry(config_home / 'projects', session_id, hint)
+        limited = isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry)
+        interrupted = not limited and (failed or is_interruption(entry))
         # The switch records come after the transcript: a torn one reads as no switch, and an
         # interruption is resumed all the same.
         switching = switch_pending(state, time.time())
@@ -155,6 +156,14 @@ def start_helpers(payload, state):
         environment['CLAUDE_SWITCHER_REGISTRY_PID'] = str(restart.last_session['pid'])
     for mode in modes:
         launch([mode, session_id, pane], environment)
+
+
+def last_turn_entry(projects, session_id, hint):
+    """The transcript's last real entry, read once for both the limit and the interruption judgment."""
+    try:
+        return last_message(projects, session_id, hint if hint is not None and hint.is_file() else None)
+    except FileNotFoundError:
+        raise SessionUnavailable('Session transcript is being replaced') from None
 
 
 def parent_registration(session_id):

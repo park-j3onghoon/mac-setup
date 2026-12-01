@@ -21,14 +21,24 @@ from storage import State, SwitcherError
 START_WATCHER_IF_DUE = refresh_hook.start_watcher_if_due
 
 
-def restart_stub(limited=False, needed=False, interrupted=False):
-    """A SelfRestart class whose checks answer as given; an exception given for needed is raised
+# The last transcript entries Claude Code 2.1.330 writes for a limit stop and for a response that sleep cut.
+LIMIT_STOP = {'type': 'assistant', 'isApiErrorMessage': True,
+              'message': {'content': [{'type': 'text', 'text': "You've hit your 5-hour limit · resets 7:30pm"}]}}
+SLEPT = {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'server_error', 'apiError': 'computer_slept',
+         'message': {'content': []}}
+
+
+def restart_stub(needed=False):
+    """A SelfRestart class whose restart check answers as given; an exception given for needed is raised
     as a slow ps raises it."""
-    checks = Mock(limited=Mock(return_value=limited), needed=Mock(side_effect=[needed]),
-                  interrupted=Mock(return_value=interrupted))
+    checks = Mock(needed=Mock(side_effect=[needed]))
     checks.pending.return_value = {}
     checks.receipt = 'handoff-test'
     return Mock(return_value=checks)
+
+
+def turn_ended_with(entry):
+    return patch.object(refresh_hook, 'last_message', return_value=entry)
 
 
 class HookTests(unittest.TestCase):
@@ -76,7 +86,7 @@ class HookTests(unittest.TestCase):
                 holder.__exit__(None, None, None)
 
     def setUp(self):
-        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('start_watcher_if_due', None)]
+        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('start_watcher_if_due', None), ('last_message', None)]
         for name, value in stubs:
             mocked = patch.object(refresh_hook, name, return_value=value)
             mocked.start()
@@ -115,8 +125,8 @@ class HookTests(unittest.TestCase):
     def test_hook_starts_a_helper_for_a_limit_stop_before_the_switch(self):
         """한도에 멈춘 세션은 전환 판정(ps)을 거치지 않고 도우미를 띄워, 전환이 아직 없거나 ps가 느려도 도우미가 다음 전환을 기다리게 한다."""
         # given
-        restart = restart_stub(limited=True, needed=subprocess.TimeoutExpired('/bin/ps', 5))
-        with patch.object(refresh_hook, 'SelfRestart', restart), \
+        restart = restart_stub(needed=subprocess.TimeoutExpired('/bin/ps', 5))
+        with patch.object(refresh_hook, 'SelfRestart', restart), turn_ended_with(LIMIT_STOP), \
                 patch('subprocess.Popen') as popen:
             # when
             refresh_hook.hook()
@@ -127,8 +137,8 @@ class HookTests(unittest.TestCase):
         """잠자기나 연결 끊김으로 끊긴 턴이면 이어하기 도우미를 띄우고, 전환 뒤 재시작도 필요하면 재시작 도우미도 띄운다."""
         resume, restart = ['--resume', 'abc-123', 'S-1'], ['--helper', 'abc-123', 'S-1']
         for needed, modes in ((False, [resume]), (True, [resume, restart])):
-            stub = restart_stub(needed=needed, interrupted=True)
-            with self.subTest(needed=needed), patch.object(refresh_hook, 'SelfRestart', stub), \
+            stub = restart_stub(needed=needed)
+            with self.subTest(needed=needed), patch.object(refresh_hook, 'SelfRestart', stub), turn_ended_with(SLEPT), \
                     patch('subprocess.Popen') as popen, \
                     patch('sys.stdin', io.StringIO('{"session_id":"abc-123"}')):
                 refresh_hook.hook()
@@ -335,6 +345,21 @@ class HookTests(unittest.TestCase):
                 if launched:
                     self.assertEqual(start.call_args.args[1]['CLAUDE_SWITCHER_REGISTRY_PID'], str(parent))
 
+    def test_a_turn_end_reads_the_transcript_once(self):
+        """턴 끝 훅은 한도 멈춤과 끊김을 대화 기록 끝을 한 번 거꾸로 읽어 함께 판단한다."""
+        home = Path(self.tmp.name).resolve() / 'home'
+        transcript = home / '.claude/projects/p/abc-123.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}) + '\n')
+        payload = {'session_id': 'abc-123', 'hook_event_name': 'Stop', 'transcript_path': str(transcript)}
+        with patch.object(refresh_hook, 'last_message', refresh.last_message), \
+                patch.object(refresh, 'transcript_lines', wraps=refresh.transcript_lines) as reads, \
+                patch('refresh_hook.Path.home', return_value=home), patch('sys.stdin', io.StringIO(json.dumps(payload))), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub()), patch('subprocess.Popen'):
+            refresh_hook.hook()
+
+        self.assertEqual(reads.call_count, 1)
+
     def test_torn_switch_records_do_not_stop_resuming_an_interrupted_turn(self):
         """전환 기록이나 이 세션의 영수증이 비거나 잘려도 잠자기로 끊긴 턴의 이어하기 도우미는 띄운다."""
         home = Path(self.tmp.name) / 'home'
@@ -358,6 +383,7 @@ class HookTests(unittest.TestCase):
             payload = {'session_id': 'abc-123', 'transcript_path': str(transcript)}
             with self.subTest(switch_record=switch_record, receipt_record=receipt_record), \
                     patch.object(refresh_hook, 'switch_pending', refresh.switch_pending), \
+                    patch.object(refresh_hook, 'last_message', refresh.last_message), \
                     patch('refresh_hook.Path.home', return_value=home), patch.object(refresh_hook, 'launch') as start, \
                     patch('sys.stdin', io.StringIO(json.dumps(payload))):
                 refresh_hook.hook()
@@ -367,7 +393,7 @@ class HookTests(unittest.TestCase):
     def test_an_unavailable_registration_starts_no_helper_and_is_logged(self):
         """훅이 등록에서 자기 세션을 확인하지 못하면 15초 뒤 session_ended로 끝날 도우미를 띄우지 않고 이유를 남긴다."""
         unavailable = SessionUnavailable('Waiting for the source process registration')
-        with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=unavailable, interrupted=True)), \
+        with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=unavailable)), turn_ended_with(SLEPT), \
                 patch('subprocess.Popen') as popen:
             refresh_hook.hook()
 
@@ -378,7 +404,7 @@ class HookTests(unittest.TestCase):
     def test_a_failed_process_list_still_starts_the_resume_helper(self):
         """ps -ax가 실패해도 끊긴 턴의 이어하기 도우미는 프로세스 줄 없이 띄우고, 실패를 남긴다."""
         with patch.object(refresh_hook, 'hook_ancestors', side_effect=subprocess.TimeoutExpired('/bin/ps', 3)), \
-                patch.object(refresh_hook, 'SelfRestart', restart_stub(interrupted=True)), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub()), turn_ended_with(SLEPT), \
                 patch('subprocess.Popen') as popen:
             refresh_hook.hook()
 
