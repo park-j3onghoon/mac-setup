@@ -1,10 +1,12 @@
 """Persist only usage metadata, never credentials or conversation contents."""
 
+from contextlib import closing
 import json
 import fcntl
 import math
 import os
 from pathlib import Path
+import select
 import tempfile
 import time
 
@@ -30,12 +32,33 @@ def lock_before(stream, deadline):
             time.sleep(min(.05, remaining))
 
 
-def changed_file(path):
+def file_identity(path):
     try:
-        info = path.stat()
+        info = Path(path).stat()
     except OSError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def wait_for_save(path, seen, timeout):
+    """Return once path no longer matches the identity seen, at most after timeout seconds."""
+    # save() replaces the file through a temporary file in the same folder, so the folder's entries change.
+    folder = os.open(Path(path).parent, os.O_RDONLY)
+    try:
+        with closing(select.kqueue()) as watcher:
+            watcher.control([select.kevent(folder, filter=select.KQ_FILTER_VNODE, fflags=select.KQ_NOTE_WRITE,
+                                           flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0, 0)
+            deadline = time.monotonic() + timeout
+            while file_identity(path) == seen and time.monotonic() < deadline:
+                watcher.control([], 1, max(0, deadline - time.monotonic()))
+    finally:
+        os.close(folder)
+
+
+def changed_file(path):
+    identity = file_identity(path)
+    if identity is None:
         return {}
-    identity = (info.st_ino, info.st_mtime_ns, info.st_size)
     if path not in _cache or _cache[path][0] != identity:
         try:
             value = json.loads(path.read_text())

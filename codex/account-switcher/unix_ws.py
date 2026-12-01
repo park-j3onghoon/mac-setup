@@ -18,6 +18,8 @@ SEND_BUFFER_BYTES = 1 << 20
 # 블로킹 소켓의 send가 버퍼가 비기를 기다리는 상한(struct timeval, 50ms). macOS의 AF_UNIX send는 빈 공간보다
 # 큰 쓰기에서 MSG_DONTWAIT을 무시하고 블록한다(2026-12-01 실측). 이 상한으로 쓰기 제한시간과 취소를 지킨다.
 SEND_WAIT = struct.pack('qi4x', 0, 50_000)
+# A frame this small is copied once into a single send; a larger payload is not copied.
+SINGLE_WRITE = 16 << 10
 
 
 @lru_cache(maxsize=256)
@@ -157,7 +159,8 @@ class UnixWebSocket:
             header = bytes([0x80 | opcode, 0xFF]) + struct.pack("!Q", length)
         mask = os.urandom(4)
         masked = mask_payload(data, mask)
-        self.write((header + mask, masked), deadline, **options)
+        parts = (header + mask + masked,) if length <= SINGLE_WRITE else (header + mask, masked)
+        self.write(parts, deadline, **options)
 
     def write(self, parts, deadline=None, *, cancel=None, guard=None):
         deadline = time.monotonic() + WRITE_TIMEOUT if deadline is None else deadline

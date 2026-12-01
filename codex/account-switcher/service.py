@@ -16,7 +16,7 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
-from state import RUNTIME, load, lock_before
+from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, wait_for_save
 
 
 LABEL = 'local.codex-account-switcher'
@@ -124,9 +124,18 @@ def publish_registration(destination, data):
 def install_registration(destination, watch):
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
-    # Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
-    python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
-                  f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
+    original = destination.read_bytes() if destination.exists() else None
+    try:
+        saved = plistlib.loads(original or b'')
+    except (ValueError, plistlib.InvalidFileException):
+        saved = {}
+    # 처음 등록할 때 고른 인터프리터를 계속 쓴다. 가상환경이나 다른 PATH의 python으로 실행기를
+    # 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
+    previous = saved.get('ProgramArguments')
+    python = Path(previous[0]) if isinstance(previous, list) and previous else None
+    if python is None or not python.is_file():
+        python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
+                      f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
     if not python.is_file():
         python = Path(sys.executable)
     configuration = {
@@ -139,13 +148,8 @@ def install_registration(destination, watch):
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
-    already_loaded = replace_loaded = False
-    original = destination.read_bytes() if destination.exists() else None
+    replace_loaded = False
     if registered.returncode == 0:
-        try:
-            saved = plistlib.loads(original or b'')
-        except (FileNotFoundError, ValueError, plistlib.InvalidFileException):
-            saved = {}
         output = registered.stdout if isinstance(registered.stdout, str) else ''
         match = re.search(r'^\s*arguments = \{\n(.*?)^\s*\}', output, re.M | re.S)
         arguments = [line.strip() for line in match[1].splitlines() if line.strip()] if match else saved.get('ProgramArguments')
@@ -157,22 +161,19 @@ def install_registration(destination, watch):
         if already_loaded and not stale:
             return
         inactive = re.search(r'^\s*state = (?:not running|exited|waiting|spawn scheduled)\s*$', output, re.M)
-        if already_loaded and (not inactive or job_pid(output)):
+        if not inactive or job_pid(output):
             # Reload only once launchd reports that the existing supervisor has exited.
             if not pending.exists():
                 pending.touch(mode=0o600)
             if watch and job_pid(output):
                 start_reload_watcher(pending)
-            if saved == configuration:
-                return
-        else:
-            already_loaded = False
-            replace_loaded = True
-            if not saved:
-                raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
+            if saved != configuration:
+                publish_registration(destination, plistlib.dumps(configuration))
+            return
+        replace_loaded = True
+        if not saved:
+            raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
     publish_registration(destination, plistlib.dumps(configuration))
-    if already_loaded:
-        return
     removed = False
     try:
         if replace_loaded:
@@ -213,6 +214,7 @@ def ensure(settings):
     prepare_home(config=settings.server_config)
     install_service(deadline=deadline)
     while time.monotonic() < deadline:
+        seen = file_identity(STATE_FILE)
         state = load()
         if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
             try:
@@ -227,7 +229,7 @@ def ensure(settings):
                     raise
         if state.get("status") == "failed" and state.get("updated_at", 0) >= started_at:
             raise UsageUnavailable("Automatic account service could not start")
-        time.sleep(0.2)
+        wait_for_save(STATE_FILE, seen, 1)
     raise UsageUnavailable("Automatic account service is not ready; saved logins are unchanged")
 
 

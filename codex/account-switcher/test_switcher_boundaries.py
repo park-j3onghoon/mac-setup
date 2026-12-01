@@ -249,6 +249,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
             patch.object(
                 launcher, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
             ),
+            patch.object(launcher, 'wait_for_save', side_effect=lambda *_: sleep(.2)),
             patch.object(service, 'running', side_effect=lambda s: s.get('status') == 'ready'),
             patch.object(launcher.os, 'execve') as exe,
             redirect_stderr(StringIO()),

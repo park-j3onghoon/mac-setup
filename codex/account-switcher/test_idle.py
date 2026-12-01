@@ -1,10 +1,11 @@
 import json
 import queue
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
-from idle import IdleThreads, Proxy
+from idle import ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 import state
 
@@ -167,6 +168,34 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(releases, ["child", "child"])
 
 
+    def test_busy_thread_is_recognized_before_reading_the_loaded_graph(self):
+        """백그라운드 터미널·goal·대기 입력이 있는 대화는 서버 전체 그래프를 읽기 전에 미룬다."""
+        for field, value in (("background", [{}]), ("goal", {"status": "active"}), ("queue", [{}])):
+            with self.subTest(field=field):
+                server = Server()
+                setattr(server, field, value)
+                idle = IdleThreads(server.request, delay=1)
+                idle.track({"thread": {"id": "thread", "ephemeral": False, "parentThreadId": None}}, {}, now=0)
+
+                idle.park(now=2)
+
+                methods = {method for method, _ in server.calls}
+                self.assertFalse(methods & {"thread/loaded/list", "thread/list"})
+                self.assertFalse(idle.sleeping)
+
+    def test_unloaded_parked_child_is_deferred_after_reading_only_its_state(self):
+        """구독을 놓은 하위 대화가 서버에서 내려갔으면 부모 관계를 조회하지 않고 미룬다."""
+        self.server.loaded = ["child"]
+        self.idle.track({"thread": {"id": "child", "ephemeral": False, "parentThreadId": "thread"}}, {}, now=0)
+        self.idle.park(now=10)
+        self.server.calls.clear()
+        self.server.state = "notLoaded"
+
+        self.idle.park(now=21)
+
+        self.assertEqual([method for method, _ in self.server.calls], ["thread/read"])
+
+
 class ProxyTest(unittest.TestCase):
     def test_failed_idle_check_does_not_delay_other_threads(self):
         """첫 대화 조회 실패 뒤에도 다른 유휴 대화는 다음 점검에서 바로 검사한다."""
@@ -174,12 +203,12 @@ class ProxyTest(unittest.TestCase):
         self.proxy.idle.track({'thread': {'id': 'healthy', 'ephemeral': False}}, {}, 0)
         self.proxy.inspect_idle()
         first = json.loads(self.server.send.call_args.args[0])
-        self.assertEqual(first['params']['parentThreadId'], 'thread')
+        self.assertEqual(first['params']['threadId'], 'thread')
         self.proxy.pending[self.proxy.check_id].put({'error': {'message': 'unavailable'}})
         self.proxy.inspect_idle()
         self.proxy.inspect_idle()
         next_request = json.loads(self.server.send.call_args.args[0])
-        self.assertEqual(next_request['params']['parentThreadId'], 'healthy')
+        self.assertEqual(next_request['params']['threadId'], 'healthy')
         self.assertEqual(self.proxy.idle.threads['healthy']['last_activity'], 0)
 
     def test_failed_discovery_keeps_the_next_unqueried_thread(self):
@@ -297,6 +326,45 @@ class ProxyTest(unittest.TestCase):
     def send_server(self, message):
         self.proxy.forward_server(message, json.dumps(message).encode())
 
+    def test_parked_child_the_server_closed_is_no_longer_tracked(self):
+        """구독을 놓은 하위 대화를 서버가 닫으면 추적을 끝내 15분마다 다시 검사하지 않는다."""
+        self.proxy.idle.track({'thread': {'id': 'child', 'ephemeral': False, 'parentThreadId': 'thread'}}, {}, 0)
+        self.proxy.idle.sleeping.add('child')
+        closed = {'method': 'thread/closed', 'params': {'threadId': 'child'}}
+
+        self.proxy.receive('server', json.dumps(closed).encode())
+        while self.proxy.events.qsize():
+            side, payload, route = self.proxy.events.get_nowait()
+            self.proxy.forward_server(route, payload)
+
+        self.assertNotIn('child', self.proxy.idle.threads)
+        self.assertNotIn('child', self.proxy.idle.sleeping)
+        self.client.send.assert_not_called()
+
+    def test_another_terminals_sub_agent_is_released_without_reaching_this_terminal(self):
+        """다른 터미널 대화의 하위 에이전트는 시작 알림을 받자마자 구독을 놓고 추적하거나 전달하지 않는다."""
+        started = {'method': 'thread/started', 'params': {'thread': {
+            'id': 'foreign-child', 'ephemeral': False, 'parentThreadId': 'other-terminal'}}}
+
+        self.send_server(started)
+
+        released = json.loads(self.server.send.call_args.args[0])
+        self.assertEqual((released['method'], released['params']), ('thread/unsubscribe', {'threadId': 'foreign-child'}))
+        self.assertTrue(released['id'].startswith(self.proxy.prefix))
+        self.assertNotIn('foreign-child', self.proxy.idle.threads)
+        self.client.send.assert_not_called()
+
+    def test_own_sub_agent_is_tracked_and_shown(self):
+        """이 터미널 대화의 하위 에이전트는 지금처럼 추적하고 터미널에 전달한다."""
+        started = {'method': 'thread/started', 'params': {'thread': {
+            'id': 'own-child', 'ephemeral': False, 'parentThreadId': 'thread'}}}
+
+        self.send_server(started)
+
+        self.assertEqual(self.proxy.idle.threads['own-child']['parent'], 'thread')
+        self.assertEqual(json.loads(self.client.send.call_args.args[0]), started)
+        self.server.send.assert_not_called()
+
     def test_draining_rejection_reaches_terminal_and_reports_its_server_once(self):
         """서버가 drain으로 새 턴을 거절하면 응답은 터미널에 그대로 전달하고, 그 서버를 감독에게 한 번만 알린다."""
         rejection = {"error": {"code": -32600, "message": "Server is draining; retry after reconnecting",
@@ -321,7 +389,7 @@ class ProxyTest(unittest.TestCase):
         worker.start()
         try:
             query = json.loads(server.outgoing.get(timeout=3))
-            self.assertEqual(query['method'], 'thread/list')
+            self.assertEqual(query['method'], 'thread/read')
             payload = b'{"id":42,"method":"thread/read","params":{"threadId":"thread"}}'
             client.incoming.put(payload)
 
@@ -515,6 +583,20 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(json.loads(self.server.send.call_args.args[0])['method'], 'thread/attachment/list')
         self.assertFalse(self.proxy.wakeups)
 
+    def test_read_marks_and_timeline_reads_neither_wake_nor_extend_a_thread(self):
+        """0.172.0 TUI의 읽음 표시와 기록 조회는 회수한 대화를 깨우지 않고 유휴 타이머도 늘리지 않는다."""
+        requests = (('thread/readState/update', {'operation': {'type': 'read'}, 'expectedRevision': 'r1'}),
+                    ('thread/timeline/list', {}), ('thread/items/read', {'turnId': 't', 'itemIds': []}),
+                    ('thread/realtime/list', {}))
+        self.proxy.idle.sleeping.add('thread')
+        for request_id, (method, params) in enumerate(requests):
+            with self.subTest(method=method):
+                self.send_client({'id': request_id, 'method': method, 'params': {'threadId': 'thread', **params}})
+
+                self.assertEqual(json.loads(self.server.send.call_args.args[0])['method'], method)
+                self.assertFalse(self.proxy.wakeups)
+                self.assertEqual(self.proxy.idle.threads['thread']['last_activity'], 0)
+
     def test_transient_resume_retains_original_input_for_bounded_retry(self):
         self.proxy.idle.sleeping.add('thread')
         self.send_client({'id': 41, 'method':'turn/start', 'params':{'threadId':'thread'}})
@@ -523,12 +605,54 @@ class ProxyTest(unittest.TestCase):
         self.proxy.pending[request_id].put({'error':{'message':'thread is closing; retry'}})
         self.proxy.advance_wakes(2)
         self.assertEqual(self.proxy.deferred_count, 1)
-        self.proxy.advance_wakes(3)
-        self.proxy.pending[self.proxy.wake_requests['thread'][0]].put({'result':{}})
         self.proxy.advance_wakes(4)
+        self.proxy.pending[self.proxy.wake_requests['thread'][0]].put({'result':{}})
+        self.proxy.advance_wakes(5)
         out = [json.loads(item.args[0]) for item in self.server.send.call_args_list]
         self.assertEqual([item['method'] for item in out], ['thread/resume','thread/resume','turn/start'])
         self.assertEqual(out[-1]['id'], 41)
+
+    def test_resume_refused_while_the_server_closes_the_thread_backs_off(self):
+        """서버가 대화를 닫는 중이라 resume을 거절하면 다시 보내는 간격을 0.1초부터 두 배씩 늘린다."""
+        self.proxy.idle.sleeping.add('thread')
+        self.send_client({'id': 41, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
+        now, delays = 100.0, []
+        self.proxy.advance_wakes(now)
+        for _ in range(4):
+            request_id = self.proxy.wake_requests['thread'][0]
+            self.proxy.pending[request_id].put({'error': {'message': 'thread thread is closing; retry'}})
+            self.proxy.advance_wakes(now)
+            delays.append(round(self.proxy.wakeups['thread'] - now, 6))
+            now = self.proxy.wakeups['thread']
+            self.proxy.advance_wakes(now)
+
+        self.assertEqual(delays, [.1, .2, .4, .8])
+
+    def test_quiet_terminal_retries_a_scheduled_resume_without_waiting_for_the_next_tick(self):
+        """다른 트래픽이 없어도 예약한 resume 재시도를 1초 점검까지 미루지 않는다."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900)
+        proxy.initialized = True
+        proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 0)
+        proxy.idle.preserve('thread')
+        proxy.idle.sleeping.add('thread')
+        worker = threading.Thread(target=proxy.run, daemon=True)
+        worker.start()
+        try:
+            client.incoming.put(b'{"id":41,"method":"turn/start","params":{"threadId":"thread"}}')
+            first = json.loads(server.outgoing.get(timeout=2))
+            self.assertEqual(first['method'], 'thread/resume')
+            server.incoming.put(json.dumps({'id': first['id'], 'error': {
+                'message': 'thread thread is closing; retry'}}).encode())
+
+            started = time.monotonic()
+            second = json.loads(server.outgoing.get(timeout=2))
+
+            self.assertEqual(second['method'], 'thread/resume')
+            self.assertLess(time.monotonic() - started, .6)
+        finally:
+            proxy.close()
+            worker.join(timeout=3)
 
     def test_successful_realtime_stop_reopens_idle_cleanup(self):
         for n, method in enumerate(('thread/realtime/start', 'thread/realtime/stop')):
@@ -581,6 +705,17 @@ class ProxyTest(unittest.TestCase):
         self.proxy.pending[request['id']].put({'result': {}})
         self.proxy.inspect_idle()
         self.assertEqual(json.loads(self.server.send.call_args.args[0])['id'], 99)
+
+    def test_many_small_notifications_within_the_byte_budget_keep_the_connection(self):
+        """TUI가 잠시 못 읽는 동안 작은 알림이 4,096개를 넘게 쌓여도 바이트 예산 안이면 끊지 않는다."""
+        outgoing = ForwardQueue(self.proxy.request_byte_limit // 2)
+        payload = json.dumps({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thread',
+                                                                              'delta': 'x' * 200}}).encode()
+
+        for _ in range(12000):
+            outgoing.put_nowait(('client', payload))
+
+        self.assertEqual(outgoing.qsize(), 12000)
 
     def test_slow_consumer_disconnects_at_byte_budget_without_blocking_reader(self):
         """소비자가 멈춰도 byte 상한에서 종료하며 내부 RPC reader를 막지 않는다."""

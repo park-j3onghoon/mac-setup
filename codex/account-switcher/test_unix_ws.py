@@ -5,6 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from idle import ClientSocket
 from unix_ws import UnixWebSocket, prepare_stream, write_all
 
 
@@ -12,18 +13,20 @@ class Socket:
     def __init__(self, incoming=b""):
         self.incoming = incoming
         self.sent = b""
+        self.sends = 0
 
     def recv(self, count):
         result, self.incoming = self.incoming[:count], self.incoming[count:]
         return result
 
     def send(self, data):
+        self.sends += 1
         self.sent += data
         return len(data)
 
 
-def connection(incoming=b""):
-    client = object.__new__(UnixWebSocket)
+def connection(incoming=b"", kind=UnixWebSocket):
+    client = object.__new__(kind)
     client.socket = Socket(incoming)
     client.buffer = b""
     client.lock = threading.Lock()
@@ -104,6 +107,16 @@ class WebSocketTest(unittest.TestCase):
                 offset = 2 if size < 126 else 4 if size < 65536 else 10
                 mask, encoded = frame[offset:offset + 4], frame[offset + 4:]
                 self.assertEqual(bytes(value ^ mask[i % 4] for i, value in enumerate(encoded)), data)
+
+    def test_small_frame_is_written_with_one_send(self):
+        """작은 프레임은 머리와 본문을 합쳐 send 한 번으로 쓴다(프록시→TUI, 프록시·감독→서버)."""
+        for kind in (UnixWebSocket, ClientSocket):
+            with self.subTest(kind=kind.__name__):
+                client = connection(kind=kind)
+
+                client.send(b'{"method":"item/agentMessage/delta","params":{"delta":"' + b'x' * 250 + b'"}}')
+
+                self.assertEqual(client.socket.sends, 1)
 
     def test_extended_server_frame_is_read(self):
         data = b"x" * 300

@@ -25,6 +25,10 @@ DEFAULT_HOMES = {"company": Path.home() / ".codex-work",
 # A computer's own values live outside git; the launcher runs through a ~/.local/bin link.
 SETTINGS_FILE = Path(__file__).resolve().parents[2] / "private/codex/account-switcher/config.json"
 SETTING_KEYS = ("homes", "threshold", "policy")
+# refresh token은 한 번만 쓰인다. 답하지 않은 서버는 이미 회전된 토큰을 auth.json에 쓰기 전일 수
+# 있으므로, macOS TCP 연결 제한(net.inet.tcp.keepinit 75초)보다 길게 답이나 새 로그인을 기다린 뒤 내린다.
+ANSWER_GRACE = 90
+RESTART_DELAY = 30
 
 
 @dataclass(frozen=True)
@@ -91,10 +95,26 @@ def credentials(home):
         if (not isinstance(account, str) or not account.strip() or isinstance(expires, bool)
                 or not isinstance(expires, (float, int)) or not math.isfinite(expires)):
             raise ValueError('Invalid saved workspace or token lifetime')
+        # The plan type is optional in login and refresh replies (0.172.0); Codex then derives it.
         return {"accessToken": token, "chatgptAccountId": account,
-                "chatgptPlanType": auth["chatgpt_plan_type"], "expires": expires}
+                "chatgptPlanType": auth.get("chatgpt_plan_type"), "expires": expires}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
         raise LoginUnreadable("Saved ChatGPT login cannot be read") from error
+
+
+def usage_account(result, read_account):
+    # Codex 0.172.0 fills account/rateLimits/read's accountId only "when supplied by the backend";
+    # account/read on the same connection names the same login in workspaceRouting.chatgptAccountId.
+    if result.get('accountId') is not None:
+        return result['accountId']
+    return (read_account().get('workspaceRouting') or {}).get('chatgptAccountId')
+
+
+def saved_token(home):
+    try:
+        return credentials(home)['accessToken']
+    except UsageUnavailable:
+        return None
 
 
 class LoginUnreadable(UsageUnavailable):
@@ -119,9 +139,19 @@ def registered_accounts(homes, runtime_dir, previous_state=None, *, registration
     path = directory / 'profile-bindings.json'
     with (directory / 'profile-bindings.lock').open('a') as lock:
         lock_before(lock, time.monotonic() + 20 if deadline is None else deadline)
-        bindings = read_checkpoint(path)
-        if not all(isinstance(value, str) and value for value in bindings.values()):
-            raise UsageUnavailable('Invalid saved workspace registration')
+        try:
+            bindings = read_checkpoint(path)
+            if not all(isinstance(value, str) and value for value in bindings.values()):
+                raise UsageUnavailable(f'Invalid saved workspace registration: {path}')
+        except UsageUnavailable as error:
+            cause = error.__cause__
+            if isinstance(cause, OSError) and not isinstance(cause, PermissionError):
+                raise
+            # A file emptied, cut short or locked by a restore or an edit is set aside, then rebuilt below
+            # from the saved logins and accepted registration requests like a first run.
+            if persist:
+                os.replace(path, path.with_name(path.name + '.unreadable'))
+            bindings = {}
         original = dict(bindings)
         if registration is not None:
             name, expected = registration
@@ -168,13 +198,38 @@ class Profile:
         self.lock = threading.Lock()
         self.refresh_generation = 0
         self.failed_refresh = None
+        self.unanswered = None
+        self.restart_at = 0
 
     def _connect(self, cancel=None):
+        now = time.monotonic()
         if self.client is not None and self.client.closed:
             self._disconnect()
+            self.restart_at = now + RESTART_DELAY
+        if self.unanswered is not None:
+            deadline, token = self.unanswered
+            if saved_token(self.home) != token:
+                self.unanswered = None
+            elif now < deadline:
+                raise UsageUnavailable(f'The {self.name} login server has not answered; '
+                                       'it may still be saving a refreshed login')
+            else:
+                self._disconnect()
         if self.client is None:
-            self.client = Rpc(self.binary, self.home, cancel=cancel) if cancel is not None else Rpc(self.binary, self.home)
+            if now < self.restart_at:
+                raise UsageUnavailable(f'The {self.name} login server stopped; it starts again shortly')
+            try:
+                self.client = (Rpc(self.binary, self.home, cancel=cancel) if cancel is not None
+                               else Rpc(self.binary, self.home))
+            except (OSError, UsageUnavailable):
+                self.restart_at = now + RESTART_DELAY
+                raise
         return self.client
+
+    def _settle(self, client, error, token):
+        """서버가 답한 오류는 연결을 유지하고, 답이 없으면 그 서버가 갱신 중일 수 있어 내리지 않고 기다린다."""
+        if not client.closed and not isinstance(error, RpcRejected):
+            self.unanswered = (time.monotonic() + ANSWER_GRACE, token)
 
     def register(self, expected):
         with self.lock:
@@ -222,6 +277,7 @@ class Profile:
             refresh = (generation == self.refresh_generation if force else
                        value['expires'] < time.time() + 300 and (not backing_off or value['expires'] <= time.time()))
             if refresh:
+                client = None
                 try:
                     client = self._connect(cancel)
                     if cancel is None:
@@ -229,9 +285,10 @@ class Profile:
                     else:
                         client.request("account/read", {"refreshToken": True}, timeout=8, cancel=cancel)
                 except (OSError, UsageUnavailable) as error:
+                    if client is not None:
+                        self._settle(client, error, original)
                     if cancel is not None and cancel.is_set():
                         raise
-                    self._disconnect()
                     value = credentials(self.home)
                     if force or isinstance(error, RpcRejected) or value['expires'] <= time.time():
                         raise
@@ -252,26 +309,30 @@ class Profile:
             return value
 
     def usage(self):
-        self.tokens()
+        token = self.tokens()['accessToken']
         with self.lock:
             client, account_id = self._connect(), self.account_id
         try:
             result = client.request("account/rateLimits/read", timeout=20)
-            with self.lock:
-                if self.client is not client or self.account_id != account_id or result.get("accountId") != account_id:
-                    raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
-            return snapshot(result)
-        except Exception:
+            owner = usage_account(result, lambda: client.request("account/read", {"refreshToken": False}, timeout=20))
+        except (OSError, UsageUnavailable) as error:
             with self.lock:
                 if self.client is client:
-                    self._disconnect()
+                    self._settle(client, error, token)
             raise
+        with self.lock:
+            if self.client is not client or self.account_id != account_id or owner != account_id:
+                if self.client is client:
+                    self._disconnect()
+                raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
+        return snapshot(dict(result, accountId=owner))
 
     def close(self):
         with self.lock:
             self._disconnect()
 
     def _disconnect(self):
+        self.unanswered = None
         if self.client:
             self.client.close()
             self.client = None

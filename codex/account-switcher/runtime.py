@@ -8,18 +8,20 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from pathlib import Path
-import resource
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
+from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
-from profiles import BINARY, DEFAULT_SETTINGS
+from profiles import BINARY, DEFAULT_SETTINGS, usage_account
 from rpc import REQUEST_TIMEOUT, Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
 
@@ -91,14 +93,6 @@ def drain_shared_server(path=SOCKET):
     return pid
 
 
-def raise_file_limit():
-    """새 Codex 프로세스의 용량을 보완하며 hard limit은 유지한다."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
-    if soft != resource.RLIM_INFINITY and soft < target:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-
-
 def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
     if not Path(config).exists():
         raise UsageUnavailable(f'Company configuration is missing: {config}')
@@ -115,8 +109,15 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
             replacement = Path(directory) / 'config.toml'
             replacement.symlink_to(config)
             if not target.is_symlink():
-                backup = Path(tempfile.mkdtemp(prefix='previous-config-', dir=home))
-                os.link(target, backup / 'config.toml')
+                # A setting saved by an automatic session replaced the link with a file; keep the latest
+                # one and say where it went, since the company config does not have it.
+                backup = home / 'previous-config.toml'
+                backup.unlink(missing_ok=True)
+                os.link(target, backup)
+                for older in home.glob('previous-config-*'):
+                    shutil.rmtree(older)
+                print(f'[codex] An automatic session saved settings; they are now in {backup}. '
+                      f'Copy what you need into {config} (diff "{config}" "{backup}").', file=sys.stderr)
             os.replace(replacement, target)
     elif target.exists() and not target.is_symlink():
         raise UsageUnavailable(f'Cannot link shared configuration over {target}')
@@ -902,7 +903,8 @@ class Runtime:
                 self.login(tokens)
             login_sent = True
             verified = self.client.request("account/rateLimits/read")
-            if verified.get("accountId") != profile.account_id:
+            owner = usage_account(verified, lambda: self.client.request("account/read", {"refreshToken": False}))
+            if owner != profile.account_id:
                 raise UsageUnavailable("Runtime account verification did not match")
             if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
                 raise UsageUnavailable('Runtime rejected the target workspace capacity')
