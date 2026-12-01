@@ -22,7 +22,7 @@ import subprocess
 import time
 
 from launch_options import relaunch_command
-from macos import KeychainError, NativeKeychain, process_arguments, system_awake
+from macos import Keychain, KeychainError, NativeKeychain, process_arguments, system_awake
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
@@ -232,14 +232,6 @@ def is_interruption(entry):
     the turn."""
     return bool(entry and entry['type'] == 'assistant' and entry.get('isApiErrorMessage')
                 and (entry.get('apiError') in INTERRUPTIONS or entry.get('error') == LOGIN_ENDED))
-
-
-def has_stored_login(runner):
-    try:
-        login = NativeKeychain(None, getpass.getuser(), runner).read().get('claudeAiOauth')
-    except KeychainError:
-        return False
-    return isinstance(login, dict) and bool(login.get('accessToken'))
 
 
 def prompt_counts(path, prompt):
@@ -629,6 +621,7 @@ class SelfRestart:
         self.projects = self.config_home / 'projects'
         self.monotonic = monotonic or (time.monotonic if clock is time.time else clock)
         self.transcript = None
+        self.keychain = None
         self.last_session = None
         self.registry_hint = None
         self.ancestors = None
@@ -849,7 +842,7 @@ class SelfRestart:
                 return 'resume_superseded'
             if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
                 return 'resume_gave_up'
-            if entry.get('error') == LOGIN_ENDED and not has_stored_login(self.runner):
+            if entry.get('error') == LOGIN_ENDED and not (self.session() and self.login_stored()):
                 return None
             return entry if system_awake(self.runner) and self.answerable() else None
 
@@ -877,6 +870,17 @@ class SelfRestart:
         except (ValueError, FileNotFoundError):  # none yet, or one vanished while comparing
             raise SessionUnavailable('Session transcript is being replaced') from None
         return self.transcript
+
+    def login_stored(self):
+        """True while Claude's stored login holds an access token. A locked Keychain counts as none:
+        `security` would ask for its password."""
+        try:
+            if self.keychain is None:
+                self.keychain = Keychain(False)
+            login = NativeKeychain(self.keychain, getpass.getuser(), self.runner).read().get('claudeAiOauth')
+        except KeychainError:
+            return False
+        return isinstance(login, dict) and bool(login.get('accessToken'))
 
     def answerable(self):
         """The session not answering, with an empty prompt; a dialog such as a permission prompt

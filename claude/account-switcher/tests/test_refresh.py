@@ -87,6 +87,18 @@ def stored_login(access_token):
         'accessToken': access_token, 'refreshToken': access_token and 'refresh', 'expiresAt': 0}}).encode())
 
 
+class FakeKeychain:
+    """The default Keychain as the helper sees it with UI disabled, locked until a given time."""
+
+    allow_interaction = False
+
+    def __init__(self, clock, locked_until=0):
+        self.clock, self.locked_until = clock, locked_until
+
+    def locked(self):
+        return self.clock() < self.locked_until
+
+
 def tool_call(uuid='t0'):
     return {'type': 'assistant', 'uuid': uuid, 'message': {
         'role': 'assistant', 'stop_reason': 'tool_use',
@@ -887,10 +899,51 @@ class ResumeTests(unittest.TestCase):
                 typed_at.append(fixture.clock())
             return normal(argv, **kwargs)
 
-        outcome = fixture.restart(runner).resume()
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock)
+        outcome = restart.resume()
 
         self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
         self.assertGreaterEqual(typed_at[0], signed_in_at)
+
+    def test_a_locked_keychain_is_not_read_until_it_unlocks(self):
+        """키체인이 잠긴 동안에는 저장된 로그인을 읽지 않고(읽으면 security가 잠금 해제 창을 띄운다) 기다리다가, 풀리면 이어하기 문구를 넣는다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_expired())
+        normal, reads = FakeRunner(fixture), []
+        unlocked_at = fixture.clock() + 3600
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                reads.append(fixture.clock())
+                return stored_login('new-access')
+            return normal(argv, **kwargs)
+
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock, locked_until=unlocked_at)
+        outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertGreaterEqual(min(reads), unlocked_at)
+
+    def test_a_session_closed_while_waiting_for_a_login_ends_the_helper(self):
+        """로그인을 기다리는 동안 사용자가 그 세션을 닫으면 8시간을 기다리지 않고 바로 끝낸다."""
+        fixture = self.fixture(user_text('작업해 줘'), login_expired())
+        reads = []
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                reads.append(fixture.clock())
+                return stored_login('')
+            return FakeRunner(fixture)(argv, **kwargs)
+
+        fixture.clock.at(fixture.clock() + 1, (fixture.home / 'sessions' / '101.json').unlink)
+        started = fixture.clock()
+        restart = fixture.restart(runner)
+        restart.keychain = FakeKeychain(fixture.clock)
+        outcome = restart.resume()
+
+        self.assertEqual((outcome, reads), ('session_ended', []))
+        self.assertLess(fixture.clock() - started, 60)
 
     def test_a_turn_cut_by_sleep_is_continued_once_the_lid_opens(self):
         """뚜껑을 닫은 채 잠깐 깬 동안(그래픽 없음)에는 넣지 않고, 완전히 깨어나 입력창이 비면 이어하기 문구를 한 번 넣는다."""
