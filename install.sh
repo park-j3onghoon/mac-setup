@@ -189,6 +189,18 @@ if [ ! -e "$HOME/.codex/config.toml" ]; then
   ok "copy: $HOME/.codex/config.toml"
 fi
 
+# 자동 전환 실행기는 회사 홈의 config.toml로 공유 서버를 연다(없으면 "Company configuration is missing"으로 멈춘다).
+# codex login은 auth.json만 쓰므로 없을 때만 공개 사본을 시작점으로 복사한다. 회사 홈은 전환기 설정에서 읽는다.
+if company_home="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import profiles; print(profiles.load_settings().homes["company"])' "$REPO_DIR/codex/account-switcher")"; then
+  if [ ! -e "$company_home/config.toml" ]; then
+    mkdir -p -m 700 "$company_home"
+    cp "$REPO_DIR/codex/config.toml" "$company_home/config.toml"
+    ok "copy: $company_home/config.toml"
+  fi
+else
+  warn "회사 Codex 홈을 읽지 못해 config.toml을 만들지 않았습니다: private/codex/account-switcher/config.json을 확인하세요"
+fi
+
 # Codex는 규칙 폴더의 심링크를 읽지 않으므로(0.168·0.169 collect_policy_files) 적용할 규칙은 복사한다.
 cp "$REPO_DIR/codex/force-push.rules" "$HOME/.codex/rules/force-push.rules"
 ok "copy: $HOME/.codex/rules/force-push.rules"

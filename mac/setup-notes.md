@@ -13,6 +13,10 @@ codex login                          # 회사 계정
 CODEX_ACCOUNT=personal codex login   # 개인 계정
 ```
 
+`codex login`은 로그인(auth.json)만 저장한다. 자동 세션의 공유 서버는 회사 홈(전환기 설정의 `homes.company`, 기본
+`~/.codex-work`)의 `config.toml`로 열리고, `install.sh`가 이 파일이 없을 때 공개 사본으로 만들어 둔다. 회사에서만 쓰는
+MCP 서버 같은 값은 로그인 뒤 이 파일에 더한다.
+
 ## 2. 앱 설치 (Brewfile에 포함되지 않는 경우만 수동)
 
 Brewfile로 대부분 설치되지만, GUI 앱 중 App Store 전용이거나 cask 미존재인 것은 수동:
