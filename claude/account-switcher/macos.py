@@ -1,7 +1,9 @@
 """Framework-backed private vault and Claude's login item through /usr/bin/security."""
 
 import ctypes as C
+import functools
 import getpass
+import itertools
 import json
 import os
 from pathlib import Path
@@ -19,23 +21,57 @@ SECURITY = '/usr/bin/security'
 SECURITY_STDIN_LIMIT = 4032
 MAX_CREDENTIAL_BYTES = 262144
 CTL_KERN, KERN_PROCARGS2 = 1, 49  # <sys/sysctl.h>
+ITEM_NOT_FOUND = 44  # security's exit status for errSecItemNotFound (-25300)
+# errSecAuthFailed and errSecInteractionNotAllowed: the item's access list wants a prompt this process
+# may not show. A locked keychain answers the same, so its unlock state tells the two apart.
+ACCESS_DENIED = (-25293, -25308)
 
 
 class KeychainError(RuntimeError):
     pass
 
 
+class KeychainDenied(KeychainError):
+    """macOS refused this executable an item without a prompt."""
+
+
 class SavedCredentialError(KeychainError):
     """The switcher's private saved item was inaccessible."""
+
+
+class SavedCredentialDenied(SavedCredentialError):
+    """macOS refused this Python the saved logins: a Homebrew upgrade changed the Python that owns them."""
 
 
 class TransientKeychainError(KeychainError):
     """The default user keychain is temporarily locked or unavailable."""
 
 
+class UnusableLoginError(KeychainError):
+    """Claude's login item is absent, oversized or not a JSON object: `security` read it without a prompt.
+    /logout and some Claude Code versions delete the item; it returns with the next login."""
+
+
+@functools.lru_cache(maxsize=None)
+def libsystem():
+    return C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+
+
 def process_arguments(pid):
     """Another process's argv word for word; ps joins the words with spaces."""
-    libc = C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    return process_strings(pid)[0]
+
+
+def process_environment(pid):
+    """Another process's environment variable by variable. `ps -E` joins argv and the environment with
+    spaces, so an argument or a value with 「KEY=」 in it read as a variable (2026-12-01: NODE_OPTIONS
+    gave a key 「--max-old-space-size」)."""
+    return dict(word.split('=', 1) for word in process_strings(pid)[1] if '=' in word)
+
+
+def process_strings(pid):
+    """(argv, environment) of another process from sysctl KERN_PROCARGS2, without starting ps."""
+    libc = libsystem()
     mib = (C.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
     size = C.c_size_t()
     if libc.sysctl(mib, 3, None, C.byref(size), None, 0):
@@ -43,10 +79,12 @@ def process_arguments(pid):
     data = C.create_string_buffer(size.value)
     if libc.sysctl(mib, 3, data, C.byref(size), None, 0):
         raise OSError(C.get_errno(), f'Process arguments unreadable: pid={pid}')
-    # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated.
+    # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated; an
+    # empty string ends the environment.
     raw = data.raw[:size.value]
-    words = raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')
-    return [os.fsdecode(word) for word in words[:int.from_bytes(raw[:4], sys.byteorder)]]
+    words = [os.fsdecode(word) for word in raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    return words[:argc], list(itertools.takewhile(bool, words[argc:]))
 
 
 class DictionaryKeyCallbacks(C.Structure):
@@ -67,6 +105,7 @@ class Keychain:
             raise KeychainError('macOS is required')
         self.cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
         self.sec = C.CDLL('/System/Library/Frameworks/Security.framework/Security')
+        self.constants = {}
         self.declare_core_foundation()
         self.declare_security()
         self.allow_interaction = allow_interaction
@@ -130,9 +169,16 @@ class Keychain:
         finally:
             self.cf.CFRelease(keychain)
 
+    def failure(self, action, status):
+        denied = status in ACCESS_DENIED and self.locked() is False
+        return (KeychainDenied if denied else KeychainError)(
+            f'Keychain {action} denied or unavailable: status={status}')
+
     def constant(self, name):
-        library = self.cf if name.startswith('kCF') else self.sec
-        return C.c_void_p.in_dll(library, name).value
+        if name not in self.constants:
+            library = self.cf if name.startswith('kCF') else self.sec
+            self.constants[name] = C.c_void_p.in_dll(library, name).value
+        return self.constants[name]
 
     def dictionary(self, values):
         owned = []
@@ -177,7 +223,7 @@ class Keychain:
             if status == -25300:
                 return None
             if status:
-                raise KeychainError(f'Keychain read denied or unavailable: status={status}')
+                raise self.failure('read', status)
             try:
                 raw = C.string_at(self.cf.CFDataGetBytePtr(result),
                                   self.cf.CFDataGetLength(result))
@@ -202,7 +248,7 @@ class Keychain:
                 finally:
                     self.release(added, added_owned)
             if status:
-                raise KeychainError(f'Keychain write denied or unavailable: status={status}')
+                raise self.failure('write', status)
         finally:
             self.release(query, owned)
             self.release(attrs, attr_owned)
@@ -214,7 +260,7 @@ class Keychain:
         try:
             status = self.sec.SecItemDelete(query)
             if status not in (0, -25300):
-                raise KeychainError(f'Keychain delete failed: status={status}')
+                raise self.failure('delete', status)
         finally:
             self.release(query, owned)
 
@@ -243,12 +289,34 @@ class Keychain:
 
 
 
+class FrameworkItem:
+    """One item through Security.framework. Its access list admits only the executable that created it."""
+
+    def __init__(self, keychain, service, account):
+        self.keychain, self.service, self.account = keychain, service, account
+
+    def find(self):
+        return self.keychain.read(self.service, self.account)
+
+    def write_item(self, value):
+        self.keychain.write(self.service, self.account, value)
+
+    def delete(self):
+        self.keychain.delete(self.service, self.account)
+
+
 class Vault:
     SERVICE = 'local.mac-setup.claude-account-switcher'
+    # SERVICE items admit only the Python that created them, and a Homebrew upgrade changes its cdhash.
+    # Items /usr/bin/security creates carry its partition (apple-tool:) like Claude's own login item, so
+    # any Python reads them through security without a prompt. switcher.py migrate-vault-security moves
+    # the items; the same user's processes could already read SERVICE items by running that Python.
+    SECURITY_SERVICE = SERVICE + '.security'
 
-    def __init__(self, keychain, namespace):
+    def __init__(self, keychain, namespace, *, security_store=False):
         self.keychain = keychain
         self.namespace = namespace
+        self.security_store = security_store
         self.username = getpass.getuser()
         self.writer_lock_directory = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.claude'
         self.native = NativeKeychain(keychain, self.username)
@@ -267,23 +335,33 @@ class Vault:
         return self.keychain.read(CLAUDE_SERVICE, self.username)
 
     def read(self, name):
-        return self.saved_item(self.keychain.read, name)
+        return self.saved_item(self.item(name).find)
 
     def write(self, name, value):
-        self.saved_item(self.keychain.write, name, value)
+        self.saved_item(self.item(name).write_item, value)
 
     def delete(self, name):
-        self.saved_item(self.keychain.delete, name)
+        self.saved_item(self.item(name).delete)
 
-    def saved_item(self, operation, name, *args):
+    def item(self, name):
+        account = f'{self.namespace}:{name}'
+        if self.security_store:
+            return NativeKeychain(self.keychain, account, service=self.SECURITY_SERVICE)
+        return FrameworkItem(self.keychain, self.SERVICE, account)
+
+    def saved_item(self, operation, *args):
         try:
-            return operation(self.SERVICE, f'{self.namespace}:{name}', *args)
+            return operation(*args)
+        except KeychainDenied as exc:
+            raise SavedCredentialDenied(
+                f'{exc}; this Python lost access to the saved logins. Stop the service, '
+                'run switcher.py migrate-vault-security, then start the service') from exc
         except KeychainError as exc:
             raise SavedCredentialError(str(exc)) from exc
 
 
 class NativeKeychain:
-    """Read and write Claude's login item with /usr/bin/security, as Claude Code does.
+    """Read and write an item with /usr/bin/security, as Claude Code does for its login item.
 
     Claude Code reads the item with /usr/bin/security, whose Keychain partition is
     "apple-tool:". A write from any other binary replaces the item's partition list
@@ -291,6 +369,10 @@ class NativeKeychain:
     password on each read. On 2026-11-13 11:23 a /usr/bin/ruby writer left only
     "apple:" (securityd: "ACL partition mismatch: client apple-tool:"), which caused
     a prompt storm. Writing through /usr/bin/security keeps "apple-tool:".
+
+    Every run passes close_fds=False: macOS has no POSIX_SPAWN_CLOSEFROM, so Python otherwise forks this
+    process instead of posix_spawn (9.31 ms against 5.08 ms in the background, 12-01), and descriptors
+    Python opens are not inherited anyway (PEP 446).
     """
 
     def __init__(self, keychain, username, runner=None, *, service=None):
@@ -307,23 +389,48 @@ class NativeKeychain:
             raise TransientKeychainError('Default user Keychain is locked; retry after unlock')
 
     def read(self):
+        value = self.find()
+        if value is None:
+            raise UnusableLoginError('Native Claude credential item is missing; log in to Claude again')
+        return value
+
+    def find(self):
+        """The item's JSON object, or None when the keychain has no such item."""
         try:
             self.require_unlocked()
             result = self.runner([SECURITY, 'find-generic-password',
                                   '-s', self.service, '-a', self.username, '-w'],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
-                                 check=False)
+                                 check=False, close_fds=False)
+            if result.returncode == ITEM_NOT_FOUND:
+                return None
             if result.returncode:
                 self.require_unlocked()
                 raise KeychainError(f'Native Claude credential read failed: status={result.returncode}')
             if len(result.stdout) > MAX_CREDENTIAL_BYTES:
-                raise KeychainError('Native Claude credential data exceeds the reader limit')
+                raise UnusableLoginError('Native Claude credential data exceeds the reader limit')
             value = json.loads(result.stdout)
             if not isinstance(value, dict):
-                raise KeychainError('Native Claude credential schema changed')
+                raise UnusableLoginError('Native Claude credential schema changed')
             return value
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise KeychainError('Native Claude credential read failed') from None
+        except ValueError:
+            raise UnusableLoginError('Native Claude credential is not JSON; log in to Claude again') from None
+        except subprocess.TimeoutExpired:
+            raise KeychainError('Native Claude credential read timed out') from None
+        except (OSError, subprocess.SubprocessError):
+            raise TransientKeychainError('Native Claude credential reader could not run') from None
+
+    def delete(self):
+        try:
+            self.require_unlocked()
+            result = self.runner([SECURITY, 'delete-generic-password',
+                                  '-s', self.service, '-a', self.username],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+                                 close_fds=False)
+        except (OSError, subprocess.SubprocessError):
+            raise KeychainError('Keychain delete through security failed') from None
+        if result.returncode not in (0, ITEM_NOT_FOUND):
+            raise KeychainError(f'Keychain delete through security failed: status={result.returncode}')
 
     def write(self, value):
         if not isinstance(value, dict) or not isinstance(value.get('claudeAiOauth'), dict):
@@ -341,13 +448,13 @@ class NativeKeychain:
                        f'-s "{self.service}" -X "{data}"\n')
             if len(command) <= SECURITY_STDIN_LIMIT:
                 result = self.runner([SECURITY, '-i'], input=command.encode(),
-                                     capture_output=True, timeout=5, check=False)
+                                     capture_output=True, timeout=5, check=False, close_fds=False)
             else:
                 # Same fallback as Claude Code: `security -i` cannot read a longer line.
                 result = self.runner([SECURITY, 'add-generic-password', '-U', '-a', self.username,
                                       '-s', self.service, '-X', data],
                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
-                                     check=False)
+                                     check=False, close_fds=False)
             if result.returncode:
                 self.require_unlocked()
                 raise KeychainError('Native Claude credential update failed')

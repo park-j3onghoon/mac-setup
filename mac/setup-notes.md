@@ -4,9 +4,13 @@
 
 ## 1. Claude / Codex 로그인
 
+새 터미널에서 실행한다. `codex`는 `~/.local/bin/codex`(계정 자동 전환 실행기)로 열리고, 로그인은
+회사와 개인 계정을 각각 한다.
+
 ```bash
 claude login
-codex login
+codex login                          # 회사 계정
+CODEX_ACCOUNT=personal codex login   # 개인 계정
 ```
 
 ## 2. 앱 설치 (Brewfile에 포함되지 않는 경우만 수동)

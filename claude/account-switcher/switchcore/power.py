@@ -6,8 +6,9 @@ import subprocess
 def system_awake(runner=subprocess.run, *, unknown=True):
     """False in a dark wake: a lid-closed maintenance wake runs without graphics."""
     try:
+        # close_fds=False여야 Python 3.14도 이 프로세스를 fork하지 않고 posix_spawn으로 띄운다(macOS에 POSIX_SPAWN_CLOSEFROM 없음).
         result = runner(['/usr/bin/pmset', '-g', 'systemstate'], capture_output=True, text=True,
-                        timeout=5, check=False)
+                        timeout=5, check=False, close_fds=False)
     except (OSError, subprocess.SubprocessError):
         return unknown
     prefix = 'Current System Capabilities are:'

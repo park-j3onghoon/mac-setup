@@ -41,12 +41,28 @@ class EnrollmentTests(unittest.TestCase):
             self.enroll('fallback', self.browser_signs_in('personal@example.com'))
         self.assertEqual(self.app.vault.active_writes, 0)
 
-    def test_enrolling_another_account_restarts_open_sessions(self):
-        """열린 세션은 나가는 계정의 로그인을 메모리에 들고 있으므로, 다른 계정을 등록하면 계정 전환처럼 재시작할 시각을 남긴다."""
+    def test_enrolling_another_account_puts_the_previous_login_back(self):
+        """다른 계정을 등록하면 그 로그인을 보관한 뒤 원래 로그인을 되돌려, 열린 세션이 곧 떠날 계정으로 재시작하지 않는다."""
         # when
         self.enroll('fallback', self.browser_signs_in('work@example.com'))
         # then
-        self.assertEqual(switch_pending(self.app.state, NOW + 60), NOW)
+        self.assertIsNone(switch_pending(self.app.state, NOW + 60))
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], 'personal@example.com')
+        self.assertEqual(self.app.vault.active['claudeAiOauth'], self.app.vault.read('personal@example.com')['oauth'])
+        self.assertEqual(self.app.vault.read('work@example.com')['account']['emailAddress'], 'work@example.com')
+        self.assertIsNone(self.app.vault.read('__transaction__'))
+
+    def test_interrupted_return_after_enrollment_finishes_without_a_restart(self):
+        """원래 로그인을 되돌리다 프로세스가 죽어도 다음 실행이 되돌리기를 마치고, 세션 재시작 시각은 남기지 않는다."""
+        self.app.vault.crash_after_write = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.enroll('fallback', self.browser_signs_in('work@example.com'))
+
+        self.app.recover()
+
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], 'personal@example.com')
+        self.assertIsNone(switch_pending(self.app.state, NOW + 60))
+        self.assertIsNone(self.app.vault.read('__transaction__'))
 
     def test_reenrolling_the_live_account_keeps_open_sessions(self):
         """지금 쓰는 계정을 다시 등록하면 열린 세션의 계정이 그대로라 재시작할 시각을 남기지 않는다."""

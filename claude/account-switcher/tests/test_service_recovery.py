@@ -10,7 +10,7 @@ from compatibility import IncompatibleLayout
 from helpers import NOW, make_app
 from macos import system_awake
 from measurement import Measurement, observe, summarize
-from switcher import halts_keychain_work, install_service, measure_and_review, run
+from switcher import PollLog, halts_keychain_work, install_service, measure_and_review, run
 
 
 class ServiceRecoveryTests(unittest.TestCase):
@@ -37,8 +37,8 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.app.api.refresh.call_count, 2)
 
     def test_rate_limit_survives_new_measurement_instance(self):
-        with patch('switcher.observe', return_value={'retry_after_seconds': 1800}) as query, \
-                patch('switcher.review_if_due'):
+        with patch('measurement.observe', return_value={'retry_after_seconds': 1800}) as query, \
+                patch('monitoring.review_if_due'):
             for _ in range(2):
                 meter = Mock()
                 meter.record.return_value = {}
@@ -47,7 +47,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state.load('measurement_error')['retry_after_seconds'], 1800)
 
     def test_measurement_write_error_and_clean_ticks(self):
-        with patch('switcher.review_if_due'):
+        with patch('monitoring.review_if_due'):
             meter = Mock()
             meter.record.side_effect = OSError('disk')
             measure_and_review(self.app, meter, {'reason': 'ready'}, 60)
@@ -80,7 +80,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.app.api.refreshes, 0)
 
     def test_timeout_after_bootstrap_can_be_retried(self):
-        with patch('switcher.Path.home', return_value=self.root), \
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), \
                 patch.object(self.app, 'tick', return_value={'errors': {}, 'usage': dict.fromkeys(self.app.accounts)}), \
                 patch('switcher.subprocess.run', side_effect=[
                     subprocess.TimeoutExpired('bootstrap', 10), Mock(returncode=1),
@@ -105,8 +105,8 @@ class ServiceRecoveryTests(unittest.TestCase):
             else:
                 self.assertFalse(orphan.exists())
                 event.set()
-            return None, 0, None
+            return None, 0, PollLog()
         with patch('switcher.Event', return_value=event), patch('switcher.signal.signal'), \
-                patch('switcher.time.monotonic', side_effect=lambda: at[0]), \
+                patch('switcher.time.monotonic', side_effect=lambda: at[0]), patch('switcher.system_awake', return_value=True), \
                 patch('switcher.tick_once', side_effect=tick), patch('switcher.measure_and_review', return_value=0):
             run(self.app, False)

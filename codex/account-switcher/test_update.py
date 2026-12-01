@@ -41,6 +41,8 @@ class UpdateTest(unittest.TestCase):
         stack.enter_context(patch('runtime.verify_staged_login'))
         self.stage = stack.enter_context(patch("runtime.preserve_server_package"))
         stack.enter_context(patch("runtime.UPGRADE_STAGING", SynchronousExecutor()))
+        # 감독 재시작(run_runtimes)이 첫 조회 전에 보는 전원 상태가 이 Mac의 pmset에 따라 달라지지 않게 한다.
+        stack.enter_context(patch("supervisor.system_awake", return_value=True))
         self.state = {"runtime_version": "0.169.0"}
 
     def test_candidate_server_is_verified_outside_the_supervisor_loop(self):
@@ -235,12 +237,12 @@ class UpdateTest(unittest.TestCase):
                  "drain_signal_sent": True, "restore_account": "personal"}
         calls = []
 
-        def monitor(runtime, profiles, stop, state):
+        def monitor(runtime, profiles, stop, state, first_usage):
             calls.append((runtime.pid, state.get("upgrade_status"), state["runtime_version"]))
             return runtime is old
 
         with patch("supervisor.Runtime", side_effect=[old, new]), patch("supervisor.save"), \
-                patch("supervisor.monitor", side_effect=monitor):
+                patch("supervisor.collect", return_value=({}, {})), patch("supervisor.monitor", side_effect=monitor):
             supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
 
         self.assertEqual(calls, [(101, "draining", "0.169.0"), (202, None, "0.170.0")])

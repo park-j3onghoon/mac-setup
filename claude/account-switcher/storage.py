@@ -1,17 +1,31 @@
 """Private non-secret state and Claude Code's existing directory-lock protocol."""
 
 from contextlib import contextmanager, ExitStack
-import ctypes
+import copy
 import errno
 import fcntl
-import hashlib
+import functools
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
 import threading
 import time
+
+
+# Claude Code touches a lock directory while it holds it (2.1.333 strings: "holder has not touched it for"),
+# and this switcher every second; one untouched for longer most likely lost its holder.
+ABANDONED_LOCK_SECONDS = 60
+# Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
+# against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
+# open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
+_owner_records = threading.local()
+# What an operator does when another switcher process holds one of these locks.
+LOCK_ADVICE = {
+    'daemon': 'stop the background service first (switcher.py service-uninstall; service-install '
+              'starts it again), then run this again',
+    'operation': 'another switcher command is changing accounts; retry in a few seconds',
+}
 
 
 class SwitcherError(RuntimeError):
@@ -22,7 +36,25 @@ class LockBusy(SwitcherError):
     """A different process currently owns the requested lock."""
 
 
+class UnreadableStateFile(ValueError):
+    """A state file that is not a JSON object. State files hold no secrets, so the message names it."""
+
+    def __init__(self, path):
+        super().__init__(f'State file is not a JSON object: {path}')
+        self.path = Path(path)
+
+
+class RetryLater(SwitcherError):
+    """A condition that clears by itself; a later poll tries the same step again."""
+
+
+class AbandonedLock(RetryLater):
+    """A Claude lock directory untouched for ABANDONED_LOCK_SECONDS; waiting a few seconds does not help."""
+
+
 def fingerprint(oauth):
+    import hashlib  # here: the turn-end hook imports this module and must not load OpenSSL (about 3 ms)
+
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:
         raise SwitcherError('Claude subscription OAuth access token is missing')
@@ -30,10 +62,9 @@ def fingerprint(oauth):
 
 
 def email_key(value):
-    if not isinstance(value, str):
-        return None
-    local, at, domain = value.rpartition('@')
-    return local + at + domain.lower()
+    """The address compared without case: Claude reports a login's address in lower case, whatever
+    capitals init or the dashboard used."""
+    return value.lower() if isinstance(value, str) else None
 
 
 def read_json(path):
@@ -50,6 +81,8 @@ def write_json(path, value):
 
 
 def write_text(path, raw):
+    # tempfile brings shutil and its compression modules, 11 ms of each turn-end hook (2026-12-01).
+    import tempfile
     path = Path(path)
     if path.is_symlink():
         raise SwitcherError(f'Refusing to replace a symlink: {path.name}')
@@ -85,7 +118,20 @@ class State:
         path = self.root / f'{name}.json'
         if path.is_symlink():
             raise SwitcherError('State files must not be symlinks')
-        return read_json(path) if path.exists() else ({} if default is None else default)
+        if not path.exists():
+            return {} if default is None else default
+        try:
+            return read_json(path)
+        except (ValueError, SwitcherError):
+            raise UnreadableStateFile(path) from None
+
+    def load_record(self, name):
+        """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
+        leave, reads as no record, so the next save repairs it instead of every reader failing on it."""
+        try:
+            return self.load(name)
+        except ValueError:
+            return {}
 
     def save(self, name, data):
         write_json(self.root / f'{name}.json', data)
@@ -146,7 +192,8 @@ class State:
                     flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
                     fcntl.flock(fd, flags)
                 except BlockingIOError:
-                    raise LockBusy(f'Another switcher process holds {name}') from None
+                    advice = f'; {LOCK_ADVICE[name]}' if name in LOCK_ADVICE else ''
+                    raise LockBusy(f'Another switcher process holds {name}{advice}') from None
                 if transient:
                     # A contender can open the old inode just before its owner unlinks it.
                     try:
@@ -165,23 +212,53 @@ class State:
 
 
 @contextmanager
+def directory_locks(paths, timeout=5):
+    """Claude's directory locks in this order. While a later one is busy the earlier ones are let go, so a
+    Claude session waiting for them is not held up meanwhile; tries start 5 ms apart and double to 0.1 s."""
+    deadline, pause = time.monotonic() + timeout, 0.005
+    while True:
+        stack = ExitStack()
+        try:
+            for path in paths:
+                stack.enter_context(directory_lock(path, timeout=0))
+        except AbandonedLock:
+            stack.close()
+            raise
+        except RetryLater:
+            stack.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(pause)
+            pause = min(pause * 2, 0.1)
+            continue
+        with stack:
+            yield
+        return
+
+
+@contextmanager
 def directory_lock(path, timeout=5):
     """Reclaim only our recorded directory after its kernel-held owner lock is released."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
-    fd = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    held = _owner_records.__dict__.setdefault('held', set())
+    if owner in held:
+        # flock lets this thread's own descriptor lock again, which would reclaim its live directory.
+        raise RetryLater(f'Claude is busy: lock={path.name}')
+    fd = owner_record(owner)
     deadline = time.monotonic() + timeout
     try:
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.add(owner)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise SwitcherError(f'Claude is busy: lock={path.name}') from None
+                    raise RetryLater(f'Claude is busy: lock={path.name}') from None
                 time.sleep(0.1)
         try:
-            recorded = json.loads(os.read(fd, 1024))
+            recorded = json.loads(os.pread(fd, 1024, 0))
         except (ValueError, UnicodeDecodeError):
             recorded = None
         try:
@@ -192,7 +269,37 @@ def directory_lock(path, timeout=5):
         with owned_directory_lock(path, max(0, deadline - time.monotonic()), fd):
             yield
     finally:
+        if owner in held:
+            held.discard(owner)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def owner_record(owner):
+    """This thread's open descriptor of a lock's owner record, reopened when the file was replaced."""
+    records = _owner_records.__dict__.setdefault('fds', {})
+    fd = records.get(owner)
+    if fd is not None:
+        try:
+            if os.path.samestat(os.fstat(fd), owner.lstat()):
+                return fd
+        except FileNotFoundError:
+            pass
         os.close(fd)
+    records[owner] = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return records[owner]
+
+
+@functools.lru_cache(maxsize=None)
+def renamex_np():
+    import ctypes  # first use only: a turn-end hook imports this module and must not load ctypes
+    return ctypes.CDLL(None, use_errno=True).renamex_np
+
+
+def untouched_seconds(path):
+    try:
+        return time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return 0  # released just now
 
 
 def directory_identity(path):
@@ -202,6 +309,7 @@ def directory_identity(path):
 
 @contextmanager
 def owned_directory_lock(path, timeout, owner_fd):
+    import ctypes  # only the service takes Claude's locks, so a turn-end hook does not load it
     deadline = time.monotonic() + timeout
     # Record the inode before publishing it. A crash before publication leaves only staging.
     staged = path.with_name(path.name + '.switcher-staging')
@@ -217,13 +325,17 @@ def owned_directory_lock(path, timeout, owner_fd):
             raise OSError('Incomplete Claude lock ownership record')
         os.fsync(owner_fd)
         # macOS renamex_np(RENAME_EXCL) never replaces another owner's empty lock.
-        rename = ctypes.CDLL(None, use_errno=True).renamex_np
-        while rename(os.fsencode(staged), os.fsencode(path), 4) != 0:
+        while renamex_np()(os.fsencode(staged), os.fsencode(path), 4) != 0:
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
+            untouched = untouched_seconds(path)
+            if untouched > ABANDONED_LOCK_SECONDS:
+                raise AbandonedLock(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: '
+                                    f'{path}. A Claude session reclaims it when it next refreshes; '
+                                    'remove it if none runs')
             if time.monotonic() >= deadline:
-                raise SwitcherError(f'Claude is busy: lock={path.name}')
+                raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)
     finally:
         if staged.exists():
@@ -258,31 +370,67 @@ def owned_directory_lock(path, timeout, owner_fd):
             pass
 
 
+PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG = 4, 0x1000  # <sys/resource.h>; os.PRIO_DARWIN_* needs Python 3.12
+
+
+@contextmanager
+def normal_priority():
+    """Run at normal priority while holding Claude Code's locks. launchd's Background ProcessType made
+    /usr/bin/security about 3 times slower (14 to 45 ms), and Claude sessions wait on these locks meanwhile."""
+    background = os.getpriority(PRIO_DARWIN_PROCESS, 0) == 1
+    if background:
+        os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+    try:
+        yield
+    finally:
+        if background:
+            os.setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+
+
 class LiveClaude:
     def __init__(self, config_home, config_path, vault):
         self.home = Path(config_home).expanduser().resolve()
         self.config = Path(config_path).expanduser().resolve()
         self.vault = vault
+        self.parsed_config = (None, None)  # the last ~/.claude.json bytes read and their oauthAccount
+
+    def locks(self):
+        return [self.home / '.oauth_refresh.lock', Path(str(self.home) + '.lock'),
+                Path(str(self.config) + '.lock')]
 
     @contextmanager
     def locked(self):
-        with ExitStack() as stack:
-            for path in (self.home / '.oauth_refresh.lock',
-                         Path(str(self.home) + '.lock'),
-                         Path(str(self.config) + '.lock')):
-                stack.enter_context(directory_lock(path))
+        with normal_priority(), directory_locks(self.locks()):
+            yield
+
+    @contextmanager
+    def locked_for_write(self):
+        """locked(), plus the secure-storage lock Claude Code 2.1.333 alone holds for its own
+        read-modify-write of the login item (MCP tokens, overflow slots): ~/.claude/.storage-write.lock."""
+        with normal_priority(), directory_locks([*self.locks(), self.home / '.storage-write.lock']):
             yield
 
     def read(self):
+        """The login item and account. The access token may be empty: Claude Code 2.1.332 empties it
+        when the server refuses its refresh token, until the next /login."""
         blob = self.vault.read_active()
         if not isinstance(blob, dict) or not isinstance(blob.get('claudeAiOauth'), dict):
             raise SwitcherError('Default Claude subscription login was not found')
-        config = read_json(self.config)
-        account = config.get('oauthAccount')
+        account = self.account()
         if not isinstance(account, dict) or not account.get('emailAddress'):
             raise SwitcherError('Default Claude account identity is missing')
-        fingerprint(blob['claudeAiOauth'])
         return blob, account
+
+    def account(self):
+        """oauthAccount of ~/.claude.json, parsed again only when the file's bytes changed: callers read it
+        under Claude's locks, and the file held 291 KB on 2026-12-01."""
+        raw = self.config.read_bytes()
+        if raw != self.parsed_config[0]:
+            config = json.loads(raw)
+            if not isinstance(config, dict):
+                raise SwitcherError(f'Expected a JSON object: {self.config.name}')
+            self.parsed_config = (raw, config.get('oauthAccount'))
+        return copy.deepcopy(self.parsed_config[1])
 
     def write_account(self, account):
         config = read_json(self.config)

@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ import service
 from policy import UsageUnavailable, choose, utilization
 from profiles import DEFAULT_SETTINGS
 from runtime import SOCKET
+from test_profiles import login
 from usage import handle_message, read_usage
 
 
@@ -73,7 +76,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIsNone(handle_message(process, b'{"id":2,"method":"server/question","params":{}}'))
         reply = json.loads(process.stdin.getvalue())
         self.assertEqual((reply['id'], reply['error']['code']), (2, -32601))
-        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), {'quota': 1})
+        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), (2, {'quota': 1}))
 
     def test_server_errors_do_not_echo_secrets(self):
         with self.assertRaises(UsageUnavailable) as error:
@@ -157,6 +160,16 @@ class LauncherTest(unittest.TestCase):
         settings_patch = patch.object(launcher, "load_settings", return_value=DEFAULT_SETTINGS)
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
+        # A launcher path a test leaves unpatched must not reach the running supervisor's files.
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        for name, value in (("RUNTIME", Path(runtime.name)), ("load", lambda *_: {})):
+            isolation = patch.object(launcher, name, value)
+            isolation.start()
+            self.addCleanup(isolation.stop)
+        running = patch("service.running", return_value=False)
+        running.start()
+        self.addCleanup(running.stop)
 
     def test_automatic_terminal_gets_idle_proxy_and_can_opt_out(self):
         """새 자동 터미널은 15분 회수 proxy를 사용하고 0으로 기존 직접 연결을 선택한다."""
@@ -176,21 +189,101 @@ class LauncherTest(unittest.TestCase):
 
         self.proxy.assert_not_called()
 
+    def test_account_stop_command_stops_the_service(self):
+        output = StringIO()
+        with patch('service.stop_service', return_value=4321) as stop, redirect_stdout(output):
+
+            code = launcher.main(['--account-stop'])
+
+        self.assertEqual(code, 0)
+        stop.assert_called_once_with()
+        self.assertIn('pid 4321', output.getvalue())
+
+    def test_status_names_experimental_methods_the_server_no_longer_has(self):
+        output = StringIO()
+        state = {"active": "company", "status": "ready", "missing_methods": ["thread/queue/list"]}
+        with patch("service.running", return_value=True), patch.object(launcher, "load", return_value=state), \
+                redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("thread/queue/list", output.getvalue())
+
+    def test_launch_and_status_warn_about_missing_shared_items(self):
+        """끊긴 공유 링크가 있으면 자동 실행과 상태 명령이 어떤 항목 없이 도는지 알린다."""
+        launch, status = StringIO(), StringIO()
+        with patch('runtime.missing_link_targets', return_value=['AGENTS.md', 'skills']), \
+                patch("service.ensure", return_value={"active": "company"}), \
+                patch.object(launcher.os, "execve", side_effect=SystemExit), redirect_stderr(launch):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic([])
+        with patch('runtime.missing_link_targets', return_value=['AGENTS.md', 'skills']), \
+                patch("service.running", return_value=True), \
+                patch.object(launcher, "load", return_value={"active": "company", "status": "ready"}), \
+                redirect_stdout(status):
+            launcher.show_status()
+
+        self.assertIn('AGENTS.md, skills', launch.getvalue())
+        self.assertIn('AGENTS.md, skills', status.getvalue())
+
     def test_stopped_service_status_honors_saved_personal_preference(self):
         """서비스가 꺼져 있어도 다음 실행에서 선택할 개인 계정을 표시한다."""
         output = StringIO()
         ids = {name: name for name in ('company', 'personal')}
-        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}, "account_id": name}
-                     for name, percent in zip(ids, (76, 0))]
+        snapshots = {DEFAULT_SETTINGS.homes[name]: {"used_percent": percent, "observed_at": 100, "windows": {},
+                                                    "account_id": name}
+                     for name, percent in zip(ids, (76, 0))}
         with patch("service.running", return_value=False), \
              patch.object(launcher, "load", return_value={"preferred": "personal"}), \
              patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
-             patch.object(launcher, "read_snapshot", side_effect=snapshots), \
+             patch.object(launcher, "read_snapshot", side_effect=lambda _binary, home: snapshots[home]), \
              redirect_stdout(output):
             launcher.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
         self.assertIn("next selection: personal", output.getvalue())
+
+    def test_stopped_service_status_reads_both_logins_at_once(self):
+        """감독이 멈췄을 때 상태 명령은 두 계정을 차례로가 아니라 동시에 조회한다."""
+        ids = {name: name for name in ('company', 'personal')}
+        both = threading.Barrier(2, timeout=5)
+        def lookup(_binary, home):
+            both.wait()
+            name = next(key for key, value in DEFAULT_SETTINGS.homes.items() if value == home)
+            return {"used_percent": 10, "observed_at": 100, "windows": {}, "account_id": name}
+        output = StringIO()
+        with patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
+             patch.object(launcher, "read_snapshot", side_effect=lookup), \
+             redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("company: 10% used", output.getvalue())
+        self.assertIn("personal: 10% used", output.getvalue())
+
+    CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
+                  "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',
+                  "-c", 'hooks.Stop=[{hooks=[{type="command",command="cmux-hook"}]}]']
+
+    def test_status_through_the_cmux_wrapper_shows_status(self):
+        """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""
+        with patch.object(launcher, "show_status", return_value=0) as status, \
+             patch.object(launcher, "launch_automatic") as automatic:
+            self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-status"]), 0)
+
+        status.assert_called_once_with(DEFAULT_SETTINGS)
+        automatic.assert_not_called()
+
+    def test_registration_through_the_cmux_wrapper_records_the_login(self):
+        """cmux 래퍼를 거친 --account-register도 등록 요청으로 처리한다."""
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(launcher, "RUNTIME", Path(directory)), \
+             patch.object(launcher, "credentials", return_value={"chatgptAccountId": "workspace"}), \
+             patch.object(launcher, "registered_accounts"), \
+             patch.object(launcher, "launch_automatic") as automatic:
+            self.assertEqual(launcher.main([*self.CMUX_HOOKS, "--account-register", "company"]), 0)
+            saved = json.loads((Path(directory) / "profile-registration-company.json").read_text())
+
+        self.assertEqual(saved["account_id"], "workspace")
+        automatic.assert_not_called()
 
     def test_explicit_home_is_preserved(self):
         with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
@@ -198,6 +291,24 @@ class LauncherTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 launcher.main(["resume", "my-thread"])
         self.assertEqual(run.call_args.args[1][1:], ["resume", "my-thread"])
+
+    def test_codex_inside_an_automatic_session_chooses_a_saved_login(self):
+        """자동 세션의 셸이 물려받은 공유 서버 홈(로그인 없음)은 명시한 홈으로 보지 않고 계정을 고른다."""
+        def sample(_state, _settings, *, observed_ids, unusable):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 5, 'personal': 5}
+        with patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME)}, clear=True), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(launcher.os, "execv", side_effect=AssertionError("ran on the server home")), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["exec", "review this"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["exec", "review this"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
 
     def test_explicit_home_runs_even_with_broken_switcher_settings(self):
         """CODEX_HOME을 직접 준 실행은 전환기 설정을 읽지 않으므로 설정이 잘못돼도 막히지 않는다."""
@@ -242,6 +353,45 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["--cd", "/project", "exec", "do work"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
 
+    def test_plugin_app_server_starts_on_the_account_the_usage_rule_selects(self):
+        """Claude 플러그인이 띄우는 app-server도 회사가 기준 이상이면 개인 계정으로 시작한다."""
+        def sample(_state, _settings, *, observed_ids, unusable):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 100, 'personal': 5}
+        with patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher, "load", return_value={}), \
+             patch("service.running", return_value=False), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["app-server"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["app-server"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
+
+    def test_exec_uses_a_supervisor_reading_still_inside_its_policy_interval(self):
+        """감독의 마지막 조회가 정책 간격 안이면 exec는 새 조회를 요청하지 않고 그 값으로 고른다."""
+        now = 1_000_000.0
+        state = {"next_check_at": now + 300, "errors": {}, "accounts": {
+            "company": {"used_percent": 95, "account_id": "company"},
+            "personal": {"used_percent": 5, "account_id": "personal"}}}
+        with patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher, "load", return_value=state), \
+             patch("service.running", return_value=True), \
+             patch.object(launcher.time, "time", return_value=now), \
+             patch.object(launcher, "save", side_effect=AssertionError("requested a fresh reading")), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["exec", "do work"])
+
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
+
     def test_interactive_session_uses_automatic_runtime(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher, "launch_automatic", return_value=0) as run:
@@ -254,9 +404,22 @@ class LauncherTest(unittest.TestCase):
              patch.object(launcher.os, "getcwd", return_value="/project"), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["resume", "--last"])
+                launcher.launch_automatic(["fix the bug"])
         self.assertEqual(run.call_args.args[1][1:],
-                         ["--remote", "unix://" + str(SOCKET), "-C", "/project", "resume", "--last"])
+                         ["--remote", "unix://" + str(SOCKET), "-C", "/project", "fix the bug"])
+
+    def test_resumed_or_forked_conversation_keeps_its_recorded_directory(self):
+        """resume과 fork에는 지금 폴더를 -C로 붙이지 않아 대화가 기록된 폴더(워크트리)를 쓴다."""
+        for arguments in (["resume", "019a-session-id"], ["resume", "--last"], ["fork", "--last"]):
+            with self.subTest(arguments=arguments), \
+                 patch("service.ensure", return_value={"active": "company"}), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher.os, "getcwd", return_value="/main-tree"), \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(SystemExit):
+                    launcher.launch_automatic(arguments)
+
+                self.assertEqual(run.call_args.args[1][1:], ["--remote", "unix://" + str(SOCKET), *arguments])
 
     def test_directory_given_by_the_user_is_kept(self):
         with patch("service.ensure", return_value={"active": "company"}), \
@@ -281,6 +444,110 @@ class LauncherTest(unittest.TestCase):
             "-c", 'shell_environment_policy.set.CMUX_CODEX_PID="4321"',
             "--cd", "/chosen",
         ])
+
+    def test_shell_commands_get_the_terminal_context_but_not_its_secrets(self):
+        """셸 명령은 터미널의 PATH와 가상환경·클라우드·클러스터 선택을 받고, 비밀 이름의 변수는 이름만 알린다."""
+        terminal = {"PATH": "/venv/bin:/usr/bin", "VIRTUAL_ENV": "/venv", "AWS_PROFILE": "staging",
+                    "KUBECONFIG": "/kube/config", "GITHUB_TOKEN": "hidden", "AWS_SECRET_ACCESS_KEY": "hidden",
+                    "LESS": "-R"}
+        notice = StringIO()
+        with patch("service.ensure", return_value={"active": "company"}), \
+             patch.dict(launcher.os.environ, terminal, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(notice):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic(["--cd", "/chosen"])
+
+        self.assertEqual(run.call_args.args[1][1:], [
+            "--remote", "unix://" + str(SOCKET),
+            "-c", 'shell_environment_policy.set.PATH="/venv/bin:/usr/bin"',
+            "-c", 'shell_environment_policy.set.VIRTUAL_ENV="/venv"',
+            "-c", 'shell_environment_policy.set.AWS_PROFILE="staging"',
+            "-c", 'shell_environment_policy.set.KUBECONFIG="/kube/config"',
+            "--cd", "/chosen",
+        ])
+        self.assertIn("AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN", notice.getvalue())
+        self.assertNotIn("hidden", notice.getvalue())
+
+    def test_codex_tool_commands_run_on_the_company_login_instead_of_the_shared_server(self):
+        """자동 경로는 TUI 명령만 받고, Codex의 다른 하위 명령은 --remote 없이 회사 로그인으로 실행한다."""
+        for arguments in (["execpolicy", "check", "rule"], ["git-credential", "get"],
+                          ["responses-api-proxy"], ["tcp-tunnel", "--port", "22"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
+    def test_cloud_tasks_and_their_apply_use_the_same_announced_account(self):
+        """codex cloud와 apply는 사용률과 관계없이 같은 회사 계정을 쓰고 그 계정을 알린다."""
+        for arguments in (["cloud"], ["apply", "task-1"]):
+            notice = StringIO()
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher, "direct_usages") as query, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(notice):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                query.assert_not_called()
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+                self.assertIn("company", notice.getvalue())
+
+    def test_session_store_commands_reach_the_automatic_sessions(self):
+        """archive·delete·unarchive·queue는 자동 세션 기록을 가진 공유 서버로 보낸다."""
+        with patch("service.ensure", return_value={"active": "company"}) as ensure, \
+             patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["-c", "model=chosen", "archive", "my-session"])
+
+        ensure.assert_called_once()
+        self.assertEqual(run.call_args.args[1][1:], [
+            "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(launcher.RUNTIME))
+
+    def test_session_store_command_for_a_chosen_account_uses_that_home(self):
+        """계정을 고른 archive는 그 계정 홈의 기록을 다룬다."""
+        with patch.dict(launcher.os.environ, {"CODEX_ACCOUNT": "company"}, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+            with self.assertRaises(SystemExit):
+                launcher.main(["archive", "my-session"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["archive", "my-session"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
+    def test_options_the_shared_server_rejects_start_a_session_on_the_selected_account(self):
+        """--add-dir나 writable_roots 덮어쓰기는 공유 서버가 거부하므로 고른 계정의 일반 세션으로 연다."""
+        def sample(_state, _settings, *, observed_ids, unusable):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 5, 'personal': 5}
+        for arguments in (["--add-dir", "/other"], ["--add-dir=/other"],
+                          ["-c", 'sandbox_workspace_write.writable_roots=["/other"]']):
+            notice = StringIO()
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(Path, "is_file", return_value=True), \
+                 patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'company'}), \
+                 patch.object(launcher, "direct_usages", side_effect=sample), \
+                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(notice):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+                self.assertIn("shared server", notice.getvalue())
 
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
@@ -329,6 +596,16 @@ class TerminalVersionTest(unittest.TestCase):
         self.assertEqual(self.launched("0.170.0", []), self.installed)
         self.assertNotIn("check_for_update_on_startup=false", self.run.call_args.args[1])
 
+    def test_version_the_supervisor_reported_needs_no_extra_server_connection(self):
+        """감독이 알려 준 서버 버전이 있으면 새 연결로 initialize하지 않고 그 버전의 CLI를 고른다."""
+        with patch("service.ensure", return_value={"active": "company", "runtime_version": "0.169.0"}), \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic([])
+
+        self.assertEqual(Path(self.run.call_args.args[0]), self.previous)
+        launcher.UnixWebSocket.assert_not_called()
+
     def test_current_server_uses_homebrew_for_future_updates(self):
         """같은 버전 보관본이 있어도 Homebrew 설치를 인식하는 CLI로 새 업데이트를 확인한다."""
         cached = launcher.RUNTIME / "app-server-packages" / "0.170.0" / "bin" / "codex"
@@ -365,8 +642,60 @@ for line in sys.stdin:
         print('{"id":2,"result":{"accountId":"fixture","rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
 ''')
             fake.chmod(0o700)
-            with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture'}):
+            with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture', 'accessToken': 'fixture'}):
                 self.assertEqual(read_usage(fake, root, timeout=2), 42)
+
+    def fake_server(self, root, on_usage):
+        login(root, 'fixture')
+        fake = root / 'codex'
+        fake.write_text('#!' + sys.executable + '\n' + '''import json, os, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["method"] == "initialize":
+        print('{"id":1,"result":{}}', flush=True)
+    elif message["method"] == "account/rateLimits/read":
+''' + on_usage)
+        fake.chmod(0o700)
+        return fake
+
+    def test_slow_direct_lookup_uses_the_late_answer_instead_of_stopping_the_server(self):
+        """직접 조회가 시간을 넘겨도 서버를 바로 끝내지 않고, 갱신을 마친 서버의 늦은 답을 쓴다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        time.sleep(1)
+        print('{"id":2,"result":{"accountId":"fixture","rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
+''')
+            with patch('usage.ANSWER_GRACE', 10), redirect_stderr(StringIO()):
+                self.assertEqual(read_usage(fake, root, timeout=.2), 42)
+
+    def test_direct_usage_without_an_account_id_is_identified_by_account_read(self):
+        """직접 조회의 사용량 응답에 accountId가 없으면 같은 서버의 account/read workspace로 확인한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        print('{"id":2,"result":{"accountId":null,"rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
+    elif message["method"] == "account/read":
+        print(json.dumps({"id": message["id"], "result": {"account": {"type": "chatgpt"},
+              "workspaceRouting": {"chatgptAccountId": "fixture"}}}), flush=True)
+''')
+            self.assertEqual(read_usage(fake, root, timeout=2), 42)
+
+    def test_direct_lookup_stops_waiting_once_the_server_saves_a_refreshed_login(self):
+        """답을 기다리는 동안 서버가 새 로그인을 저장하면 더 기다리지 않고 정리한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        auth = Path(os.environ["CODEX_HOME"]) / "auth.json"
+        saved = json.loads(auth.read_text())
+        saved["tokens"]["access_token"] += "-rotated"
+        auth.write_text(json.dumps(saved))
+        time.sleep(30)
+''')
+            started = time.monotonic()
+            with patch('usage.ANSWER_GRACE', 20), redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(UsageUnavailable, 'timed out'):
+                read_usage(fake, root, timeout=.2)
+
+        self.assertLess(time.monotonic() - started, 10)
 
 
 if __name__ == "__main__":

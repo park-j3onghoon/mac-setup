@@ -19,7 +19,7 @@ import refresh_hook
 from service import Switcher
 from storage import SwitcherError
 from switcher import enroll, measure_and_review, run_app_command, tick_once
-from test_measurement import event, snapshot
+from test_measurement import active_plan, event, snapshot
 from test_refresh import FakeRunner, SESSION, SessionFixture, limit_error, task_notification
 
 
@@ -114,7 +114,8 @@ class BoundaryTests(unittest.TestCase):
         with patch('switcher.subprocess.run', side_effect=login), redirect_stdout(io.StringIO()):
             enroll(self.app, 'fallback')
 
-        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.fallback)
+        self.assertEqual(self.app.vault.read(self.fallback)['account']['emailAddress'], self.fallback)
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.primary)
 
     def test_restart_validates_native_layout_before_restoring_a_third_account(self):
         """브라우저의 제3 계정 상태에서 프로세스를 다시 시작해도 호환성 확인 뒤 A를 복원한다."""
@@ -140,6 +141,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_manual_measurements_reconstruct_only_new_token_increments(self):
         """수동 측정 두 번 사이에 늘어난 스트리밍 카운터와 새 요청만 합산한다."""
+        active_plan(self.state, NOW - 60)
         self.app.vault.read_active_for_measurement = self.app.vault.read_active
         path = self.projects / 'session.jsonl'
         self.append(path, event('a', NOW - 1, output=10), NOW)
@@ -181,6 +183,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_missing_reset_identity_excludes_increase_from_summary(self):
         """초기화 시각이 양쪽 모두 없으면 상승한 사용률도 검증 최대치에 포함하지 않는다."""
+        active_plan(self.state, NOW - 60)
         self.meter.record(snapshot(NOW, 5, reset=None), NOW)
         row = self.meter.record(snapshot(NOW + 60, 9, reset=None), NOW + 60)
 
@@ -190,6 +193,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_unwritten_switch_intervals_retain_counts_without_account_attribution(self):
         """상반된 미기록 전환 두 개의 카운트를 보존하고 계정 추정에서 제외한다."""
+        active_plan(self.state, NOW - 60)
         self.meter.record(snapshot(NOW, 10), NOW)
         for i, email in enumerate((self.primary, self.fallback), 1):
             at = NOW + i * 40
@@ -207,6 +211,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_expired_append_checkpoint_does_not_block_next_plan(self):
         """동기화 실패 뒤 35일 보존 정리를 거친 새 계획에서 연속 두 행을 기록한다."""
+        active_plan(self.state, NOW - 60)
         self.meter.record(snapshot(NOW, 10), NOW)
         with patch('measurement.os.fsync', side_effect=OSError('temporary')):
             with self.assertRaises(OSError):
@@ -254,9 +259,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_private_item_failure_outside_candidate_read_remains_retryable(self):
         """전환 트랜잭션을 읽을 때의 전용 보관소 장애도 네이티브 인증 잠금으로 기록하지 않는다."""
-        vault = Vault.__new__(Vault)
-        vault.namespace = 'fixture'
-        vault.keychain = Mock()
+        vault = Vault(Mock(), 'fixture')
         vault.keychain.read.side_effect = KeychainError('temporary saved item error')
         with self.assertRaises(SavedCredentialError) as failure:
             vault.read('__transaction__')
@@ -354,16 +357,17 @@ class BoundaryTests(unittest.TestCase):
                 self.assertNotIn(self.fallback, result['usage'])
 
     def test_restart_helper_distinguishes_invalid_state_from_another_owner(self):
-        """상태 오류는 결과를 남기고 실제 중복 실행은 별도의 오류 결과를 남기지 않는다."""
+        """깨진 전환 기록은 기록 없음으로 읽어 오류 없이 판단을 끝내고, 실제 중복 실행은 결과를 남기지 않는다(12-01 점검 S-076)."""
         self.state.save('session_refresh', [])
-        with patch('refresh_hook.state_dir', return_value=self.state.root), patch('refresh_hook.Path.home', return_value=self.root):
+        with patch('refresh_hook.state_dir', return_value=self.state.root), patch('refresh_hook.Path.home', return_value=self.root), \
+                patch('refresh.SWITCH_TIMEOUT_SECONDS', 0):
             with self.state.lock(refresh_hook.helper_lock('--helper', 'session', 'surface')):
                 refresh_hook.helper('session', 'surface')
             log = self.state.root / refresh_hook.LOG
             self.assertFalse(log.exists())
             refresh_hook.helper('session', 'surface')
 
-        self.assertEqual(json.loads(log.read_text())['outcome'], 'error:SwitcherError')
+        self.assertEqual(json.loads(log.read_text())['outcome'], 'no_switch')
 
     def test_new_plan_begins_with_a_baseline_after_unobserved_gap(self):
         """두 주기 사이 교체한 측정 계획에 휴지기 요청을 귀속하지 않는다."""

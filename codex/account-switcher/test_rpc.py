@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from policy import UsageUnavailable
-from rpc import Rpc
-from unix_ws import UnixWebSocket
+from rpc import Rpc, RpcRejected
+from unix_ws import UnixWebSocket, prepare_stream
 
 
 class Socket:
@@ -52,6 +52,7 @@ class RpcTest(unittest.TestCase):
         declined = client.websocket.sent[0]['params']['capabilities']['optOutNotificationMethods']
         self.assertIn('turn/diff/updated', declined)
         self.assertNotIn('thread/status/changed', declined)
+        self.assertNotIn('account/updated', declined)
         client.websocket.incoming.put(json.dumps({'method': 'thread/status/changed',
                                                   'params': {'status': {'type': 'active'}}}).encode())
         self.assertTrue(received.wait(1))
@@ -64,13 +65,13 @@ class RpcTest(unittest.TestCase):
         entered = threading.Event()
         calls = []
 
-        def handler(method, params):
-            calls.append(method)
+        def handler(params):
+            calls.append(params)
             entered.set()
             release.wait(2)
             return {}
 
-        client.handler = handler
+        client.handlers = {'fixture/refresh': handler}
         try:
             for request_id in range(9):
                 transport.incoming.put(json.dumps({'id': request_id, 'method': 'fixture/refresh'}).encode())
@@ -88,6 +89,7 @@ class RpcTest(unittest.TestCase):
         left, right = socket.socketpair()
         self.addCleanup(left.close)
         self.addCleanup(right.close)
+        prepare_stream(left)
         left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         client, original = connect()
         self.addCleanup(client.close)
@@ -148,6 +150,66 @@ class RpcTest(unittest.TestCase):
 
         self.assertTrue(client.closed)
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_server_requests_without_a_handler_are_left_to_other_connections(self):
+        """감독 연결은 토큰 갱신 요청에만 답하고 하위 대화의 승인 요청은 TUI가 답하도록 응답하지 않는다."""
+        with patch('rpc.UnixWebSocket', Socket):
+            client = Rpc(None, None, '/fixture.sock',
+                         {'account/chatgptAuthTokens/refresh': lambda params: {'accessToken': 'fixture'}})
+        self.addCleanup(client.close)
+        transport = client.websocket
+        replied = threading.Event()
+        send = transport.send
+
+        def record(data, deadline=None):
+            send(data, deadline)
+            if json.loads(data).get('id') == 'refresh':
+                replied.set()
+
+        transport.send = record
+        for request_id, method in (('approval', 'item/commandExecution/requestApproval'),
+                                   ('refresh', 'account/chatgptAuthTokens/refresh')):
+            transport.incoming.put(json.dumps({'id': request_id, 'method': method, 'params': {}}).encode())
+
+        self.assertTrue(replied.wait(1))
+        self.assertEqual([message['id'] for message in transport.sent if 'method' not in message], ['refresh'])
+
+    def test_rejection_of_an_unknown_method_is_marked_as_missing(self):
+        """서버가 모르는 메서드라고 거절하면 method_missing으로 표시하고 대화 단위 거절은 표시하지 않는다."""
+        client, transport = connect()
+        self.addCleanup(client.close)
+        errors = {'unknown variant': {'code': -32600, 'message': 'Invalid request: unknown variant '
+                                      '`thread/queue/list`, expected one of `initialize`'},
+                  'method not found': {'code': -32601, 'message': 'Method not found'},
+                  'thread rejection': {'code': -32600, 'message': 'thread not found: work'}}
+        marks = {}
+        for case, error in errors.items():
+            def send(data, deadline=None, error=error):
+                transport.incoming.put(json.dumps({'id': json.loads(data)['id'], 'error': error}).encode())
+            transport.send = send
+            try:
+                client.request('thread/queue/list', {'threadId': 'work'})
+            except RpcRejected as rejected:
+                marks[case] = rejected.method_missing
+
+        self.assertEqual(marks, {'unknown variant': True, 'method not found': True, 'thread rejection': False})
+
+    def test_budget_shortened_read_timeouts_keep_the_connection(self):
+        """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고 기본 제한시간 초과 두 번은 닫는다."""
+        client, _ = connect()
+        self.addCleanup(client.close)
+
+        with patch('rpc.REQUEST_TIMEOUT', .1):
+            for _ in range(2):
+                with self.assertRaises(UsageUnavailable):
+                    client.request('thread/read', {'threadId': 'slow'}, timeout=.02)
+            budget_closed = client.closed
+            for _ in range(2):
+                with self.assertRaises(UsageUnavailable):
+                    client.request('thread/read', {'threadId': 'slow'}, timeout=.1)
+
+        self.assertFalse(budget_closed)
+        self.assertTrue(client.closed)
 
     def test_connection_declines_thread_event_notifications(self):
         """감독 연결은 알림을 읽지 않으므로, 하위 에이전트의 턴 전체 diff 같은 큰 알림을 받지 않겠다고 밝힌다."""

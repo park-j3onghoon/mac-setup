@@ -17,13 +17,14 @@ from policy import UsageUnavailable
 from unix_ws import UnixWebSocket, WRITE_TIMEOUT, write_all
 
 
+REQUEST_TIMEOUT = 30
 SERVER_REQUEST_LIMIT = 8
 HANDLER_CAPACITY = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT * 2)
 # The app-server subscribes every initialized connection to the threads it creates itself
 # (sub-agents; app-server/src/lib.rs in 0.169.0). On 2026-11-18 one sub-agent's turn/diff/updated,
 # the whole diff of a turn that added 84 MB of files, passed the 16 MiB frame limit and ended the
-# reader. This client reads no notifications, so it declines every method that
-# `codex app-server generate-json-schema` lists for 0.169.0.
+# reader. A client declines every method that `codex app-server generate-json-schema` lists for
+# 0.169.0 except the small ones its notification callback observes.
 NOTIFICATIONS = (
     "account/gatewayOAuth/changed", "account/login/completed", "account/rateLimits/updated",
     "account/updated", "app/list/updated", "autoApprovalReview/strictReviewRequired",
@@ -55,6 +56,11 @@ NOTIFICATIONS = (
     "turn/moderationMetadata", "turn/plan/updated", "turn/started", "warning",
     "windows/worldWritableWarning", "windowsSandbox/setupCompleted",
 )
+# 유휴 판단과 다른 연결이 바꾼 서버 계정(로그인이나 로그아웃) 확인에 쓰는 작은 알림이다.
+OBSERVED_NOTIFICATIONS = (
+    "account/updated", "thread/status/changed", "thread/started", "turn/started", "thread/queue/changed",
+    "thread/goal/updated", "thread/goal/cleared", "turn/completed",
+)
 
 
 class RpcRejected(UsageUnavailable):
@@ -63,6 +69,7 @@ class RpcRejected(UsageUnavailable):
     no_history = False
     no_active_turn = False
     thread_missing = False
+    method_missing = False
 
 
 class RpcNotSent(UsageUnavailable):
@@ -94,7 +101,7 @@ def version_from_initialize(result):
 
 
 class Rpc:
-    def __init__(self, binary, home, socket_path=None, handler=None, notification=None, *, cancel=None):
+    def __init__(self, binary, home, socket_path=None, handlers=None, notification=None, *, cancel=None):
         self.process = self.websocket = None
         self.closing = threading.Event()
         self.reader_wakeup = None
@@ -108,12 +115,12 @@ class Rpc:
                 [str(binary), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=dict(os.environ, CODEX_HOME=str(home)),
             )
-        self.handler = handler
+        self.handlers = handlers or {}
         self.notification = notification
         self.pending = {}
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.handlers = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT)
+        self.handler_slots = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT)
         self.serial = 0
         self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -126,10 +133,7 @@ class Rpc:
                 "clientInfo": {"name": "codex-account-switcher", "version": "2.0.0"},
                 "capabilities": {"experimentalApi": True,
                                  "optOutNotificationMethods": [method for method in NOTIFICATIONS
-                                     if not notification or method not in (
-                                         'thread/status/changed', 'thread/started', 'turn/started',
-                                         'thread/queue/changed', 'thread/goal/updated', 'thread/goal/cleared',
-                                         'turn/completed')]},
+                                     if not notification or method not in OBSERVED_NOTIFICATIONS]},
             }, cancel=cancel)
             self.version = version_from_initialize(result)
             self.send({"method": "initialized"})
@@ -185,12 +189,12 @@ class Rpc:
         finally:
             self.write_lock.release()
 
-    def request(self, method, params=None, timeout=30, *, cancel=None):
+    def request(self, method, params=None, timeout=REQUEST_TIMEOUT, *, cancel=None):
         deadline = time.monotonic() + timeout
         with self.lock:
             self.serial += 1
             request_id = self.serial
-            response = queue.Queue(maxsize=1)
+            response = queue.SimpleQueue()
             self.pending[request_id] = response
         try:
             message = {"id": request_id, "method": method, "params": params or {}}
@@ -210,7 +214,9 @@ class Rpc:
                         if cancel is None or time.monotonic() >= deadline:
                             raise
             except queue.Empty as error:
-                if method.endswith(('/read', '/list', '/get')):
+                # 호출자의 남은 예산으로 줄인 제한시간을 넘긴 것은 서버가 멈췄다는 근거가 아니다(S-043).
+                # stdio 서버는 회전된 refresh token을 저장하는 중일 수 있어 응답이 늦어도 여기서 내리지 않는다(S-002).
+                if self.websocket and timeout >= REQUEST_TIMEOUT and method.endswith(('/read', '/list', '/get')):
                     with self.lock:
                         self.timeouts[method] = self.timeouts.get(method, 0) + 1
                         stalled = self.timeouts[method] >= 2
@@ -225,6 +231,10 @@ class Rpc:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
                 rejected = RpcRejected(f"Codex {method} failed")
+                # 0.172.0 app-server는 모르는 메서드를 요청 해석 오류로 거절한다(바이너리 문자열 「Invalid request: 」,
+                # 「unknown variant `」로 2026-12-01 확인). 표준 JSON-RPC의 -32601도 같은 뜻으로 받는다.
+                rejected.method_missing = (message['error'].get('code') == -32601
+                                           or f'unknown variant `{method}`' in str(message['error'].get('message')))
                 if method == 'turn/interrupt':
                     rejected.no_active_turn = message['error'].get('message') == 'no active turn to interrupt'
                 if method == 'thread/read':
@@ -252,13 +262,18 @@ class Rpc:
                     del line
                     continue
                 if "method" in message and "id" in message:
-                    if not self.handlers.acquire(blocking=False):
+                    handler = self.handlers.get(message["method"])
+                    if handler is None:
+                        # 서버는 같은 요청을 구독한 모든 연결에 보내고 먼저 온 응답을 쓴다. 승인과
+                        # 입력 요청은 사용자가 TUI에서 답하도록 이 연결은 응답하지 않는다.
+                        continue
+                    if not self.handler_slots.acquire(blocking=False):
                         raise UsageUnavailable('Too many pending server requests')
                     if not HANDLER_CAPACITY.acquire(blocking=False):
-                        self.handlers.release()
+                        self.handler_slots.release()
                         raise UsageUnavailable('Server request workers are busy')
                     worker = threading.Thread(target=Rpc.respond, args=(
-                        weakref.ref(self), self.handler, self.closing, self.handlers, message), daemon=True)
+                        weakref.ref(self), handler, self.closing, self.handler_slots, message), daemon=True)
                     try:
                         with self.lock:
                             self.workers.add(worker)
@@ -266,7 +281,7 @@ class Rpc:
                     except RuntimeError:
                         with self.lock:
                             self.workers.discard(worker)
-                        self.handlers.release()
+                        self.handler_slots.release()
                         HANDLER_CAPACITY.release()
                         raise
                 elif "id" in message:
@@ -277,7 +292,7 @@ class Rpc:
                 elif self.notification and 'method' in message:
                     self.notification(message['method'], message.get('params') or {})
                 del message, line
-        except (OSError, EOFError, ValueError, queue.Full):
+        except (OSError, EOFError, ValueError):
             pass
         finally:
             self.wake_reader()
@@ -287,10 +302,7 @@ class Rpc:
                 # Nobody is left to deliver replies; later requests must fail now, not time out.
                 self.closed = True
                 for target in self.pending.values():
-                    try:
-                        target.put_nowait({'_connection_closed': True})
-                    except queue.Full:
-                        pass
+                    target.put_nowait({'_connection_closed': True})
             if self.process:
                 self.close_process()
                 self.close_wakeup()
@@ -333,13 +345,13 @@ class Rpc:
     @staticmethod
     def respond(owner, handler, cancelled, slots, message):
         try:
-            if handler is None or cancelled.is_set():
-                raise UsageUnavailable("No handler for this server request")
-            args = (message["method"], message.get("params") or {})
+            if cancelled.is_set():
+                raise UsageUnavailable("Connection closed before the server request was handled")
+            params = message.get("params") or {}
             if 'cancel' in inspect.signature(handler).parameters:
-                result = handler(*args, cancel=cancelled)
+                result = handler(params, cancel=cancelled)
             else:
-                result = handler(*args)
+                result = handler(params)
             reply = {"id": message["id"], "result": result}
         except Exception:
             reply = {"id": message["id"], "error": {

@@ -129,6 +129,25 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(saved['last_external_change']['from'], 'company')
         self.assertEqual(saved['last_external_change']['to'], 'personal')
 
+    def test_unknown_server_account_rechecks_only_the_account_between_usage_polls(self):
+        """서버 계정을 모르는 동안 사용량은 우선 계정 기준 간격(10% → 540초)으로 조회하고 계정만 60초마다 다시 확인한다."""
+        rt = self.monitor_runtime()
+
+        def observe():
+            rt.active = None
+            if self.now < 1200:
+                raise UsageUnavailable('Existing runtime account is outside the saved profiles')
+            rt.active = 'company'
+
+        rt.observe_account.side_effect = observe
+        saved = {}
+
+        polls = self.monitor(rt, saved, {}, 150)
+
+        self.assertEqual((polls, rt.observe_account.call_count), (1, 5))
+        self.assertNotIn('account_error', saved)
+        self.assertEqual(saved['active'], 'company')
+
     def test_limit_notification_triggers_fresh_poll(self):
         rt = self.monitor_runtime()
 
@@ -232,6 +251,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
             patch.object(
                 launcher, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
             ),
+            patch.object(launcher, 'wait_for_save', side_effect=lambda *_: sleep(.2)),
             patch.object(service, 'running', side_effect=lambda s: s.get('status') == 'ready'),
             patch.object(launcher.os, 'execve') as exe,
             redirect_stderr(StringIO()),
@@ -317,6 +337,22 @@ class SwitcherBoundaryTest(unittest.TestCase):
         runtime.preserve_server_package(release / 'codex', self.home)
         self.assertEqual(cached.read_bytes(), b'original')
 
+    def test_new_release_is_preserved_by_cloning_without_hashing(self):
+        """새 버전 보관본은 원본과 사본을 해시하지 않고 만들며 실행 파일과 리소스를 그대로 담는다."""
+        release = self.home / 'Caskroom/codex/2.0'
+        (release / 'bin').mkdir(parents=True)
+        (release / 'resources').mkdir()
+        (release / 'resources/voice').write_bytes(b'voice')
+        (release / 'bin/codex').write_bytes(b'server')
+        (release / 'bin/codex').chmod(0o755)
+
+        with patch.object(runtime.hashlib, 'sha256', side_effect=AssertionError('hashed the package')):
+            cached = runtime.preserve_server_package(release / 'bin/codex', self.home)
+
+        self.assertEqual((cached.read_bytes(), (cached.parents[1] / 'resources/voice').read_bytes()),
+                         (b'server', b'voice'))
+        self.assertTrue(os.access(cached, os.X_OK))
+
     def test_paused_goal_allows_update_but_active_goal_blocks(self):
         with patch.object(runtime, 'loaded_threads', return_value=[('t', {'status': {'type': 'idle'}})]):
             for status, safe in [('paused', True), ('active', False)]:
@@ -325,7 +361,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
                 self.assertEqual(all(self.rt.upgrade_checks(client)), safe)
 
     def test_adopted_logged_out_replacement_restores_checkpoint(self):
-        self.rt.socket.touch()
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(self.rt.socket))
         self.rt.active = None
         with (
             patch.object(runtime, 'prepare_home'),

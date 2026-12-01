@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -21,19 +22,23 @@ import time
 import uuid
 
 from policy import UsageUnavailable
-from runtime import peer_process
 from state import DRAIN_REPORT, save
-from unix_ws import UnixWebSocket, read_handshake, wait_ready
+from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
                  "approvalPolicy", "approvalsReviewer", "sandbox", "permissions", "config",
                  "baseInstructions", "developerInstructions", "personality"}
+# Requests that only read a thread or mark it read (0.172.0 schema) neither wake nor keep it loaded.
 READ_METHODS = {"thread/read", "thread/turns/list", "thread/items/list", "thread/goal/get",
-                "thread/queue/list", "thread/attachment/list", "thread/backgroundTerminals/list"}
+                "thread/queue/list", "thread/attachment/list", "thread/backgroundTerminals/list",
+                "thread/readState/update", "thread/timeline/list", "thread/items/read", "thread/realtime/list"}
 # Cold resume restores the model and reasoning settings from the thread's persisted history.
 MODEL_OVERRIDES = {"model", "model_provider", "model_reasoning_effort"}
 GLOBAL_TRANSITIONS = {"account/login/start", "account/logout"}
+WAKE_RETRY_SECONDS = 30
+# macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
+STATUS_TOUCH_SECONDS = 6 * 3600
 SOURCE_REVISION = hashlib.sha256(b''.join(
     Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py')
 )).hexdigest()
@@ -42,6 +47,14 @@ DIFF_HEADER = re.compile(br'^\s*\{\s*"method"\s*:\s*"turn/diff/updated"\s*,\s*"p
                          br'(?:\s*"turnId"\s*:\s*"[\w.-]{1,128}"\s*,)?\s*"diff"\s*:\s*"')
 DIFF_END = re.compile(br'\s*\}\s*\}\s*\Z')
 DIFF_VALUE = re.compile(br'"diff"\s*:\s*"')
+# A routed diff message ends within this many bytes of its diff's closing quote.
+DIFF_TAIL = 8192
+# Other large server messages are routed from their first fields: events that need only their thread, and
+# replies to the terminal's numbered requests.
+LARGE_EVENT = re.compile(br'\s*\{\s*"method"\s*:\s*"(turn/started|turn/completed|item/started|item/completed)"'
+                         br'\s*,\s*"params"\s*:\s*\{\s*"threadId"\s*:\s*"([\w.-]{1,128})"')
+LARGE_RESULT = re.compile(br'\s*\{\s*"id"\s*:\s*(\d{1,18})\s*,\s*"result"\s*:\s*\{'
+                          br'(?:\s*"thread"\s*:\s*\{\s*"id"\s*:\s*"([\w.-]{1,128})")?')
 
 
 def diff_route(payload):
@@ -49,26 +62,29 @@ def diff_route(payload):
     field = header or DIFF_VALUE.search(payload, 0, 4096)
     if not field:
         return None
-    cursor = field.end()
-    while (quote := payload.find(b'"', cursor)) >= 0:
+    # A JSON string holds only escaped quotes, so the first unescaped quote after the opening one closes the
+    # diff; looking for it only in the tail keeps a diff full of escaped quotes from costing a Python loop each.
+    quote = payload.find(b'"', max(field.end(), len(payload) - DIFF_TAIL))
+    while quote >= 0:
         escape = quote
-        while escape > cursor and payload[escape - 1] == 92:
+        while escape > field.end() and payload[escape - 1] == 92:
             escape -= 1
         if (quote - escape) % 2 == 0:
-            if header and DIFF_END.fullmatch(payload, quote + 1):
-                return {'method': 'turn/diff/updated', 'params': {'threadId': header[1].decode()}}
-            if field.end() + len(payload) - quote <= 8192:
-                try:
-                    envelope = json.loads(payload[:field.end()] + payload[quote:])
-                except ValueError:
-                    return None
-                if (isinstance(envelope, dict) and 'id' not in envelope
-                        and envelope.get('method') == 'turn/diff/updated'
-                        and isinstance(envelope.get('params'), dict)
-                        and envelope['params'].get('diff') == ''):
-                    return routing(envelope, 'server')
             break
-        cursor = quote + 1
+        quote = payload.find(b'"', quote + 1)
+    if quote < 0:
+        return None
+    if header and DIFF_END.fullmatch(payload, quote + 1):
+        return {'method': 'turn/diff/updated', 'params': {'threadId': header[1].decode()}}
+    try:
+        envelope = json.loads(payload[:field.end()] + payload[quote:])
+    except ValueError:
+        return None
+    if (isinstance(envelope, dict) and 'id' not in envelope
+            and envelope.get('method') == 'turn/diff/updated'
+            and isinstance(envelope.get('params'), dict)
+            and envelope['params'].get('diff') == ''):
+        return routing(envelope, 'server')
     return None
 
 
@@ -143,7 +159,9 @@ class IdleThreads:
 
     def track(self, result, params, now):
         thread = result["thread"]
-        blocked = (thread["ephemeral"] or params.get('environments') is not None or any(params.get(key) for key in
+        # A large reply is routed from its first fields without ephemeral; such a thread is kept loaded.
+        ephemeral = thread.get("ephemeral", True)
+        blocked = (ephemeral or params.get('environments') is not None or any(params.get(key) for key in
                    ("dynamicTools", "selectedCapabilityRoots", "environments", "history")))
         owner = thread['id']
         if isinstance(thread.get('environments'), list):
@@ -158,7 +176,7 @@ class IdleThreads:
         self.scheduled.pop(owner, None)
         self.sleeping.discard(owner)
         self.threads[thread["id"]] = {
-            "ephemeral": thread["ephemeral"],
+            "ephemeral": ephemeral,
             "params": {key: value for key, value in params.items() if key in RESUME_FIELDS},
             "last_activity": now, "blocked": blocked or saved.get("blocked", False),
             "parent": thread.get("parentThreadId"),
@@ -274,6 +292,30 @@ class IdleThreads:
             if not self.can_park():
                 self.schedule(thread_id, now + 1, earlier=True)
                 continue
+            # 이 대화만 보는 확인을 서버 전체 그래프보다 먼저 한다. 바쁘거나 이미 내려간 대화는 여기서 미룬다.
+            params = {"threadId": thread_id}
+            thread = (yield "thread/read", params)["thread"]
+            if thread["status"]["type"] != "idle" or thread["ephemeral"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            terminals = yield "thread/backgroundTerminals/list", params
+            if terminals["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            goal = (yield "thread/goal/get", params)["goal"]
+            if goal and goal["status"] != "complete":
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            queued = yield "thread/queue/list", params
+            if queued["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
+            turns = yield "thread/turns/list", {
+                **params, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+            }
+            if not turns["data"]:
+                self.touch(thread_id, now + (time.monotonic() - started))
+                continue
             # root runtime은 내려간 자식의 mailbox·environment도 소유한다 (0.169.0).
             children = yield "thread/list", {"parentThreadId": thread_id, "limit": 1}
             if children["data"]:
@@ -316,29 +358,6 @@ class IdleThreads:
                 cache['ancestors'] = ancestors
             if thread_id in ancestors:
                 saved["blocked"] = True
-                continue
-            params = {"threadId": thread_id}
-            thread = (yield "thread/read", params)["thread"]
-            if thread["status"]["type"] != "idle" or thread["ephemeral"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            terminals = yield "thread/backgroundTerminals/list", params
-            if terminals["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            goal = (yield "thread/goal/get", params)["goal"]
-            if goal and goal["status"] != "complete":
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            queued = yield "thread/queue/list", params
-            if queued["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
-                continue
-            turns = yield "thread/turns/list", {
-                **params, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
-            }
-            if not turns["data"]:
-                self.touch(thread_id, now + (time.monotonic() - started))
                 continue
             if not self.can_park() or revision != self.discovery_revision():
                 self.schedule(thread_id, now + 1, earlier=True)
@@ -385,6 +404,7 @@ class ClientSocket(UnixWebSocket):
 
     def __init__(self, connection, owner_watch=None):
         self.socket, self.lock = connection, threading.Lock()
+        prepare_stream(connection)
         header, self.buffer = read_handshake(connection, owner_watch=owner_watch)
         try:
             headers = {name.lower().strip(): value.strip() for name, value in
@@ -410,11 +430,15 @@ class ClientSocket(UnixWebSocket):
             header = bytes([0x80 | opcode, 126]) + struct.pack("!H", length)
         else:
             header = bytes([0x80 | opcode, 127]) + struct.pack("!Q", length)
-        self.write((header, data), deadline, **options)
+        self.write((header + data,) if length <= SINGLE_WRITE else (header, data), deadline, **options)
 
 
 class ForwardQueue(queue.Queue):
     """Bound retained payloads without ever blocking the RPC reader."""
+
+    # The byte budget bounds memory; the count only guards against empty frames. Notifications of a few
+    # hundred bytes reach 4,096 in about 14 seconds while a terminal does not read (measured 2026-12-01).
+    max_items = 1 << 16
 
     def __init__(self, max_bytes=256 << 20):
         super().__init__()
@@ -439,7 +463,7 @@ class ForwardQueue(queue.Queue):
 
     def _put(self, event):
         size = len(event[1]) if event[1] is not None else 0
-        if size and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= 4096):
+        if size and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= self.max_items):
             raise queue.Full
         self.queued_bytes += size
         self.thread_counts.update(self.owners(event))
@@ -465,14 +489,15 @@ class WakeSchedule(dict):
         self.changed()
 
 
-class MaintenanceReply(queue.Queue):
+class MaintenanceReply(queue.SimpleQueue):
     def __init__(self, owner):
-        super().__init__(maxsize=1)
         self.owner = owner
 
-    def _put(self, response):
-        super()._put(response)
+    def put(self, response, block=True, timeout=None):
+        super().put(response)
         self.owner.wake_dirty = True
+
+    put_nowait = put
 
 
 class Proxy:
@@ -533,7 +558,7 @@ class Proxy:
     def request(self, method, params):
         self.serial += 1
         request_id = self.prefix + str(self.serial)
-        response = queue.Queue(maxsize=1)
+        response = queue.SimpleQueue()
         self.pending[request_id] = response
         try:
             self.send('server', json.dumps({"id": request_id, "method": method, "params": params}).encode())
@@ -569,9 +594,9 @@ class Proxy:
 
     def receive(self, side, payload):
         if side == 'server' and len(payload) >= 65536:
-            route = diff_route(payload)
+            route = diff_route(payload) or self.large_route(payload)
             if route:
-                self.events.put((side, payload, route))
+                self.events.put((side, payload, self.with_owner(route, side)))
                 return
         message = json.loads(payload)
         request_id = message.get('id')
@@ -603,7 +628,9 @@ class Proxy:
                             and self.check_params.get('threadId') == thread_id
                             or thread_id in self.uncertain_unsubscribes.values()):
                         self.early_closes[thread_id] = (side, payload, routing(message, side))
-                    return
+                        return
+                    if not (self.idle.threads.get(thread_id) or {}).get('parent'):
+                        return
         if (side == "server" and thread_id in self.idle.sleeping
                 and (message.get("method") == "thread/started" or
                      message.get("method") == "thread/status/changed" and
@@ -619,12 +646,30 @@ class Proxy:
                     # runtime cannot own background processes.
                     message = {'id': request_id, 'result': {'data': [], 'nextCursor': None}}
                     route, payload = routing(message, side), json.dumps(message).encode()
-        if 'method' not in message and 'id' in message:
-            other = 'client' if side == 'server' else 'server'
-            owner = self.request_owners.get((other, message['id']))
+        self.events.put((side, payload, self.with_owner(route, side)))
+
+    def with_owner(self, route, side):
+        """A reply carries the thread of the request it answers."""
+        if 'method' not in route and 'id' in route:
+            owner = self.request_owners.get(('client' if side == 'server' else 'server', route['id']))
             if owner:
                 route['params']['threadId'] = owner
-        self.events.put((side, payload, route))
+        return route
+
+    def large_route(self, payload):
+        event = LARGE_EVENT.match(payload)
+        if event:
+            return {'method': event[1].decode(), 'params': {'threadId': event[2].decode()}}
+        reply = LARGE_RESULT.match(payload)
+        if not reply:
+            return None
+        request = self.client_requests.get(int(reply[1]))
+        if not reply[2] and request and request[0] in ('thread/start', 'thread/resume', 'thread/fork'):
+            return None
+        route = {'id': int(reply[1]), 'params': {}, 'result': {}}
+        if reply[2]:
+            route['result']['thread'] = {'id': reply[2].decode()}
+        return route
 
     def run(self, owner_exited=None):
         writers, readers = [], []
@@ -649,8 +694,9 @@ class Proxy:
                     if owner_exited():
                         break
                     next_owner_check = time.monotonic() + 1
+                wake_at = min(next_check, self.next_wake_check or next_check)
                 try:
-                    event = self.events.get(timeout=max(0, next_check - time.monotonic()))
+                    event = self.events.get(timeout=max(0, wake_at - time.monotonic()))
                 except queue.Empty:
                     self.inspect_idle()
                     next_check = time.monotonic() + 1
@@ -774,7 +820,7 @@ class Proxy:
     def begin_request(self, method, params):
         self.serial += 1
         request_id = self.prefix + str(self.serial)
-        self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.Queue(maxsize=1)
+        self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.SimpleQueue()
         self.send('server', json.dumps({'id': request_id, 'method': method, 'params': params}).encode())
         return request_id
 
@@ -826,7 +872,10 @@ class Proxy:
                 self.retried_timeouts.discard(target)
             for owner in owners:
                 if retry_closing:
-                    self.wakeups[owner] = now + .1
+                    # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다
+                    # (지금까지 기다린 시간 + 0.1초).
+                    started = self.wake_retry_limits[target] - WAKE_RETRY_SECONDS
+                    self.wakeups[owner] = now + (now - started) + .1
                     continue
                 if retry_timeout:
                     self.wakeups[owner] = now + 5
@@ -847,7 +896,7 @@ class Proxy:
                 self.flush_deferred(owner)
             elif target not in self.wake_requests and target not in self.resuming and not self.unsubscribing(target):
                 params = self.idle.resume_params(target)
-                end = self.wake_retry_limits.setdefault(target, now + 30)
+                end = self.wake_retry_limits.setdefault(target, now + WAKE_RETRY_SECONDS)
                 self.wake_requests[target] = self.begin_request('thread/resume', params), end
         future = [due for due in self.wakeups.values() if due > now]
         future.extend(end for _, end in self.wake_requests.values())
@@ -865,9 +914,12 @@ class Proxy:
                 self.discoveries[thread_id] = time.monotonic() + 5
                 raise
             self.discoveries.pop(thread_id, None)
-            if thread.get('parentThreadId') and thread_id not in self.idle.threads:
+            parent = thread.get('parentThreadId')
+            if parent and parent not in self.idle.threads:
+                self.release_foreign(thread_id)
+            elif parent and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
-            elif not thread.get('parentThreadId'):
+            elif not parent:
                 if len(self.external_roots) >= self.request_limit:
                     self.external_roots.pop(next(iter(self.external_roots)))
                 self.external_roots[thread_id] = time.monotonic() + 300
@@ -908,10 +960,7 @@ class Proxy:
         self.client.close()
         self.upstream.close()
         for response in list(self.pending.values()):
-            try:
-                response.put_nowait({'error': {'message': 'Proxy connection ended'}})
-            except queue.Full:
-                pass
+            response.put_nowait({'error': {'message': 'Proxy connection ended'}})
 
     def unsubscribing(self, owner):
         with self.unsubscribe_lock:
@@ -966,6 +1015,13 @@ class Proxy:
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
         if not method and self.discard_cancelled('client', message.get('id')):
+            return
+        if (method == 'thread/closed' and thread_id in self.idle.sleeping
+                and (self.idle.threads.get(thread_id) or {}).get('parent')):
+            # 서버가 내린 잠든 하위 대화는 부모가 다시 실행할 때 서버가 이 연결을 다시 구독시킨다.
+            if not (thread_id in self.wakeups or thread_id in self.wake_requests or thread_id in self.resuming
+                    or self.deferred.get(thread_id)):
+                self.idle.forget(thread_id)
             return
         if method in ('thread/archived', 'thread/deleted') and thread_id:
             self.cancel_thread_requests(thread_id, method)
@@ -1072,6 +1128,9 @@ class Proxy:
         # 자식부터 회수한다. parent의 loaded 자식 검사가 끝날 때까지 parent는 유지된다.
         if method == "thread/started":
             parent = params["thread"].get("parentThreadId")
+            if parent and parent not in self.idle.threads:
+                self.release_foreign(params["thread"]["id"])
+                return
             if parent and params["thread"]["id"] not in self.idle.threads:
                 self.idle.track(params, {}, time.monotonic())
         elif (method == "thread/status/changed" and thread_id not in self.idle.threads
@@ -1082,6 +1141,12 @@ class Proxy:
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
+
+    def release_foreign(self, thread_id):
+        """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""
+        self.serial += 1
+        self.send('server', json.dumps({'id': self.prefix + str(self.serial), 'method': 'thread/unsubscribe',
+                                        'params': {'threadId': thread_id}}).encode())
 
     def report_drain(self):
         # Codex는 drain을 클라이언트에 알리지 않는다. 새 턴을 거절한 이 응답이 감독이 drain을 알 유일한 신호다.
@@ -1153,20 +1218,49 @@ class Proxy:
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
 
 
+def peer_process(connection):
+    # runtime brings profiles, rpc and concurrent.futures into every proxy; only a drain report needs it.
+    from runtime import peer_process as verified_peer
+    return verified_peer(connection)
+
+
+def remove_stale_proxies(base):
+    """Folders whose recorded proxy no longer runs, left when a terminal and its proxy were killed."""
+    import shutil
+    for folder in base.glob('codex-idle-*'):
+        try:
+            os.kill(json.loads((folder / 'tui.json').read_text())['pid'], 0)
+        except ProcessLookupError:
+            shutil.rmtree(folder, ignore_errors=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
+def keep_status_file(path, stop):
+    while not stop.wait(STATUS_TOUCH_SECONDS):
+        try:
+            os.utime(path)
+        except FileNotFoundError:
+            pass
+
+
 def start_proxy(upstream, delay):
     directory = Path(tempfile.mkdtemp(prefix="codex-idle-"))
     if len(os.fsencode(directory / 'tui.sock')) >= 104:
         directory.rmdir()
         directory = Path(tempfile.mkdtemp(prefix="codex-idle-", dir="/tmp"))
+    remove_stale_proxies(directory.parent)
     endpoint = directory / "tui.sock"
     read_fd, write_fd = os.pipe()
     process = None
     try:
+        # macOS malloc otherwise keeps freed large blocks dirty for the proxy's whole life, 2 to 5 times
+        # each large message it relayed (measured 2026-12-01).
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), str(upstream), str(endpoint), str(delay),
              str(os.getpid()), str(write_fd)], pass_fds=(write_fd,),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            start_new_session=True, env=dict(os.environ, MallocSpaceEfficient='1'),
         )
         os.close(write_fd)
         write_fd = None
@@ -1207,6 +1301,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         return owner_finished
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
               'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0}
+    status_kept = threading.Event()
     def record_status():
         try:
             save(status, endpoint.with_suffix('.json'))
@@ -1223,6 +1318,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         os.chmod(endpoint, 0o600)
         listener.listen(1)
         record_status()
+        threading.Thread(target=keep_status_file, args=(endpoint.with_suffix('.json'), status_kept),
+                         daemon=True).start()
         if ready_fd is not None:
             os.write(ready_fd, b'1')
             os.close(ready_fd)
@@ -1258,6 +1355,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                 status['connected'] = False
                 record_status()
     finally:
+        status_kept.set()
         if ready_fd is not None:
             os.close(ready_fd)
         owner.close()
@@ -1275,5 +1373,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
 
 
 if __name__ == "__main__":
+    # Logout and restarts send SIGTERM or SIGHUP; exiting through serve() removes the socket folder.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(0))
     serve(sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]),
           int(sys.argv[5]) if len(sys.argv) > 5 else None)

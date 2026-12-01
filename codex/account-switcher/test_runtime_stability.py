@@ -1,10 +1,13 @@
 """Account, quota and receipt recovery with an isolated home and local RPC fixtures."""
-from contextlib import ExitStack
+from concurrent.futures import Future
+from contextlib import ExitStack, redirect_stderr
 import fcntl
+import io
 import json
 import os
 import resource
 from pathlib import Path
+import shutil
 import socket
 import tempfile
 import threading
@@ -92,7 +95,8 @@ class RuntimeStabilityTest(unittest.TestCase):
 
     def test_new_activity_at_transport_write_cancels_login(self):
         self.rt.idle_ready = Mock(return_value=True)
-        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'},
+                                               'data': []}
         self.rt.login = lambda _: self.send_after_activity('account/login/start')
         self.assertFalse(self.rt.select('personal'))
         self.assertEqual(self.rt.active, 'company')
@@ -126,6 +130,20 @@ class RuntimeStabilityTest(unittest.TestCase):
             stop.assert_not_called()
         self.assertEqual(self.rt.package_cleanup_error, 'PermissionError')
         self.assertIsNotNone(self.rt.server_binary)
+
+    def test_stop_drains_only_the_verified_owner_of_the_shared_socket(self):
+        """정지 명령의 drain은 소켓 상대가 확인된 공유 서버에만 SIGHUP을 보내고 서버가 없으면 아무것도 하지 않는다."""
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory) / 'auto.sock'
+            self.assertIsNone(runtime.drain_shared_server(path))
+            listener.bind(str(path))
+            listener.listen(1)
+            with patch('runtime.peer_process', return_value=(4321, 'fixture')), patch('runtime.os.kill') as signal:
+
+                drained = runtime.drain_shared_server(path)
+
+        self.assertEqual(drained, 4321)
+        signal.assert_called_once_with(4321, runtime.signal.SIGHUP)
 
     def test_missing_owned_socket_requests_only_one_graceful_drain(self):
         self.rt.pid, self.rt.pid_start, self.rt.socket_connected = 12345, 'fixture', True
@@ -181,6 +199,61 @@ class RuntimeStabilityTest(unittest.TestCase):
                 methods = [c.args[0] for c in client.request.call_args_list]
                 self.assertEqual('turn/start' in methods, continued)
 
+    def test_missing_queue_list_falls_back_to_the_turn_checks_and_is_reported(self):
+        """실험 API인 thread/queue/list가 없어진 서버에서도 최신 턴 확인으로 이어하기를 계속하고 없어진 메서드를 남긴다."""
+        client = self.limited_client()
+        normal = client.request.side_effect
+        def without_queue(method, params, **kwargs):
+            if method == 'thread/queue/list':
+                missing = rpc.RpcRejected('Codex thread/queue/list failed')
+                missing.method_missing = True
+                raise missing
+            return normal(method, params, **kwargs)
+        client.request.side_effect = without_queue
+
+        self.rt.continue_thread('work', client)
+
+        self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
+        self.assertEqual(self.rt.missing_methods, {'thread/queue/list'})
+
+    def test_missing_background_terminal_list_falls_back_to_thread_status_in_cleanup(self):
+        """실험 API인 thread/backgroundTerminals/list가 없어지면 thread/read 상태로 쉬는 자기 구독을 놓고 없어진 메서드를 남긴다."""
+        def answer(method, params=None, **kwargs):
+            if method == 'thread/backgroundTerminals/list':
+                missing = rpc.RpcRejected('Codex thread/backgroundTerminals/list failed')
+                missing.method_missing = True
+                raise missing
+            return {'thread': {'status': {'type': 'idle'}}, 'goal': None, 'data': []}
+        self.rt.client.request.side_effect = answer
+        self.rt.scanned_client = self.rt.client
+        self.rt.activity('thread/started', {'thread': {'id': 'child'}})
+
+        self.assertTrue(self.rt.release_subscriptions())
+
+        self.assertIn(('thread/unsubscribe', {'threadId': 'child'}),
+                      [c.args[:2] for c in self.rt.client.request.call_args_list])
+        self.assertEqual(self.rt.missing_methods, {'thread/backgroundTerminals/list'})
+
+    def test_usage_poll_reports_missing_experimental_methods(self):
+        self.rt.missing_methods.add('thread/queue/list')
+        saved = {}
+
+        self.monitor(saved, [{'company': 2}])
+
+        self.assertEqual(saved['missing_methods'], ['thread/queue/list'])
+
+    def test_goal_that_keeps_a_limited_thread_paused_is_checked_first_and_remembered(self):
+        """goal이 이어하기를 막는 한도 실패 대화는 경합 확인 전에 goal로 돌아오고 다음 배치에서는 다시 읽지 않는다."""
+        client = self.limited_client(goal={'status': 'paused', 'updatedAt': 300}, started_at=200)
+
+        self.rt.continue_thread('work', client)
+        first = [c.args[0] for c in client.request.call_args_list]
+        client.request.reset_mock()
+        self.rt.continue_thread('work', client)
+
+        self.assertEqual(first, ['thread/read', 'thread/turns/list', 'thread/goal/get'])
+        client.request.assert_not_called()
+
     def test_previous_receipt_stops_same_period_retry_after_restart(self):
         state.save({'work': {'turn_id': 'original', 'period': ['company', 0]}}, self.rt.continuation_path)
         self.rt.load_continuations()
@@ -191,6 +264,51 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.quota_periods['company'] = 3
         self.rt.continue_thread('work', client)
         self.assertIn('turn/start', [c.args[0] for c in client.request.call_args_list])
+
+    def test_rejected_continuation_is_not_resent_until_the_quota_period_or_account_changes(self):
+        """서버가 거절한 이어하기는 예외로 올리지 않고 같은 실패 턴과 계정과 사용 주기로는 다시 보내지 않는다."""
+        client = self.limited_client()
+        normal = client.request.side_effect
+        def reject(method, params, **kwargs):
+            if method == 'turn/start':
+                raise rpc.RpcRejected('Codex turn/start failed')
+            return normal(method, params, **kwargs)
+        client.request.side_effect = reject
+
+        for _ in range(2):
+            self.rt.continue_thread('work', client)
+        self.rt.quota_periods['company'] = 3
+        self.rt.continue_thread('work', client)
+        self.rt.active = 'personal'
+        self.rt.continue_thread('work', client)
+
+        self.assertEqual([c.args[0] for c in client.request.call_args_list].count('turn/start'), 3)
+        self.assertEqual(state.load(self.rt.continuation_path), {})
+
+    def test_unloaded_continuation_records_are_read_again_only_after_the_quota_period_changes(self):
+        """언로드된 대화의 이어하기 기록은 사용 주기가 바뀔 때만 다시 읽고 지난 주기의 실패 기록은 지운다."""
+        self.rt.followups['followed'] = ['continuation', 'company', 0]
+        self.rt.uncertain_continuations['uncertain'] = 'limited'
+        client = Mock()
+        def request(method, params, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': []}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'notLoaded'}}}
+            turn = 'continuation' if params['threadId'] == 'followed' else 'limited'
+            return {'data': [{'id': turn, 'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}]}
+        client.request.side_effect = request
+        reads = []
+        for periods in ({'company': 0}, {'company': 0}, {'company': 0}, {'company': 50}):
+            self.rt.quota_periods = periods
+            client.request.reset_mock()
+
+            self.assertTrue(self.rt.continue_batch(client))
+
+            reads.append(sum(call.args[0] != 'thread/loaded/list' for call in client.request.call_args_list))
+        self.assertEqual(reads, [3, 0, 0, 3])
+        self.assertNotIn('followed', self.rt.followups)
+        self.assertEqual(self.rt.uncertain_continuations, {'uncertain': 'limited'})
 
     def test_incomplete_acceptance_keeps_the_receipt_across_restart(self):
         client = self.limited_client()
@@ -287,6 +405,27 @@ class RuntimeStabilityTest(unittest.TestCase):
         (cached / 'voice').unlink()
         runtime.preserve_server_package(release / 'bin/codex', self.home)
         self.assertEqual((cached / 'voice').read_bytes(), b'voice')
+
+    def test_package_requires_only_the_executables_its_manifest_declares(self):
+        """0.172.0 manifest가 선언한 entrypoint와 execServer만 요구해 선언 없는 보조 실행 파일이 빠져도 보존한다."""
+        cases = {'undeclared helper missing': ('codex', 'codex-exec-server'),
+                 'declared exec server missing': ('codex', 'codex-code-mode-host')}
+        for number, (case, present) in enumerate(cases.items()):
+            with self.subTest(case):
+                release = self.home / f'Caskroom/codex/{number}.0'
+                (release / 'bin').mkdir(parents=True)
+                for name in present:
+                    (release / 'bin' / name).write_bytes(b'fixture')
+                    (release / 'bin' / name).chmod(0o700)
+                state.save({'layoutVersion': 1, 'entrypoint': 'bin/codex', 'execServer': 'bin/codex-exec-server'},
+                           release / 'codex-package.json')
+
+                if 'codex-exec-server' in present:
+                    cached = runtime.preserve_server_package(release / 'bin/codex', self.home)
+                    self.assertEqual(cached.read_bytes(), b'fixture')
+                else:
+                    with self.assertRaisesRegex(UsageUnavailable, 'incomplete executables'):
+                        runtime.preserve_server_package(release / 'bin/codex', self.home)
 
     def test_quiet_discovery_and_slow_subscription_checks_resume_at_next_phase(self):
         clock = [1000.]
@@ -389,16 +528,60 @@ class RuntimeStabilityTest(unittest.TestCase):
         with self.assertRaises(UsageUnavailable):
             self.rt.observe_account()
 
-    def test_migrate_regular_config_preserves_original_contents(self):
+    def test_missing_company_config_blocks_the_automatic_server(self):
+        """새 맥처럼 회사 config.toml이 없으면 끊긴 링크를 만들지 않고 자동 서버 시작을 막는다."""
+        home = self.home / 'runtime'
+
+        with self.assertRaisesRegex(UsageUnavailable, 'Company configuration is missing'):
+            runtime.prepare_home(home, self.home, config=self.home / 'company/config.toml')
+
+        self.assertFalse((home / 'config.toml').is_symlink())
+
+    def test_links_to_removed_shared_items_are_reported(self):
+        """개인 홈을 지우고 로그인만 다시 만들면 끊긴 공유 링크(지침, 스킬)를 이름으로 알린다."""
+        shared, company, home = self.home / 'personal', self.home / 'company', self.home / 'runtime'
+        for folder in (shared, company, shared / 'skills'):
+            folder.mkdir()
+        (company / 'config.toml').touch()
+        (shared / 'AGENTS.md').touch()
+        runtime.prepare_home(home, shared, config=company / 'config.toml')
+        shutil.rmtree(shared)
+        shared.mkdir()
+        (shared / 'auth.json').touch()
+
+        runtime.prepare_home(home, shared, config=company / 'config.toml')
+
+        self.assertEqual(runtime.missing_link_targets(home), ['AGENTS.md', 'skills'])
+
+    def test_usage_poll_records_shared_links_whose_targets_are_missing(self):
+        (self.home / 'AGENTS.md').symlink_to(self.home / 'removed')
+        saved = {}
+
+        with patch.object(supervisor, 'RUNTIME', self.home):
+            self.monitor(saved, [{'company': 2}])
+
+        self.assertEqual(saved['missing_link_targets'], ['AGENTS.md'])
+
+    def test_settings_a_session_saved_are_announced_and_only_the_latest_is_kept(self):
+        """자동 세션이 저장해 일반 파일이 된 설정은 되돌리기 전에 알리고 최근 것 하나만 보관한다."""
         fixed, shared = self.home / 'company.toml', self.home / 'runtime'
         fixed.write_text('company')
         shared.mkdir()
-        (shared / 'config.toml').write_text('old')
-        runtime.prepare_home(shared, self.home, config=fixed)
-        self.assertEqual((shared / 'config.toml').readlink(), fixed)
-        self.assertEqual(next(shared.glob('previous-config-*/config.toml')).read_text(), 'old')
+        (shared / 'previous-config-older').mkdir()
+        (shared / 'previous-config-older' / 'config.toml').write_text('older')
+        for saved in ('first', 'second', 'third'):
+            (shared / 'config.toml').unlink(missing_ok=True)
+            (shared / 'config.toml').write_text(saved)
+            notice = io.StringIO()
+            with redirect_stderr(notice):
+                runtime.prepare_home(shared, self.home, config=fixed)
 
-    def monitor(self, saved, batches, request=None, files=None):
+            self.assertEqual((shared / 'config.toml').readlink(), fixed)
+            self.assertIn(str(shared / 'previous-config.toml'), notice.getvalue())
+        self.assertEqual((shared / 'previous-config.toml').read_text(), 'third')
+        self.assertEqual(list(shared.glob('previous-config-*')), [])
+
+    def monitor(self, saved, batches, request=None, files=None, first_usage=None):
         stop, clock = Mock(), [1000]
         stop.is_set.side_effect = [False] * len(batches) + [True]
         stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
@@ -417,8 +600,78 @@ class RuntimeStabilityTest(unittest.TestCase):
               patch.object(supervisor, 'changed_file', side_effect=lambda path: (files or {}).get(path, {})),
               patch.object(supervisor, 'poll_delay', return_value=60),
               patch.object(supervisor, 'preference', return_value=request or {}),
-              patch.object(supervisor, 'collect', side_effect=samples), patch.object(supervisor, 'save')):
-            supervisor.monitor(self.rt, self.profiles, stop, saved)
+              patch.object(supervisor, 'collect', side_effect=samples) as collect, patch.object(supervisor, 'save')):
+            supervisor.monitor(self.rt, self.profiles, stop, saved, first_usage)
+        return collect.call_count
+
+    def run_once(self, server, collect=None):
+        seen = []
+        def first_poll(runtime, profiles_, stop, state, first_usage):
+            seen.append((state.get('active'), first_usage.result(timeout=1)))
+            return False
+        with patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'collect', side_effect=collect or (lambda _: ({}, {}))), \
+                patch.object(supervisor, 'monitor', side_effect=first_poll):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), {}, profiles.DEFAULT_SETTINGS)
+        return seen
+
+    def test_adopted_account_is_recorded_before_the_first_usage_poll(self):
+        """인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 상태에 기록해 새 터미널이 바로 붙는다."""
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active='company')
+
+        self.assertEqual([active for active, _ in self.run_once(server)], ['company'])
+
+    def test_first_usage_poll_starts_while_the_shared_server_starts(self):
+        """첫 사용량 조회는 공유 서버가 뜨기를 기다리지 않고 함께 시작해 감독의 첫 조회가 그 결과를 쓴다."""
+        collecting, overlapped = threading.Event(), []
+        def collect(_profiles):
+            collecting.set()
+            return {'company': 'fixture usage'}, {}
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active=None)
+        server.start.side_effect = lambda **kwargs: overlapped.append(collecting.wait(1))
+
+        polls = self.run_once(server, collect)
+
+        self.assertEqual(overlapped, [True])
+        self.assertEqual(polls, [(None, ({'company': 'fixture usage'}, {}))])
+
+    def test_supervisor_started_in_a_dark_wake_does_not_start_the_first_poll_early(self):
+        """다크 웨이크에 뜬 감독은 첫 조회(그 안의 선제 토큰 갱신)를 공유 서버 기동과 함께 시작하지 않고 완전히 깬 뒤 조회한다."""
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active=None)
+        handed = []
+        with patch.object(supervisor, 'system_awake', return_value=False), \
+                patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'collect') as collect, \
+                patch.object(supervisor, 'monitor', side_effect=lambda *arguments: handed.append(arguments[4])):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), {}, profiles.DEFAULT_SETTINGS)
+
+        self.assertEqual(handed, [None])
+        collect.assert_not_called()
+
+    def test_first_poll_uses_the_early_usage_unless_a_fresh_poll_was_requested(self):
+        """감독의 첫 조회는 미리 받은 사용량을 쓰고 그사이 들어온 직접 조회 요청은 새로 조회해 답한다."""
+        early = Future()
+        early.set_result(({'company': {'used_percent': 98, 'windows': {}, 'observed_at': 1000},
+                           'personal': {'used_percent': 2, 'windows': {}, 'observed_at': 1000}}, {}))
+        requested = {supervisor.RUNTIME / 'usage-request.json': {'requested_at': 5}}
+        for case, files, collected, active in (('early usage', None, 0, 'personal'),
+                                               ('usage requested', requested, 1, 'company')):
+            with self.subTest(case):
+                saved = {}
+
+                calls = self.monitor(saved, [{'company': 2, 'personal': 2}], files=files, first_usage=early)
+
+                self.assertEqual((calls, saved['active']), (collected, active))
+
+    def test_moved_aside_socket_path_is_recorded_in_the_state(self):
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket='/auto/auto.sock.not-socket-1')
+        saved = {}
+
+        with patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'monitor', return_value=False):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), saved, profiles.DEFAULT_SETTINGS)
+
+        self.assertEqual(saved['displaced_socket'], '/auto/auto.sock.not-socket-1')
 
     def test_stuck_draining_still_polls_accounts(self):
         saved = {'upgrade_status': 'draining', 'drain_started_at': 850}

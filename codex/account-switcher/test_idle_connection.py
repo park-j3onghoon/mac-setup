@@ -5,6 +5,7 @@ import errno
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -14,8 +15,65 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from idle import ClientSocket, serve
-from unix_ws import UnixWebSocket
+from idle import ClientSocket, serve, start_proxy
+from unix_ws import SEND_BUFFER_BYTES, UnixWebSocket
+
+
+class RelaySocketTest(unittest.TestCase):
+    def test_relay_connections_use_the_large_send_buffer(self):
+        """중계기가 받은 TUI 연결과 공유 서버 쪽 연결 모두 큰 송신 버퍼로 보낸다."""
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory) / 'server.sock'
+            listener.bind(str(path))
+            listener.listen(1)
+            accepted = []
+            acceptor = threading.Thread(target=lambda: accepted.append(ClientSocket(listener.accept()[0])))
+            acceptor.start()
+            client = UnixWebSocket(path)
+            self.addCleanup(client.close)
+            acceptor.join(5)
+            self.addCleanup(accepted[0].close)
+
+            sizes = [connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+                     for connection in (client, accepted[0])]
+
+        self.assertEqual(sizes, [SEND_BUFFER_BYTES] * 2)
+
+
+class ProxyStartTest(unittest.TestCase):
+    def test_proxy_process_returns_memory_freed_after_a_large_message(self):
+        """프록시는 큰 메시지를 중계한 뒤 비운 메모리를 붙잡지 않도록 macOS malloc 절약 모드로 시작한다."""
+        with patch("idle.subprocess.Popen", side_effect=OSError("not started")) as spawn, \
+                patch("idle.remove_stale_proxies"), self.assertRaises(OSError):
+            start_proxy(Path("/unused/server.sock"), 900)
+
+        self.assertEqual(spawn.call_args.kwargs["env"]["MallocSpaceEfficient"], "1")
+
+
+class ProxyStatusTest(unittest.TestCase):
+    def test_long_lived_proxy_keeps_its_status_file_fresh(self):
+        """macOS가 사흘 넘게 접근하지 않은 $TMPDIR 파일을 지우므로 오래 연 터미널의 프록시는 상태 파일을 주기적으로 건드린다."""
+        with tempfile.TemporaryDirectory(prefix="idle-status-", dir="/tmp") as directory:
+            endpoint = Path(directory) / 'tui.sock'
+            owner = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE)
+            self.addCleanup(owner.wait, 5)
+            self.addCleanup(owner.stdin.close)
+            with patch('idle.STATUS_TOUCH_SECONDS', .1):
+                worker = threading.Thread(target=serve, args=(Path(directory) / 'server.sock', endpoint, 900, owner.pid),
+                                          daemon=True)
+                worker.start()
+                deadline = time.monotonic() + 5
+                while not endpoint.with_suffix('.json').exists() and time.monotonic() < deadline:
+                    threading.Event().wait(.01)
+                written = endpoint.with_suffix('.json').stat().st_mtime_ns
+                os.utime(endpoint.with_suffix('.json'), ns=(written - 10**10, written - 10**10))
+
+                threading.Event().wait(.5)
+                refreshed = endpoint.with_suffix('.json').stat().st_mtime_ns
+                owner.stdin.close()
+                worker.join(timeout=5)
+
+            self.assertGreater(refreshed, written - 10**10)
 
 
 class ProxyConnectionTest(unittest.TestCase):
@@ -146,6 +204,42 @@ class ProxyConnectionTest(unittest.TestCase):
         self.stop_owner()
 
         self.assert_endpoint_removed()
+
+    def test_terminated_proxy_removes_its_socket_folder(self):
+        """로그아웃이나 재시작의 SIGTERM으로 끝나도 프록시가 소켓 폴더와 상태 파일을 지운다."""
+        proxy = json.loads(self.endpoint.with_suffix('.json').read_text())['pid']
+
+        os.kill(proxy, signal.SIGTERM)
+
+        self.assert_endpoint_removed()
+
+    def test_new_proxy_removes_folders_left_by_proxies_that_no_longer_run(self):
+        """새 프록시를 띄울 때 기록한 프록시 PID가 없는 codex-idle 폴더만 지운다."""
+        ended = subprocess.Popen([sys.executable, '-c', 'pass'])
+        ended.wait()
+        base = Path(self.directory.name)
+        folders = {}
+        for name, status in (('ended', {'pid': ended.pid}), ('live', {'pid': os.getpid()}), ('unknown', None)):
+            folder = base / f'codex-idle-{name}'
+            folder.mkdir()
+            (folder / 'tui.sock').touch()
+            if status:
+                (folder / 'tui.json').write_text(json.dumps(status))
+            folders[name] = folder
+        with subprocess.Popen(
+            [sys.executable, '-u', '-c', 'from idle import start_proxy; import sys; '
+             'print(start_proxy(sys.argv[1],900),flush=True); sys.stdin.read()', str(self.upstream)],
+            cwd=Path(__file__).parent, env=dict(os.environ, TMPDIR=str(base)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as owner:
+            self.assertTrue(select.select([owner.stdout], [], [], 10)[0])
+            owner.stdout.readline()
+            owner.stdin.close()
+            owner.wait(timeout=5)
+
+        self.assertFalse(folders['ended'].exists())
+        self.assertTrue(folders['live'].exists())
+        self.assertTrue(folders['unknown'].exists())
 
     def test_owner_exit_with_half_finished_upgrade_removes_endpoint(self):
         with socket.socket(socket.AF_UNIX) as partial:

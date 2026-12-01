@@ -64,12 +64,12 @@ class RecoveryContract(unittest.TestCase):
     def test_full_duplex_rpc_cancels_cooperative_handler(self):
         rpc, transport = connect()
         entered, ended = threading.Event(), threading.Event()
-        def handler(method, params, *, cancel):
+        def handler(params, *, cancel):
             entered.set()
             if cancel.wait(2):
                 ended.set()
             return {}
-        rpc.handler = handler
+        rpc.handlers = {'fixture': handler}
         transport.incoming.put(b'{"id":99,"method":"fixture","params":{}}')
         self.assertTrue(entered.wait(1))
         rpc.close()
@@ -97,6 +97,51 @@ class RecoveryContract(unittest.TestCase):
         self.assertEqual((side, tag['params']), ('server', {'threadId': 'one'}))
         self.assertIs(forwarded, payload)
         self.assertIsNone(diff_route(payload[:-1] + b',"id":1}'))
+
+    def test_lockfile_diff_full_of_escaped_quotes_routes_without_walking_it(self):
+        """이스케이프 따옴표가 수십만 개인 9 MiB lockfile diff도 본문을 훑지 않고 라우팅한다."""
+        diff = '+    "resolved": "https://registry.example/pkg/-/pkg-1.0.0.tgz",\n' * 140000
+        for message in ({'method': 'turn/diff/updated', 'params': {'threadId': 'one', 'turnId': 't', 'diff': diff}},
+                        {'params': {'diff': diff, 'threadId': 'one'}, 'method': 'turn/diff/updated'}):
+            payload = json.dumps(message, separators=(',', ':')).encode()
+            with self.subTest(first=next(iter(message))):
+                started = time.process_time()
+                route = diff_route(payload)
+                elapsed = time.process_time() - started
+
+                self.assertEqual(route, {'method': 'turn/diff/updated', 'params': {'threadId': 'one'}})
+                self.assertLess(elapsed, .02)
+
+    def test_long_conversation_resume_reply_is_routed_from_its_first_fields(self):
+        """긴 대화의 resume 응답은 본문을 해석하지 않고 라우팅해 원문 그대로 전달하고, 그 대화는 보존한다."""
+        proxy = Proxy(Mock(), Mock(), 60)
+        request = {'id': 7, 'method': 'thread/resume', 'params': {'threadId': 'long'}}
+        proxy.forward_client(routing(request, 'client'), json.dumps(request).encode())
+        turns = [{'id': f'turn-{n}', 'items': [{'type': 'agentMessage', 'text': 'x' * 2000}]} for n in range(200)]
+        payload = json.dumps({'id': 7, 'result': {'thread': {'id': 'long', 'ephemeral': False, 'turns': turns}}},
+                             separators=(',', ':')).encode()
+
+        with patch('idle.json.loads', side_effect=AssertionError('decoded a large reply')):
+            proxy.receive('server', payload)
+        side, forwarded, route = proxy.events.get_nowait()
+        proxy.forward_server(route, forwarded)
+
+        self.assertIs(forwarded, payload)
+        self.assertIs(proxy.client.send.call_args.args[0], payload)
+        self.assertTrue(proxy.idle.threads['long']['blocked'])
+
+    def test_large_command_output_event_is_routed_from_its_first_fields(self):
+        """큰 명령 출력이 든 item/completed도 앞부분의 method와 threadId만 읽어 라우팅한다."""
+        proxy = Proxy(Mock(), Mock(), 60)
+        payload = json.dumps({'method': 'item/completed', 'params': {'threadId': 'one', 'turnId': 't', 'item': {
+            'type': 'commandExecution', 'aggregatedOutput': 'line\n' * 50000}}}, separators=(',', ':')).encode()
+
+        with patch('idle.json.loads', side_effect=AssertionError('decoded a large event')):
+            proxy.receive('server', payload)
+        side, forwarded, route = proxy.events.get_nowait()
+
+        self.assertEqual(route, {'method': 'item/completed', 'params': {'threadId': 'one'}})
+        self.assertIs(forwarded, payload)
 
     def test_explicit_empty_environment_and_late_resume(self):
         proxy = Proxy(Mock(), Mock(), 60)

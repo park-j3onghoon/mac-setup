@@ -2,7 +2,6 @@
 """Launch Codex with company-first account selection at the usage threshold in the local settings."""
 
 from contextlib import closing
-from datetime import datetime
 import fcntl
 import json
 import math
@@ -12,24 +11,42 @@ import subprocess
 import sys
 import time
 
+from filelimit import raise_file_limit
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
-from runtime import raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import RUNTIME, load, lock_before, read_checkpoint, record, request_usage, save, usage_history
+from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record, request_usage,
+                   save, usage_history, wait_for_save)
 from unix_ws import UnixWebSocket
 
 
-MANAGEMENT = {
-    "login", "logout", "mcp", "plugin", "app-server", "remote-control",
-    "app", "completion", "update", "doctor", "sandbox", "debug", "features",
-    "apply", "a", "exec-server", "migrate-rollouts", "migrate-nfs-db", "help",
-    "queue", "archive", "delete", "unarchive",
+# Codex 0.172.0's top-level subcommands, from its Homebrew zsh completion (_codex). Codex reads any
+# other first word as the prompt of an interactive session.
+SUBCOMMANDS = {
+    "agents", "tcp-tunnel", "exec", "e", "review", "login", "git-credential", "logout", "mcp", "plugin",
+    "app-server", "remote-control", "app", "completion", "update", "doctor", "sandbox", "debug",
+    "execpolicy", "apply", "a", "resume", "queue", "archive", "delete", "migrate-rollouts",
+    "migrate-nfs-db", "unarchive", "fork", "cloud", "responses-api-proxy", "exec-server", "features", "help",
 }
+# Terminal subcommands that accept --remote, so they can use the shared server.
+TERMINAL = {"resume", "fork", "agents"}
+# Started on the account the usage rule selects; every other subcommand uses the company login.
+SELECTED = {"exec", "e", "review", "app-server"}
+# The shared server keeps the automatic sessions; these subcommands take their own --remote.
+SESSION_STORE = {"queue", "archive", "delete", "unarchive"}
+MANAGEMENT = SUBCOMMANDS - TERMINAL - SELECTED - SESSION_STORE
+# Codex Cloud tasks belong to one workspace, so browsing and applying them share the company login.
+CLOUD = {"cloud", "apply", "a"}
+# Shell commands keep the interpreter, cloud account and cluster this terminal selected. The server's
+# TRACE log records each command's environment, so names marking secrets are never passed.
+CONTEXT_VARIABLES = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+                     "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "KUBECONFIG")
+SECRET_MARKS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
 
 
 def show_status(settings=DEFAULT_SETTINGS):
+    from datetime import datetime
     from service import LABEL, running, source_revision
     state = load()
     is_running = running(state)
@@ -43,11 +60,13 @@ def show_status(settings=DEFAULT_SETTINGS):
         except (UsageUnavailable, OSError) as error:
             bindings, identities = {}, {}
             state['errors'] = dict.fromkeys(settings.homes, type(error).__name__)
-        for name, home in settings.homes.items():
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            readings = {name: pool.submit(read_snapshot, BINARY, home) for name, home in settings.homes.items()
+                        if name not in state['errors']}
+        for name, reading in readings.items():
             try:
-                if name in state['errors']:
-                    continue
-                current = read_snapshot(BINARY, home)
+                current = reading.result()
                 if (not identities.get(name) or current.get('account_id') != identities[name]
                         or bindings.get(name) != identities[name]):
                     raise RegistrationMismatch('Saved login needs registration')
@@ -117,7 +136,19 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
+    if state.get('missing_methods'):
+        print("Server no longer has these experimental methods; idle checks use thread status only: "
+              + ", ".join(state['missing_methods']))
+    warn_missing_shared_items(sys.stdout)
     return int(all(name in state.get('errors', {}) for name in settings.homes))
+
+
+def warn_missing_shared_items(stream, prefix=''):
+    from runtime import missing_link_targets  # here: exec and status do not load the runtime module (P-071)
+    missing = missing_link_targets()
+    if missing:
+        print(f"{prefix}Links in {RUNTIME} point to missing files, so automatic sessions run without: "
+              + ", ".join(missing), file=stream)
 
 
 VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
@@ -126,9 +157,9 @@ VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
                      "--local-provider", "--enable", "--disable"}
 
 
-def command_name(arguments):
+def command_position(arguments):
     skip = False
-    for argument in arguments:
+    for index, argument in enumerate(arguments):
         if skip:
             skip = False
         elif argument == "--":
@@ -136,8 +167,13 @@ def command_name(arguments):
         elif argument in VALUE_OPTIONS:
             skip = True
         elif not argument.startswith("-"):
-            return argument
+            return index
     return None
+
+
+def command_name(arguments):
+    position = command_position(arguments)
+    return None if position is None else arguments[position]
 
 
 def has_directory_option(arguments):
@@ -152,10 +188,21 @@ def has_directory_option(arguments):
     return False
 
 
+def option_without_remote(options):
+    # Codex 0.172.0 refuses these with --remote: "--add-dir is not supported with --remote" and
+    # "sandbox_workspace_write.writable_roots overrides are not supported with --remote".
+    for index, option in enumerate(options):
+        if option == "--add-dir" or option.startswith("--add-dir="):
+            return "--add-dir"
+        value = options[index + 1] if option in ("-c", "--config") and index + 1 < len(options) else option
+        if value.removeprefix("--config=").startswith("sandbox_workspace_write.writable_roots"):
+            return "sandbox_workspace_write.writable_roots"
+    return None
+
+
 def interactive(arguments):
-    # Known non-interactive subcommands keep the existing per-profile behavior.
-    noninteractive = MANAGEMENT | {"exec", "e", "review", "cloud"}
-    return command_name(arguments) not in noninteractive
+    command = command_name(arguments)
+    return command not in SUBCOMMANDS or command in TERMINAL
 
 
 def server_version(socket_path):
@@ -170,22 +217,24 @@ def server_version(socket_path):
             return version_from_initialize(message.get("result"))
 
 
-def terminal_command(socket_path):
+def terminal_command(socket_path, version=None):
+    """version is the one the supervisor recorded for the live server; without it, ask the server."""
     try:
         installed = BINARY.resolve(strict=True)
     except FileNotFoundError:
-        version = server_version(socket_path)
+        version = version or server_version(socket_path)
         if isinstance(version, str) and Path(version).name == version:
             cached = RUNTIME / 'app-server-packages' / version / 'bin/codex'
             if cached.is_file() and os.access(cached, os.X_OK):
                 return [str(cached), '-c', 'check_for_update_on_startup=false']
         raise
+    from runtime import server_package_cache
     command = [str(installed)]
     cache = server_package_cache(installed, RUNTIME)
     if cache is None:
         return command
     try:
-        version = server_version(socket_path)
+        version = version or server_version(socket_path)
     except (OSError, EOFError, ValueError):
         return command
     if version and version != installed.parent.parent.name:
@@ -214,29 +263,48 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     state = ensure(settings)
     print(f"[codex] {state['active']}; automatic switching enabled ({settings.threshold:g}%, idle turns)",
           file=sys.stderr)
+    warn_missing_shared_items(sys.stderr, '[codex] ')
+    withheld = sorted(name for name in os.environ if any(mark in name.upper() for mark in SECRET_MARKS))
+    if withheld:
+        print(f"[codex] Shell commands run on the shared server without {', '.join(withheld)}. "
+              "To use them: CODEX_ACCOUNT=company codex", file=sys.stderr)
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
-    # A remote terminal sends no directory unless told, and the thread then runs in the
-    # server's own directory (measured on 0.168.0, 2026-11-13).
-    directory = [] if has_directory_option(arguments) else ["-C", os.getcwd()]
-    command = terminal_command(SOCKET)
+    # A remote terminal sends no directory unless told, and a new thread then runs in the server's own
+    # directory (measured on 0.168.0, 2026-11-13). A resumed or forked thread keeps its recorded one.
+    keeps_directory = has_directory_option(arguments) or command_name(arguments) in ("resume", "fork")
+    directory = [] if keeps_directory else ["-C", os.getcwd()]
+    command = terminal_command(SOCKET, state.get("runtime_version"))
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
-                           *cmux_tab_overrides(), *arguments], environment)
+                           *shell_overrides(), *arguments], environment)
 
 
-def cmux_tab_overrides():
-    # The server runs this terminal's shell commands, so they cannot inherit its cmux tab the way a
-    # local terminal's commands do; pass the tab and this process (execve keeps the pid) so they can
-    # act on their own terminal. cmux refuses processes it did not start unless they carry the tab's
-    # socket capability (measured 2026-11-16). A remote terminal sends shell_environment_policy with
-    # thread/start and resume (0.169.0).
-    if not os.environ.get("CMUX_SURFACE_ID"):
-        return []
-    values = {name: os.environ[name] for name in ("CMUX_SURFACE_ID", "CMUX_SOCKET_CAPABILITY")
-              if name in os.environ}
-    values["CMUX_CODEX_PID"] = str(os.getpid())
+def launch_session_store(arguments, settings):
+    from service import ensure
+    from runtime import SOCKET
+    state = ensure(settings)
+    position = command_position(arguments)
+    name = arguments[position]
+    print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
+          f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
+    command = terminal_command(SOCKET, state.get("runtime_version"))
+    os.execve(command[0], [*command, *arguments[:position + 1], "--remote", "unix://" + str(SOCKET),
+                           *arguments[position + 1:]], dict(os.environ, CODEX_HOME=str(RUNTIME)))
+
+
+def shell_overrides():
+    # The server runs this terminal's shell commands, so they cannot inherit its environment the way a
+    # local terminal's commands do. A remote terminal sends shell_environment_policy with thread/start
+    # and resume (0.169.0). cmux refuses processes it did not start unless they carry the tab's socket
+    # capability (measured 2026-11-16); execve keeps this pid for the terminal.
+    values = {}
+    if os.environ.get("CMUX_SURFACE_ID"):
+        values = {name: os.environ[name] for name in ("CMUX_SURFACE_ID", "CMUX_SOCKET_CAPABILITY")
+                  if name in os.environ}
+        values["CMUX_CODEX_PID"] = str(os.getpid())
+    values.update((name, os.environ[name]) for name in CONTEXT_VARIABLES if name in os.environ)
     return [part for name, value in values.items()
-            for part in ("-c", f'shell_environment_policy.set.{name}="{value}"')]
+            for part in ("-c", f'shell_environment_policy.set.{name}={json.dumps(value)}')]
 
 
 def report_runtime_update(started_at=0):
@@ -244,6 +312,7 @@ def report_runtime_update(started_at=0):
     installed = BINARY.resolve().parent.parent.name
     deadline = time.monotonic() + 35
     while True:
+        seen = file_identity(STATE_FILE)
         state = load()
         if (state.get("status") == "failed" and state.get("updated_at", 0) >= started_at
                 or state.get("upgrade_error") and state.get("upgrade_checked_at", 0) >= started_at
@@ -274,7 +343,7 @@ def report_runtime_update(started_at=0):
         if time.monotonic() >= deadline:
             print("[codex] Server update is unconfirmed. Check codex --account-status.", file=sys.stderr)
             return False
-        time.sleep(0.5)
+        wait_for_save(STATE_FILE, seen, 1)
 
 
 def update_clis():
@@ -346,9 +415,51 @@ def direct_usages(state, settings, *, observed_ids=None, unusable=None):
     return usages
 
 
+def without_cmux_hooks(arguments):
+    # cmux 0.64.22's codex wrapper (cmux-codex-wrapper) takes a first argument it does not know as a
+    # session start and prepends these hook options to it.
+    rest = list(arguments)
+    while rest:
+        if rest[0] == "--dangerously-bypass-hook-trust":
+            del rest[0]
+        elif rest[:2] == ["--enable", "hooks"]:
+            del rest[:2]
+        elif rest[0] == "-c" and len(rest) > 1 and rest[1].startswith("hooks."):
+            del rest[:2]
+        else:
+            break
+    return rest
+
+
+def wait_for_fresh_usage(state):
+    """Ask the running supervisor for a new reading: the latest state, and whether it answered."""
+    from service import running
+    deadline = time.monotonic() + 150
+    requested = request_usage(RUNTIME, state, deadline)
+    # A request can arrive during an existing poll. Budget for both polls.
+    next_health_check = time.monotonic() + 1
+    seen = file_identity(STATE_FILE)
+    while state.get('usage_request_at', 0) < requested:
+        if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
+            break
+        if time.monotonic() >= next_health_check:
+            if not running(state):
+                break
+            next_health_check = time.monotonic() + 1
+        if time.monotonic() >= deadline:
+            if running(state):
+                raise UsageUnavailable('Timed out waiting for fresh profile usage')
+            break
+        wait_for_save(STATE_FILE, seen, min(1, max(0, deadline - time.monotonic())))
+        seen = file_identity(STATE_FILE)
+        state = load()
+    return state, state.get('usage_request_at', 0) >= requested
+
+
 def main(arguments):
     raise_file_limit()
-    if arguments == ["update"]:
+    own = without_cmux_hooks(arguments)
+    if own == ["update"]:
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
         with (RUNTIME / "cli-update.lock").open("a") as lock:
             try:
@@ -357,11 +468,18 @@ def main(arguments):
                 print("[update] Another CLI update is running.", file=sys.stderr)
                 return 1
             return update_clis()
-    if arguments == ["--account-status"]:
+    if own == ["--account-status"]:
         return show_status(load_settings())
-    if len(arguments) == 2 and arguments[0] == '--account-register':
+    if own == ["--account-stop"]:
+        from service import stop_service
+        pid = stop_service()
+        print("[codex] Automatic switching stopped; running `codex` starts it again. "
+              + (f"The shared server (pid {pid}) exits after its running turns finish." if pid else
+                 "No shared server was running."))
+        return 0
+    if len(own) == 2 and own[0] == '--account-register':
         homes = load_settings().homes
-        name = arguments[1]
+        name = own[1]
         if name not in homes:
             raise UsageUnavailable('Choose company or personal for registration')
         binding = {'profile': name, 'requested_at': time.time(),
@@ -369,9 +487,14 @@ def main(arguments):
         save(binding, RUNTIME / f'profile-registration-{name}.json')
         # A previously started supervisor still consumes the single-file protocol.
         save(binding, RUNTIME / 'profile-registration.json')
+        from service import running
+        if not running(load()):
+            # Only the supervisor consumes the request files; a direct launch reads the bindings.
+            registered_accounts(homes, RUNTIME, registration=(name, binding['account_id']))
         return 0
-    # Explicit CODEX_HOME always wins, including invocations from existing sessions.
-    if os.environ.get("CODEX_HOME"):
+    # An explicit CODEX_HOME wins. Automatic sessions' shells inherit the shared server's home, which
+    # holds no login, so codex run there chooses an account like any other.
+    if os.environ.get("CODEX_HOME") and Path(os.environ["CODEX_HOME"]) != RUNTIME:
         os.execv(str(BINARY), [str(BINARY), *arguments])
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
     local_provider = any(arg in ('--oss', '--local-provider') or arg.startswith('--local-provider=') for arg in options)
@@ -383,9 +506,20 @@ def main(arguments):
     explicit = os.environ.get("CODEX_ACCOUNT", "auto")
     if explicit not in ("auto", "company", "personal"):
         raise UsageUnavailable("CODEX_ACCOUNT must be auto, company, or personal")
-    if command_name(arguments) in MANAGEMENT and explicit == "auto":
+    command = command_name(arguments)
+    if command in MANAGEMENT and explicit == "auto":
         explicit = "company"
-    if explicit == "auto" and interactive(arguments) and "--no-daemon" not in options:
+        if command in CLOUD:
+            print(f"[codex] company: Codex Cloud tasks use the company workspace. "
+                  f"For personal: CODEX_ACCOUNT=personal codex {command}", file=sys.stderr)
+    if explicit == "auto" and command in SESSION_STORE:
+        return launch_session_store(arguments, settings)
+    automatic = explicit == "auto" and interactive(arguments) and "--no-daemon" not in options
+    unsupported = option_without_remote(options)
+    if automatic and unsupported:
+        print(f"[codex] The shared server does not accept {unsupported}; "
+              "this session stays on the account selected now.", file=sys.stderr)
+    elif automatic:
         return launch_automatic(arguments, settings)
     if explicit != "auto":
         selected = explicit
@@ -394,24 +528,11 @@ def main(arguments):
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
-            deadline = time.monotonic() + 150
-            requested = request_usage(RUNTIME, state, deadline)
-            # A request can arrive during an existing poll. Budget for both polls.
-            next_health_check = time.monotonic() + 1
-            while state.get('usage_request_at', 0) < requested:
-                if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
-                    break
-                if time.monotonic() >= next_health_check:
-                    if not running(state):
-                        break
-                    next_health_check = time.monotonic() + 1
-                if time.monotonic() >= deadline:
-                    if running(state):
-                        raise UsageUnavailable('Timed out waiting for fresh profile usage')
-                    break
-                time.sleep(.2)
-                state = load()
-            if state.get('usage_request_at', 0) >= requested:
+            # The supervisor checks again within the policy's interval, so a reading before that is current.
+            current = time.time() < state.get('next_check_at', 0) and not state.get('errors')
+            if not current:
+                state, current = wait_for_fresh_usage(state)
+            if current:
                 for name, info in state.get('accounts', {}).items():
                     if name not in state.get('errors', {}) and info.get('account_id'):
                         usages[name] = info['used_percent']
@@ -428,7 +549,8 @@ def main(arguments):
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
-    if not local_provider and command_name(arguments) not in MANAGEMENT and not (home / "auth.json").is_file():
+    needs_login = command in SELECTED or interactive(arguments)
+    if not local_provider and needs_login and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")
     environment = dict(os.environ, CODEX_HOME=str(home))
     os.execve(str(BINARY), [str(BINARY), *arguments], environment)

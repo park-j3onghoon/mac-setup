@@ -1,9 +1,11 @@
 """Reopen the foreground Claude process on a committed local account switch."""
 
+from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -12,11 +14,11 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from launch_options import resume_options
-from refresh import CONTINUE_PROMPT, SelfRestart, SessionEnded, background_work, completed, latest_message, process_children, transcript_lines
+from refresh import (ALTERNATE_PROFILE_ENV, CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, WAIT_STEP_SECONDS, SelfRestart,
+                     SessionEnded, background_work, completed, latest_message, process_children, transcript_lines)
 from refresh_hook import configured_terminal, state_dir
 from switchcore.choices import TERMINALS, pick
 from storage import State, SwitcherError, read_json
-from switcher import check_environment
 
 
 def continuation_id(sid, since, generation=None):
@@ -46,6 +48,9 @@ def receipt_in_history(projects, sid, since, generation=None):
                     continue
                 if entry.get('type') in ('user', 'assistant'):
                     readable = True
+                    # The recovery message goes in after the switch; reading backwards, the rest is older.
+                    if written_before(entry, since):
+                        break
                 if entry.get('type') != 'user':
                     continue
                 message = entry.get('message')
@@ -64,6 +69,15 @@ def receipt_in_history(projects, sid, since, generation=None):
         except OSError:
             incomplete = True
     return False if readable and not incomplete else None
+
+
+def written_before(entry, since):
+    """True for a transcript record whose `timestamp` (「2026-11-30T05:17:22.328Z」) is earlier than since."""
+    stamp = entry.get('timestamp')
+    try:
+        return isinstance(stamp, str) and datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() < since
+    except ValueError:
+        return False
 
 
 def notice(message):
@@ -99,8 +113,15 @@ def claim_continuation(state, sid, since, launch=None, *, projects=None, generat
     # deterministic marker appears in the transcript; another terminal must not resend it.
     received = projects is not None and receipt_in_history(projects, sid, since, generation) is True
     with state.lock('resume-prompts', blocking=True):
-        previous = state.load('resume_prompts')
-        marker = state.load('session_refresh')
+        try:
+            previous = state.load('resume_prompts')
+        except ValueError:
+            # A torn record cannot tell which recovery went in already: reopen without one and start the
+            # record again.
+            notice(f'복구 기록을 읽지 못해 대화 {sid}를 이어하기 지시 없이 다시 엽니다. 마지막 입력을 확인해 주세요.')
+            state.save('resume_prompts', {'since': since, 'generation': generation, 'sessions': []})
+            return launch(False) if launch else False
+        marker = state.load_record('session_refresh')
         current = marker.get('since')
         if generation is not None and marker.get('generation') != generation:
             return launch(False) if launch else False
@@ -151,6 +172,7 @@ class Handoff(NamedTuple):
     since: float
     background: bool
     pid: int
+    started_at: int
     generation: int | None = None
 
 
@@ -179,10 +201,34 @@ def switch_target(pid, launched, since, config_home, session=None, *, advanced=F
     background = background_work(session, process_children(subprocess.run), projects,
                                  time.time(), check_completion=True)
     return Handoff(sid, directory, status != 'idle' or not completed(entry) or background,
-                   entry.get('uuid'), since, background, pid, generation)
+                   entry.get('uuid'), since, background, pid, session['startedAt'], generation)
 
 
-def run_session(binary, args, options, state, config_home, interval=2):
+def wait_exit(child, timeout):
+    """The child's exit code once it exits within timeout, else None. The kernel reports the exit:
+    Popen.wait(timeout) polls waitpid about 22 times a second (CPython 3.14.7)."""
+    queue = select.kqueue()
+    try:
+        if child.poll() is None:
+            queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                         select.KQ_NOTE_EXIT)], 1, timeout)
+    except ProcessLookupError:
+        pass  # it exited after the poll
+    finally:
+        queue.close()
+    return child.poll()
+
+
+def file_stamp(path):
+    """What changes when a state file is saved again, or None while it does not exist."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def run_session(binary, args, options, state, terminal, config_home, interval=2):
     child = None
     stopping = None
     projects = config_home / 'projects'
@@ -205,7 +251,6 @@ def run_session(binary, args, options, state, config_home, interval=2):
     sid = None
     continuation = None
     handled_switch = None
-    terminal = pick('terminal', configured_terminal(state), TERMINALS)()
     pane = terminal.pane_in(env) if not (env.get('TMUX') or env.get('STY')) else None
     try:
         while stopping is None:
@@ -243,17 +288,17 @@ def run_session(binary, args, options, state, config_home, interval=2):
                 child = launch(False)
             if stopping is not None:
                 child.send_signal(stopping)
-            restart = None
+            restart = handoff = None
             exit_requested = False
             registry = None
+            marker, marker_stamp, missed = {}, None, None
+            check_at, step = 0.0, WAIT_STEP_SECONDS
             shutdown_deadline = None
             warned_shutdown = False
             while True:
-                try:
-                    code = child.wait(timeout=interval)
+                code = wait_exit(child, interval)
+                if code is not None:
                     break
-                except subprocess.TimeoutExpired:
-                    pass
                 if stopping is not None:
                     if shutdown_deadline is None:
                         shutdown_deadline = time.monotonic() + 10
@@ -262,35 +307,49 @@ def run_session(binary, args, options, state, config_home, interval=2):
                         warned_shutdown = True
                     continue
                 try:
-                    marker = state.load('session_refresh')
-                    since = marker.get('since')
+                    # The switch record changes a few times a day; reading it every 2 seconds took 43,200
+                    # opens a day for each session.
+                    stamp = file_stamp(state.root / 'session_refresh.json')
+                    if stamp != marker_stamp:
+                        marker, marker_stamp = state.load_record('session_refresh'), stamp
+                    since, generation = marker.get('since'), marker.get('generation')
                     advanced = marker.get('generation', 0) > initial_generation
                     registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
                     if restart and registry.get('sessionId') != restart.sid:
-                        restart = None
+                        restart = handoff = None
                     if since is None or (not advanced and since in (initial_switch, handled_switch)):
                         continue
-                    if restart is None or (since, marker.get('generation')) != (restart.since, restart.generation):
-                        target = switch_target(child.pid, launched, since, config_home, registry,
-                                               advanced=advanced, generation=marker.get('generation'))
-                        if not target or not os.access(binary, os.X_OK) or child.poll() is not None:
+                    if restart is None or (since, generation) != (restart.since, restart.generation):
+                        # A session without its first message is no target until it sends one, which
+                        # changes its registration.
+                        if (since, generation, registry) == missed:
                             continue
-                        restart = target
+                        target = switch_target(child.pid, launched, since, config_home, registry,
+                                               advanced=advanced, generation=generation)
+                        if not target:
+                            missed = (since, generation, registry)
+                            continue
+                        if not os.access(binary, os.X_OK) or child.poll() is not None:
+                            continue
+                        restart, check_at, step = target, 0.0, WAIT_STEP_SECONDS
+                        if pane:
+                            handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
+                            handoff.registry_hint = {'pid': child.pid}
                         notice('계정이 바뀌었습니다. 작업과 초안을 마치면 같은 대화를 이어갑니다. '
                                '직접 준비를 마쳤다면 /exit 해도 됩니다.')
-                    if pane and not exit_requested:
-                        handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
-                        handoff.registry_hint = {'pid': child.pid}
+                    # ps, lsof and a screen read: back off as the helpers do while work or a draft remains.
+                    if handoff and not exit_requested and time.monotonic() >= check_at:
+                        check_at, step = time.monotonic() + step, min(step * 2, LIMIT_WAIT_STEP_SECONDS)
                         if handoff.ready() and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
-                            exit_requested = True
-                            if not handoff.type('/exit'):
-                                exit_requested = False
+                            # A send cmux did not confirm is tried again: the next check types only into an
+                            # empty input box, which a /exit still there or being run does not leave.
+                            exit_requested = handoff.type('/exit')
                 except (OSError, KeyError, TypeError, ValueError, SessionEnded, SwitcherError, subprocess.SubprocessError):
                     # The registry and first transcript may still be publishing.
                     continue
             if stopping is None and code == 0:
                 try:
-                    marker = state.load('session_refresh')
+                    marker = state.load_record('session_refresh')
                     since = marker.get('since')
                     advanced = marker.get('generation', 0) > initial_generation
                     try:
@@ -319,8 +378,9 @@ def run_session(binary, args, options, state, config_home, interval=2):
             try:
                 last = latest_message(projects, sid)
                 if last and last.get('uuid') and (exit_requested or last['uuid'] != restart.last_id):
-                    remaining = background_work({'pid': restart.pid, 'sessionId': sid},
-                                                process_children(subprocess.run), projects,
+                    # Agents cut off with an earlier process of this conversation are not work.
+                    session = {'pid': restart.pid, 'sessionId': sid, 'startedAt': restart.started_at}
+                    remaining = background_work(session, process_children(subprocess.run), projects,
                                                 time.time(), check_completion=True)
                     unfinished = not completed(last) or remaining
             except (OSError, KeyError, ValueError, SwitcherError, subprocess.SubprocessError):
@@ -338,16 +398,19 @@ def main(binary, args):
     options = resume_options(args)
     root = state_dir()
     try:
-        check_environment()
-        manage = (options is not None and os.isatty(0) and os.isatty(1)
-                  and os.tcgetpgrp(0) == os.getpgrp() and (root / 'config.json').is_file())
+        # Not switcher.check_environment: switcher imports the service and its HTTP and TLS modules.
+        manage = (options is not None and not any(os.environ.get(name) for name in ALTERNATE_PROFILE_ENV)
+                  and os.isatty(0) and os.isatty(1) and os.tcgetpgrp(0) == os.getpgrp()
+                  and (root / 'config.json').is_file())
         if manage:
             state = State(root)
-    except (OSError, SwitcherError):
+            terminal = pick('terminal', configured_terminal(state), TERMINALS)()
+    except (OSError, ValueError, SwitcherError):
+        # An unreadable setting must not keep Claude from starting: it runs unmanaged.
         manage = False
     if not manage:
         os.execv(binary, [binary, *args])
-    return run_session(binary, args, options, state, Path.home() / '.claude')
+    return run_session(binary, args, options, state, terminal, Path.home() / '.claude')
 
 
 if __name__ == '__main__':

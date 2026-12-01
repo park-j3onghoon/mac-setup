@@ -1,37 +1,51 @@
 import io
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
+import refresh
 import refresh_hook
-from refresh import SessionEnded
+from refresh import SessionEnded, SessionUnavailable, session_key
 from storage import State, SwitcherError
 
 # Before setUp replaces it, so the once-a-minute rule itself can be tested.
-SWEEP_IF_DUE = refresh_hook.sweep_if_due
+START_WATCHER_IF_DUE = refresh_hook.start_watcher_if_due
 
 
-def restart_stub(limited=False, needed=False, interrupted=False):
-    """A SelfRestart class whose checks answer as given; an exception given for needed is raised
+# The last transcript entries Claude Code 2.1.330 writes for a limit stop and for a response that sleep cut.
+LIMIT_STOP = {'type': 'assistant', 'isApiErrorMessage': True,
+              'message': {'content': [{'type': 'text', 'text': "You've hit your 5-hour limit · resets 7:30pm"}]}}
+SLEPT = {'type': 'assistant', 'isApiErrorMessage': True, 'error': 'server_error', 'apiError': 'computer_slept',
+         'message': {'content': []}}
+
+
+def restart_stub(needed=False):
+    """A SelfRestart class whose restart check answers as given; an exception given for needed is raised
     as a slow ps raises it."""
-    checks = Mock(limited=Mock(return_value=limited), needed=Mock(side_effect=[needed]),
-                  interrupted=Mock(return_value=interrupted))
+    checks = Mock(needed=Mock(side_effect=[needed]))
     checks.pending.return_value = {}
     checks.receipt = 'handoff-test'
     return Mock(return_value=checks)
 
 
+def turn_ended_with(entry):
+    return patch.object(refresh_hook, 'last_message', return_value=entry)
+
+
 class HookTests(unittest.TestCase):
     def test_the_hook_loads_no_network_or_service_modules(self):
-        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드를 불러오지 않는다."""
-        script = ('import sys, refresh_hook; '
-                  'print(sorted(m for m in ("http.client", "ssl", "service") if m in sys.modules))')
+        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드, 저장과 키체인에서만 쓰는 모듈, OpenSSL을 싣는 hashlib, 인터페이스 선언에만 쓰는 typing을 불러오지 않는다."""
+        unused = ('http.client', 'ssl', 'service', 'tempfile', 'ctypes', 'macos', '_hashlib', 'typing')
+        script = f'import sys, refresh_hook; print(sorted(m for m in {unused!r} if m in sys.modules))'
 
         result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True,
                                 cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)
@@ -72,7 +86,7 @@ class HookTests(unittest.TestCase):
                 holder.__exit__(None, None, None)
 
     def setUp(self):
-        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('sweep_if_due', None)]
+        stubs = [('hook_ancestors', [11]), ('switch_pending', 123), ('start_watcher_if_due', None), ('last_message', None)]
         for name, value in stubs:
             mocked = patch.object(refresh_hook, name, return_value=value)
             mocked.start()
@@ -111,8 +125,8 @@ class HookTests(unittest.TestCase):
     def test_hook_starts_a_helper_for_a_limit_stop_before_the_switch(self):
         """한도에 멈춘 세션은 전환 판정(ps)을 거치지 않고 도우미를 띄워, 전환이 아직 없거나 ps가 느려도 도우미가 다음 전환을 기다리게 한다."""
         # given
-        restart = restart_stub(limited=True, needed=subprocess.TimeoutExpired('/bin/ps', 5))
-        with patch.object(refresh_hook, 'SelfRestart', restart), \
+        restart = restart_stub(needed=subprocess.TimeoutExpired('/bin/ps', 5))
+        with patch.object(refresh_hook, 'SelfRestart', restart), turn_ended_with(LIMIT_STOP), \
                 patch('subprocess.Popen') as popen:
             # when
             refresh_hook.hook()
@@ -123,24 +137,80 @@ class HookTests(unittest.TestCase):
         """잠자기나 연결 끊김으로 끊긴 턴이면 이어하기 도우미를 띄우고, 전환 뒤 재시작도 필요하면 재시작 도우미도 띄운다."""
         resume, restart = ['--resume', 'abc-123', 'S-1'], ['--helper', 'abc-123', 'S-1']
         for needed, modes in ((False, [resume]), (True, [resume, restart])):
-            stub = restart_stub(needed=needed, interrupted=True)
-            with self.subTest(needed=needed), patch.object(refresh_hook, 'SelfRestart', stub), \
+            stub = restart_stub(needed=needed)
+            with self.subTest(needed=needed), patch.object(refresh_hook, 'SelfRestart', stub), turn_ended_with(SLEPT), \
                     patch('subprocess.Popen') as popen, \
                     patch('sys.stdin', io.StringIO('{"session_id":"abc-123"}')):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3:] for call in popen.call_args_list], modes)
 
+    def test_a_turn_end_starts_no_restart_helper_while_one_holds_the_session(self):
+        """도우미가 이미 이 세션을 맡고 있으면 턴 끝은 잠금에 막혀 끝날 재시작 도우미를 띄우지 않고, 이어하기 도우미는 띄운다."""
+        state = State(self.state_dir)
+        with state.lock(refresh_hook.helper_lock('--helper', 'abc-123', 'S-1')), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), turn_ended_with(SLEPT), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual([call.args[0][-3:] for call in popen.call_args_list], [['--resume', 'abc-123', 'S-1']])
+
     def test_a_failed_turn_is_judged_before_its_error_is_written(self):
         """실패 훅이 오류 항목보다 먼저 와도, 한도 문장이면 재시작 도우미를, 다른 실패면 이어하기 도우미를 띄운다."""
         limit = "You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)"
-        for message, modes in ((limit, ['--helper']), ('API Error: Connection refused', ['--resume'])):
+        credits = "You're out of usage credits · resets 5pm"
+        for message, error, modes in ((limit, 'server_error', ['--helper']), (credits, 'rate_limit', ['--helper']),
+                                      ('API Error: Connection refused', 'server_error', ['--resume'])):
             payload = {'session_id': 'abc-123', 'hook_event_name': 'StopFailure',
-                       'error': 'server_error', 'last_assistant_message': message}
+                       'error': error, 'last_assistant_message': message}
             stdin = io.StringIO(json.dumps(payload))
             with self.subTest(modes=modes), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
                     patch('subprocess.Popen') as popen, patch('sys.stdin', stdin):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
+
+    def test_only_a_failure_a_resend_can_get_past_starts_the_resume_helper(self):
+        """실패한 턴은 연결 끊김, 잠자기, 로그인 만료, 분류 안 된 오류일 때만 이어하기 도우미를 띄우고, 다시 보내도 같은 요청 오류에는 띄우지 않는다."""
+        for error, modes in (('server_error', ['--resume']), ('authentication_failed', ['--resume']),
+                             ('unknown', ['--resume']), (None, ['--resume']), ('invalid_request', []),
+                             ('billing_error', []), ('max_output_tokens', [])):
+            payload = {'session_id': 'abc-123', 'hook_event_name': 'StopFailure', 'error': error,
+                       'last_assistant_message': 'API Error: 400 prompt is too long'}
+            if error is None:
+                del payload['error']
+            with self.subTest(error=error), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen') as popen, patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                refresh_hook.hook()
+
+                self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
+
+    def test_a_helper_started_without_a_transcript_path_finds_it_once(self):
+        """sweep이 띄운 도우미는 대화 기록 경로를 받지 않아도 시작할 때 한 번 찾아 두고, 확인마다 projects 아래를 다시 찾지 않는다."""
+        home = Path(self.tmp.name).resolve() / 'home'
+        transcript = home / '.claude/projects/p/fixture.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}) + '\n')
+        seen = []
+
+        def run(restart):
+            seen.append(restart.transcript)
+            return 'no_switch'
+        with patch('refresh_hook.Path.home', return_value=home), \
+                patch.object(refresh.SelfRestart, 'run', autospec=True, side_effect=run):
+            refresh_hook.helper('fixture', 'surface')
+
+        self.assertEqual(seen, [transcript])
+
+    def test_each_turn_end_keeps_the_background_work_claude_code_reported(self):
+        """Stop 훅이 받은 background_tasks 수를 세션별로 남겨 도우미가 ps로 못 보는 작업도 알게 하고, 그것을 알리지 않는 StopFailure 뒤에는 모름으로 둔다."""
+        state = State(self.state_dir)
+        for payload, tasks in (({'hook_event_name': 'Stop', 'background_tasks': [{'type': 'mcp_task'}]}, 1),
+                               ({'hook_event_name': 'StopFailure', 'error': 'server_error'}, None)):
+            stdin = io.StringIO(json.dumps(dict(payload, session_id='abc-123')))
+            with self.subTest(tasks=tasks), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen'), patch('sys.stdin', stdin):
+                refresh_hook.hook()
+
+                self.assertEqual(state.load('tasks-' + session_key('abc-123'))['tasks'], tasks)
 
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""
@@ -169,6 +239,17 @@ class HookTests(unittest.TestCase):
         self.assertEqual((environment['CLAUDE_SWITCHER_REGISTRY_PID'],
                           environment['ACCOUNT_SWITCHER_STATE_DIR']), ('4242', str(state.root)))
 
+    def test_a_switch_starts_its_helpers_one_after_another(self):
+        """전환 분배는 세션마다 도우미를 한꺼번에 띄우지 않고 DISPATCH_GAP_SECONDS 간격으로 차례로 띄운다."""
+        stuck = [(f'session-{n}', f'S-{n}', 4240 + n, '--switch-helper') for n in range(3)]
+        steps = Mock()
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), \
+                patch('subprocess.Popen', steps.launch), patch.object(refresh_hook.time, 'sleep', steps.sleep):
+            refresh_hook.sweep(State(self.state_dir), switched_at=95)
+
+        self.assertEqual([name for name, *_ in steps.mock_calls], ['launch', 'sleep', 'launch', 'sleep', 'launch'])
+        self.assertEqual(steps.sleep.call_args.args, (refresh_hook.DISPATCH_GAP_SECONDS,))
+
     def test_only_a_new_committed_switch_dispatches_sessions_once(self):
         state = State(self.state_dir)
         with patch.object(refresh_hook.time, 'time', return_value=100), patch.object(refresh_hook, 'sweep') as scan:
@@ -180,13 +261,49 @@ class HookTests(unittest.TestCase):
             refresh_hook.dispatch_switch(state)
             scan.assert_called_once_with(state, switched_at=95)
 
+    def test_a_torn_or_odd_sweep_record_still_starts_the_watcher(self):
+        """sweep.json이 비거나 잘렸거나 at이 숫자가 아니거나 미래면 기한이 지난 것으로 보고 감시를 띄운 뒤 기록을 고쳐 쓴다."""
+        state = State(self.state_dir)
+        for raw in ('', '{"at": 17', '{"at": "x"}', json.dumps({'at': time.time() + 3600})):
+            with self.subTest(raw=raw), patch('subprocess.Popen') as popen:
+                (state.root / 'sweep.json').write_text(raw)
+
+                START_WATCHER_IF_DUE(state)
+
+                self.assertEqual(popen.call_args.args[0][2:], ['--sweep'])
+                self.assertLessEqual(state.load('sweep')['at'], time.time())
+
+    def test_a_watcher_start_failure_does_not_stop_the_helpers(self):
+        """감시를 띄우다 실패해도 그 턴 끝의 재시작 도우미는 띄우고, 실패는 기록에 남긴다."""
+        with patch.object(refresh_hook, 'start_watcher_if_due', side_effect=OSError('fork failed')), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual(popen.call_args.args[0][-3:], ['--helper', 'abc-123', 'S-1'])
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_error:OSError')
+
+    def test_a_torn_scan_record_does_not_stop_dispatching_a_switch(self):
+        """session_scan.json이 비어도 새 전환을 분배하고, 분배한 전환을 기록해 다시 분배하지 않는다."""
+        state = State(self.state_dir)
+        state.save('session_refresh', {'since': 95, 'notify_sessions': True})
+        (state.root / 'session_scan.json').write_text('')
+        with patch.object(refresh_hook.time, 'time', return_value=100), \
+                patch.object(refresh_hook, 'sweep', return_value=[]) as scan:
+            refresh_hook.dispatch_switch(state)
+            refresh_hook.dispatch_switch(state)
+
+        scan.assert_called_once_with(state, switched_at=95)
+        self.assertEqual(state.load('session_scan'), {'since': 95})
+
     def test_failed_spawn_does_not_consume_sweep_interval(self):
         state = State(self.state_dir)
         with patch('subprocess.Popen', side_effect=[OSError('temporarily unavailable'), Mock()]) as spawn:
             with self.assertRaises(OSError):
-                SWEEP_IF_DUE(state)
+                START_WATCHER_IF_DUE(state)
             self.assertFalse(state.load('sweep'))
-            SWEEP_IF_DUE(state)
+            START_WATCHER_IF_DUE(state)
             self.assertEqual(spawn.call_count, 2)
             self.assertTrue(state.load('sweep'))
 
@@ -226,13 +343,13 @@ class HookTests(unittest.TestCase):
         self.assertEqual(json.loads((state.root / refresh_hook.LOG).read_text())['outcome'], 'third')
         self.assertEqual(json.loads((state.root / (refresh_hook.LOG + '.1')).read_text())['outcome'], 'second')
 
-    def test_turn_ends_start_a_sweep_at_most_once_a_minute(self):
-        """어느 세션이든 턴이 끝나면 멈춘 세션 찾기를 띄우되 1분에 한 번만 띄운다."""
+    def test_turn_ends_start_a_watcher_at_most_once_a_minute(self):
+        """감시 프로세스가 없으면 어느 세션이든 턴이 끝날 때 감시를 띄우되 1분에 한 번만 띄운다."""
         state = State(self.state_dir)
         with patch('subprocess.Popen') as popen, \
                 patch.object(refresh_hook.time, 'time', side_effect=[100, 130, 161]):
             for _ in range(3):
-                SWEEP_IF_DUE(state)
+                START_WATCHER_IF_DUE(state)
         self.assertEqual([call.args[0][2:] for call in popen.call_args_list],
                          [['--sweep'], ['--sweep']])
 
@@ -250,17 +367,118 @@ class HookTests(unittest.TestCase):
         self.assertEqual((result, json.loads(log)['outcome']), (0, 'config_error:terminal'))
 
     def test_an_unreadable_settings_file_is_not_logged_as_a_terminal_error(self):
-        """설정 파일을 못 읽으면 다른 훅 오류처럼 조용히 넘기고, 터미널 이름 오류로 기록하지 않는다."""
-        # given
+        """설정 파일을 못 읽으면 다른 훅 오류처럼 예외 이름을 남기고, 터미널 이름 오류로 기록하지 않는다."""
         state = State(self.state_dir)
         (state.root / 'config.json').write_text('{"terminal": ')
         with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), \
                 patch('subprocess.Popen') as popen:
-            # when
             result = refresh_hook.hook()
-        # then
+
         popen.assert_not_called()
-        self.assertEqual((result, (state.root / refresh_hook.LOG).exists()), (0, False))
+        log = (state.root / refresh_hook.LOG).read_text()
+        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:UnreadableStateFile'))
+
+    def test_a_turn_end_after_a_switch_reads_its_own_registration_without_listing_processes(self):
+        """전환 뒤 8시간 동안의 턴 끝은 ps -ax 없이 훅을 띄운 프로세스의 등록 하나로 재시작 여부를 정한다."""
+        home = Path(self.tmp.name) / 'home'
+        (home / '.claude/sessions').mkdir(parents=True)
+        parent = os.getppid()
+        started = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(parent)], capture_output=True, text=True,
+                                 check=True, env={'LC_ALL': 'C', 'TZ': 'UTC'}).stdout.strip()
+        since = time.time() - 60
+        State(self.state_dir).save('session_refresh', {'since': since, 'generation': 1, 'notify_sessions': True})
+        for started_at, launched in ((since - 600, [['--helper', 'abc-123', 'S-1']]), (since + 10, [])):
+            (home / '.claude/sessions' / f'{parent}.json').write_text(json.dumps({
+                'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
+                'startedAt': int(started_at * 1000)}))
+            with self.subTest(started_at=started_at), patch.object(refresh_hook, 'hook_ancestors') as ancestors, \
+                    patch('refresh_hook.Path.home', return_value=home), patch.object(refresh_hook, 'launch') as start, \
+                    patch('sys.stdin', io.StringIO('{"session_id":"abc-123"}')):
+                refresh_hook.hook()
+
+                ancestors.assert_not_called()
+                self.assertEqual([call.args[0] for call in start.call_args_list], launched)
+                if launched:
+                    self.assertEqual(start.call_args.args[1]['CLAUDE_SWITCHER_REGISTRY_PID'], str(parent))
+
+    def test_a_turn_end_reads_the_transcript_once(self):
+        """턴 끝 훅은 한도 멈춤과 끊김을 대화 기록 끝을 한 번 거꾸로 읽어 함께 판단한다."""
+        home = Path(self.tmp.name).resolve() / 'home'
+        transcript = home / '.claude/projects/p/abc-123.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}) + '\n')
+        payload = {'session_id': 'abc-123', 'hook_event_name': 'Stop', 'transcript_path': str(transcript)}
+        with patch.object(refresh_hook, 'last_message', refresh.last_message), \
+                patch.object(refresh, 'transcript_lines', wraps=refresh.transcript_lines) as reads, \
+                patch('refresh_hook.Path.home', return_value=home), patch('sys.stdin', io.StringIO(json.dumps(payload))), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub()), patch('subprocess.Popen'):
+            refresh_hook.hook()
+
+        self.assertEqual(reads.call_count, 1)
+
+    def test_torn_switch_records_do_not_stop_resuming_an_interrupted_turn(self):
+        """전환 기록이나 이 세션의 영수증이 비거나 잘려도 잠자기로 끊긴 턴의 이어하기 도우미는 띄운다."""
+        home = Path(self.tmp.name) / 'home'
+        (home / '.claude/projects/p').mkdir(parents=True)
+        (home / '.claude/sessions').mkdir(parents=True)
+        transcript = home / '.claude/projects/p/abc-123.jsonl'
+        transcript.write_text(json.dumps({'type': 'assistant', 'isApiErrorMessage': True, 'error': 'server_error',
+                                          'apiError': 'computer_slept', 'message': {'content': []}}) + '\n')
+        parent = os.getppid()
+        started = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(parent)], capture_output=True, text=True,
+                                 check=True, env={'LC_ALL': 'C', 'TZ': 'UTC'}).stdout.strip()
+        (home / '.claude/sessions' / f'{parent}.json').write_text(json.dumps({
+            'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
+            'startedAt': int(time.time() * 1000)}))
+        state = State(self.state_dir)
+        receipt = state.root / (refresh_hook.receipt_name('abc-123', 'S-1') + '.json')
+        switch = json.dumps({'since': time.time() - 60, 'generation': 1, 'notify_sessions': True})
+        for switch_record, receipt_record in (('', '{}'), (switch, '{')):
+            (state.root / 'session_refresh.json').write_text(switch_record)
+            receipt.write_text(receipt_record)
+            payload = {'session_id': 'abc-123', 'transcript_path': str(transcript)}
+            with self.subTest(switch_record=switch_record, receipt_record=receipt_record), \
+                    patch.object(refresh_hook, 'switch_pending', refresh.switch_pending), \
+                    patch.object(refresh_hook, 'last_message', refresh.last_message), \
+                    patch('refresh_hook.Path.home', return_value=home), patch.object(refresh_hook, 'launch') as start, \
+                    patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                refresh_hook.hook()
+
+                self.assertEqual([call.args[0] for call in start.call_args_list], [['--resume', 'abc-123', 'S-1']])
+
+    def test_an_unavailable_registration_starts_no_helper_and_is_logged(self):
+        """훅이 등록에서 자기 세션을 확인하지 못하면 15초 뒤 session_ended로 끝날 도우미를 띄우지 않고 이유를 남긴다."""
+        unavailable = SessionUnavailable('Waiting for the source process registration')
+        with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=unavailable)), turn_ended_with(SLEPT), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        popen.assert_not_called()
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_unavailable:Waiting for the source process registration')
+
+    def test_a_failed_process_list_still_starts_the_resume_helper(self):
+        """ps -ax가 실패해도 끊긴 턴의 이어하기 도우미는 프로세스 줄 없이 띄우고, 실패를 남긴다."""
+        with patch.object(refresh_hook, 'hook_ancestors', side_effect=subprocess.TimeoutExpired('/bin/ps', 3)), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub()), turn_ended_with(SLEPT), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual([call.args[0][-3] for call in popen.call_args_list], ['--resume'])
+        self.assertNotIn('CLAUDE_SWITCHER_ANCESTORS', popen.call_args.kwargs['env'])
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_error:TimeoutExpired')
+
+    def test_a_hook_error_is_logged_by_its_name(self):
+        """훅이 상태 파일을 못 읽는 등 다른 이유로 도우미를 못 띄우면 그 예외 이름을 남기고 턴은 그대로 끝낸다."""
+        stub = restart_stub(needed=True)
+        stub.return_value.pending.side_effect = OSError('Resource temporarily unavailable')
+        with patch.object(refresh_hook, 'SelfRestart', stub), patch('subprocess.Popen') as popen:
+            result = refresh_hook.hook()
+
+        popen.assert_not_called()
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:OSError'))
 
     def test_the_helper_gets_the_terminal_the_hook_chose(self):
         """훅이 고른 터미널 이름을 도우미에 넘겨, 그 사이 설정이 바뀌어도 둘이 같은 터미널을 쓴다."""
@@ -282,6 +500,134 @@ class HookTests(unittest.TestCase):
             refresh_hook.hook()
         # then
         popen.assert_not_called()
+
+
+class WatcherTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = State(Path(tmp.name) / 'state')
+        self.clock = 0.0
+        monotonic = patch.object(refresh_hook.time, 'monotonic', lambda: self.clock)
+        monotonic.start()
+        self.addCleanup(monotonic.stop)
+
+    def watch(self, wakes, *, on_wake=None):
+        """watch_switches on a fake clock for the given number of waits, each running out its timeout;
+        another process claims the watch at the last one."""
+        waits = []
+
+        def wait(timeout):
+            self.clock += timeout
+            if on_wake:
+                on_wake()
+            waits.append(timeout)
+            if len(waits) == wakes:
+                self.state.save(refresh_hook.WATCH, {'pid': os.getpid() + 1})
+        with patch.object(refresh_hook, 'folder_changes', lambda folder: nullcontext(wait)):
+            refresh_hook.watch_switches(self.state)
+
+    def hold_watch(self, record):
+        """A running watcher: its lock and the record it wrote."""
+        if record is not None:
+            self.state.save(refresh_hook.WATCH, record)
+        watch = self.state.lock('switch-watch')
+        watch.__enter__()
+        self.addCleanup(watch.__exit__, None, None, None)
+
+    def test_the_watcher_starts_helpers_for_stopped_sessions_every_minute(self):
+        """모든 세션이 쉬어 턴 끝이 없어도 감시 프로세스가 1분마다 멈춘 세션을 찾아 도우미를 띄운다."""
+        stuck = [('fixture', 'S-9', 4242, '--resume')]
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), \
+                patch('subprocess.Popen') as popen:
+            self.watch(3)
+
+        self.assertEqual([call.args[0][-3:] for call in popen.call_args_list],
+                         [['--resume', 'fixture', 'S-9']] * 3)
+        self.assertEqual(self.clock, 3 * refresh_hook.SWEEP_SECONDS)
+
+    def test_a_watcher_lets_go_once_a_newer_one_claims_the_watch(self):
+        """새 감시 프로세스가 자리를 청하면 지금 감시 프로세스는 감시를 놓고 끝난다."""
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=[]):
+            self.watch(1)
+
+        with self.state.lock('switch-watch'):
+            pass
+
+    def test_a_turn_end_replaces_a_watcher_that_is_old_or_runs_older_code(self):
+        """턴 끝은 감시 프로세스가 없거나, 1시간 넘게 돌았거나, 그 뒤 코드가 바뀌었을 때만 새 감시를 띄운다."""
+        now = time.time()
+        fresh = {'pid': 1, 'started': now - 60, 'code': refresh_hook.code_version()}
+        cases = [(fresh, 0), (dict(fresh, started=now - refresh_hook.WATCH_REPLACE_SECONDS - 1), 1),
+                 (dict(fresh, code=0), 1), (None, 1)]
+        for record, launched in cases:
+            with self.subTest(record=record), patch('subprocess.Popen') as popen:
+                (self.state.root / 'sweep.json').unlink(missing_ok=True)
+                (self.state.root / (refresh_hook.WATCH + '.json')).unlink(missing_ok=True)
+                with self.state.lock('switch-watch'):
+                    if record is not None:
+                        self.state.save(refresh_hook.WATCH, record)
+
+                    refresh_hook.start_watcher_if_due(self.state)
+
+                self.assertEqual([call.args[0][2:] for call in popen.call_args_list], [['--sweep']] * launched)
+
+    def test_a_sweep_sweeps_once_when_the_watcher_keeps_the_watch(self):
+        """자리를 청해도 놓지 않는 이전 코드의 감시 프로세스가 있으면 한 번 찾고 끝나며, 다음 턴 끝이 다시 청하게 한다."""
+        self.hold_watch(None)
+        stuck = [('fixture', 'S-9', 4242, '--helper')]
+        with patch.object(refresh_hook, 'WATCH_HANDOVER_SECONDS', 0), \
+                patch.object(refresh_hook, 'state_dir', return_value=self.state.root), \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), patch('subprocess.Popen') as popen:
+            refresh_hook.run_sweep()
+
+            refresh_hook.start_watcher_if_due(self.state)
+
+        self.assertEqual([call.args[0][2:] for call in popen.call_args_list],
+                         [['--helper', 'fixture', 'S-9'], ['--sweep']])
+
+    def test_a_failed_watch_step_is_logged_once_and_tried_again(self):
+        """감시 단계가 실패하면 기록을 남기고 다음 주기에 다시 하며, 같은 실패가 이어져도 한 번만 남긴다."""
+        sweeps = Mock(side_effect=[OSError('cmux timed out'), OSError('cmux timed out'), []])
+        with patch.object(refresh_hook, 'sweep', sweeps):
+            self.watch(3)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertEqual((log, sweeps.call_count), (['watch_error:OSError'], 3))
+
+    def test_the_watcher_reaps_helpers_that_ended(self):
+        """끝난 도우미는 감시 프로세스가 거둬 <defunct>로 남지 않는다."""
+        helpers = []
+
+        def start(arguments, environment):
+            helpers.append(subprocess.Popen(['/usr/bin/true']))
+            return helpers[-1]
+
+        def ended():
+            if helpers[0].returncode is None:
+                queue = select.kqueue()
+                with suppress(ProcessLookupError):  # ended already
+                    queue.control([select.kevent(helpers[0].pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD,
+                                                 select.KQ_NOTE_EXIT)], 1, 5)
+                queue.close()
+        stuck = iter([[('fixture', 'S-9', 4242, '--resume')], []])
+        with patch.object(refresh_hook, 'stuck_sessions', side_effect=lambda *args, **kwargs: next(stuck)), \
+                patch.object(refresh_hook, 'launch', side_effect=start):
+            self.watch(2, on_wake=ended)
+
+        self.assertEqual(helpers[0].returncode, 0)
+
+    def test_a_saved_state_file_wakes_the_watcher_at_once(self):
+        """상태 파일이 저장되면 감시 프로세스가 기다리는 시간과 관계없이 바로 깨어난다."""
+        saved = threading.Timer(.05, self.state.save, ('session_refresh', {'since': 1}))
+        with refresh_hook.folder_changes(self.state.root) as wait:
+            started = time.monotonic_ns()
+            saved.start()
+            wait(5)
+            waited = (time.monotonic_ns() - started) / 1e9
+        saved.join()
+
+        self.assertLess(waited, 2)
 
 
 if __name__ == '__main__':

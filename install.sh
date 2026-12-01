@@ -40,6 +40,19 @@ log "Brewfile 기반 패키지 설치 (시간이 걸립니다)"
 brew bundle --file="$REPO_DIR/mac/Brewfile"
 ok "Brewfile 완료"
 
+# Claude 계정 전환기 서비스·Stop 훅·zsh 관리 실행기는 python@3.14로 돈다. 다른 formula의 의존성으로만
+# 남으면 brew autoremove가 지워 셋이 함께 멈추므로 직접 설치로 표시한다. 이미 있으면 업그레이드하지 않는다:
+# 새 버전은 실행 파일 서명이 달라져 전환기 Keychain 보관본을 다시 승인해야 한다.
+if brew list --versions python@3.14 >/dev/null 2>&1; then
+  if brew tab --installed-on-request python@3.14 >/dev/null; then
+    ok "python@3.14: 직접 설치로 표시"
+  else
+    warn "python@3.14를 직접 설치로 표시하지 못했습니다: brew tab --installed-on-request python@3.14"
+  fi
+else
+  brew install python@3.14
+fi
+
 # ---- 2. Oh My Zsh + zsh 플러그인 ----
 log "Oh My Zsh 설치 확인"
 if [ ! -d "$HOME/.oh-my-zsh" ]; then
@@ -159,7 +172,10 @@ fi
 
 # ---- 5. Codex 설정 ----
 log "~/.codex/ 설정 symlink"
-mkdir -p "$HOME/.codex/skills" "$HOME/.codex/rules"
+mkdir -p "$HOME/.codex/skills" "$HOME/.codex/rules" "$HOME/.local/bin"
+
+# codex는 회사 우선 계정 자동 전환 실행기로 연다. 실제 CLI는 /opt/homebrew/bin/codex다.
+link_file "$REPO_DIR/codex/account-switcher/launcher.py" "$HOME/.local/bin/codex"
 
 for f in AGENTS.md hooks.json; do
   link_file "$REPO_DIR/codex/$f" "$HOME/.codex/$f"
@@ -211,9 +227,10 @@ cat <<'EOF'
 
 요약:
   - 새 터미널 열기 또는 `source ~/.zshrc` 실행
-  - Claude Code / Codex CLI 로그인
+  - Claude Code / Codex CLI 로그인 (Codex는 회사와 개인을 따로)
       claude login
       codex login
+      CODEX_ACCOUNT=personal codex login
   - 기본 설치 외 앱 (mac/setup-notes.md 참고):
       Scroll Reverser, Maccy, Karabiner-Elements,
       Rectangle, Obsidian, KakaoTalk

@@ -2,7 +2,6 @@ import hashlib
 import socket
 import tempfile
 from types import SimpleNamespace
-from urllib.error import URLError
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,7 +9,7 @@ from unittest.mock import Mock, patch
 from api import Anthropic, ApiError, parse_usage
 from macos import KeychainError
 import switcher
-from helpers import NOW, make_app
+from helpers import NOW, FakeConnection, make_app
 from storage import LockBusy, State, SwitcherError
 from switchcore.policy import StrictPriorityPolicy
 
@@ -93,7 +92,7 @@ class WriterConsistencyTests(unittest.TestCase):
         self.assertFalse(self.app.policy.available(reading, NOW))
 
     def test_strict_policy_cannot_commit_an_expired_reading(self):
-        reading = self.app.read_usage(self.standby, self.app.vault.read(self.standby)['oauth'], NOW)
+        reading = self.app.read_usage(self.standby, self.app.vault.read(self.standby)['oauth'], lambda: NOW)
         self.assertFalse(StrictPriorityPolicy(90, 60).available(reading, NOW + 1800))
 
     def test_early_unauthorized_standby_refreshes_once_and_active_unauthorized_fails_over(self):
@@ -112,7 +111,7 @@ class WriterConsistencyTests(unittest.TestCase):
 
     def test_definite_connect_failure_releases_rotation_reservation(self):
         api = Anthropic()
-        with patch.object(api.opener, 'open', side_effect=URLError(socket.gaierror())), \
+        with patch.object(api, 'connect', return_value=FakeConnection(connect_error=socket.gaierror())), \
                 patch.object(self.app.api, 'refresh', api.refresh), self.assertRaises(ApiError):
             self.app.refresh_inactive(self.standby, self.app.vault.read(self.standby), NOW)
         self.assertNotIn('rotation_pending', self.app.vault.read(self.standby))
@@ -120,7 +119,7 @@ class WriterConsistencyTests(unittest.TestCase):
     def test_once_apply_records_native_keychain_halt(self):
         args = SimpleNamespace(command='once', apply=True)
         with patch.object(self.app.live, 'read', side_effect=KeychainError('native unavailable')), \
-                self.assertRaises(KeychainError):
+                patch('switcher.system_awake', return_value=True), self.assertRaises(KeychainError):
             switcher.run_app_command(args, self.app.state, self.app)
         self.assertEqual(self.app.state.load('halt')['error_type'], 'KeychainError')
 
@@ -147,6 +146,7 @@ class WriterConsistencyTests(unittest.TestCase):
         saved['oauth']['expiresAt'] = 1
         self.app.vault.write(self.standby, saved)
         with patch('switcher.Path.home', return_value=self.root), \
+                patch('switcher.hook_state_dir', return_value=self.app.state.root.resolve()), \
                 patch('switcher.subprocess.run', return_value=Mock(returncode=0)):
             switcher.install_service(self.app)
         self.assertEqual(self.app.api.refreshes, 1)

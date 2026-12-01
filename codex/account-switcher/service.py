@@ -15,8 +15,8 @@ import tempfile
 import time
 
 from policy import UsageUnavailable
-from runtime import SOCKET, peer_process, prepare_home, process_start
-from state import RUNTIME, load, lock_before, request_usage
+from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
+from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, request_usage, wait_for_save
 
 
 LABEL = 'local.codex-account-switcher'
@@ -149,9 +149,18 @@ def install_registration(destination, watch):
     import plistlib  # 등록할 때만 불러 exec, 상태 명령, 감독 시작이 그 비용을 내지 않는다.
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
-    # Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
-    python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
-                  f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
+    original = destination.read_bytes() if destination.exists() else None
+    try:
+        saved = plistlib.loads(original or b'')
+    except (ValueError, plistlib.InvalidFileException):
+        saved = {}
+    # 처음 등록할 때 고른 인터프리터를 계속 쓴다. 가상환경이나 다른 PATH의 python으로 실행기를
+    # 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
+    previous = saved.get('ProgramArguments')
+    python = Path(previous[0]) if isinstance(previous, list) and previous else None
+    if python is None or not python.is_file():
+        python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
+                      f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
     if not python.is_file():
         python = Path(sys.executable)
     configuration = {
@@ -165,13 +174,8 @@ def install_registration(destination, watch):
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
-    already_loaded = replace_loaded = False
-    original = destination.read_bytes() if destination.exists() else None
+    replace_loaded = False
     if registered.returncode == 0:
-        try:
-            saved = plistlib.loads(original or b'')
-        except (FileNotFoundError, ValueError, plistlib.InvalidFileException):
-            saved = {}
         output = registered.stdout if isinstance(registered.stdout, str) else ''
         match = re.search(r'^\s*arguments = \{\n(.*?)^\s*\}', output, re.M | re.S)
         arguments = [line.strip() for line in match[1].splitlines() if line.strip()] if match else saved.get('ProgramArguments')
@@ -190,22 +194,19 @@ def install_registration(destination, watch):
                 if result.returncode:
                     raise UsageUnavailable(f'Could not start the stopped supervisor: {refusal(result)}')
             return
-        if already_loaded and (not inactive or job_pid(output)):
+        if not inactive or job_pid(output):
             # Reload only once launchd reports that the existing supervisor has exited.
             if not pending.exists():
                 pending.touch(mode=0o600)
             if watch and job_pid(output):
                 start_reload_watcher(pending)
-            if saved == configuration:
-                return
-        else:
-            already_loaded = False
-            replace_loaded = True
-            if not saved:
-                raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
+            if saved != configuration:
+                publish_registration(destination, plistlib.dumps(configuration))
+            return
+        replace_loaded = True
+        if not saved:
+            raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
     publish_registration(destination, plistlib.dumps(configuration))
-    if already_loaded:
-        return
     removed = False
     try:
         if replace_loaded:
@@ -237,6 +238,19 @@ def refusal(result):
     return reason
 
 
+def stop_service():
+    """감독을 내리고 공유 서버를 drain하며 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
+    target = f'gui/{os.getuid()}/{LABEL}'
+    registration = service_plist()
+    registration.with_suffix('.reload-pending').unlink(missing_ok=True)
+    if job_status(target).returncode == 0:
+        result = launchctl('bootout', target)
+        if result.returncode:
+            raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
+    registration.unlink(missing_ok=True)
+    return drain_shared_server()
+
+
 def ensure(settings):
     """감독이 로그인한 공유 서버를 쓸 수 있을 때의 상태. 이미 준비돼 있고 저장소와 같은 코드로 돌면 launchctl과
     공유 홈 준비 없이 돌려준다. 코드가 바뀌었으면 등록(plist)도 바뀌었을 수 있어 등록을 확인한다."""
@@ -249,6 +263,7 @@ def ensure(settings):
     install_service(deadline=deadline)
     requested = False
     while time.monotonic() < deadline:
+        seen = file_identity(STATE_FILE)
         state = load()
         if serving(state):
             return state
@@ -258,7 +273,7 @@ def ensure(settings):
             # 첫 조회가 실패해 로그인 전인 서버는 다음 정기 조회(최대 60초)를 기다리지 않고 바로 다시 조회하게 한다.
             request_usage(RUNTIME, state, deadline)
             requested = True
-        time.sleep(0.2)
+        wait_for_save(STATE_FILE, seen, 1)
     raise UsageUnavailable(f"Automatic account service is not ready ({unready_reason(state)}); saved logins are unchanged")
 
 

@@ -35,6 +35,7 @@
 - `read_screen(pane, lines)`: 창의 마지막 줄들. 지금 못 읽으면 `TerminalUnavailable`을 낸다. 도우미는 기다리는 동안에는 이것을 「아직 준비 안 됨」으로 보고 다시 본다.
 - `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
 - `press_enter(pane)`: Enter만 누른다. 도우미는 `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때만 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
+- `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때 쓴다. 도우미는 `/exit` 뒤 zsh에 다시 띄울 명령을 넣을 때만 쓰고, 명령 앞에 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 키를 받지 않으면 `OSError`다.
 
 도우미는 입력창이 비었는지 마지막으로 확인한 직후에 `submit`을 부른다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남는다. 넣는 글은 코드 상수(`/restart`와 이어하기 지시)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다.
 
@@ -83,7 +84,7 @@ Codex 감독을 다시 띄워도 공유 서버와 열린 대화는 그대로다(
 3. 로컬 설정에 그 이름을 쓴다.
 4. `tests/`에 테스트를 더하고 아래 명령으로 확인한다.
 
-예를 들어 tmux 터미널은 이런 모양이 된다. 세 메서드의 tmux 명령은 직접 정하고 시험해야 한다.
+예를 들어 tmux 터미널은 이런 모양이 된다. 각 메서드의 tmux 명령은 직접 정하고 시험해야 한다.
 
 ```python
 # switchcore/tmux.py
@@ -99,6 +100,9 @@ class TmuxTerminal:
 
     def press_enter(self, pane):
         ...  # Enter 하나. 키를 넣지 못하면 OSError
+
+    def type_keys(self, pane, keys):
+        ...  # 붙여 넣기 표시 없이 친 그대로 한 요청으로. 키를 넣지 못하면 OSError
 
 # switchcore/choices.py
 TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}

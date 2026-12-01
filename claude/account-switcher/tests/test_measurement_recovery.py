@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from measurement import Measurement, TokenTail, summarize
 from monitoring import DAY, review_if_due, start, render
 from storage import State
-from test_measurement import event, snapshot
+from test_measurement import active_plan, event, snapshot
 
 
 class MeasurementRecoveryTests(unittest.TestCase):
@@ -22,6 +22,7 @@ class MeasurementRecoveryTests(unittest.TestCase):
         self.now = time.time()
 
     def test_damaged_nested_row_is_ignored_without_losing_following_sample(self):
+        active_plan(self.state, self.now - 60)
         directory = self.state.root / 'measurements'
         directory.mkdir()
         path = directory / 'history.jsonl'
@@ -31,6 +32,7 @@ class MeasurementRecoveryTests(unittest.TestCase):
         self.assertEqual((summary['samples'], summary['quality']['malformed_rows']), (1, 1))
 
     def test_restart_after_torn_append_keeps_next_row(self):
+        active_plan(self.state, self.now - 60)
         directory = self.state.root / 'measurements'
         directory.mkdir()
         day = datetime.fromtimestamp(self.now, timezone.utc).strftime('%Y-%m-%d')

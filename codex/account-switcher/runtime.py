@@ -1,5 +1,6 @@
 """Own an isolated app-server; account changes stay in that server's memory."""
 
+import ctypes
 import os
 import hashlib
 import json
@@ -7,7 +8,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from pathlib import Path
-import resource
 import select
 import shutil
 import signal
@@ -19,9 +19,10 @@ import tempfile
 import threading
 import time
 
+from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
-from profiles import BINARY, DEFAULT_SETTINGS
-from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
+from profiles import BINARY, DEFAULT_SETTINGS, usage_account
+from rpc import REQUEST_TIMEOUT, Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
 
 
@@ -31,6 +32,14 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+SYSCTL = ctypes.CDLL(None, use_errno=True).sysctl
+SYSCTL.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                   ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+# macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
+# p_starttime(struct timeval)이다.
+KERN_PROC_PID = (1, 14, 1)
+# 자동 세션이 개인 홈(~/.codex)과 함께 쓰는 지침, 스킬, 훅, 실행 규칙이다.
+SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
 # 감독이 이만큼 안에 읽은 대상 계정 값은 로그인 직전에 다시 조회하지 않는다.
 RECENT_READING_SECONDS = 10
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
@@ -46,16 +55,18 @@ class ActivityChanged(RpcNotSent):
 
 
 def process_start(pid):
-    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다."""
+    """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다.
+
+    상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
+    sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
+    """
     if not isinstance(pid, int) or pid < 2:
         return None
-    try:
-        result = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)],
-                                capture_output=True, text=True, timeout=2, check=False,
-                                env={'LC_ALL': 'C', 'TZ': 'UTC'})
-    except (OSError, subprocess.TimeoutExpired):
+    info = ctypes.create_string_buffer(1024)
+    size = ctypes.c_size_t(len(info))
+    if SYSCTL((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    return time.asctime(time.gmtime(struct.unpack_from('q', info.raw)[0]))
 
 
 def peer_process(connection):
@@ -69,15 +80,26 @@ def peer_process(connection):
     return pid, started
 
 
-def raise_file_limit():
-    """새 Codex 프로세스의 용량을 보완하며 hard limit은 유지한다."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
-    if soft != resource.RLIM_INFINITY and soft < target:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+def drain_shared_server(path=SOCKET):
+    """소켓 상대로 확인한 공유 서버에 Codex의 drain(SIGHUP)을 요청하고 그 PID를 돌려준다.
+
+    서버는 새 턴 접수를 닫고 실행 중인 턴이 모두 끝나야 종료한다(app-server/src/lib.rs
+    ShutdownState::update, 0.170.0).
+    """
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+        pid, _ = peer_process(probe)
+        os.kill(pid, signal.SIGHUP)
+    return pid
 
 
 def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
+    if not Path(config).exists():
+        raise UsageUnavailable(f'Company configuration is missing: {config}')
     home = Path(home)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     home.chmod(0o700)
@@ -91,8 +113,15 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
             replacement = Path(directory) / 'config.toml'
             replacement.symlink_to(config)
             if not target.is_symlink():
-                backup = Path(tempfile.mkdtemp(prefix='previous-config-', dir=home))
-                os.link(target, backup / 'config.toml')
+                # A setting saved by an automatic session replaced the link with a file; keep the latest
+                # one and say where it went, since the company config does not have it.
+                backup = home / 'previous-config.toml'
+                backup.unlink(missing_ok=True)
+                os.link(target, backup)
+                for older in home.glob('previous-config-*'):
+                    shutil.rmtree(older)
+                print(f'[codex] An automatic session saved settings; they are now in {backup}. '
+                      f'Copy what you need into {config} (diff "{config}" "{backup}").', file=sys.stderr)
             os.replace(replacement, target)
     elif target.exists() and not target.is_symlink():
         raise UsageUnavailable(f'Cannot link shared configuration over {target}')
@@ -112,11 +141,16 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
             link.unlink()
     for name, source in sources.items():
         link_missing(home / name, source)
-    for name in ("AGENTS.md", "skills", "agents", "rules",
-                 "plugins", "packages", "hooks.json", ".hook-trust"):
+    for name in SHARED_ITEMS:
         target = home / name
         if not target.exists() and not target.is_symlink() and (shared / name).exists():
             link_missing(target, shared / name)
+
+
+def missing_link_targets(home=RUNTIME):
+    home = Path(home)
+    links = [home / 'config.toml', *home.glob('*.config.toml'), *(home / name for name in SHARED_ITEMS)]
+    return sorted(link.name for link in links if link.is_symlink() and not link.exists())
 
 
 def link_missing(target, source):
@@ -143,61 +177,51 @@ def preserve_server_package(binary, home):
     release = installed.parent.parent
     packages.mkdir(mode=0o700, exist_ok=True)
     current = packages / release.name
-    executables = ('codex', 'codex-code-mode-host', 'codex-exec-server')
     manifest = '.switcher-checksums.json'
 
     def identity(package):
-        result = {}
-        for name in executables:
-            path = package / 'bin' / name
-            if not path.is_file() or not os.access(path, os.X_OK) or not path.stat().st_size:
+        # 0.169.0부터 Cask의 codex-package.json이 서버가 실행하는 파일(entrypoint, execServer)을 선언한다.
+        declared = load(package / 'codex-package.json')
+        for name in {f'bin/{installed.name}', *(declared[key] for key in ('entrypoint', 'execServer')
+                                                if isinstance(declared.get(key), str))}:
+            path = package / name
+            if not path.is_file() or not os.access(path, os.X_OK):
                 return None
+        result = {}
         for path in sorted(package.rglob('*')):
             if path == package / manifest or not path.is_file():
                 continue
             info = path.stat()
+            if info.st_mode & 0o111 and not info.st_size:
+                # 길이 0인 실행 파일은 복사나 설치가 중간에 끊긴 흔적이다.
+                return None
             result[str(path.relative_to(package))] = [
                 info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
         return result
 
-    def digests(package, files):
-        result = {}
-        for name in files:
-            digest = hashlib.sha256()
-            with (package / name).open('rb') as stream:
-                for block in iter(lambda: stream.read(1 << 20), b''):
-                    digest.update(block)
-            result[name] = [digest.hexdigest(), (package / name).stat().st_mode]
-        return result
-
     cached, original = identity(current), identity(release)
     recorded = load(current / manifest)
-    expected = recorded.get('sha256')
-    if not isinstance(expected, dict):
-        expected = None
-    if original and expected and expected.keys() - original.keys():
-        original = None
-    if original and (not expected or original != recorded.get('source')):
-        expected = digests(release, original)
-    matches = cached and expected and (cached == recorded.get('cache') and expected == recorded.get('sha256')
-                                       or digests(current, cached) == expected)
-    if not matches:
-        if original is None:
-            raise UsageUnavailable(f"Codex package {release.name} has incomplete executables")
-        with tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
-            staging = Path(temporary)
-            staged = staging / "package"
-            shutil.copytree(release, staged)
-            copied = identity(staged)
-            if copied is None or digests(staged, copied) != expected or identity(release) != original:
-                raise UsageUnavailable(f"Codex package {release.name} changed during staging")
-            save({'sha256': expected, 'source': original, 'cache': identity(staged)}, staged / manifest)
-            if current.exists() or current.is_symlink():
-                current.rename(staging / 'replaced')
-            staged.rename(current)
-    elif original is not None and (recorded.get('source') != original or recorded.get('cache') != cached):
-        save({'sha256': expected, 'source': original, 'cache': cached}, current / manifest)
-
+    source = recorded.get('source')
+    # 원본이 같거나 온전하지 않거나 기록보다 파일을 잃었으면(Homebrew가 지우는 중) 기록한 그대로인 보관본을 쓴다.
+    if cached and cached == recorded.get('cache') and (
+            original is None or original == source or isinstance(source, dict) and bool(source.keys() - original.keys())):
+        return current / "bin" / installed.name
+    if original is None:
+        raise UsageUnavailable(f"Codex package {release.name} has incomplete executables")
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
+        staging = Path(temporary)
+        staged = staging / "package"
+        # APFS clonefile로 블록을 공유해 복사한다. 다른 파일 시스템이면 cp가 일반 복사로 대신한다(man cp).
+        subprocess.run(['/bin/cp', '-c', '-R', str(release), str(staged)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=True)
+        copied = identity(staged)
+        sizes = {name: info[2] for name, info in original.items()}
+        if copied is None or {name: info[2] for name, info in copied.items()} != sizes or identity(release) != original:
+            raise UsageUnavailable(f"Codex package {release.name} changed during staging")
+        save({'source': original, 'cache': copied}, staged / manifest)
+        if current.exists() or current.is_symlink():
+            current.rename(staging / 'replaced')
+        staged.rename(current)
     return current / "bin" / installed.name
 
 
@@ -235,7 +259,7 @@ def scan_request(client, method, params, deadline=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise UsageUnavailable('Idle scan budget exhausted')
-    result = client.request(method, params, timeout=min(30, remaining))
+    result = client.request(method, params, timeout=min(REQUEST_TIMEOUT, remaining))
     if time.monotonic() >= deadline:
         raise UsageUnavailable('Idle scan budget exhausted')
     return result
@@ -275,10 +299,19 @@ def all_idle(client, deadline=None, progress=None):
         return all(quiet(thread) for _, thread in loaded_threads(client, deadline))
     # Each RPC keeps its own timeout. Save the iterator between maintenance slices.
     if 'threads' not in progress:
+        busy = progress.get('busy')
+        try:
+            still_busy = busy is not None and not quiet(
+                client.request('thread/read', {'threadId': busy, 'includeTurns': False}).get('thread', {}))
+        except RpcRejected:
+            still_busy = False
+        if still_busy:
+            return False
         progress['threads'] = loaded_threads(client)
-    for _, thread in progress['threads']:
+    for thread_id, thread in progress['threads']:
         progress['observed_at'] = time.monotonic()
         if not quiet(thread):
+            progress['busy'] = thread_id
             return False
         if time.monotonic() >= deadline:
             return None
@@ -321,8 +354,12 @@ class Runtime:
         self.continuation_missing = None
         self.uncertain_continuations = {}
         self.uncertain_periods = {}
+        self.unloaded_periods = {}
+        self.rejected_continuations = {}
+        self.missing_methods = set()
         self.continuation_error = None
         self.restore_error = None
+        self.displaced_socket = None
         self.package_cleanup_error = None
         self.server_binary = None
         self.socket_connected = False
@@ -340,6 +377,7 @@ class Runtime:
         self.release_cursor = None
         self.idle_pool = None
         self.idle_job = None
+        self.busy_thread = None
         self.activity_lock = threading.Lock()
         self.activity_serial = 0
         self.continuing_thread = None
@@ -350,7 +388,9 @@ class Runtime:
         self.upgrade_busy = None
         self.continuation_path = None
         self.next_subscription_scan = 0
+        self.scanned_client = None
         self.new_subscriptions = set()
+        self.held_subscriptions = set()
         self.release_retries = {}
         self.release_progress = {}
         self.settled_threads = {}
@@ -362,7 +402,12 @@ class Runtime:
             self.load_continuations()
         except UsageUnavailable as error:
             self.continuation_error = str(error)
-        if self.socket.exists():
+        if self.socket.exists() and not self.socket.is_socket():
+            # 복원이나 수동 작업으로 생긴 파일이나 폴더는 지우지 않고 옮긴 뒤 그 자리에 새 서버를 띄운다.
+            displaced = self.socket.with_name(f'{self.socket.name}.not-socket-{time.time_ns()}')
+            self.socket.rename(displaced)
+            self.displaced_socket = str(displaced)
+        if self.socket.is_socket():
             probe = socket.socket(socket.AF_UNIX)
             try:
                 probe.settimeout(2)
@@ -372,7 +417,13 @@ class Runtime:
             else:
                 self.pid, self.pid_start = peer_process(probe)
                 self.socket_connected = True
-                self.observe_account()
+                try:
+                    self.observe_account()
+                except UsageUnavailable:
+                    # 연결한 서버의 계정만 확인하지 못했으면 실행 중과 같이 계정을 모르는 보류 상태로
+                    # 인계한다. 감독의 첫 조회가 account_error로 남긴다. 연결조차 못 하면 시작 실패다.
+                    if self.client is None:
+                        raise
                 if restore_account and self.active is None:
                     self.try_restore_account(restore_account)
                 return
@@ -403,12 +454,11 @@ class Runtime:
                     raise UsageUnavailable("Automatic Codex runtime did not start")
                 if self.socket.exists():
                     try:
-                        self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
-                                          notification=self.activity)
+                        self.client = self.connect()
                         break
                     except (ConnectionRefusedError, FileNotFoundError):
                         pass
-                time.sleep(0.1)
+                time.sleep(.01)
             self.socket_connected = True
             self.server_binary = server_binary
             if restore_account:
@@ -429,6 +479,10 @@ class Runtime:
                 self.package_cleanup_error = None
                 self.server_binary = None
 
+    def connect(self):
+        return Rpc(self.binary, self.home, self.socket, {'account/chatgptAuthTokens/refresh': self.refresh},
+                   notification=self.activity)
+
     def recover_missing_socket(self):
         if not self.socket_connected or self.socket.exists() or self.recovering_socket:
             return self.recovering_socket
@@ -445,11 +499,11 @@ class Runtime:
         requests reach every connection anyway (app-server/src/outgoing_message.rs in 0.169.0).
         """
         self.active = None
+        self.must_observe_account = False
         if self.client is None or self.client.closed:
             if self.client:
                 self.client.close()
-            self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
-                              notification=self.activity)
+            self.client = self.connect()
         response = self.client.request("account/read", {"refreshToken": False})
         self.observed_account_id = None
         if 'account' not in response:
@@ -596,8 +650,8 @@ class Runtime:
         self.upgrade_busy = thread_id
         yield quiet(thread) and not thread.get("ephemeral")
         params = {"threadId": thread_id}
-        yield not client.request("thread/backgroundTerminals/list", params)["data"]
-        yield not client.request("thread/queue/list", params)["data"]
+        yield not self.experimental_list(client.request, "thread/backgroundTerminals/list", params)
+        yield not self.experimental_list(client.request, "thread/queue/list", params)
         goal = client.request("thread/goal/get", params)["goal"]
         yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
         self.upgrade_busy = None
@@ -683,9 +737,7 @@ class Runtime:
         except (UsageUnavailable, OSError) as error:
             self.restore_error = f'{type(error).__name__}: {error}'
 
-    def refresh(self, method, params, *, cancel=None):
-        if method != "account/chatgptAuthTokens/refresh":
-            raise UsageUnavailable("Unexpected runtime request")
+    def refresh(self, params, *, cancel=None):
         previous = params.get("previousAccountId")
         for profile in self.profiles.values():
             if previous and profile.account_id == previous:
@@ -712,14 +764,22 @@ class Runtime:
             return self.client.request(method, params, timeout=remaining)
 
         if not self.release_ids:
-            if self.release_cursor or time.monotonic() >= self.next_subscription_scan:
+            # 이 연결이 구독하는 대화는 연결 중에 서버가 만든 하위 대화뿐이고 그 알림으로 모인다.
+            # loaded 전체 스캔은 놓친 구독이 없는지 연결마다 한 번만 확인한다.
+            if self.release_cursor or self.scanned_client is not self.client:
+                if not self.release_cursor:
+                    self.held_subscriptions.clear()
                 page = self.client.request('thread/loaded/list', {'cursor': self.release_cursor}, timeout=2)
                 self.release_ids.extend(page.get('data', []))
                 self.release_cursor = page.get('nextCursor')
                 if not self.release_cursor:
-                    self.next_subscription_scan = time.monotonic() + 600
+                    self.scanned_client = self.client
+            elif time.monotonic() >= self.next_subscription_scan:
+                self.release_ids.extend(self.held_subscriptions)
+                self.next_subscription_scan = time.monotonic() + 600
             with self.activity_lock:
                 self.release_ids.extend(self.new_subscriptions)
+                self.held_subscriptions |= self.new_subscriptions
                 self.new_subscriptions.clear()
             now = time.monotonic()
             self.release_ids.extend(key for key, retry in self.release_retries.items() if now >= retry)
@@ -738,11 +798,16 @@ class Runtime:
                     completed[method] = request(method, arguments)
                 return completed[method]
 
+            released = False
             try:
                 thread = inspect('thread/read', {**params, 'includeTurns': False}).get('thread', {})
-                if quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
+                # 언로드된 대화에는 놓을 구독이 없다.
+                released = thread.get('status', {}).get('type') == 'notLoaded'
+                if (not released and quiet(thread)
+                        and not self.experimental_list(inspect, 'thread/backgroundTerminals/list', params)):
                     goal = inspect('thread/goal/get', params)['goal']
-                    if (not goal or goal.get('status') == 'complete') and not inspect('thread/queue/list', params)['data']:
+                    if ((not goal or goal.get('status') == 'complete')
+                            and not self.experimental_list(inspect, 'thread/queue/list', params)):
                         @contextmanager
                         def unchanged():
                             with self.activity_lock:
@@ -752,14 +817,12 @@ class Runtime:
                         if self.activity_serial == stamp[2]:
                             with guard_request('thread/unsubscribe', unchanged):
                                 request('thread/unsubscribe', params)
+                            released = True
             except CleanupBudgetReached:
                 return False
-            except RpcRejected as error:
-                if not error.thread_missing:
-                    self.release_ids.popleft()
-                    self.release_progress.pop(thread_id, None)
-                    self.release_retries[thread_id] = time.monotonic() + 5
-                    raise
+            except RpcRejected:
+                # 서버가 대화를 내렸다는 확정 응답이라 같은 질문을 다시 보내도 결과가 같다.
+                released = True
             except (UsageUnavailable, OSError):
                 self.release_ids.popleft()
                 if time.monotonic() < deadline:
@@ -769,6 +832,8 @@ class Runtime:
             self.release_retries.pop(thread_id, None)
             self.release_ids.popleft()
             self.release_progress.pop(thread_id, None)
+            if released:
+                self.held_subscriptions.discard(thread_id)
         return not self.release_ids and not self.release_cursor and not self.release_retries
 
     def take_limit_failure(self):
@@ -782,6 +847,8 @@ class Runtime:
             turn = params.get('turn') or {}
             if method == 'turn/completed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
                 self.limit_failure = True
+            if method == 'account/updated':
+                self.must_observe_account = True
             if owner:
                 if method in ('thread/started', 'turn/completed') or (method == 'thread/status/changed'
                         and params.get('status', {}).get('type') in QUIET):
@@ -804,7 +871,8 @@ class Runtime:
     def idle_ready(self, name, tokens):
         if self.idle_job is None:
             with self.activity_lock:
-                progress = {'observed_at': time.monotonic()}
+                # 직전 검사에서 바빴던 대화가 아직 바쁘면 앞의 쉬는 대화를 처음부터 다시 읽지 않는다.
+                progress = {'observed_at': time.monotonic(), 'busy': self.busy_thread}
                 self.idle_job = {'name': name, 'tokens': tokens, 'client': self.client,
                                  'serial': self.activity_serial, 'progress': progress,
                                  'future': self.worker_pool().submit(all_idle, self.client,
@@ -818,6 +886,8 @@ class Runtime:
             self.idle_job = None
             raise
         self.idle_job = None
+        if idle is not None:
+            self.busy_thread = job['progress']['busy'] if idle is False else None
         with self.activity_lock:
             valid = (time.monotonic() - job['progress']['observed_at'] < 300
                      and job['name'] == name and job['tokens'] == tokens
@@ -836,7 +906,6 @@ class Runtime:
     def select(self, name, *, force=False, reading=None):
         if self.client.closed or self.must_observe_account:
             self.observe_account()
-            self.must_observe_account = False
         if name == self.active:
             if self.idle_job is not None and not self.idle_pending:
                 self.idle_job = None
@@ -863,6 +932,8 @@ class Runtime:
         self.observe_account()
         if self.active != old or old_id is not None and self.observed_account_id != old_id:
             return False
+        if not force and not self.is_still_idle():
+            return False
         with self.activity_lock:
             if not force and serial != self.activity_serial:
                 return False
@@ -883,7 +954,8 @@ class Runtime:
                 self.login(tokens)
             login_sent = True
             verified = self.client.request("account/rateLimits/read")
-            if verified.get("accountId") != profile.account_id:
+            owner = usage_account(verified, lambda: self.client.request("account/read", {"refreshToken": False}))
+            if owner != profile.account_id:
                 raise UsageUnavailable("Runtime account verification did not match")
             if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
                 raise UsageUnavailable('Runtime rejected the target workspace capacity')
@@ -920,6 +992,17 @@ class Runtime:
                     self.active = None
             raise
 
+    def is_still_idle(self):
+        """로그인 직전에 loaded 대화가 모두 쉬는지 2초 예산으로 다시 읽는다.
+
+        감독 연결은 TUI가 연 대화를 구독하지 않아 그 대화의 turn/started를 받지 못한다. 백그라운드
+        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다.
+        """
+        try:
+            return all_idle(self.client, deadline=time.monotonic() + 2)
+        except UsageUnavailable:
+            return False
+
     def continue_limited(self):
         """Start CONTINUE_PROMPT once on each quiet thread whose newest turn hit the usage limit.
 
@@ -952,8 +1035,12 @@ class Runtime:
                         self.continuation_missing = deque()
                         for gone in self.continued.keys() - self.continuation_seen - self.uncertain_continuations.keys():
                             self.continued.pop(gone)
-                        self.continuation_missing.extend((self.uncertain_continuations.keys() | self.followups.keys())
-                                                         - self.continuation_seen)
+                        unloaded = (self.uncertain_continuations.keys() | self.followups.keys()) - self.continuation_seen
+                        self.unloaded_periods = {key: value for key, value in self.unloaded_periods.items()
+                                                 if key in unloaded}
+                        # 언로드된 대화의 기록은 사용 주기가 바뀔 때까지 다시 읽어도 달라지지 않는다.
+                        self.continuation_missing.extend(key for key in unloaded
+                                                         if self.unloaded_periods.get(key) != self.quota_periods)
                         with self.activity_lock:
                             for gone in self.settled_threads.keys() - self.continuation_seen:
                                 self.settled_threads.pop(gone)
@@ -964,7 +1051,10 @@ class Runtime:
                             client.request('thread/read', {'threadId': gone, 'includeTurns': False})
                             if gone in self.followups:
                                 latest = newest_turn(client, gone)
-                                if latest and (latest['id'] != self.followups[gone][0] or latest['status'] == 'completed'):
+                                turn_id, account, period = self.followups[gone]
+                                # 계정의 사용 주기가 지난 기록은 다시 이어하기를 막을 일이 없다.
+                                if latest and (latest['id'] != turn_id or latest['status'] == 'completed'
+                                               or period != self.quota_periods.get(self.profile_name(account), 0)):
                                     self.followups.pop(gone)
                                     self.store_followups(gone)
                         except RpcRejected as error:
@@ -975,13 +1065,13 @@ class Runtime:
                                 if self.followups.pop(gone, None):
                                     self.store_followups(gone)
                         except UsageUnavailable:
-                            pass
+                            continue
+                        self.unloaded_periods[gone] = dict(self.quota_periods)
                         continue
                     self.continuation_missing = None
                     self.continuation_started = self.continuation_failed = False
-                    unresolved = bool(self.uncertain_continuations.keys() & self.continuation_seen)
                     self.continuation_seen.clear()
-                    if failed or unresolved:
+                    if failed:
                         raise UsageUnavailable('Some limited threads could not be continued')
                     return True
                 page = scan_request(client, 'thread/loaded/list',
@@ -1045,24 +1135,23 @@ class Runtime:
                 return
         if (not turn or self.continued.get(thread_id) == turn['id'] or turn['status'] != 'failed'
                 or (turn.get('error') or {}).get('codexErrorInfo') != 'usageLimitExceeded'):
-            if turn and turn['status'] == 'completed' and not self.continuation_changed:
-                with self.activity_lock:
-                    if not self.continuation_changed:
-                        self.settled_threads[thread_id] = (client, period)
+            if turn and turn['status'] == 'completed':
+                self.settle(thread_id, client)
             return
-        if self.continuation_changed:
-            return
-        if client.request('thread/queue/list', {'threadId': thread_id})['data']:
-            return
-        latest = newest_turn(client, thread_id)
-        if self.continuation_changed or latest != turn:
-            return
-        if client.request('thread/queue/list', {'threadId': thread_id})['data'] or self.continuation_changed:
+        if self.continuation_changed or self.rejected_continuations.get(thread_id) == [turn['id'], *period]:
             return
         goal = client.request('thread/goal/get', {'threadId': thread_id})['goal']
         # 실패한 턴이 시작되기 전에 바뀐 goal 상태는 그 턴을 멈추라는 뜻이 아니다.
         if (goal and goal['status'] not in ('active', 'usageLimited')
                 and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
+            self.settle(thread_id, client)
+            return
+        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}):
+            return
+        latest = newest_turn(client, thread_id)
+        if self.continuation_changed or latest != turn:
+            return
+        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}) or self.continuation_changed:
             return
         self.uncertain_continuations[thread_id] = turn['id']
         self.uncertain_periods[thread_id] = period
@@ -1083,6 +1172,11 @@ class Runtime:
             self.continued.pop(thread_id, None)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+            if isinstance(error, RpcRejected):
+                # 서버가 같은 실패 턴과 계정과 사용 주기로 다시 받아 줄 근거가 없다. 서버 교체(drain) 같은
+                # 일시 거절도 있어 감독 메모리에만 둔다. 새 서버나 감독 재시작 뒤에는 한 번 더 보낸다.
+                self.rejected_continuations[thread_id] = [turn['id'], *period]
+                return
             if isinstance(error, ActivityChanged):
                 return
             raise
@@ -1103,6 +1197,31 @@ class Runtime:
         계정이나 사용 주기가 바뀌기 전에는 끝난 대화를 이어 갈 일이 없다."""
         workspace = getattr(self.profiles.get(self.active), 'account_id', None)
         return [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
+
+    def experimental_list(self, request, method, params):
+        """0.169.0과 0.172.0의 실험 API 목록을 읽는다.
+
+        서버에서 그 메서드가 없어졌으면 빈 목록으로 보고 thread/read 상태와 턴 확인만으로 판단하며 상태에
+        남겨 확인이 줄었음을 알린다.
+        """
+        try:
+            return request(method, params)['data']
+        except RpcRejected as error:
+            if not error.method_missing:
+                raise
+            self.missing_methods.add(method)
+            return []
+
+    def settle(self, thread_id, client):
+        """이어할 일이 없다고 확인한 대화는 그 대화의 활동이 관측되거나 지금 계정이나 사용 주기가 바뀌기 전까지
+        다시 읽지 않는다."""
+        with self.activity_lock:
+            if not self.continuation_changed:
+                self.settled_threads[thread_id] = (client, self.continuation_period())
+
+    def profile_name(self, account):
+        """이어하기 기록의 계정(workspace ID나 그것이 없을 때의 프로필 이름)을 가진 프로필."""
+        return next((name for name, profile in self.profiles.items() if account in (name, profile.account_id)), None)
 
     @staticmethod
     def followup_key(thread_id):
