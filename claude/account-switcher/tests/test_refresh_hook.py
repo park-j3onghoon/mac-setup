@@ -212,6 +212,32 @@ class HookTests(unittest.TestCase):
 
                 self.assertEqual(state.load('tasks-' + session_key('abc-123'))['tasks'], tasks)
 
+    def test_a_turn_end_writes_the_reported_work_only_when_it_changed(self):
+        """12-01 재시작 검토 4: 턴 끝마다 작업 수 기록을 다시 써서 훅이 tempfile을 불러오고 fsync를 두 번 했다. 같은 프로세스에서 값이 그대로면 쓰지 않고, 값이 바뀌었거나 프로세스가 다시 떴으면 쓴다."""
+        state = State(self.state_dir)
+        turns = (([], 100.0, 50_000), ([], 200.0, 50_000), ([{'type': 'mcp_task'}], 300.0, 50_000),
+                 ([{'type': 'mcp_task'}], 400.0, 350_000), ([{'type': 'mcp_task'}], 500.0, None))
+        with patch.object(state, 'save', wraps=state.save) as save:
+            for tasks, now, started_at in turns:
+                refresh.note_turn_end(state, 'abc-123', {'background_tasks': tasks}, now, started_at)
+
+        self.assertEqual([call.args[1] for call in save.call_args_list],
+                         [{'at': 100.0, 'tasks': 0}, {'at': 300.0, 'tasks': 1}, {'at': 400.0, 'tasks': 1},
+                          {'at': 500.0, 'tasks': 1}])  # a process the hook could not find always writes
+
+    def test_a_turn_the_keychain_refused_to_save_the_login_of_starts_the_resume_helper(self):
+        """12-01 재시작 검토 7: 2.1.333은 갱신한 로그인을 키체인이 저장하지 못한 턴을 error invalid_request로 끝내, 훅이 이어하기 도우미를 띄우지 않았다(1분 점검이 대신 잡아 늦어짐). 그 문구면 띄우고, 다른 invalid_request에는 띄우지 않는다."""
+        unsaved = ("Could not refresh your login: can't save to the Keychain · If locked, run security "
+                   'unlock-keychain · In a sandbox, run claude outside it · Otherwise, retry, then /login')
+        for message, modes in ((unsaved, ['--resume']), ('API Error: 400 prompt is too long', [])):
+            payload = {'session_id': 'abc-123', 'hook_event_name': 'StopFailure', 'error': 'invalid_request',
+                       'last_assistant_message': message}
+            with self.subTest(modes=modes), patch.object(refresh_hook, 'SelfRestart', restart_stub()), \
+                    patch('subprocess.Popen') as popen, patch('sys.stdin', io.StringIO(json.dumps(payload))):
+                refresh_hook.hook()
+
+                self.assertEqual([call.args[0][-3] for call in popen.call_args_list], modes)
+
     def test_resume_helper_acquires_without_waiting_and_logs_result(self):
         """이어하기 도우미는 세션 잠금을 비차단으로 얻어 처리 결과를 기록한다."""
         with patch.object(refresh_hook, 'SelfRestart') as restart, \

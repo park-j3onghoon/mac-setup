@@ -70,6 +70,9 @@ LOGIN_ENDED = 'authentication_failed'
 # Claude Code 2.1.333 ends a turn whose refreshed login the Keychain refused to store (「can't save
 # to the Keychain. If locked, run `security unlock-keychain`」); a resend works once it can store.
 LOGIN_UNSAVED = 'oauth_refresh_store_refused'
+# Its StopFailure gives only error invalid_request, as for a request that fails again, and one of two
+# texts that both hold this (「Could not refresh your login: can't save to the Keychain · …」).
+LOGIN_UNSAVED_TEXT = "can't save to the Keychain"
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
@@ -117,6 +120,13 @@ WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 # bash and sh have no such key, so only a session started from zsh is relaunched.
 RELAUNCH_SHELL = 'zsh'
 KEEP_SHELL_DRAFT = '\x1bq'
+# What cmux's claude wrapper exports before it execs Claude (cmux 0.64.22 Resources/bin/cmux-claude-wrapper):
+# the hooks it adds run "${CMUX_CLAUDE_HOOK_CMUX_BIN:-cmux}", cmux keeps how the agent was launched, and
+# CMUX_CLAUDE_PID is the wrapper's own pid, which exec makes Claude's.
+CMUX_WRAPPER_VARIABLES = ('CMUX_AGENT_LAUNCH_ARGV_B64', 'CMUX_AGENT_LAUNCH_CWD',
+                          'CMUX_AGENT_LAUNCH_EXECUTABLE', 'CMUX_AGENT_LAUNCH_KIND', 'CMUX_CLAUDE_HOOK_CMUX_BIN')
+# sh exports its own pid, then execs the command in its place.
+OWN_PID_AS_CMUX_CLAUDE_PID = ['/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"']
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 # Claude Code 2.1.333 marks every usage-limit stop with this apiError and `error` rate_limit (also the
 # StopFailure hook's `error`), also when its words are not 「You've hit your … limit」 (「You're out
@@ -135,12 +145,15 @@ RESTART_REFUSED = 'Unknown command: /restart'
 BACKGROUND_REFUSAL = "Can't restart while work is running in the background"
 REMOTE_CONTROL_REFUSAL = "Can't restart while Remote Control is connected"
 OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't available")
-STOP_TASKS_CHOICE = '❯ 1. Exit and stop tasks'
+STOP_TASKS_OPTION = '1. Exit and stop tasks'  # the question's first choice, whichever it focuses
+STOP_TASKS_CHOICE = '❯ ' + STOP_TASKS_OPTION
 # The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
 # 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
-# as many items as the terminal has rows, and Esc declines it like 「Stay」 (`declineValue: "stay"`).
+# as many items as the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc
+# declines it like 「Stay」 (`declineValue: "stay"`).
 BACKGROUND_QUESTION = 'Background work is running'
 SCHEDULED_TASK = 'scheduled task'
+HIDDEN_ITEMS = '… +'
 QUESTION_LINES = 60
 DECLINE_KEY = '\x1b'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
@@ -148,6 +161,10 @@ DECLINE_KEY = '\x1b'
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
 # The note Claude Code writes when the user stops a turn with Esc, also 「… for tool use]」.
 USER_STOP = '[Request interrupted by user'
+# Local commands (/model, /mcp, /login) and their output, which Claude Code records as user entries
+# without isMeta or a prompt source (2.1.272~2.1.333 transcripts); the model answers none of them. A slash
+# command that prompts the model starts with 「<command-message>」 and comes from the human.
+LOCAL_COMMAND_PREFIXES = ('<command-name>', '<local-command-')
 # Dimmed hints Claude Code 2.1.331 puts in an empty prompt after an API error (`Tlo`); read-screen
 # returns them as plain text (2026-11-24: 「❯ Resend your message to try again」 after
 # connection_failed, the hint for every error in INTERRUPTIONS).
@@ -175,13 +192,22 @@ def session_key(session_id):
     return sha256(session_id.encode()).hexdigest()[:32]
 
 
-def note_turn_end(state, session_id, payload, now):
+def note_turn_end(state, session_id, payload, now, started_at):
     """Keep for the session's helpers how much background work Claude Code 2.1.333 reported at its turn
     end: the Stop hook's `background_tasks` also counts MCP tasks, workflows, teammates and remote
-    agents, which ps and lsof cannot see. StopFailure reports none, so after it the count is unknown."""
+    agents, which ps and lsof cannot see. StopFailure reports none, so after it the count is unknown. A
+    turn end that reports what the record of this process (its registration's startedAt, None when unknown)
+    already holds writes nothing: a write loads tempfile and syncs twice, 8~11 ms of every turn-end hook
+    (12-01 review 4). The record counts for the process as reported_tasks() reads it."""
+    name = 'tasks-' + session_key(session_id)
     tasks = payload.get('background_tasks')
-    state.save('tasks-' + session_key(session_id),
-               {'at': now, 'tasks': len(tasks) if isinstance(tasks, list) else None})
+    count = len(tasks) if isinstance(tasks, list) else None
+    record = state.load_record(name)
+    current = (type(record.get('at')) in (int, float) and type(started_at) is int
+               and record['at'] * 1000 >= started_at)
+    if current and record.get('tasks') == count:
+        return
+    state.save(name, {'at': now, 'tasks': count})
 
 
 def last_switch(state):
@@ -225,20 +251,28 @@ def input_ready(screen):
         r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
 
 
-def offers_stop_tasks(screen):
-    """True while the `/exit` question about background work ends the screen with its
-    「Enter to confirm」 hint and 「Exit and stop tasks」 selected."""
+def asks_about_background_work(screen):
+    """True while the `/exit` question about background work ends the screen with its 「Enter to confirm」
+    hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」. Its title
+    may be above the lines read, so its first choice tells it."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return STOP_TASKS_CHOICE in lines and lines[-1].startswith('Enter to confirm')
+    return (bool(lines) and lines[-1].startswith('Enter to confirm')
+            and any(line.endswith(STOP_TASKS_OPTION) for line in lines))
+
+
+def offers_stop_tasks(screen):
+    """True while the `/exit` question about background work has 「Exit and stop tasks」 selected."""
+    return asks_about_background_work(screen) and STOP_TASKS_CHOICE in [line.strip() for line in screen.splitlines()]
 
 
 def lists_scheduled_task(screen):
-    """True when the `/exit` question lists a scheduled task, or its top is off the screen."""
+    """True when the `/exit` question lists a scheduled task or may hide one: its top is off the screen, or
+    it shortens its list, which hides scheduled tasks first (12-01 review 2)."""
     lines = [line.strip() for line in screen.splitlines()]
     if BACKGROUND_QUESTION not in lines:
         return True
     start = len(lines) - lines[::-1].index(BACKGROUND_QUESTION)
-    return any(line.startswith(SCHEDULED_TASK) for line in lines[start:])
+    return any(line.startswith((SCHEDULED_TASK, HIDDEN_ITEMS)) for line in lines[start:])
 
 
 def message_text(entry):
@@ -281,12 +315,14 @@ def latest_message(projects_dir, session_id):
 
 
 def last_entry(path):
+    """The newest entry of the conversation. A compaction summary and a local command the user ran after the
+    turn (2026-11-19~21: /login and /rate-limit-options after a limit stop) say nothing of how it ended."""
     for line in transcript_lines(path):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_transcript_only(entry) or is_local_command(entry):
             continue
         if (entry.get('type') == 'assistant' or entry.get('type') == 'user' and not is_generated(entry)
                 or limit_notice(entry)):
@@ -297,14 +333,14 @@ def last_entry(path):
 def unfinished_entry(path):
     """The newest entry of a turn that ended without an answer: an interruption, a tool call or a
     request. A turn the user stopped ended on purpose. The summary compaction writes into an idle
-    session is no request, so the entry before it decides (2026-11-28~30: 8 of 9 continued sessions
-    had ended their turn before it)."""
+    session is no request, nor is a local command the user ran after a turn, so the entry before them
+    decides (2026-11-28~30: 8 of 9 continued sessions had ended their turn before a summary)."""
     for line in transcript_lines(path):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or entry.get('isCompactSummary') or entry.get('isVisibleInTranscriptOnly'):
+        if not isinstance(entry, dict) or is_transcript_only(entry) or is_local_command(entry):
             continue
         if entry.get('type') == 'user' and not is_generated(entry):
             return None if message_text(entry).startswith(USER_STOP) else entry
@@ -314,6 +350,18 @@ def unfinished_entry(path):
         if limit_notice(entry):
             return None
     return None
+
+
+def is_transcript_only(entry):
+    """The summary Claude Code writes when it compacts the conversation: shown in the transcript, it is no
+    message of the conversation."""
+    return bool(entry.get('isCompactSummary') or entry.get('isVisibleInTranscriptOnly'))
+
+
+def is_local_command(entry):
+    origin = entry.get('origin')
+    return (entry.get('type') == 'user' and not (isinstance(origin, dict) and origin.get('kind') == 'human')
+            and message_text(entry).lstrip().startswith(LOCAL_COMMAND_PREFIXES))
 
 
 def limit_notice(entry):
@@ -596,7 +644,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
     restart window passed in its sleep, and an idle session has no next turn)."""
     from macos import process_environment
-    config_home, now, found, registered = Path(config_home), time.time(), [], set()
+    config_home, now, found, registered = Path(config_home), time.time(), [], {}
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
     switching = switch_pending(state, now) if switched_at is None else None
     for path in (config_home / 'sessions').glob('*.json'):
@@ -605,7 +653,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             session_id, pid = entry['sessionId'], entry['pid']
         except (OSError, ValueError, KeyError, TypeError):  # gone or being written
             continue
-        registered.add(session_id)
+        registered.setdefault(session_id, set()).add(pid)
         if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
             continue
         try:
@@ -728,17 +776,33 @@ def stop_counts(cache, counted, session_id, transcript, prompt):
 
 def relaunches_due(state, registered, now, runner):
     """(session id, pane, shell pid, '--helper') of each session a helper exited and could not start
-    again, while its shell holds the pane. A record whose session runs again, or that stayed for
-    REFRESH_WINDOW_SECONDS, is dropped: a session the user exits later must stay closed."""
+    again, while its shell holds the pane. While the process `/exit` went to still registers the session,
+    the record waits for it to end (a sweep between the record and `/exit` dropped it, and the session
+    stayed closed: 12-01 review 1). A record is dropped once another process registers the session, once
+    the exited process outlives RESTART_TIMEOUT_SECONDS (the exit did not end it), or after
+    REFRESH_WINDOW_SECONDS: a session the user exits later must stay closed."""
     found = []
     for path in state.root.glob('relaunch-*.json'):
         record = state.load_record(path.stem)
-        if (record.get('session_id') in registered or type(record.get('at')) not in (int, float)
-                or not 0 <= now - record['at'] <= REFRESH_WINDOW_SECONDS):
+        pids = registered.get(record.get('session_id'), set())
+        exiting = record.get('pid') in pids
+        age = now - record['at'] if type(record.get('at')) in (int, float) else -1
+        if pids - {record.get('pid')} or not 0 <= age <= (RESTART_TIMEOUT_SECONDS if exiting else REFRESH_WINDOW_SECONDS):
             path.unlink(missing_ok=True)
-        elif '+' in process_state(record['shell'], runner)[0]:
+        elif not exiting and '+' in process_state(record['shell'], runner)[0]:
             found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
     return found
+
+
+def with_cmux_wrapper(command, environment):
+    """command run with what cmux's claude wrapper gave the session's process, which a command typed into
+    the shell would lose (12-01 review 9); CMUX_CLAUDE_PID becomes the new process's own pid, as the wrapper
+    sets it by exec."""
+    given = [f'{name}={environment[name]}' for name in CMUX_WRAPPER_VARIABLES if name in environment]
+    own_pid = OWN_PID_AS_CMUX_CLAUDE_PID if 'CMUX_CLAUDE_PID' in environment else []
+    if not (given or own_pid):
+        return command
+    return shlex.join(['/usr/bin/env', *given, *own_pid]) + ' ' + command
 
 
 def parent_shell(pid, runner):
@@ -1023,8 +1087,12 @@ class SelfRestart:
 
     def _run(self):
         relaunching = self.state.load_record(self.relaunching)
-        if relaunching:
+        if relaunching and self.retry(lambda: self.left(relaunching)):
             return self.start_recorded(relaunching)
+        if relaunching and self.clock() - relaunching.get('at', 0) <= RESTART_TIMEOUT_SECONDS:
+            return 'not_ready:exiting'  # the exit a helper typed may still be ending the process
+        if relaunching:  # the exit did not end the session: restart it from the start
+            self.drop_relaunch()
         pending = self.pending()
         if pending:
             return self.confirm(pending)
@@ -1202,30 +1270,37 @@ class SelfRestart:
         otherwise the helper declines it and the session stays. The command is recorded before `/exit`
         until the session runs again, so the next sweep starts it from its shell when this helper cannot
         (2026-11-29 22:06: cmux did not confirm a paste and the helper ended with an error)."""
-        from macos import process_arguments
+        from macos import process_arguments, process_environment
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
         except OSError:  # the process ended meanwhile
             return 'restart_refused:not_relaunchable'
+        try:
+            environment = process_environment(pid)
+        except OSError:  # the process ended meanwhile; the exit below finds out
+            environment = {}
         shell = self.retry(lambda: parent_shell(pid, self.runner))
         if not (command and shell):
             return 'restart_refused:not_relaunchable'
-        self.state.save(self.relaunching, {
-            'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
-            'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0})
+        command = with_cmux_wrapper(command, environment)
+        record = {'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
+                  'pid': pid, 'procStart': self.last_session['procStart'], 'startedAt': self.last_session['startedAt'],
+                  'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0}
+        self.state.save(self.relaunching, record)
         if not self.type('/exit'):
             self.drop_relaunch()
             return 'not_ready'
 
         def exited():
-            """True once the shell holds the pane, the outcome once the helper declined the question."""
-            if '+' in process_state(shell, self.runner)[0]:
+            """True once the shell holds the pane and the process left, the outcome once the helper declined the
+            question. A zsh without job control shows itself in front while Claude still exits."""
+            if '+' in process_state(shell, self.runner)[0] and self.left(record):
                 return True
             screen = self.terminal.read_screen(self.pane, QUESTION_LINES)
-            if not offers_stop_tasks(screen):
+            if not asks_about_background_work(screen):
                 return None
-            if stop_tasks and not lists_scheduled_task(screen):
+            if stop_tasks and offers_stop_tasks(screen) and not lists_scheduled_task(screen):
                 self.terminal.press_enter(self.pane)
                 return None
             self.terminal.type_keys(self.pane, DECLINE_KEY)
@@ -1233,20 +1308,42 @@ class SelfRestart:
 
         result = self.wait(exited, RESTART_TIMEOUT_SECONDS)
         if result is True:
-            return self.start_again()
+            return self.start_again(record)
         if result:  # the helper declined the question and the session stays
             self.drop_relaunch()
-        return result or 'relaunch_failed:not_exited'
+            return result
+        if not self.retry(lambda: self.left(record)):
+            # The session goes on in the process /exit went to: a later helper starts over, as before 12-01.
+            self.drop_relaunch()
+            return 'relaunch_failed:still_running'
+        return 'relaunch_failed:not_exited'
 
-    def start_again(self):
-        """Type the recorded command into the session's shell whenever the shell holds the pane, at most
-        RELAUNCH_TRIES times in all; None once the session registers, else the outcome."""
+    def left(self, record):
+        """True once the process `/exit` went to is gone: its registration removed, or its pid now another
+        process. A record from before 12-01 names none: then no live process may hold the session."""
+        if record.get('pid') is None:
+            return live_session(self.config_home, self.session_id, self.runner) is None
+        try:
+            entry = json.loads((self.config_home / 'sessions' / f"{record['pid']}.json").read_text())
+        except FileNotFoundError:
+            return True
+        except ValueError:
+            raise SessionUnavailable('Session registry temporarily unreadable') from None
+        return (entry.get('sessionId') != self.session_id
+                or process_start(record['pid'], self.runner) != record['procStart'])
+
+    def start_again(self, exit_record):
+        """Type the recorded command into the session's shell whenever the shell holds the pane and the process
+        `/exit` went to is gone, at most RELAUNCH_TRIES times in all; None once another process registers the
+        session, else the outcome. The exited process still registered is not the session started again
+        (12-01 review 3)."""
         def started():
             session = live_session(self.config_home, self.session_id, self.runner)
-            if session:
+            if session and (session['pid'], session['startedAt']) != (exit_record.get('pid'), exit_record.get('startedAt')):
                 return session
             record = self.state.load_record(self.relaunching)
-            if record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]:
+            if (record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]
+                    and self.left(record)):
                 self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + record['command'] + '\r')
                 self.state.save(self.relaunching, dict(record, tries=record['tries'] + 1))
             return None
@@ -1262,7 +1359,7 @@ class SelfRestart:
 
     def start_recorded(self, record):
         """Start the session a helper exited and could not start again, then continue it."""
-        outcome = self.start_again()
+        outcome = self.start_again(record)
         if outcome:
             return outcome
         return self.continue_restarted({'since': record['since'], 'unfinished': record['unfinished']})

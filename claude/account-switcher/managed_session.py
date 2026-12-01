@@ -290,7 +290,7 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                 child.send_signal(stopping)
             restart = handoff = None
             exit_requested = False
-            registry = None
+            registry = registry_stamp = None
             marker, marker_stamp, missed = {}, None, None
             check_at, step = 0.0, WAIT_STEP_SECONDS
             shutdown_deadline = None
@@ -314,7 +314,12 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                         marker, marker_stamp = state.load_record('session_refresh'), stamp
                     since, generation = marker.get('since'), marker.get('generation')
                     advanced = marker.get('generation', 0) > initial_generation
-                    registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
+                    # The registration changes with the session's status; parsing it every 2 seconds
+                    # undid the record cache above (12-01 review 5).
+                    registration = config_home / 'sessions' / f'{child.pid}.json'
+                    stamp = file_stamp(registration)
+                    if stamp is None or stamp != registry_stamp:
+                        registry, registry_stamp = read_json(registration), stamp
                     if restart and registry.get('sessionId') != restart.sid:
                         restart = handoff = None
                     if since is None or (not advanced and since in (initial_switch, handled_switch)):

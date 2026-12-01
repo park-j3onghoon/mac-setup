@@ -1152,7 +1152,8 @@ class SelfRestartTests(unittest.TestCase):
                 fixture = SessionFixture(Path(self.tmp.name) / str(len(tasks)))
                 record_switch(fixture.state, SWITCHED_AT)
                 fixture.transcript(user_text('정리해 줘'))
-                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5)
+                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5,
+                              int(fixture.started_at() * 1000))
                 runner = Mock(wraps=FakeRunner(fixture))
 
                 outcome = fixture.restart(runner).run()
@@ -1250,6 +1251,179 @@ class SelfRestartTests(unittest.TestCase):
             due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), RefusingRunner(fixture))
 
         self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
+
+    def test_a_sweep_while_the_session_exits_leaves_its_relaunch_record(self):
+        """12-01 재시작 검토 1: `/exit`를 넣는 사이 1분 점검이 돌면 옛 프로세스가 아직 등록돼 있어 다시 띄우기 기록을 지웠고, 도우미는 명령을 넣지 못해 세션이 꺼진 채 남았다. 기록은 그 세션을 다른 프로세스가 등록했을 때 지운다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+
+        def sweep_during_exit(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste'] and json.loads(argv[3])['text'] == '/exit':
+                with patch('refresh.time.time', return_value=fixture.clock()), \
+                        patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+                    stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(sweep_during_exit).run()
+
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed),
+                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_the_old_process_of_a_recorded_relaunch_is_not_taken_for_the_new_one(self):
+        """12-01 재시작 검토 3: `/exit`가 세션을 끝내지 못한 채 다시 띄우기 기록이 남으면, 다음 도우미가 아직 도는 옛 프로세스를 새로 뜬 프로세스로 보고 옛 계정 세션에 이어하기를 넣었다. 기록의 옛 프로세스가 아직 돌면 2분까지는 끝나기를 기다리고(아무것도 넣지 않음), 그 뒤에는 기록을 버리고 재시작부터 한다."""
+        cases = ((30, True, ('not_ready:exiting', []), True),
+                 (300, True, ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]), False),
+                 (30, False, ('not_ready:exiting', []), True))  # a record from before 12-01 names no process
+        for age, names_process, expected, kept in cases:
+            with self.subTest(age=age, names_process=names_process):
+                fixture = SessionFixture(Path(self.tmp.name) / f'{age}-{names_process}', status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = FakeRunner(fixture)
+                restart = fixture.restart(runner)
+                exited = {'pid': 101, 'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000)}
+                fixture.state.save(restart.relaunching, {
+                    'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100,
+                    **(exited if names_process else {}), 'since': SWITCHED_AT, 'unfinished': None,
+                    'at': fixture.clock() - age, 'tries': 0})
+
+                outcome = restart.run()
+
+                self.assertEqual((outcome, runner.typed), expected)
+                self.assertEqual(bool(fixture.state.load_record(restart.relaunching)), kept)
+
+    def test_a_shell_that_shows_itself_in_front_while_claude_still_exits_waits_for_the_process_to_end(self):
+        """12-01 재시작 검토 3: job control 없이 claude를 띄운 zsh는 claude가 끝나는 중에도 전면(+)으로 보여, 도우미가 아직 끝나지 않은 옛 프로세스를 다시 뜬 세션으로 받아들이고 명령을 넣지 않았다. 옛 프로세스가 사라진 뒤 명령을 넣고 새 프로세스를 기다린다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        runner.foreground = True
+
+        def exit_after_two_seconds(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste'] and json.loads(argv[3])['text'] == '/exit':
+                runner.typed.append('/exit')
+                fixture.clock.at(fixture.clock() + 2, (fixture.home / 'sessions' / '101.json').unlink)
+                return Mock(returncode=0, stdout=json.dumps({'submitted': True}))
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(exit_after_two_seconds).run()
+
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed),
+                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_an_exit_that_does_not_end_the_process_is_tried_again_from_the_start(self):
+        """12-01 재시작 검토 3: `/exit` 뒤 2분이 지나도 옛 프로세스가 돌면 다시 띄우기 기록을 버린다(사용자가 나중에 끝낸 세션을 되살리지 않고, 다음 도우미가 옛 프로세스를 새 세션으로 받지 않게). 거절로 남기지 않아 다음 도우미가 예전처럼 재시작부터 다시 한다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        runner.exit = lambda: None  # the exit does not end the process
+        runner.foreground = True  # a zsh without job control
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcomes = [fixture.restart(runner).run(), fixture.restart(runner).run()]
+
+        self.assertEqual((outcomes, runner.typed),
+                         (['relaunch_failed:still_running'] * 2, ['/restart', '/exit', '/restart', '/exit']))
+        self.assertEqual(list(fixture.state.root.glob('relaunch-*.json')), [])
+
+    def test_a_question_that_hides_part_of_its_list_is_declined(self):
+        """12-01 재시작 검토 2: 2.1.333은 `/exit` 질문 목록을 화면 높이에 맞춰 자르고 「… +N items」 한 줄로 줄이는데 예약 작업은 맨 끝이라 먼저 가려진다. 가려진 항목이 있으면 예약 작업이 있을 수 있다고 보고 「Exit and stop tasks」를 고르지 않는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=stop_tasks_question('  … +1 item'))
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+
+    def test_a_question_that_focuses_stay_is_closed(self):
+        """12-01 재시작 검토 8: 백그라운드 전환을 거절한 뒤처럼 `/exit` 질문이 「Stay」에 초점을 두면, 도우미는 그 질문을 질문으로 알아보지 못해 2분을 기다리고 질문을 열어 둔 채 끝났다. 「Exit and stop tasks」가 골라져 있지 않으면 Esc로 닫는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question().replace('  ❯ 1. Exit and stop tasks', '    1. Exit and stop tasks')
+        question = question.replace('    3. Stay', '  ❯ 3. Stay')
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed), ('not_ready:background_work', ['/exit', '\x1b'], []))
+
+    def test_a_question_taller_than_the_lines_read_is_still_declined(self):
+        """12-01 재시작 검토 8: 화면이 읽는 60줄보다 높으면 `/exit` 질문의 제목이 읽은 줄 밖으로 밀린다. 제목 없이도 선택지와 「Enter to confirm」으로 질문을 알아보고, 목록 위쪽을 못 봤으니 예약 작업이 있을 수 있다고 보고 Esc로 닫는다."""
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        question = stop_tasks_question(*(f'  shell · job {n}' for n in range(70)))
+        question = '\n'.join(question.splitlines()[-60:])
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed, runner.pressed),
+                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
+
+    def test_a_relaunched_session_keeps_what_the_cmux_wrapper_gave_its_process(self):
+        """12-01 재시작 검토 9: cmux의 claude 래퍼는 훅이 부르는 cmux 경로, 다시 띄울 실행 정보, 자기 pid(exec로 Claude의 pid)를 환경으로 넘긴다. 다시 띄우는 명령은 옛 프로세스의 이 값을 넘기고, CMUX_CLAUDE_PID는 새 프로세스의 pid가 되게 한다. 쓰던 기록은 0600 파일에만 남는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        wrapper = {'CMUX_CLAUDE_PID': '101', 'CMUX_CLAUDE_HOOK_CMUX_BIN': '/Applications/cmux.app/bin/cmux',
+                   'CMUX_AGENT_LAUNCH_KIND': 'claude', 'CMUX_AGENT_LAUNCH_EXECUTABLE': CLAUDE,
+                   'CMUX_AGENT_LAUNCH_ARGV_B64': 'LS1lZmZvcnQAbWF4AA==', 'CMUX_AGENT_LAUNCH_CWD': '/Users/me/repo',
+                   'CMUX_SURFACE_ID': SURFACE, 'TERM': 'xterm-ghostty'}
+        modes = []
+
+        def record_mode(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.input']:
+                modes.extend(oct(path.stat().st_mode & 0o777) for path in fixture.state.root.glob('relaunch-*.json'))
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]), \
+                patch('macos.process_environment', return_value=wrapper):
+            outcome = fixture.restart(record_mode).run()
+
+        command = ['/usr/bin/env', 'CMUX_AGENT_LAUNCH_ARGV_B64=LS1lZmZvcnQAbWF4AA==', 'CMUX_AGENT_LAUNCH_CWD=/Users/me/repo',
+                   f'CMUX_AGENT_LAUNCH_EXECUTABLE={CLAUDE}', 'CMUX_AGENT_LAUNCH_KIND=claude',
+                   'CMUX_CLAUDE_HOOK_CMUX_BIN=/Applications/cmux.app/bin/cmux',
+                   '/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"', CLAUDE, '--resume', SESSION, *OPTIONS]
+        self.assertEqual((outcome, runner.typed[2], modes),
+                         ('restarted_and_continued', KEEP_SHELL_DRAFT + shlex.join(command) + '\r', ['0o600']))
+
+    def test_local_command_output_after_a_finished_turn_gets_no_continue(self):
+        """12-01 재시작 검토 6: 끝난 턴 뒤에 사용자가 `/mcp` 같은 로컬 명령을 돌리면 Claude Code는 그 명령과 출력을 isMeta 없는 user 항목으로 남긴다. 모델이 답하지 않는 항목이라 끊긴 요청으로 보지 않고 `/restart`만 넣는다."""
+        fixture = self.fixture()
+        command = '<command-name>/mcp</command-name>\n<command-message>mcp</command-message>\n<command-args></command-args>'
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝났습니다.'), dict(user_text(command), uuid='m0'),
+                           dict(user_text('<local-command-stdout>Authentication successful</local-command-stdout>'), uuid='m1'))
+        runner = FakeRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_limit_stop_the_user_ran_local_commands_after_is_still_continued(self):
+        """12-01 재시작 검토 6: 한도에 멈춘 뒤 사용자가 `/login`, `/rate-limit-options` 같은 로컬 명령을 돌린 세션(2026-11-19~21 대화 기록 4개)도 한도 멈춤으로 보고, 재시작한 뒤 이어하기를 넣는다. 로컬 명령은 끊긴 요청도 아니고 한도 멈춤을 가리지도 않는다."""
+        for name, output in (('/login', 'Login successful'),
+                             ('/rate-limit-options', 'Claude Code will continue automatically at 3am.')):
+            with self.subTest(command=name):
+                fixture = SessionFixture(Path(self.tmp.name) / name.strip('/'))
+                record_switch(fixture.state, SWITCHED_AT)
+                command = f'<command-name>{name}</command-name>\n<command-message>{name[1:]}</command-message>'
+                fixture.transcript(user_text('작업해 줘'), limit_error(), dict(user_text(command), uuid='m0'),
+                                   dict(user_text(f'<local-command-stdout>{output}</local-command-stdout>'), uuid='m1'))
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
 
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""

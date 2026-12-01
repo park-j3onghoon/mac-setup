@@ -23,9 +23,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, LOGIN_ENDED,  # noqa: E402
-                     REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors,
-                     is_interruption, is_limit_error, last_message, note_turn_end, receipt_name, stuck_sessions,
-                     switch_pending)
+                     LOGIN_UNSAVED_TEXT, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded, SessionUnavailable,
+                     hook_ancestors, is_interruption, is_limit_error, last_message, note_turn_end, receipt_name,
+                     stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -47,7 +47,8 @@ DISPATCH_GAP_SECONDS = 2
 RESTART_LOG_BYTES = 1 << 20
 # Claude Code 2.1.333 StopFailure `error` values a resend can get past, and `unknown`: sleep or a lost
 # connection is server_error. invalid_request (prompt_too_long, image_error), billing and model errors fail
-# the same way again: 19 of 25 resume helpers of 2026-11-25~30 found no error entry to continue.
+# the same way again: 19 of 25 resume helpers of 2026-11-25~30 found no error entry to continue. Of
+# invalid_request only a login the Keychain refused to store is resumed (resumable_failure).
 RESUMABLE_FAILURES = frozenset({'server_error', LOGIN_ENDED, 'unknown'})
 
 
@@ -97,9 +98,10 @@ def start_helpers(payload, state):
         start_watcher_if_due(state)
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+    registration = parent_registration(session_id)
     try:
         # Claude Code lists the session's background tasks only in this payload (12-01 S-070).
-        note_turn_end(state, session_id, payload, time.time())
+        note_turn_end(state, session_id, payload, time.time(), (registration or {}).get('startedAt'))
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
     managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
@@ -124,15 +126,13 @@ def start_helpers(payload, state):
         entry = last_turn_entry(config_home / 'projects', session_id, hint)
         limited = (failed and payload.get('error') == LIMIT_FAILURE
                    or isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry))
-        interrupted = not limited and (payload.get('error', 'unknown') in RESUMABLE_FAILURES if failed
-                                       else is_interruption(entry))
+        interrupted = not limited and (resumable_failure(payload) if failed else is_interruption(entry))
         # The switch records come after the transcript: a torn one reads as no switch, and an
         # interruption is resumed all the same.
         switching = switch_pending(state, time.time())
         pending = restart.pending() if switching else {}
         if not (limited or interrupted or switching):
             return
-        registration = parent_registration(session_id)
         if registration:
             restart.last_session, restart.ancestors = registration, [registration['pid']]
         else:
@@ -178,6 +178,14 @@ def last_turn_entry(projects, session_id, hint):
         return last_message(projects, session_id, hint if hint is not None and hint.is_file() else None)
     except FileNotFoundError:
         raise SessionUnavailable('Session transcript is being replaced') from None
+
+
+def resumable_failure(payload):
+    """True when the StopFailure is one a resend gets past. 2.1.333 reports a refreshed login the Keychain
+    refused to store as invalid_request (12-01 review 7), which the sweep took up only a minute later."""
+    error, text = payload.get('error', 'unknown'), payload.get('last_assistant_message')
+    unsaved_login = error == 'invalid_request' and isinstance(text, str) and LOGIN_UNSAVED_TEXT in text
+    return error in RESUMABLE_FAILURES or unsaved_login
 
 
 def parent_registration(session_id):

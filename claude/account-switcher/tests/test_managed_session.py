@@ -14,7 +14,7 @@ from managed_session import (Handoff, claim_continuation, finish_receipt, main, 
                              run_session, resume_options, switch_target, wait_exit)
 from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS
 from switchcore.cmux import CmuxTerminal
-from storage import State
+from storage import State, read_json
 
 
 class ManagedSessionTests(unittest.TestCase):
@@ -350,6 +350,19 @@ class ManagedSessionTests(unittest.TestCase):
             reads = [call for call in load.call_args_list if call.args == ('session_refresh',)]
             self.assertEqual(len(reads), 4)  # at launch, first look, after the switch, at exit
 
+    def test_an_unchanged_registration_is_not_read_again(self):
+        """12-01 재시작 검토 5: 관리 실행기가 전환이 없어도 2초마다 세션 등록 파일을 열어 파싱했다. 파일이 그대로면 다시 읽지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            busy = lambda: self.register(root, status='busy', note='changed')
+            with patch('managed_session.read_json', wraps=read_json) as reads:
+                self.run_handoff(root, state, [Mock(), Mock(), busy, Mock(), Mock()])
+
+            registrations = [call for call in reads.call_args_list if Path(call.args[0]).name == '4242.json']
+            self.assertEqual(len(registrations), 3)  # first look, after the change, at exit
+
     def test_a_session_without_its_first_message_is_looked_up_again_only_when_its_registration_changes(self):
         """첫 메시지가 없어 인계 대상이 아닌 세션은 2초마다 대상을 다시 찾지 않고, 등록이 바뀌면 그때 다시 찾는다."""
         with tempfile.TemporaryDirectory() as directory:
@@ -474,6 +487,33 @@ class ManagedSessionTests(unittest.TestCase):
                     self.assertIsNotNone(switch_target(4242, 9, 11, home))
                 log.write_text('{"type":"system"}')
                 self.assertIsNone(switch_target(4242, 9, 11, home))
+
+    def test_a_turn_ended_before_an_idle_compaction_or_a_local_command_needs_no_recovery(self):
+        """12-01 재시작 검토 6: 쉬는 동안 자동 압축된 대화는 마지막 항목이 압축 요약(isMeta 없는 user)이고, 끝난 턴 뒤에 `/mcp` 같은 로컬 명령을 돌린 대화는 그 명령과 출력이 마지막 user 항목이라 인계 뒤 복구 지시를 받았다. 그 앞의 끝난 턴으로 판단한다."""
+        sid = 'a828b6ac-3183-4bc2-a662-ab93319eb565'
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / 'sessions').mkdir()
+            project = home / 'projects' / 'project'
+            project.mkdir(parents=True)
+            (home / 'sessions/4242.json').write_text(json.dumps({'sessionId': sid, 'pid': 4242, 'startedAt': 10000,
+                                                                 'kind': 'interactive', 'status': 'idle', 'cwd': directory}))
+            end = {'type': 'assistant', 'uuid': 'a0', 'message': {'stop_reason': 'end_turn', 'content': []}}
+            boundary = {'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'}
+            summary = {'type': 'user', 'uuid': 'c0', 'isCompactSummary': True, 'isVisibleInTranscriptOnly': True,
+                       'message': {'role': 'user', 'content': 'This session is being continued from a previous conversation.'}}
+            command = {'type': 'user', 'uuid': 'm0', 'message': {
+                'role': 'user', 'content': '<command-name>/mcp</command-name>\n<command-message>mcp</command-message>'}}
+            output = {'type': 'user', 'uuid': 'm1', 'message': {
+                'role': 'user', 'content': '<local-command-stdout>Authentication successful</local-command-stdout>'}}
+            for after in ((boundary, summary), (command, output)):
+                with self.subTest(after=after[-1]['uuid']):
+                    (project / (sid + '.jsonl')).write_text(''.join(json.dumps(entry) + '\n' for entry in (end, *after)))
+
+                    with patch('managed_session.process_children', return_value={}):
+                        target = switch_target(4242, 9, 11, home)
+
+                    self.assertFalse(target.unfinished)
 
     def test_only_unfinished_work_gets_the_recovery_prompt(self):
         cases = [('busy', None, False, True), ('idle', None, False, False), ('busy', 'end_turn', False, False),
