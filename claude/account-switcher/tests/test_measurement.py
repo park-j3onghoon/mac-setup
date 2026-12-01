@@ -183,6 +183,61 @@ class TokenTailTests(unittest.TestCase):
         self.assertEqual(counts['requests'], 1)
 
 
+class ColdTranscriptTests(unittest.TestCase):
+    """측정 중 지금 쓰이지 않는 과거 대화 기록은 드물게 확인하고, 세션 레지스트리에 다시 올라온 대화만 바로 본다."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.projects, self.sessions = root / 'projects', root / 'sessions'
+        (self.projects / 'project').mkdir(parents=True)
+        self.sessions.mkdir()
+        self.now = time.time()
+        self.old = self.projects / 'project' / 'old-session.jsonl'
+        self.old.write_text(json.dumps(event('a', self.now - 9000)) + '\n')
+        os.utime(self.old, (self.now - 9000, self.now - 9000))
+        self.tail = TokenTail(self.projects, self.now)
+        self.tail.sample(self.now)
+
+    def stats_of_old(self, at):
+        old, stat = self.old, Path.stat
+        with patch.object(Path, 'stat', autospec=True,
+                          side_effect=lambda path, **kwargs: stat(path, **kwargs)) as stats:
+            result = self.tail.sample(at)
+        return sum(call.args[0] == old for call in stats.call_args_list), result
+
+    def test_transcript_of_no_live_session_is_checked_every_half_hour(self):
+        """레지스트리에 없는 대화의 오래된 기록은 2분이 아니라 30분마다 stat한다."""
+        checks = [self.stats_of_old(self.now + offset)[0] for offset in (130, 600, 1810)]
+
+        self.assertEqual(checks, [0, 0, 1])
+
+    def test_folders_of_quiet_sessions_wait_for_the_full_rescan(self):
+        """레지스트리에 없는 대화의 subagents 폴더는 표본마다 stat하지 않고 30분마다의 전체 재탐색에서만 본다."""
+        agents = self.projects / 'project' / 'old-session' / 'subagents'
+        agents.mkdir(parents=True)
+        self.tail.sample(self.now + 1)
+        stat = Path.stat
+        with patch.object(Path, 'stat', autospec=True,
+                          side_effect=lambda path, **kwargs: stat(path, **kwargs)) as stats:
+            self.tail.sample(self.now + 60)
+
+        self.assertNotIn(agents, [call.args[0] for call in stats.call_args_list])
+
+    def test_resumed_session_is_checked_at_once_and_counted(self):
+        """과거 대화가 다시 열려 레지스트리에 오르면 다음 표본에서 바로 그 기록의 새 요청을 센다."""
+        (self.sessions / '4242.json').write_text(json.dumps({'pid': 4242, 'sessionId': 'old-session'}))
+        with self.old.open('a') as stream:
+            stream.write(json.dumps(event('b', self.now + 50)) + '\n')
+        os.utime(self.old, (self.now + 50, self.now + 50))
+
+        checks, result = self.stats_of_old(self.now + 60)
+
+        self.assertEqual(checks, 1)
+        self.assertEqual(result['by_model']['claude-opus-5-5']['requests'], 1)
+
+
 class QuotaDeltaTests(unittest.TestCase):
     def test_delta_and_duration_are_actual_observations(self):
         d = quota_deltas(snapshot(NOW, 70), snapshot(NOW + 63, 76, reset=NOW + 5000.4))[0]

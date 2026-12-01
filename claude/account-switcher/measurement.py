@@ -25,10 +25,17 @@ MARKER_OVERLAP = max(map(len, USAGE_MARKERS)) - 1
 MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
 SAMPLE_BYTES = 8 << 20
 SAMPLE_SECONDS = .25
+LIVE_COLD_SECONDS = 120  # a quiet transcript of a session in ~/.claude/sessions
+IDLE_COLD_SECONDS = 1800  # any other old transcript, and a full directory rescan
 LATEST_ROW_BYTES = 1 << 16  # a row holds counters and readings only, a few KB
 SUMMED_GROUP_FIELDS = ('intervals', 'saturated_intervals', 'active_token_intervals', 'positive_active_intervals',
                        'opus55_only_intervals', 'positive_opus55_intervals')
 DAY_TALLIES = {}  # (path, inode, size, mtime_ns) of a day file -> its tally
+
+
+def transcript_session(path):
+    """The session a transcript belongs to: <session>.jsonl, or <session>/subagents/<agent>.jsonl."""
+    return path.parent.parent.name if path.parent.name == 'subagents' else path.stem
 
 
 class TokenTail:
@@ -36,6 +43,9 @@ class TokenTail:
 
     def __init__(self, projects, started_at=None):
         self.projects = Path(projects)
+        self.registry = self.projects.parent / 'sessions'
+        self.registry_identity = None
+        self.live = set()
         self.started_at = time.time() if started_at is None else started_at
         self.last_scan = None
         self.files = {}
@@ -54,10 +64,15 @@ class TokenTail:
         errors = 0
         while stack:
             directory = stack.pop()
+            cached = self.directories.get(directory)
+            if cached is not None and now < self.next_discovery and not self.watched(directory):
+                visited.add(directory)
+                stack.extend(cached[1])
+                paths.extend(cached[2])
+                continue
             try:
                 info = directory.stat()
                 identity = (info.st_dev, info.st_ino, info.st_mtime_ns)
-                cached = self.directories.get(directory)
                 if cached is None or cached[0] != identity or now >= self.next_discovery:
                     children, files = [], []
                     with os.scandir(directory) as entries:
@@ -77,8 +92,35 @@ class TokenTail:
                 errors += 1
         self.directories = {path: value for path, value in self.directories.items() if path in visited}
         if now >= self.next_discovery:
-            self.next_discovery = now + 600
+            self.next_discovery = now + IDLE_COLD_SECONDS
         return paths, errors
+
+    def watched(self, directory):
+        """Whether a sample looks at this folder: the projects folder, every project folder (new
+        transcripts appear there) and the folders of live sessions."""
+        parts = directory.relative_to(self.projects).parts
+        return len(parts) < 2 or parts[1] in self.live
+
+    def watch_sessions(self, now):
+        """Re-read the live sessions when ~/.claude/sessions changed, and look at once at the quiet
+        transcripts of sessions that went live: a resumed conversation appends to its old file."""
+        try:
+            identity = self.registry.stat().st_mtime_ns
+        except OSError:
+            identity = None
+        if identity == self.registry_identity:
+            return
+        self.registry_identity = identity
+        live = set()
+        for path in self.registry.glob('*.json') if identity is not None else ():
+            try:
+                live.add(read_json(path).get('sessionId'))
+            except (OSError, ValueError, SwitcherError):
+                continue
+        started, self.live = live - self.live, live
+        for path, (_, checkpoint) in self.cold.items():
+            if transcript_session(path) in started:
+                self.cold[path] = (now, checkpoint)
 
     def reset(self, now):
         self.__init__(self.projects, now)
@@ -87,6 +129,7 @@ class TokenTail:
         baseline = self.last_scan is None
         cutoff = max(self.started_at - 900, now - 7200)
         counts = defaultdict(lambda: dict.fromkeys(TOKEN_FIELDS + ('requests',), 0))
+        self.watch_sessions(now)
         paths, errors = self.discover(now)
         if not errors:
             present = set(paths)
@@ -131,7 +174,8 @@ class TokenTail:
                             checkpoint = (identity, info.st_size, bool(end and not end.endswith(b'\n')),
                                           hashlib.sha256(end).digest())
                     newly_discovered = not baseline and cold is None
-                    self.cold[path] = (now if old or newly_discovered else now + 120, checkpoint)
+                    quiet = LIVE_COLD_SECONDS if transcript_session(path) in self.live else IDLE_COLD_SECONDS
+                    self.cold[path] = (now if old or newly_discovered else now + quiet, checkpoint)
                     continue
                 if (not cold and path not in self.retry_files
                         and info.st_mtime < (self.started_at - 900 if baseline else self.last_scan - 2)):
