@@ -1,4 +1,5 @@
 """Account, quota and receipt recovery with an isolated home and local RPC fixtures."""
+from concurrent.futures import Future
 from contextlib import ExitStack
 import fcntl
 import json
@@ -524,7 +525,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertEqual((shared / 'config.toml').readlink(), fixed)
         self.assertEqual(next(shared.glob('previous-config-*/config.toml')).read_text(), 'old')
 
-    def monitor(self, saved, batches, request=None, files=None):
+    def monitor(self, saved, batches, request=None, files=None, first_usage=None):
         stop, clock = Mock(), [1000]
         stop.is_set.side_effect = [False] * len(batches) + [True]
         stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
@@ -543,8 +544,55 @@ class RuntimeStabilityTest(unittest.TestCase):
               patch.object(supervisor, 'changed_file', side_effect=lambda path: (files or {}).get(path, {})),
               patch.object(supervisor, 'poll_delay', return_value=60),
               patch.object(supervisor, 'preference', return_value=request or {}),
-              patch.object(supervisor, 'collect', side_effect=samples), patch.object(supervisor, 'save')):
-            supervisor.monitor(self.rt, self.profiles, stop, saved)
+              patch.object(supervisor, 'collect', side_effect=samples) as collect, patch.object(supervisor, 'save')):
+            supervisor.monitor(self.rt, self.profiles, stop, saved, first_usage)
+        return collect.call_count
+
+    def run_once(self, server, collect=None):
+        seen = []
+        def first_poll(runtime, profiles_, stop, state, first_usage):
+            seen.append((state.get('active'), first_usage.result(timeout=1)))
+            return False
+        with patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'collect', side_effect=collect or (lambda _: ({}, {}))), \
+                patch.object(supervisor, 'monitor', side_effect=first_poll):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), {}, profiles.DEFAULT_SETTINGS)
+        return seen
+
+    def test_adopted_account_is_recorded_before_the_first_usage_poll(self):
+        """인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 상태에 기록해 새 터미널이 바로 붙는다."""
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active='company')
+
+        self.assertEqual([active for active, _ in self.run_once(server)], ['company'])
+
+    def test_first_usage_poll_starts_while_the_shared_server_starts(self):
+        """첫 사용량 조회는 공유 서버가 뜨기를 기다리지 않고 함께 시작해, 감독의 첫 조회가 그 결과를 쓴다."""
+        collecting, overlapped = threading.Event(), []
+        def collect(_profiles):
+            collecting.set()
+            return {'company': 'fixture usage'}, {}
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active=None)
+        server.start.side_effect = lambda **kwargs: overlapped.append(collecting.wait(1))
+
+        polls = self.run_once(server, collect)
+
+        self.assertEqual(overlapped, [True])
+        self.assertEqual(polls, [(None, ({'company': 'fixture usage'}, {}))])
+
+    def test_first_poll_uses_the_early_usage_unless_a_fresh_poll_was_requested(self):
+        """감독의 첫 조회는 미리 받은 사용량을 쓰고, 그사이 들어온 직접 조회 요청은 새로 조회해 답한다."""
+        early = Future()
+        early.set_result(({'company': {'used_percent': 98, 'windows': {}, 'observed_at': 1000},
+                           'personal': {'used_percent': 2, 'windows': {}, 'observed_at': 1000}}, {}))
+        requested = {supervisor.RUNTIME / 'usage-request.json': {'requested_at': 5}}
+        for case, files, collected, active in (('early usage', None, 0, 'personal'),
+                                               ('usage requested', requested, 1, 'company')):
+            with self.subTest(case):
+                saved = {}
+
+                calls = self.monitor(saved, [{'company': 2, 'personal': 2}], files=files, first_usage=early)
+
+                self.assertEqual((calls, saved['active']), (collected, active))
 
     def test_moved_aside_socket_path_is_recorded_in_the_state(self):
         server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket='/auto/auto.sock.not-socket-1')

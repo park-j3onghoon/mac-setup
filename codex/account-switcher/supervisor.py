@@ -64,7 +64,8 @@ def check_upgrade(runtime, state):
         state.pop("upgrade_status", None)
 
 
-def monitor(runtime, profiles, stop, state):
+def monitor(runtime, profiles, stop, state, first_usage=None):
+    """first_usage는 공유 서버를 띄우는 동안 미리 시작한 첫 collect(profiles) 결과다."""
     policy = runtime.policy
 
     def usable(account):
@@ -172,7 +173,7 @@ def monitor(runtime, profiles, stop, state):
         requested = preference()
         manual = changed_file(RUNTIME / 'usage-request.json').get('requested_at', 0)
         if manual > state.get('usage_request_at', 0):
-            next_poll = 0
+            next_poll, first_usage = 0, None
         legacy = changed_file(RUNTIME / 'profile-registration.json')
         for name, profile in profiles.items():
             binding = changed_file(RUNTIME / f'profile-registration-{name}.json')
@@ -213,7 +214,7 @@ def monitor(runtime, profiles, stop, state):
                 state.pop('registration_error', None)
             state.setdefault('registration_requests', {})[name] = request
             state['registration_at'] = max(state.get('registration_at', 0), request)
-            next_poll = 0
+            next_poll, first_usage = 0, None
         if requested and requested.get("requested_at") != state.get("preference_at"):
             state.update(preferred=requested["preferred"], preference_at=requested.get("requested_at"),
                          preference_immediate=requested.get('immediate') is True)
@@ -233,11 +234,12 @@ def monitor(runtime, profiles, stop, state):
                 complete = not (runtime.release_ids or runtime.release_cursor or runtime.release_retries)
             next_release = time.time() + (2 if complete is False else 60)
         if now >= next_limit_check and runtime.take_limit_failure() is True:
-            next_poll = 0
+            next_poll, first_usage = 0, None
             next_limit_check = now + 15
         if now >= next_poll:
             previous_desired = desired
-            fresh, errors = collect(profiles)
+            fresh, errors = first_usage.result() if first_usage is not None else collect(profiles)
+            first_usage = None
             state["errors"] = errors
             state["last_attempt_at"] = time.time()
             state['missing_link_targets'] = missing_link_targets(RUNTIME)
@@ -358,6 +360,10 @@ def run_runtimes(profiles, stop, state, settings):
             stop.wait(2)
             continue
         runtime.workspace_handoffs = dict(state.get('workspace_handoffs', {}))
+        # 첫 사용량 조회(프로필 서버 기동과 백엔드 왕복)를 공유 서버 기동과 함께 시작한다.
+        pool = ThreadPoolExecutor(max_workers=1)
+        first_usage = pool.submit(collect, profiles)
+        pool.shutdown(wait=False)
         try:
             runtime.start(restore_account=state.get("restore_account"))
             if isinstance(runtime.restore_error, str):
@@ -375,7 +381,11 @@ def run_runtimes(profiles, stop, state, settings):
                 state.pop('socket_recovery', None)
             state.update(runtime_pid=runtime.pid, runtime_pid_start=runtime.pid_start,
                          runtime_version=runtime.client.version)
-            if not monitor(runtime, profiles, stop, state):
+            if isinstance(runtime.active, str):
+                # 인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 기록해, 새 터미널이 바로 붙게 한다.
+                state.update(active=runtime.active, updated_at=time.time())
+                save(state)
+            if not monitor(runtime, profiles, stop, state, first_usage):
                 return
         finally:
             runtime.close()
