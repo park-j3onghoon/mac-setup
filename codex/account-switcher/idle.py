@@ -36,6 +36,7 @@ READ_METHODS = {"thread/read", "thread/turns/list", "thread/items/list", "thread
 # Cold resume restores the model and reasoning settings from the thread's persisted history.
 MODEL_OVERRIDES = {"model", "model_provider", "model_reasoning_effort"}
 GLOBAL_TRANSITIONS = {"account/login/start", "account/logout"}
+WAKE_RETRY_SECONDS = 30
 SOURCE_REVISION = hashlib.sha256(b''.join(
     Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py')
 )).hexdigest()
@@ -658,8 +659,9 @@ class Proxy:
                     if owner_exited():
                         break
                     next_owner_check = time.monotonic() + 1
+                wake_at = min(next_check, self.next_wake_check or next_check)
                 try:
-                    event = self.events.get(timeout=max(0, next_check - time.monotonic()))
+                    event = self.events.get(timeout=max(0, wake_at - time.monotonic()))
                 except queue.Empty:
                     self.inspect_idle()
                     next_check = time.monotonic() + 1
@@ -835,7 +837,10 @@ class Proxy:
                 self.retried_timeouts.discard(target)
             for owner in owners:
                 if retry_closing:
-                    self.wakeups[owner] = now + .1
+                    # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다
+                    # (지금까지 기다린 시간 + 0.1초).
+                    started = self.wake_retry_limits[target] - WAKE_RETRY_SECONDS
+                    self.wakeups[owner] = now + (now - started) + .1
                     continue
                 if retry_timeout:
                     self.wakeups[owner] = now + 5
@@ -856,7 +861,7 @@ class Proxy:
                 self.flush_deferred(owner)
             elif target not in self.wake_requests and target not in self.resuming and not self.unsubscribing(target):
                 params = self.idle.resume_params(target)
-                end = self.wake_retry_limits.setdefault(target, now + 30)
+                end = self.wake_retry_limits.setdefault(target, now + WAKE_RETRY_SECONDS)
                 self.wake_requests[target] = self.begin_request('thread/resume', params), end
         future = [due for due in self.wakeups.values() if due > now]
         future.extend(end for _, end in self.wake_requests.values())

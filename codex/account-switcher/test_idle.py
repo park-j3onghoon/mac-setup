@@ -1,6 +1,7 @@
 import json
 import queue
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -604,12 +605,54 @@ class ProxyTest(unittest.TestCase):
         self.proxy.pending[request_id].put({'error':{'message':'thread is closing; retry'}})
         self.proxy.advance_wakes(2)
         self.assertEqual(self.proxy.deferred_count, 1)
-        self.proxy.advance_wakes(3)
-        self.proxy.pending[self.proxy.wake_requests['thread'][0]].put({'result':{}})
         self.proxy.advance_wakes(4)
+        self.proxy.pending[self.proxy.wake_requests['thread'][0]].put({'result':{}})
+        self.proxy.advance_wakes(5)
         out = [json.loads(item.args[0]) for item in self.server.send.call_args_list]
         self.assertEqual([item['method'] for item in out], ['thread/resume','thread/resume','turn/start'])
         self.assertEqual(out[-1]['id'], 41)
+
+    def test_resume_refused_while_the_server_closes_the_thread_backs_off(self):
+        """서버가 대화를 닫는 중이라 resume을 거절하면 다시 보내는 간격을 0.1초부터 두 배씩 늘린다."""
+        self.proxy.idle.sleeping.add('thread')
+        self.send_client({'id': 41, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
+        now, delays = 100.0, []
+        self.proxy.advance_wakes(now)
+        for _ in range(4):
+            request_id = self.proxy.wake_requests['thread'][0]
+            self.proxy.pending[request_id].put({'error': {'message': 'thread thread is closing; retry'}})
+            self.proxy.advance_wakes(now)
+            delays.append(round(self.proxy.wakeups['thread'] - now, 6))
+            now = self.proxy.wakeups['thread']
+            self.proxy.advance_wakes(now)
+
+        self.assertEqual(delays, [.1, .2, .4, .8])
+
+    def test_quiet_terminal_retries_a_scheduled_resume_without_waiting_for_the_next_tick(self):
+        """다른 트래픽이 없어도 예약한 resume 재시도를 1초 점검까지 미루지 않는다."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900)
+        proxy.initialized = True
+        proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 0)
+        proxy.idle.preserve('thread')
+        proxy.idle.sleeping.add('thread')
+        worker = threading.Thread(target=proxy.run, daemon=True)
+        worker.start()
+        try:
+            client.incoming.put(b'{"id":41,"method":"turn/start","params":{"threadId":"thread"}}')
+            first = json.loads(server.outgoing.get(timeout=2))
+            self.assertEqual(first['method'], 'thread/resume')
+            server.incoming.put(json.dumps({'id': first['id'], 'error': {
+                'message': 'thread thread is closing; retry'}}).encode())
+
+            started = time.monotonic()
+            second = json.loads(server.outgoing.get(timeout=2))
+
+            self.assertEqual(second['method'], 'thread/resume')
+            self.assertLess(time.monotonic() - started, .6)
+        finally:
+            proxy.close()
+            worker.join(timeout=3)
 
     def test_successful_realtime_stop_reopens_idle_cleanup(self):
         for n, method in enumerate(('thread/realtime/start', 'thread/realtime/stop')):
