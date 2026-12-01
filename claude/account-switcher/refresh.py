@@ -181,6 +181,12 @@ LOCAL_COMMAND_PREFIXES = ('<command-name>', '<local-command-')
 PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your message',
                 'Run /rewind to go back')
 RULE_MIN_DASHES = 10
+# What a terminal sends for the Backspace key; Claude Code 2.1.333 reads each such byte as one backspace.
+BACKSPACE = '\x7f'
+# How long the helper looks for Claude Code to draw the keys it typed: a screen read right after typing may
+# still show the input box as it was.
+DRAW_SECONDS = 3
+DRAW_STEP_SECONDS = 0.1
 STRING_BODY = re.compile(br'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 
 
@@ -273,6 +279,21 @@ def input_ready(screen):
     return not footer or bool(re.fullmatch(
         r'(?:(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
         r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
+
+
+def input_text(screen):
+    """The text in Claude's input box (❯ between two rules) with its lines joined, '' when it shows only a hint,
+    or None when the screen shows no input box. Unlike input_ready() it also reads a box with the slash command
+    menu below it."""
+    lines = screen.splitlines()
+    for i in range(len(lines) - 1, 0, -1):
+        if not (lines[i].strip().startswith('❯') and is_rule(lines[i - 1])):
+            continue
+        end = next((j for j in range(i + 1, len(lines)) if is_rule(lines[j])), None)
+        if end is not None:
+            text = ''.join(line.strip() for line in lines[i:end]).removeprefix('❯').strip()
+            return '' if text in PROMPT_HINTS else text
+    return None
 
 
 def asks_about_background_work(screen):
@@ -1191,7 +1212,7 @@ class SelfRestart:
             if not session.get('stop_tasks'):
                 # The user may restart meanwhile or start a draft after the last look.
                 if not self.type('/restart', only_if=lambda: not restarted()):
-                    return self.finish(pending, 'not_ready')
+                    return self.finish(pending, self.unready('not_ready'))
                 self.wait(answered, RESTART_TIMEOUT_SECONDS)
                 outcome = None if self.retry(restarted) else self.refused(refusals)
                 if outcome:
@@ -1318,7 +1339,7 @@ class SelfRestart:
         self.state.save(self.relaunching, record)
         if not self.type('/exit'):
             self.drop_relaunch()
-            return 'not_ready'
+            return self.unready('not_ready')
 
         def exited():
             """True once the shell holds the pane and the process left, the outcome once the helper declined the
@@ -1563,8 +1584,11 @@ class SelfRestart:
         return 'continuation_deferred'
 
     def type(self, text, only_if=None, *, once_for=None):
-        """Type text with Enter in one request when a last look finds the input box empty; look and
-        type again after a slow look or a terminal that refused the request."""
+        """Type text and Enter when a last look finds the input box empty: a slash command as
+        enter_command() does, other text with Enter in one request. Look and type again after a slow look
+        or a terminal that refused the request. False when nothing went in; last_failure then tells when the
+        input box changed under the helper."""
+        self.last_failure = None
         key = 'continue-' + session_key(self.session_id) if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
             return self.retry(lambda: self.type_once(text, only_if, key, once_for))
@@ -1581,6 +1605,8 @@ class SelfRestart:
                 return False
         if not self.input_empty():
             return False
+        if text.startswith('/'):
+            return self.enter_command(text)
         if key:
             # A terminal submission may succeed before its reply or transcript is visible.
             self.state.save(key, {'entry': once_for})
@@ -1591,6 +1617,43 @@ class SelfRestart:
                 self.state.save(key, typed)
             raise
         return True
+
+    def enter_command(self, command):
+        """Type a slash command without Enter, then press Enter only when the input box shows exactly the
+        command (11-19 check 9: a draft typed after the last look went to the model with the command in
+        one paste). Keys the user typed meanwhile in front of the command are left with the command deleted
+        again; anything else stays as it is. A key typed after this look still joins the command, but
+        Claude Code 2.1.333 keeps an unknown command away from the model when its name matches
+        `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (`M7e`), and a space only adds arguments."""
+        unconfirmed = None
+        try:
+            self.terminal.type_keys(self.pane, command)
+        except TerminalUnavailable:
+            raise  # typed nothing: type() tries again
+        except OSError as error:
+            unconfirmed = error  # the screen tells whether the keys went in
+        shown = self.drawn_input('')
+        if unconfirmed and not shown:
+            raise unconfirmed
+        if shown == command:
+            self.retry(lambda: self.terminal.press_enter(self.pane))
+            return True
+        self.last_failure = 'input_mixed'
+        if shown is not None and shown.endswith(command):
+            self.terminal.type_keys(self.pane, BACKSPACE * len(command))
+            if self.drawn_input(shown) == shown.removesuffix(command):
+                self.last_failure = 'input_changed'
+        return False
+
+    def drawn_input(self, before):
+        """The input box's text once Claude Code draws it differently from before, or as it stands after
+        DRAW_SECONDS; None when no input box shows."""
+        deadline = self.monotonic() + DRAW_SECONDS
+        while True:
+            shown = input_text(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
+            if shown != before or self.monotonic() >= deadline:
+                return shown
+            self.sleep(DRAW_STEP_SECONDS)
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
