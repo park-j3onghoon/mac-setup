@@ -326,10 +326,11 @@ class ManagedSessionTests(unittest.TestCase):
         with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
              patch('managed_session.wait_exit', side_effect=exit_code), \
              patch('managed_session.time.monotonic', lambda: clock[0]), \
-             patch('managed_session.subprocess.Popen', return_value=child), \
+             patch('managed_session.subprocess.Popen', return_value=child) as launch, \
              patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'), \
              patch.multiple('managed_session', process_children=Mock(return_value={}), **patches):
             run_session(binary, [], [], state, CmuxTerminal(), root, 2)
+        self.launches = [call.args[0] for call in launch.call_args_list]
         return child
 
     def register(self, root, **fields):
@@ -380,6 +381,25 @@ class ManagedSessionTests(unittest.TestCase):
                              switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
 
             self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
+
+    def test_a_switch_record_torn_before_the_exit_still_reopens_the_conversation(self):
+        """전환을 알아챈 뒤 /exit 전에 전환 기록 파일이 깨져도 인계한 대화를 다시 연다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            since = time.time()
+            switch = lambda: state.save('session_refresh', {'since': since})
+            tear = lambda: (state.root / 'session_refresh.json').write_text('')
+            ui = Mock()
+            ui.ready.return_value = {'pid': 4242}
+            ui.type.return_value = True
+            handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
+            with patch('managed_session.latest_message', return_value=None):
+                self.run_handoff(root, state, [switch, tear], sys.executable,
+                                 switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
+
+            self.assertEqual(self.launches[-1], [sys.executable, '--resume', 'test-session'])
 
     def test_a_session_not_ready_for_the_handoff_is_checked_less_often(self):
         """인계 준비가 안 된 세션(초안, 백그라운드 작업)은 확인 간격을 3초에서 30초까지 늘린다."""

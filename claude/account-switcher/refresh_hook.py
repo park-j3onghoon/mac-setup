@@ -23,8 +23,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LOGIN_ENDED, REFRESH_WINDOW_SECONDS,  # noqa: E402
-                     SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors, is_interruption, is_limit_error, last_message, receipt_name,
-                     stuck_sessions, switch_pending)
+                     SelfRestart, SessionEnded, SessionUnavailable, hook_ancestors, is_interruption, is_limit_error,
+                     last_message, receipt_name, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 

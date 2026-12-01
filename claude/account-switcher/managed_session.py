@@ -349,7 +349,7 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                     continue
             if stopping is None and code == 0:
                 try:
-                    marker = state.load('session_refresh')
+                    marker = state.load_record('session_refresh')
                     since = marker.get('since')
                     advanced = marker.get('generation', 0) > initial_generation
                     try:
