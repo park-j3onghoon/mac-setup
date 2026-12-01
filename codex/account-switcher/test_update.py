@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +17,7 @@ from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
 import supervisor
 from runtime import Runtime
+from test_runtime import SynchronousExecutor
 
 
 class UpdateTest(unittest.TestCase):
@@ -36,7 +40,32 @@ class UpdateTest(unittest.TestCase):
         self.signal = stack.enter_context(patch("runtime.os.kill"))
         stack.enter_context(patch('runtime.verify_staged_login'))
         self.stage = stack.enter_context(patch("runtime.preserve_server_package"))
+        stack.enter_context(patch("runtime.UPGRADE_STAGING", SynchronousExecutor()))
         self.state = {"runtime_version": "0.169.0"}
+
+    def test_candidate_server_is_verified_outside_the_supervisor_loop(self):
+        """새 버전 후보 서버를 띄워 확인하는 동안(initialize 최대 30초) 감독 루프는 기다리지 않고, 확인이 끝나면 교체를 이어 간다."""
+        started, release = threading.Event(), threading.Event()
+        probe = Mock(version="0.170.0")
+
+        def start_probe(*_):
+            started.set()
+            release.wait(5)
+            return probe
+
+        with ThreadPoolExecutor(max_workers=1) as staging, patch("runtime.UPGRADE_STAGING", staging), \
+                patch("runtime.Rpc", side_effect=start_probe):
+            began = time.monotonic()
+            first = self.runtime.drain_for_upgrade(self.installed)
+            waited = time.monotonic() - began
+            self.assertTrue(started.wait(5))
+            release.set()
+            self.runtime.upgrade_staging[1].result(timeout=5)
+            second = self.runtime.drain_for_upgrade(self.installed)
+
+        self.assertEqual((first, second), (False, True))
+        self.assertLess(waited, .5)
+        self.signal.assert_called_once_with(321, signal.SIGHUP)
 
     def test_current_release_needs_no_thread_queries_or_signals(self):
         self.state["runtime_version"] = "0.170.0"

@@ -31,6 +31,8 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+# 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
+UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
 
 class CleanupBudgetReached(Exception):
@@ -340,6 +342,7 @@ class Runtime:
         self.continuing_thread = None
         self.continuation_changed = False
         self.prepared_upgrade = None
+        self.upgrade_staging = None
         self.upgrade_inspection = None
         self.continuation_path = None
         self.next_subscription_scan = 0
@@ -507,15 +510,13 @@ class Runtime:
 
     def drain_for_upgrade(self, installed):
         if self.prepared_upgrade != installed:
-            candidate = preserve_server_package(installed, self.home)
-            with tempfile.TemporaryDirectory(dir=self.home) as probe:
-                config = self.home / "config.toml"
-                if config.exists():
-                    (Path(probe) / "config.toml").symlink_to(config)
-                verify_staged_login(candidate, probe)
-                with closing(Rpc(candidate, probe)) as client:
-                    if client.version != installed.parent.parent.name:
-                        raise UsageUnavailable("The staged Codex server reported a different version")
+            if self.upgrade_staging is None or self.upgrade_staging[0] != installed:
+                self.upgrade_staging = installed, UPGRADE_STAGING.submit(self.stage_upgrade, installed)
+            if not self.upgrade_staging[1].done():
+                return False
+            staging = self.upgrade_staging[1]
+            self.upgrade_staging = None
+            candidate = staging.result()
             self.prepared_upgrade = installed
             self.upgrade_inspection = None
             if isinstance(self.client.version, str):
@@ -559,6 +560,19 @@ class Runtime:
             raise
         self.upgrade_inspection = None
         return self.finish_upgrade(serial)
+
+    def stage_upgrade(self, installed):
+        """보존한 새 버전 패키지를 임시 홈에서 띄워 그 버전인지 확인하고 그 서버 경로를 돌려준다."""
+        candidate = preserve_server_package(installed, self.home)
+        with tempfile.TemporaryDirectory(dir=self.home) as probe:
+            config = self.home / "config.toml"
+            if config.exists():
+                (Path(probe) / "config.toml").symlink_to(config)
+            verify_staged_login(candidate, probe)
+            with closing(Rpc(candidate, probe)) as client:
+                if client.version != installed.parent.parent.name:
+                    raise UsageUnavailable("The staged Codex server reported a different version")
+        return candidate
 
     def upgrade_checks(self, client):
         for thread_id, thread in loaded_threads(client):

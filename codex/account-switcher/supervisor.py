@@ -25,6 +25,8 @@ DRAIN_STATUSES = ("draining", "drain_timeout")
 IMMEDIATE_REQUEST_SECONDS = 120
 # 바뀐 것이 없어도 이 간격으로 상태를 다시 저장한다. service.running()이 updated_at을 300초까지 믿는다.
 STATE_REFRESH_SECONDS = 240
+# 새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 이 간격까지 늘려 다시 본다.
+UPGRADE_RETRY_LIMIT = 1800
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 # 감독 루프가 조회 응답(계정당 최대 20~28초)을 기다리지 않도록 조회는 이 상주 작업자에서 돈다.
@@ -111,6 +113,7 @@ def monitor(runtime, profiles, stop, state):
     saved_at = 0
     previous_wall = 0
     retry_registration = {}
+    upgrade_failures = {}
     next_limit_check = 0
     while not stop.is_set():
         if not runtime.running():
@@ -152,10 +155,13 @@ def monitor(runtime, profiles, stop, state):
             try:
                 check_upgrade(runtime, state)
                 state.pop("upgrade_error", None)
+                upgrade_failures.pop(state.get('upgrade_target'), None)
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
                 state["upgrade_error"] = type(error).__name__
                 state['upgrade_checked_at'] = now
-            next_upgrade = time.time() + (2 if runtime.upgrade_inspection else 15)
+                upgrade_failures[state.get('upgrade_target')] = upgrade_failures.get(state.get('upgrade_target'), 0) + 1
+            retry = min(15 * 2 ** max(upgrade_failures.get(state.get('upgrade_target'), 0) - 1, 0), UPGRADE_RETRY_LIMIT)
+            next_upgrade = time.time() + (2 if runtime.upgrade_inspection or runtime.upgrade_staging else retry)
         if state.get("upgrade_status") == "draining":
             started = state.setdefault('drain_started_at', now)
             if drain_deadline is None:
