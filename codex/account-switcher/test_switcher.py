@@ -205,6 +205,25 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["--cd", "/project", "exec", "do work"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
 
+    def test_plugin_app_server_starts_on_the_account_the_usage_rule_selects(self):
+        """Claude 플러그인이 띄우는 app-server도 회사가 기준 이상이면 개인 계정으로 시작한다."""
+        def sample(_state, _settings, *, observed_ids):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 100, 'personal': 5}
+        with patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher, "load", return_value={}), \
+             patch("service.running", return_value=False), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["app-server"])
+
+        self.assertEqual(run.call_args.args[1][1:], ["app-server"])
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
+
     def test_interactive_session_uses_automatic_runtime(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher, "launch_automatic", return_value=0) as run:

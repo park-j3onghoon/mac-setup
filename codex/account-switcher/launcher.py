@@ -22,7 +22,7 @@ from unix_ws import UnixWebSocket
 
 
 MANAGEMENT = {
-    "login", "logout", "mcp", "plugin", "app-server", "remote-control",
+    "login", "logout", "mcp", "plugin", "remote-control",
     "app", "completion", "update", "doctor", "sandbox", "debug", "features",
     "apply", "a", "exec-server", "migrate-rollouts", "migrate-nfs-db", "help",
     "queue", "archive", "delete", "unarchive",
@@ -148,7 +148,7 @@ def has_directory_option(arguments):
 
 def interactive(arguments):
     # Known non-interactive subcommands keep the existing per-profile behavior.
-    noninteractive = MANAGEMENT | {"exec", "e", "review", "cloud"}
+    noninteractive = MANAGEMENT | {"exec", "e", "review", "cloud", "app-server"}
     return command_name(arguments) not in noninteractive
 
 
