@@ -104,13 +104,13 @@ class RuntimeStabilityTest(unittest.TestCase):
                 client.request('thread/read', {'threadId': 'work', 'includeTurns': False})
             self.assertEqual(error.exception.thread_missing, deleted)
 
-    def limited_client(self, turn='failed', goal=None):
+    def limited_client(self, turn='failed', goal=None, started_at=200):
         client = Mock()
         def request(method, params, **kwargs):
             if method == 'thread/read':
                 return {'thread': {'status': {'type': 'idle'}}}
             if method == 'thread/turns/list':
-                return {'data': [{'id': turn, 'status': 'failed',
+                return {'data': [{'id': turn, 'status': 'failed', 'startedAt': started_at,
                                   'error': {'codexErrorInfo': 'usageLimitExceeded'}}]}
             if method == 'thread/queue/list':
                 return {'data': []}
@@ -122,10 +122,23 @@ class RuntimeStabilityTest(unittest.TestCase):
         client.request.side_effect = request
         return client
 
-    def test_paused_goal_keeps_failed_turn_paused(self):
-        client = self.limited_client(goal={'status': 'paused'})
-        self.rt.continue_thread('work', client)
-        self.assertNotIn('turn/start', [c.args[0] for c in client.request.call_args_list])
+    def test_goal_keeps_failed_turn_paused_only_when_it_changed_after_the_turn_started(self):
+        """2026-12-01: 전날 blocked가 된 goal 때문에 사용자가 보낸 턴이 사용 한도로 실패한 대화를 이어 하지 않았다."""
+        cases = {
+            'paused after the turn started': ({'status': 'paused', 'updatedAt': 300}, 200, False),
+            'blocked before the turn started': ({'status': 'blocked', 'updatedAt': 100}, 200, True),
+            'turn start unknown': ({'status': 'blocked', 'updatedAt': 100}, None, False),
+            'usage limited after the turn started': ({'status': 'usageLimited', 'updatedAt': 300}, 200, True),
+            'no goal': (None, 200, True),
+        }
+        for case, (goal, started_at, continued) in cases.items():
+            with self.subTest(case):
+                client = self.limited_client(goal=goal, started_at=started_at)
+
+                self.rt.continue_thread(case, client)
+
+                methods = [c.args[0] for c in client.request.call_args_list]
+                self.assertEqual('turn/start' in methods, continued)
 
     def test_previous_receipt_stops_same_period_retry_after_restart(self):
         state.save({'work': {'turn_id': 'original', 'period': ['company', 0]}}, self.rt.continuation_path)

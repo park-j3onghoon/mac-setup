@@ -865,7 +865,9 @@ class Runtime:
         if client.request('thread/queue/list', {'threadId': thread_id})['data'] or self.continuation_changed:
             return
         goal = client.request('thread/goal/get', {'threadId': thread_id})['goal']
-        if goal and goal.get('status') not in ('active', 'usageLimited'):
+        # 실패한 턴이 시작되기 전에 바뀐 goal 상태는 그 턴을 멈추라는 뜻이 아니다.
+        if (goal and goal['status'] not in ('active', 'usageLimited')
+                and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
             return
         self.uncertain_continuations[thread_id] = turn['id']
         self.uncertain_periods[thread_id] = period
