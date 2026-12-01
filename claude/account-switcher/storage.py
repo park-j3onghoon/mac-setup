@@ -22,6 +22,10 @@ class LockBusy(SwitcherError):
     """A different process currently owns the requested lock."""
 
 
+class RetryLater(SwitcherError):
+    """A condition that clears by itself; a later poll tries the same step again."""
+
+
 def fingerprint(oauth):
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:

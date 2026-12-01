@@ -171,6 +171,37 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.app = make_app(self.directory.name)
 
+    def test_dark_wake_defers_the_inactive_token_refresh(self):
+        """다크 웨이크에서는 갱신 요청이 응답 전에 끊겨 재로그인이 필요해질 수 있어, 만료된 비활성 계정 토큰을 완전히 깬 뒤에 갱신한다."""
+        app = self.app
+        app.api.percent['token-personal'] = 10
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+        app.awake = lambda: False
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.api.refreshes, 0)
+        self.assertEqual(report['errors']['work@example.com'], 'inactive_token_needs_refresh')
+        self.assertNotIn('rotation_pending', app.vault.read('work@example.com'))
+        app.awake = lambda: True
+        app.tick(apply=True, now=NOW + 60)
+        self.assertEqual(app.api.refreshes, 1)
+
+    def test_dark_wake_defers_the_switch_until_a_full_wake(self):
+        """다크 웨이크에서는 넘길 계정이 있어도 바꾸지 않고, 완전히 깬 뒤 다음 주기에 바꾼다."""
+        app = self.app
+        app.awake = lambda: False
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'waiting_for_full_wake', False))
+        self.assertEqual(app.vault.active_writes, 0)
+        app.awake = lambda: True
+        self.assertTrue(app.tick(apply=True, now=NOW + 60)['switched'])
+
     def test_profile_backoff_survives_the_next_tick(self):
         from api import ApiError
         self.app.api.profile = Mock(side_effect=ApiError('profile', 429, 1800))

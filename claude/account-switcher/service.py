@@ -9,9 +9,9 @@ import time
 
 from api import ApiError
 from compatibility import check as check_compatibility
-from macos import KeychainError, SavedCredentialError
+from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
-from storage import LockBusy, SwitcherError, email_key, fingerprint, read_json
+from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
 from switchcore.policy import POLICIES, Decision, poll_interval
 from switchcore.quota import Usage, Window
@@ -250,7 +250,14 @@ class Switcher:
             record_switch(self.state, journal['switched_at'], journal.get('generation'))
         self.vault.delete('__transaction__')
 
+    def awake(self):
+        """False in a dark wake: the Mac can sleep again before an answer arrives (system_awake)."""
+        return system_awake()
+
     def refresh_inactive(self, email, bundle, now, *, measurement=False):
+        # A refresh whose answer is lost leaves rotation_pending, which only a new login clears.
+        if not self.awake():
+            raise RetryLater('Inactive token refresh waits for a full wake')
         refresh_generation(bundle)
         if self.account_key(bundle['account'].get('emailAddress')) != email:
             raise SwitcherError('Saved account identity is inconsistent')
@@ -576,6 +583,8 @@ class Switcher:
                 if exc.oauth_error:
                     oauth_errors[candidate] = exc.oauth_error
                 errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'
+            except RetryLater:
+                errors[candidate] = 'inactive_token_needs_refresh'
             except SwitcherError:
                 errors[candidate] = 'authentication_needs_attention'
             except SavedCredentialError:
@@ -629,6 +638,8 @@ class Switcher:
         if decision.target and decision.target != email:
             if now < settle_until and not immediate:
                 report['reason'] = 'waiting_for_credential_cache'
+            elif not self.awake():
+                report['reason'] = 'waiting_for_full_wake'
             else:
                 report['switched'] = self.switch_to(active, decision.target, now, readings[decision.target],
                                                     reading_tokens[decision.target], clock=clock,

@@ -82,6 +82,9 @@ class TestSwitcher(Switcher):
     def check_version(self, *, recovery_email=None):
         pass
 
+    def awake(self):
+        return True
+
 
 class FaultyLive(LiveClaude):
     fail_next_config_write = False
