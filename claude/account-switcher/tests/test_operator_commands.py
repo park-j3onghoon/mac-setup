@@ -278,6 +278,24 @@ class EnrollmentTests(unittest.TestCase):
                 self.assertEqual(self.app.vault.read(self.primary), self.saved)
                 self.assertEqual(self.app.state.load('roster')[self.fallback]['registered'], True)
 
+    def test_current_login_unsaved_for_a_passing_reason_stops_enrollment(self):
+        """지금 로그인을 지나갈 이유(429, 남은 조회 제한, 응답 없음, 서버 오류, 잠금)로 저장하지 못하면 공식 로그인을 열지 않고
+        멈춘다. 열면 이 로그인만 가진 최신 refresh token을 잃는다."""
+        from api import BackoffWait
+        from storage import RetryLater, SwitcherError
+        for error in (ApiError('profile', 429, 60), BackoffWait('profile', 429, 30), ApiError('profile'),
+                      ApiError('profile', 503), RetryLater('Claude is busy')):
+            with self.subTest(error=str(error)):
+                self.setUp()
+                self.app.api.profile = Mock(side_effect=error)
+
+                with patch('switcher.subprocess.run') as login, contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaisesRegex(SwitcherError, 'retry enrollment'):
+                    switcher.enroll(self.app, 'fallback')
+
+                login.assert_not_called()
+                self.assertEqual(self.app.vault.read(self.primary), self.saved)
+
     def test_enrollment_waits_for_a_poll_holding_the_operation_lock(self):
         """서비스 주기가 operation 잠금을 쥐고 있으면 재등록은 바로 실패하지 않고 풀릴 때까지 기다렸다 진행한다."""
         poll = State(self.app.state.root).lock()

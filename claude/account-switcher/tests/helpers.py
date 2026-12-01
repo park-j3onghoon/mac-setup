@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 import copy
 from pathlib import Path
+from unittest.mock import Mock
 
+from macos import ITEM_NOT_FOUND
 from service import Switcher
 from storage import LiveClaude, State, write_json
 from switchcore.quota import Usage, Window
@@ -14,6 +16,30 @@ def bundle(email, token):
     return {'oauth': {'accessToken': token, 'refreshToken': 'refresh-' + token,
                       'expiresAt': (NOW + 86400) * 1000},
             'account': {'emailAddress': email, 'accountUuid': 'uuid-' + email}}
+
+
+class FakeSecurity:
+    """/usr/bin/security over a dict of (service, account) items, recording each call."""
+
+    def __init__(self):
+        self.items, self.calls = {}, []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        if command[1] == '-i':
+            words = kwargs['input'].decode().split('"')
+            self.items[(words[3], words[1])] = bytes.fromhex(words[5])
+            return Mock(returncode=0)
+        key = (command[command.index('-s') + 1], command[command.index('-a') + 1])
+        if command[1] == 'add-generic-password':
+            self.items[key] = bytes.fromhex(command[command.index('-X') + 1])
+            return Mock(returncode=0)
+        if key not in self.items:
+            return Mock(returncode=ITEM_NOT_FOUND)
+        if command[1] == 'delete-generic-password':
+            del self.items[key]
+            return Mock(returncode=0)
+        return Mock(returncode=0, stdout=self.items[key])
 
 
 class MemoryVault:
@@ -93,7 +119,8 @@ class FakeResponse:
 
 
 class FakeConnection:
-    """http.client.HTTPSConnection answering the given responses in order and recording each request."""
+    """http.client.HTTPSConnection answering the given responses (or raising the given errors) in order and
+    recording each request."""
 
     def __init__(self, *responses, connect_error=None):
         self.responses, self.requests, self.connect_error = list(responses), [], connect_error
@@ -108,7 +135,10 @@ class FakeConnection:
         self.requests.append((method, path, body, headers))
 
     def getresponse(self):
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     def close(self):
         self.sock, self.closed = None, True

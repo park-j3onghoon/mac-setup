@@ -28,6 +28,12 @@ SLEEP_GAP_SECONDS = 30
 LOGIN_EXPIRY_NOTICE_SECONDS = 3 * 86400
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 RATE_LIMIT_QUIET_SECONDS = 600
+# The pending-swap journal keeps each login it carries in its own vault item. A swap journal holds two
+# logins, about 2.6 KB, which exceeds the 4032-character line `security -i` reads, and a longer item goes
+# through the command's arguments, which any process of this user can list (ps).
+JOURNAL = '__transaction__'
+JOURNAL_PARTS = ('after', 'before', 'previous', 'restore', 'unexpected_account')
+JOURNAL_ITEMS = (JOURNAL, *(f'{JOURNAL}.{part}' for part in JOURNAL_PARTS))
 
 
 class EmptyLogin(SwitcherError):
@@ -101,9 +107,12 @@ def request_pending(preference, runtime):
 
 
 def rate_limit_streak(limits, operation, now):
-    """Server 429 answers in a row for one account's operation; ten quiet minutes forgive one."""
-    quiet = now - limits.get(operation + '_429_at', now)
-    return max(0, limits.get(operation + '_429s', 0) - int(quiet // RATE_LIMIT_QUIET_SECONDS))
+    """Server 429 answers in a row for one account's operation; ten quiet minutes forgive one. A streak
+    recorded after now (the clock went back) counts as none, as backoff_deadline drops such a deadline."""
+    at = limits.get(operation + '_429_at', now)
+    if now < at:
+        return 0
+    return max(0, limits.get(operation + '_429s', 0) - int((now - at) // RATE_LIMIT_QUIET_SECONDS))
 
 
 def saved_usage(value):
@@ -274,7 +283,7 @@ class Switcher:
         with self.live.locked():
             current, current_account = self.live.read()
             if current['claudeAiOauth'] != bundle['oauth'] or current_account != account:
-                raise SwitcherError('Claude login changed during enrollment; retry capture')
+                raise RetryLater('Claude login changed during enrollment; retry capture')
             self.vault.write(expected_email, bundle)
         roster = self.state.load('roster')
         roster[expected_email] = {'registered': True, 'captured_at': time.time()}
@@ -292,7 +301,7 @@ class Switcher:
             journal = {'restore': previous, 'unexpected_account': account, 'switched_at': time.time(),
                        'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
                        'sessions_kept': sessions_kept}
-            self.vault.write('__transaction__', journal)
+            self.save_journal(journal)
             self.finish_enrollment_restore(journal, blob, account)
 
     def finish_enrollment_intent(self, journal, *, restore=False):
@@ -302,7 +311,7 @@ class Switcher:
         expected, previous = journal['enrollment'], journal['previous']
         if email == self.account_key(previous['account']['emailAddress']):
             self.capture_locked(email)
-            self.vault.delete('__transaction__')
+            self.clear_journal()
             return email
         if email == expected:
             # Open sessions still hold the previous login; moving them to the enrolled account would
@@ -321,7 +330,7 @@ class Switcher:
                                    'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
                                    'switched_at': time.time(),
                                    'generation': self.state.load('session_refresh').get('generation', 0) + 1}
-                self.vault.write('__transaction__', restore_journal)
+                self.save_journal(restore_journal)
                 self.finish_enrollment_restore(restore_journal, latest, current)
             return self.account_key(previous['account']['emailAddress'])
         raise SwitcherError('A different account is signed in. Use restore-enrollment to restore '
@@ -341,12 +350,12 @@ class Switcher:
             self.live.write_account(target['account'])
         if 'switched_at' not in journal:
             journal['switched_at'] = time.time()
-            self.vault.write('__transaction__', journal)
+            self.save_journal(journal)
         if not journal.get('sessions_kept') and (
                 journal.get('generation')
                 or self.state.load('session_refresh').get('since', 0) < journal['switched_at']):
             record_switch(self.state, journal['switched_at'], journal.get('generation'))
-        self.vault.delete('__transaction__')
+        self.clear_journal()
 
     def awake(self):
         """False in a dark wake: the Mac can sleep again before an answer arrives (system_awake)."""
@@ -444,6 +453,32 @@ class Switcher:
             return None
         return identity, read_json(self.live.config).get('oauthAccount')
 
+    def journal(self):
+        """The pending-swap journal with its logins, or None when no swap is pending. A journal written
+        before the logins moved to their own items carries them inline."""
+        head = self.vault.read(JOURNAL)
+        if head is None:
+            return None
+        journal = dict(head)
+        for part in journal.pop('parts', ()):
+            journal[part] = self.vault.read(f'{JOURNAL}.{part}')
+            if journal[part] is None:
+                raise SwitcherError('The pending swap journal lost a login; manual recovery required')
+        return journal
+
+    def save_journal(self, journal):
+        """Write the logins first and the head naming them last, so every head finds its logins."""
+        parts = [part for part in JOURNAL_PARTS if part in journal]
+        for part in parts:
+            self.vault.write(f'{JOURNAL}.{part}', journal[part])
+        self.vault.write(JOURNAL, {**{key: value for key, value in journal.items() if key not in parts},
+                                   'parts': parts})
+
+    def clear_journal(self):
+        """Delete the head first: logins an interrupted delete leaves behind are never read without it."""
+        for name in JOURNAL_ITEMS:
+            self.vault.delete(name)
+
     def prepare_write(self, journal, *, allow_network=True):
         self.ensure_writer_enabled()
         if hasattr(self.vault, 'require_unlocked'):
@@ -459,7 +494,7 @@ class Switcher:
             self.recover_journal(journal, allow_network=allow_network)
 
     def recover(self, *, allow_network=True):
-        journal = self.vault.read('__transaction__')
+        journal = self.journal()
         if journal is not None:
             self.recover_journal(journal, allow_network=allow_network)
 
@@ -521,7 +556,7 @@ class Switcher:
                 marker = self.state.load('session_refresh')
                 if journal.get('generation') or marker.get('since', 0) < runtime['switched_at']:
                     record_switch(self.state, runtime['switched_at'], journal.get('generation'))
-            self.vault.delete('__transaction__')
+            self.clear_journal()
 
     def switch_to(self, expected, target_email, now, reading=None, token_id=None, *, clock=None,
                   preference=None, policy=None):
@@ -563,8 +598,8 @@ class Switcher:
             if preference is not None and self.preference() != preference:
                 return False
             generation = self.state.load('session_refresh').get('generation', 0) + 1
-            self.vault.write('__transaction__', {'before': before, 'after': target,
-                                                'switched_at': committed_at, 'generation': generation})
+            self.save_journal({'before': before, 'after': target, 'switched_at': committed_at,
+                               'generation': generation})
             patched = dict(blob)
             patched['claudeAiOauth'] = target['oauth']
             try:
@@ -585,7 +620,7 @@ class Switcher:
                            settle_until=clock() + self.config['settle_seconds'])
             self.state.save('runtime', runtime)
             record_switch(self.state, committed_at, generation)
-            self.vault.delete('__transaction__')
+            self.clear_journal()
             return True
 
     def rollback_swap(self, before, target):
@@ -595,9 +630,9 @@ class Switcher:
                 and self.account_key(current_account['emailAddress']) in self.accounts):
             self.vault.write_active(dict(current_blob, claudeAiOauth=before['oauth']))
             self.live.write_account(before['account'])
-            self.vault.delete('__transaction__')
+            self.clear_journal()
         elif current == before['oauth'].get('accessToken') and current_account == before['account']:
-            self.vault.delete('__transaction__')
+            self.clear_journal()
 
     def backup_active(self, email, bundle):
         # An emptied login would replace the last renewable copy with one no request can use.
@@ -606,7 +641,7 @@ class Switcher:
             self.vault.write(email, bundle)
 
     def ensure_writer_enabled(self):
-        if self.state.load('halt'):
+        if self.state.halt():
             raise SwitcherError('Account writer halted; resolve the cause before resume')
 
     def tick(self, apply=False, now=None):
@@ -626,7 +661,7 @@ class Switcher:
         runtime = self.state.load('runtime')
         if now < runtime.get('retry_after', 0):
             if apply:
-                journal = self.vault.read('__transaction__')
+                journal = self.journal()
                 if journal is not None:
                     self.prepare_write(journal, allow_network=False)
                     runtime = self.state.load('runtime')
@@ -635,11 +670,11 @@ class Switcher:
                     'switch_threshold': self.config['threshold'],
                     'reason': 'waiting_for_retry_after'}
         if apply:
-            journal = self.vault.read('__transaction__')
+            journal = self.journal()
             self.prepare_write(journal)
             if journal is not None:
                 runtime = self.state.load('runtime')
-        elif self.vault.read('__transaction__') is not None:
+        elif self.journal() is not None:
             raise SwitcherError('A pending swap needs recovery; run once --apply')
         roster = self.state.load('roster')
         enrolled = all(roster.get(e, {}).get('registered') for e in self.accounts)
@@ -656,13 +691,19 @@ class Switcher:
         if apply and not enrolled:
             raise SwitcherError('Enroll both accounts before enabling automatic switching')
         active_error = None
+        # Claude Code renews its own token on its next request. Until then a lookup with the expired one
+        # answers 401, which says nothing about the login needing a new sign-in (the measurement path skips
+        # it the same way).
+        live_expiry = active['oauth'].get('expiresAt')
+        expired = isinstance(live_expiry, (int, float)) and live_expiry <= (now + 120) * 1000
         try:
             if not active['oauth'].get('accessToken'):
                 raise EmptyLogin('Claude Code emptied the active login; /login or a switch replaces it')
-            self.verify_identity(active, clock())
+            if not expired:
+                self.verify_identity(active, clock())
         except (ApiError, EmptyLogin) as error:
             active_error = error
-        if apply and active_error is None and not backed_up:
+        if apply and active_error is None and not backed_up and not expired:
             # Capture Claude's latest token generation, never a startup-time copy.
             with self.live.locked():
                 latest, identity = self.live.read()
@@ -708,6 +749,9 @@ class Switcher:
                 if (isinstance(login_end, (int, float))
                         and login_end / 1000 - now < LOGIN_EXPIRY_NOTICE_SECONDS):
                     expiring[candidate] = login_end / 1000
+                if candidate == email and expired:
+                    errors[candidate] = 'active_token_needs_native_refresh'
+                    continue
                 if candidate != email:
                     refresh_generation(bundle)
                 expiry = bundle['oauth'].get('expiresAt')

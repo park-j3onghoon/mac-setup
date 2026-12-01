@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from helpers import NOW, make_app
+from helpers import NOW, FakeSecurity, make_app
 from storage import SwitcherError, read_json
 from switchcore.policy import StrictPriorityPolicy
 
@@ -146,6 +146,49 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
         self.assertIsNone(app.vault.read('__transaction__'))
 
+    def test_switch_journal_keeps_tokens_out_of_security_arguments(self):
+        """보관본이 /usr/bin/security 항목이면 두 계정 로그인이 든 전환 기록도 항목마다 security -i 한 줄(4032자)에 들어가,
+        토큰이 다른 프로세스가 읽는 명령 인자에 오르지 않는다."""
+        from macos import Vault
+        app = self.app
+        security = FakeSecurity()
+        store = Vault(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture',
+                      security_store=True)
+        with patch('macos.subprocess.run', side_effect=security):
+            for email in app.accounts:
+                saved = app.vault.read(email)
+                saved['oauth'].update(refreshToken=saved['oauth']['refreshToken'].ljust(108, 'r'),
+                                      scopes=['user:file_upload', 'user:inference', 'user:mcp_servers',
+                                              'user:profile', 'user:sessions:claude_code'],
+                                      subscriptionType='max', rateLimitTier='default_claude_max_20x',
+                                      refreshTokenExpiresAt=(NOW + 30 * 86400) * 1000)
+                saved['account']['displayName'] = ''  # oauthAccount is 745 bytes on a real Mac
+                saved['account']['displayName'] = 'n' * (745 - len(json.dumps(saved['account'])))
+                store.write(email, saved)
+            live = store.read('personal@example.com')
+            app.vault.active['claudeAiOauth'] = live['oauth']
+            app.live.write_account(live['account'])
+            app.vault.read, app.vault.write, app.vault.delete = store.read, store.write, store.delete
+            security.calls.clear()
+
+            report = app.tick(apply=True, now=NOW)
+
+        self.assertTrue(report['switched'])
+        self.assertEqual([command[:2] for command, _ in security.calls if 'add-generic-password' in command], [])
+        self.assertIsNone(store.read('__transaction__'))
+
+    def test_journal_left_by_the_previous_version_still_recovers(self):
+        """로그인을 기록 한 항목에 담던 이전 버전이 전환 도중 남긴 기록도 다음 주기에 마저 복구한다."""
+        app = self.app
+        before, after = app.vault.read('personal@example.com'), app.vault.read('work@example.com')
+        app.vault.write('__transaction__', {'before': before, 'after': after, 'switched_at': NOW, 'generation': 1})
+        app.vault.active['claudeAiOauth'] = after['oauth']
+
+        app.recover()
+
+        self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
+        self.assertIsNone(app.journal())
+
     def test_manual_switch_does_not_wait_for_credential_cache(self):
         """수동 전환은 직전 교체의 캐시 대기 시간에도 선택한 로그인으로 바꾼다."""
         app = self.app
@@ -235,6 +278,31 @@ class ServiceTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.app = make_app(self.directory.name)
+
+    def test_expired_live_token_waits_for_claude_code_instead_of_switching(self):
+        """Claude Code가 아직 갱신하지 않아 만료되기만 한 지금 로그인은 그 토큰으로 조회하지 않고, 401을 재로그인 근거로 삼아 넘기지 않는다."""
+        from api import ApiError
+        app = self.app
+        app.api.percent['token-personal'] = 50
+        usage = app.api.usage
+        sent = []
+
+        def rejects_expired(oauth, now):
+            sent.append(oauth['accessToken'])
+            if oauth['expiresAt'] <= now * 1000:
+                raise ApiError('usage', 401)
+            return usage(oauth, now)
+
+        app.api.usage = rejects_expired
+        app.tick(apply=True, now=NOW)
+        sent.clear()
+
+        report = app.tick(apply=True, now=NOW + 86410)
+
+        self.assertEqual((report['target'], report['switched']), ('personal@example.com', False))
+        self.assertEqual(report['errors']['personal@example.com'], 'active_token_needs_native_refresh')
+        self.assertNotIn('token-personal', sent)
+        self.assertEqual(app.vault.active_writes, 0)
 
     def test_emptied_login_is_replaced_by_the_other_saved_account(self):
         """Claude Code가 갱신을 거절당해 기본 로그인의 접근 토큰을 비우면, 다른 계정이 이번 주기에 여유가 확인될 때 그 저장 로그인을 넣는다."""

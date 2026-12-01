@@ -3,13 +3,14 @@ import io
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from helpers import make_app
 from macos import KeychainError
 from storage import SwitcherError
-from switcher import CHECK_SECONDS, PollLog, rotate_logs, run, tick_once
+from switcher import CHECK_SECONDS, PollLog, rotate_logs, run, run_state_command, tick_once
 
 
 class Mac:
@@ -340,8 +341,8 @@ class DamagedStateFileTests(unittest.TestCase):
         return reports
 
     def test_damaged_state_file_is_set_aside_and_the_next_poll_switches(self):
-        """runtime, halt, api_backoff 파일이 비거나 깨져도 서비스가 끝나지 않고 그 파일을 .corrupt로 옮긴 뒤 다음 조회에서 계정을 넘긴다."""
-        for name, damage in (('runtime', ''), ('halt', ''), ('api_backoff', '[]')):
+        """서비스가 다시 만드는 runtime, api_backoff 파일이 비거나 깨져도 서비스가 끝나지 않고 그 파일을 .corrupt로 옮긴 뒤 다음 조회에서 계정을 넘긴다."""
+        for name, damage in (('runtime', ''), ('api_backoff', '[]')):
             with self.subTest(name=name):
                 self.setUp()
                 (self.app.state.root / f'{name}.json').write_text(damage)
@@ -351,19 +352,34 @@ class DamagedStateFileTests(unittest.TestCase):
                 self.assertEqual((self.app.state.root / f'{name}.json.corrupt').read_text(), damage)
                 self.assertTrue(reports[-1]['switched'])
 
-    def test_damaged_roster_is_set_aside_so_enrollment_can_rebuild_it(self):
-        """roster.json이 깨지면 .corrupt로 옮겨, 그 뒤 capture로 다시 등록하면 전환이 이어진다."""
+    def test_damaged_halt_keeps_the_writer_halted_until_resume(self):
+        """halt.json이 깨져도 멈춤은 풀리지 않는다. 파일을 그대로 두고 로그인 정보를 읽지 않다가, resume 뒤에 이어 간다."""
+        (self.app.state.root / 'halt.json').write_text('{"reason": "Keychain read den')
+        reads = []
+        read_active = self.app.vault.read_active
+        self.app.vault.read_active = lambda: (reads.append(1), read_active())[1]
+
+        reports = self.run_service(2)
+
+        self.assertEqual((reports, reads), ([None, None], []))
+        self.assertEqual((self.app.state.root / 'halt.json').read_text(), '{"reason": "Keychain read den')
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'halted')
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_state_command(SimpleNamespace(command='resume'), self.app.state)
+        self.assertTrue(self.run_service(1)[-1]['switched'])
+
+    def test_damaged_roster_stays_and_blocks_the_polls_until_repaired(self):
+        """roster.json이 깨지면 등록 기록을 버리지 않고 그대로 둔 채 그 파일 이름으로 막혀 있다가, 고치면 다음 조회에서 이어 간다."""
+        roster = (self.app.state.root / 'roster.json').read_text()
         (self.app.state.root / 'roster.json').write_text('{')
-        self.run_service(1)
 
-        for email in self.app.accounts:
-            self.app.live.write_account(self.app.vault.read(email)['account'])
-            self.app.vault.active['claudeAiOauth'] = self.app.vault.read(email)['oauth']
-            self.app.capture(email)
-        reports = self.run_service(3)
+        reports = self.run_service(2)
 
-        self.assertEqual(set(self.app.state.load('roster')), set(self.app.accounts))
-        self.assertIsNotNone(reports[-1])
+        self.assertEqual(reports, [None, None])
+        self.assertEqual((self.app.state.root / 'roster.json').read_text(), '{')
+        self.assertIn('roster.json', self.app.state.load('switcher_health')['reason'])
+        (self.app.state.root / 'roster.json').write_text(roster)
+        self.assertTrue(self.run_service(1)[-1]['switched'])
 
 
 class LogRotationTests(unittest.TestCase):

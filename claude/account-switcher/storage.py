@@ -125,6 +125,13 @@ class State:
         except (ValueError, SwitcherError):
             raise UnreadableStateFile(path) from None
 
+    def halt(self):
+        """halt.json. A damaged one still halts: only resume, which replaces it, lets the writer go on."""
+        try:
+            return self.load('halt')
+        except UnreadableStateFile as error:
+            return {'reason': f'{error}; the writer stays halted until resume'}
+
     def load_record(self, name):
         """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
         leave, reads as no record, so the next save repairs it instead of every reader failing on it."""
@@ -295,11 +302,12 @@ def renamex_np():
     return ctypes.CDLL(None, use_errno=True).renamex_np
 
 
-def untouched_seconds(path):
+def touched_at(path):
+    """When the lock directory was last modified; now when it was just released."""
     try:
-        return time.time() - path.stat().st_mtime
+        return path.stat().st_mtime
     except FileNotFoundError:
-        return 0  # released just now
+        return time.time()
 
 
 def directory_identity(path):
@@ -329,11 +337,13 @@ def owned_directory_lock(path, timeout, owner_fd):
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
-            untouched = untouched_seconds(path)
-            if untouched > ABANDONED_LOCK_SECONDS:
-                raise AbandonedLock(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: '
-                                    f'{path}. A Claude session reclaims it when it next refreshes; '
-                                    'remove it if none runs')
+            touched = touched_at(path)
+            if time.time() - touched > ABANDONED_LOCK_SECONDS:
+                # The last touch, unlike the time since, stays the same while the lock sits there, so the
+                # service reports and notifies one reason rather than a new one every poll.
+                since = time.strftime('%Y-%m-%d %H:%M', time.localtime(touched))
+                raise AbandonedLock(f'Claude lock untouched since {since}, its holder may be gone: {path}. '
+                                    'A Claude session reclaims it when it next refreshes; remove it if none runs')
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)

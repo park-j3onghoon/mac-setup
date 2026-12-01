@@ -24,10 +24,10 @@ import time
 
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
-from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
+from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError, TransientKeychainError,
                    UnusableLoginError, Vault, system_awake)
-from storage import (LiveClaude, LockBusy, State, SwitcherError, UnreadableStateFile, email_key, fingerprint,
-                     read_json)
+from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
+                     fingerprint, read_json)
 
 
 AUDITED_VERSION = '2.1.323'
@@ -57,8 +57,12 @@ def parser():
     for name in ('status', 'doctor', 'authorize', 'service-install', 'service-uninstall',
                  'measure-once', 'measure-status', 'monitor-status', 'resume', 'restore-enrollment'):
         commands.add_parser(name)
-    commands.add_parser('migrate-vault-security',
-                        help='move the saved logins to /usr/bin/security items any Python can read')
+    security = commands.add_parser(
+        'migrate-vault-security', help='copy the saved logins to /usr/bin/security items any Python can read')
+    step = security.add_mutually_exclusive_group()
+    step.add_argument('--revert', action='store_true', help='copy them back and read the old items again')
+    step.add_argument('--delete-old', action='store_true',
+                      help='delete the old items the service no longer reads')
     migration = commands.add_parser('migrate-vault')
     migration.add_argument('--from-state-dir', type=Path, required=True)
     monitor = commands.add_parser('monitor-start')
@@ -133,13 +137,17 @@ def vault_namespace(state, previous_root=None):
             config = state.load('config')
             names = set(state.load('roster')) | {'__transaction__'}
             names.update(config[key] for key in ('primary', 'fallback') if key in config)
-            def populated(namespace):
-                vault = Vault(keychain, namespace, security_store=security_store(state))
+            def populated(namespace, store):
+                vault = Vault(keychain, namespace, security_store=store.get('store') == 'security')
                 return any(vault.read(name) is not None for name in names)
-            if saved and namespace != candidate and populated(namespace):
+            # The old folder's saved logins are where its vault_store.json says: after migrate-vault-security,
+            # its old items are copies from before the move, and only its security items are current.
+            store = read_json(source / 'vault_store.json') if (source / 'vault_store.json').exists() else {}
+            if saved and namespace != candidate and populated(namespace, state.load('vault_store')):
                 raise SwitcherError('Destination vault already contains enrolled credentials')
-            if not populated(candidate):
+            if not populated(candidate, store):
                 raise SwitcherError('No enrolled credentials found for the old state directory')
+            state.save('vault_store', store)
         state.save('vault_namespace', {'namespace': candidate})
         return candidate
 
@@ -150,35 +158,88 @@ def security_store(state):
 
 
 def migrate_vault_security(state):
-    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE), then delete the
-    item the old Python owned. macOS may ask once per item here, with the operator present."""
+    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE) and read only those
+    from then on, once every registered account has one. The old items stay: --revert goes back and
+    --delete-old removes them. macOS may ask once per old item here, with the operator present."""
     with state.lock('daemon'), state.lock():
         if security_store(state):
             print('Saved logins already use /usr/bin/security items.')
             return
-        config = state.load('config')
-        if not config:
-            raise SwitcherError('Run init first')
-        keychain = Keychain(True)
-        namespace = vault_namespace(state)
-        legacy = Vault(keychain, namespace)
-        moved = Vault(keychain, namespace, security_store=True)
-        copied = []
-        for name in dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
-                                   '__transaction__')):
-            value = legacy.read(name)
-            if value is not None:
-                moved.write(name, value)
-                copied.append(name)
+        old, new, names = vault_stores(state)
+        try:
+            values = {name: old.read(name) for name in names}
+        except SavedCredentialDenied as error:
+            raise SwitcherError('macOS denied reading an old saved login, so nothing moved. Run '
+                                'migrate-vault-security again and allow each prompt, or run it with the Python '
+                                'that made the saved logins') from error
+        require_every_registered_login(state, values, 'the service keeps the old items')
+        mirror(values, new)
         state.save('vault_store', {'store': 'security', 'migrated_at': time.time()})
+    print('Copied the saved logins to /usr/bin/security items; the service reads only those now. '
+          'The old items stay: migrate-vault-security --revert goes back, --delete-old removes them.')
+
+
+def revert_vault_security(state):
+    """Put the /usr/bin/security items, which the service may have renewed since, back over the old items
+    and read those again."""
+    with state.lock('daemon'), state.lock():
+        if not security_store(state):
+            print('Saved logins already use the old items.')
+            return
+        old, new, names = vault_stores(state)
+        values = {name: new.read(name) for name in names}
+        require_every_registered_login(state, values, 'the service keeps the /usr/bin/security items')
+        mirror(values, old)
+        state.save('vault_store', {'store': 'framework', 'reverted_at': time.time()})
+    print('The service reads the old saved logins again; the /usr/bin/security items stay unused.')
+
+
+def delete_old_vault_items(state):
+    """Delete the old items, which the service no longer reads after migrate-vault-security. --revert still
+    works afterwards: it writes the current /usr/bin/security items back as old items. Run by a Python other
+    than the one that made them, macOS may ask once per item here too."""
+    with state.lock('daemon'), state.lock():
+        if not security_store(state):
+            raise SwitcherError('The old saved logins are still in use; run migrate-vault-security first')
+        old, _, names = vault_stores(state)
         kept = []
-        for name in copied:
+        for name in names:
             try:
-                legacy.delete(name)
+                old.delete(name)
             except SavedCredentialError:
                 kept.append(name)
-    print(f'Moved {len(copied)} saved logins to /usr/bin/security items; the service reads only those now.'
-          + (f' Could not delete {len(kept)} old items; they are no longer read.' if kept else ''))
+    print('Deleted the old saved logins.'
+          + (f' Could not delete {len(kept)}; they are not read, and Keychain Access can delete them '
+             f'({Vault.SERVICE}).' if kept else ''))
+
+
+def require_every_registered_login(state, values, kept):
+    """Refuse a move that would leave a registered account without its saved login."""
+    missing = [email for email, entry in state.load('roster').items()
+               if entry.get('registered') and values.get(email) is None]
+    if missing:
+        raise SwitcherError('No saved login found to move for ' + ', '.join(missing) + '; ' + kept)
+
+
+def vault_stores(state):
+    """The old and the /usr/bin/security vault of this state directory, and every name either may hold."""
+    config = state.load('config')
+    if not config:
+        raise SwitcherError('Run init first')
+    from service import JOURNAL_ITEMS
+    keychain = Keychain(True)
+    namespace = vault_namespace(state)
+    names = list(dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'), *JOURNAL_ITEMS)))
+    return Vault(keychain, namespace), Vault(keychain, namespace, security_store=True), names
+
+
+def mirror(values, vault):
+    """Make the vault hold exactly these values: a name without one (a finished journal) is deleted."""
+    for name, value in values.items():
+        if value is None:
+            vault.delete(name)
+        else:
+            vault.write(name, value)
 
 
 def build(state, allow_interaction=False):
@@ -196,7 +257,7 @@ def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
                       'last_observation': state.load('last_observation'),
-                      'halt': state.load('halt'),
+                      'halt': state.halt(),
                       'service_settings': state.load('service_settings'),
                       'monitoring': state.load('monitoring')}, indent=2))
 
@@ -266,7 +327,7 @@ def tick_once(app, apply, log):
     """Return (report, delay, log). While halted, nothing reads Claude's login item."""
     log = log or PollLog()
     health = 'switcher_health' if apply else 'observer_health'
-    halt = app.state.load('halt')
+    halt = app.state.halt()
     if halt:
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
@@ -282,11 +343,11 @@ def tick_once(app, apply, log):
         if outcome != log.outcome:
             log_line(error=type(exc).__name__, message=str(exc))
         log.outcome, log.health = outcome, None
+        log.halted = halt_on_writer_error(app, apply, exc)
         app.state.save(health, {
-            'observed_at': time.time(), 'state': 'blocked',
+            'observed_at': time.time(), 'state': 'halted' if log.halted else 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        log.halted = halt_on_writer_error(app, apply, exc)
         report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
         if isinstance(exc, UnreadableStateFile):
             set_aside(app.state, exc)
@@ -315,9 +376,13 @@ def tick_once(app, apply, log):
 def set_aside(state, error):
     """Move a damaged state file to <name>.corrupt so the next poll starts it afresh. A read precedes
     every write of these files, so the service could never replace one itself. config.json holds the
-    operator's settings and stays for the operator."""
+    operator's settings and stays for the operator. halt.json and roster.json stay too: a damaged halt
+    still halts until resume (State.halt), and the polls stay blocked with the roster's name rather than
+    drop both enrollments."""
     if error.path.parent != state.root or error.path.name == 'config.json':
         raise error
+    if error.path.name in ('halt.json', 'roster.json'):
+        return
     os.replace(error.path, error.path.with_name(error.path.name + '.corrupt'))
     log_line(state_file_set_aside=error.path.name)
 
@@ -509,7 +574,7 @@ def requested_preference(app):
 def poll_requested_at(app, requested, since, halted):
     """When a dashboard request (a new preference.json, a usage_request.json after `since`) or a resume
     that emptied halt.json lets the next poll start; None without one."""
-    if app.state.load('halt'):
+    if app.state.halt():
         return None  # A halted service keeps its backoff even when a request is pending.
     if halted:
         return time.time()
@@ -823,6 +888,10 @@ def run_state_command(args, state):
     elif args.command == 'migrate-vault':
         with state.lock('daemon'), state.lock():
             vault_namespace(state, args.from_state_dir)
+    elif args.command == 'migrate-vault-security' and args.revert:
+        revert_vault_security(state)
+    elif args.command == 'migrate-vault-security' and args.delete_old:
+        delete_old_vault_items(state)
     elif args.command == 'migrate-vault-security':
         migrate_vault_security(state)
     elif args.command == 'resume':
@@ -855,7 +924,9 @@ def waiting_writer_operation(app):
 
 def save_current_login(app):
     """Save the current login so that enrollment can restore it. None when it cannot be saved (an empty,
-    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays."""
+    expired or rejected token): the official login replaces it anyway, and that account's saved copy stays.
+    A failure that may pass stops enrollment instead: the official login would drop the newest refresh
+    token, which only the current login holds."""
     try:
         _, account = app.live.read()
         return app.capture_locked(account['emailAddress'])
@@ -863,9 +934,21 @@ def save_current_login(app):
         current = read_json(app.live.config).get('oauthAccount', {}).get('emailAddress')
         if current is not None and app.account_key(current) not in app.accounts:
             raise
+        if may_pass(error):
+            raise SwitcherError(f'Current login could not be saved yet ({error}); '
+                                'retry enrollment later') from error
         print(f'Current login could not be saved ({error}); its saved copy stays. '
               'Continuing with the official login.', file=sys.stderr)
         return None
+
+
+def may_pass(error):
+    """Whether a failure says nothing about the login itself: a rate limit, no answer, a server error, a
+    lock or a locked Keychain."""
+    from api import ApiError, BackoffWait
+    if isinstance(error, ApiError):
+        return isinstance(error, BackoffWait) or not error.status or error.status == 429 or error.status >= 500
+    return isinstance(error, (RetryLater, LockBusy, TransientKeychainError))
 
 
 def enroll(app, role):
@@ -873,13 +956,13 @@ def enroll(app, role):
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
     with waiting_writer_operation(app):
-        app.prepare_write(app.vault.read('__transaction__'))
+        app.prepare_write(app.journal())
         previous = save_current_login(app)
         expected = app.config[role]
         # Without a saved login there is nothing to restore, so no recovery journal either.
         intent = {'enrollment': expected, 'previous': previous}
         if previous is not None:
-            app.vault.write('__transaction__', intent)
+            app.save_journal(intent)
         try:
             result = subprocess.run([app.config['claude_executable'], 'auth', 'login',
                                      '--email', expected], timeout=ENROLL_SECONDS)
@@ -1016,7 +1099,7 @@ def run_app_command(args, state, app):
         enroll(app, args.role)
     elif args.command == 'restore-enrollment':
         with waiting_writer_operation(app):
-            intent = app.vault.read('__transaction__')
+            intent = app.journal()
             if not intent or not {'enrollment', 'restore'}.intersection(intent):
                 raise SwitcherError('No pending enrollment to restore')
             _, current = app.live.read()
