@@ -1022,7 +1022,7 @@ class MonitorTest(unittest.TestCase):
         runtime.select.side_effect = lambda name, **_: switched.append((clock[0], name)) or True
         fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
 
-        def collect(_):
+        def collect(*_):
             polled.append(clock[0])
             return fresh, {}
 
@@ -1100,7 +1100,7 @@ class MonitorTest(unittest.TestCase):
         runtime.observe_account.side_effect = lambda: observed_at.append(clock[0])
         fresh = {"company": usage(80, 9999, 1000), "personal": usage(0, 9999, 1000)}
 
-        def collect(_):
+        def collect(*_):
             polled_at.append(clock[0])
             return fresh, {}
 
@@ -1378,7 +1378,7 @@ class MonitorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             save(sample(50, reset - 1, reset - week), Path(directory) / "direct-usage-company.json")
             with patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.time.time", side_effect=lambda: clock[0]), \
-                 patch("supervisor.collect", side_effect=lambda _: ({"company": sample(10, reset + week, clock[0])}, {})), \
+                 patch("supervisor.collect", side_effect=lambda *_: ({"company": sample(10, reset + week, clock[0])}, {})), \
                  patch("supervisor.poll_delay", return_value=60), patch("supervisor.save"), \
                  patch("supervisor.preference", return_value={}):
                 monitor(runtime, {}, stop, state)

@@ -18,7 +18,7 @@ from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismat
 from runtime import Runtime, prepare_home, server_package_cache
 from service import process_start
 from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_windows, load, poll_delay,
-                   preference, record, save, usage_history)
+                   preference, record, save, snapshot, usage_history)
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
@@ -32,9 +32,11 @@ LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 USAGE_LOOKUPS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='codex-usage')
 
 
-def collect(profiles):
+def collect(profiles, runtime):
     snapshots, errors = {}, {}
-    futures = {name: USAGE_LOOKUPS.submit(profile.usage) for name, profile in profiles.items()}
+    active = runtime.active
+    futures = {name: USAGE_LOOKUPS.submit(server_usage, runtime, profile) if name == active
+               else USAGE_LOOKUPS.submit(profile.usage) for name, profile in profiles.items()}
     for name, future in futures.items():
         try:
             snapshots[name] = future.result()
@@ -44,6 +46,20 @@ def collect(profiles):
     if len(identities) != len(set(identities)):
         return {}, {name: 'DuplicateWorkspace' for name in profiles}
     return snapshots, errors
+
+
+def server_usage(runtime, profile):
+    """공유 서버가 로그인한 계정의 사용량을 그 서버에서 읽는다.
+
+    그 계정의 프로필 app-server는 토큰을 갱신할 때만 뜨고 닫힌다. 상주하는 프로필 서버는 다른
+    계정 하나만 남는다(서버마다 약 272초마다 모델 목록을 받아 604KB 캐시를 다시 쓴다).
+    """
+    profile.tokens()
+    profile.close()
+    result = runtime.client.request("account/rateLimits/read", timeout=20)
+    if result.get("accountId") != profile.account_id:
+        raise RegistrationMismatch("The shared server usage belongs to another workspace")
+    return snapshot(result)
 
 
 def check_upgrade(runtime, state):
@@ -239,7 +255,7 @@ def monitor(runtime, profiles, stop, state):
         dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
                 and not system_awake(unknown=False))
         if lookup is None and now >= next_poll and not dark:
-            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles), manual
+            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime), manual
             # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
             next_poll = math.inf
         if lookup is not None and lookup.done():
