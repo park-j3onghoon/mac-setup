@@ -159,7 +159,10 @@ fi
 
 # ---- 5. Codex 설정 ----
 log "~/.codex/ 설정 symlink"
-mkdir -p "$HOME/.codex/skills" "$HOME/.codex/rules"
+mkdir -p "$HOME/.codex/skills" "$HOME/.codex/rules" "$HOME/.local/bin"
+
+# codex는 회사 우선 계정 자동 전환 실행기로 연다. 실제 CLI는 /opt/homebrew/bin/codex다.
+link_file "$REPO_DIR/codex/account-switcher/launcher.py" "$HOME/.local/bin/codex"
 
 for f in AGENTS.md hooks.json; do
   link_file "$REPO_DIR/codex/$f" "$HOME/.codex/$f"
@@ -211,9 +214,10 @@ cat <<'EOF'
 
 요약:
   - 새 터미널 열기 또는 `source ~/.zshrc` 실행
-  - Claude Code / Codex CLI 로그인
+  - Claude Code / Codex CLI 로그인 (Codex는 회사와 개인을 따로)
       claude login
       codex login
+      CODEX_ACCOUNT=personal codex login
   - 기본 설치 외 앱 (mac/setup-notes.md 참고):
       Scroll Reverser, Maccy, Karabiner-Elements,
       Rectangle, Obsidian, KakaoTalk

@@ -1,1 +1,3 @@
 eval "$(/opt/homebrew/bin/brew shellenv)"
+# ~/.zshrc를 읽지 않는 로그인 셸(zsh -lc 스크립트, 편집기 작업)도 codex 계정 자동 전환 실행기를 거친다.
+export PATH="$HOME/.local/bin:$PATH"
