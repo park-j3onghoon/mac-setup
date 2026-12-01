@@ -1,4 +1,5 @@
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import account_launch
+import base
 import launcher
 import service
 from policy import UsageUnavailable, choose, utilization
@@ -104,12 +106,16 @@ class LauncherTest(unittest.TestCase):
             stored.update(status='ready', pid=101, runtime_pid=202, active='company')
             return {'used_percent': 10, 'observed_at': 1000, 'windows': {}}
 
-        with patch('service.running', return_value=False), \
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('service.running', return_value=False), \
                 patch.object(account_launch, 'load', side_effect=lambda: copy.deepcopy(stored)), \
                 patch.object(account_launch, 'read_snapshot', side_effect=query), \
                 patch.object(account_launch, 'save', side_effect=stored.update, create=True), \
                 redirect_stdout(StringIO()):
-            account_launch.show_status()
+            homes = {name: Path(directory) / name for name in ('company', 'personal')}
+            for name, home in homes.items():
+                login(home, name)
+            account_launch.show_status(replace(DEFAULT_SETTINGS, homes=homes))
 
         self.assertEqual(stored['pid'], 101)
         self.assertEqual(stored['runtime_pid'], 202)
@@ -314,6 +320,20 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["exec", "review this"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
 
+    def test_commands_that_skip_account_selection_do_not_pass_on_the_shared_server_home(self):
+        """자동 세션의 셸은 공유 서버의 CODEX_HOME을 물려받는다. 그 셸에서 실행한 codex --oss, --help, --remote는 계정을
+        고르지 않으므로 그 홈을 넘기지 않고, 터미널에서 실행한 것과 같은 홈을 쓴다."""
+        for arguments in (["--oss", "exec", "hi"], ["--help"], ["--remote", "ws://127.0.0.1:1"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME), "LANG": "C"}, clear=True), \
+                 patch.object(launcher.os, "execv", side_effect=AssertionError("ran on the shared server home")), \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2], {"LANG": "C"})
+
     def test_explicit_home_runs_even_with_broken_switcher_settings(self):
         """CODEX_HOME을 직접 준 실행은 전환기 설정을 읽지 않으므로 설정이 잘못돼도 막히지 않는다."""
         broken = UsageUnavailable("Invalid switcher setting: threshold (a number from 1 to 100)")
@@ -473,6 +493,23 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN", notice.getvalue())
         self.assertNotIn("hidden", notice.getvalue())
 
+    @unittest.skipIf(sys.version_info < (3, 11), 'tomllib은 3.11부터 표준 라이브러리에 있다')
+    def test_shell_context_values_reach_the_server_unchanged(self):
+        """터미널 경로에 이모지, 한글, 따옴표, 역슬래시, DEL이 있어도 서버가 -c 값을 TOML로 읽은 셸 변수는 터미널 값과 같다."""
+        import tomllib
+        terminal = {"PATH": '/Users/me/🐍 프로젝트/"v"\\bin:/usr/bin', "VIRTUAL_ENV": "/Users/me/🐍 프로젝트\x7f"}
+        with patch("service.ensure", return_value={"active": "company"}), \
+             patch.dict(launcher.os.environ, terminal, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                account_launch.launch_automatic([])
+
+        prefix = "shell_environment_policy.set."
+        sent = dict(argument.removeprefix(prefix).split("=", 1)
+                    for argument in run.call_args.args[1] if argument.startswith(prefix))
+        self.assertEqual({name: tomllib.loads(f"value = {value}")["value"] for name, value in sent.items()}, terminal)
+
     def test_codex_tool_commands_run_on_the_company_login_instead_of_the_shared_server(self):
         """자동 경로는 TUI 명령만 받고, Codex의 다른 하위 명령은 --remote 없이 회사 로그인으로 실행한다."""
         for arguments in (["execpolicy", "check", "rule"], ["git-credential", "get"],
@@ -507,7 +544,9 @@ class LauncherTest(unittest.TestCase):
 
     def test_session_store_commands_reach_the_automatic_sessions(self):
         """archive·delete·unarchive·queue는 자동 세션 기록을 가진 공유 서버로 보낸다."""
-        with patch("service.ensure", return_value={"active": "company"}) as ensure, \
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("runtime.SOCKET", Path(directory) / "auto.sock") as shared, \
+             patch("service.ensure", return_value={"active": "company"}) as ensure, \
              patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
              redirect_stderr(StringIO()):
@@ -516,8 +555,29 @@ class LauncherTest(unittest.TestCase):
 
         ensure.assert_called_once()
         self.assertEqual(run.call_args.args[1][1:], [
-            "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
+            "-c", "model=chosen", "archive", "--remote", "unix://" + str(shared), "my-session"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(account_launch.RUNTIME))
+
+    def test_session_store_command_waits_for_an_account_switch_to_finish(self):
+        """중계기를 거치지 않는 queue도 감독이 계정을 바꾸는 동안에는 공유 서버에 보내지 않고 전환이 끝난 뒤 보낸다."""
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / 'auto.sock'
+            gate = shared.with_name(base.SWITCH_GATE)
+            base.save({'pid': os.getpid(), 'expires_at': time.time() + 60}, gate)
+            marked_at_send = []
+            def send(*arguments):
+                marked_at_send.append(gate.exists())
+                raise SystemExit
+            with patch("service.ensure", return_value={"active": "company"}), \
+                 patch("runtime.SOCKET", shared), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher.os, "execve", side_effect=send), \
+                 patch("account_launch.time.sleep", side_effect=lambda _: gate.unlink()), \
+                 redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    launcher.main(["queue", "--resume", "my-session", "next step"])
+
+        self.assertEqual(marked_at_send, [False])
 
     def test_session_store_command_for_a_chosen_account_uses_that_home(self):
         """계정을 고른 archive는 그 계정 홈의 기록을 다룬다."""
@@ -552,6 +612,22 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[1][1:], arguments)
                 self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
                 self.assertIn("shared server", notice.getvalue())
+
+    def test_reopening_an_automatic_session_with_an_option_the_shared_server_rejects_stops_with_guidance(self):
+        """자동 세션 기록은 공유 서버에만 있으므로, 그 서버가 받지 않는 옵션이나 --no-daemon을 준 resume·fork는 그 기록이
+        없는 계정 홈으로 열지 않고 옵션을 알려 주며 멈춘다."""
+        for arguments in (["resume", "--add-dir", "/other", "my-session"], ["fork", "--no-daemon", "my-session"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(account_launch, "launch_automatic") as automatic, \
+                 patch.object(account_launch, "direct_usages", side_effect=AssertionError("chose an account")), \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(UsageUnavailable) as stopped:
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                run.assert_not_called()
+                self.assertIn(arguments[1], str(stopped.exception))
 
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(account_launch.interactive(["-c", "model=chosen", "login", "status"]))

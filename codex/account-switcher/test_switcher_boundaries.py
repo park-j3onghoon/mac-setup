@@ -26,6 +26,7 @@ import runtime
 import service
 import state
 import supervisor
+from test_profiles import login
 from test_runtime import isolate_supervisor
 
 
@@ -87,12 +88,20 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.rt.select = Mock(return_value=True)
         return self.rt
 
+    def isolated_settings(self, workspace=None):
+        """이 테스트의 임시 폴더 안에 로그인한 회사·개인 홈. workspace가 없으면 홈 이름이 workspace다."""
+        homes = {name: self.home / f'{name}-home' for name in ('company', 'personal')}
+        for name, home in homes.items():
+            login(home, workspace or name)
+        return replace(profiles.DEFAULT_SETTINGS, homes=homes)
+
     def register(self, *names):
         with (
             patch.object(account_launch, 'RUNTIME', self.home),
             patch.object(launcher, 'raise_file_limit'),
-            patch.object(account_launch, 'load_settings', return_value=profiles.DEFAULT_SETTINGS),
-            patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'requested'}),
+            patch.object(account_launch, 'load_settings', return_value=self.isolated_settings('requested')),
+            patch.object(account_launch, 'load', return_value={}),
+            patch.object(service, 'running', return_value=False),
         ):
             for name in names:
                 self.assertEqual(launcher.main(['--account-register', name]), 0)
@@ -300,12 +309,13 @@ class SwitcherBoundaryTest(unittest.TestCase):
     def test_stopped_status_does_not_report_ready_or_waiting(self):
         buf = StringIO()
         with (
+            patch.object(account_launch, 'RUNTIME', self.home),
             patch.object(account_launch, 'load', return_value={'status': 'ready', 'desired': 'company'}),
             patch.object(service, 'running', return_value=False),
             patch.object(account_launch, 'read_snapshot', return_value=self.accounts['company']),
             redirect_stdout(buf),
         ):
-            account_launch.show_status()
+            account_launch.show_status(self.isolated_settings())
         self.assertIn('service: stopped', buf.getvalue())
         self.assertNotIn('waiting for active work', buf.getvalue())
 

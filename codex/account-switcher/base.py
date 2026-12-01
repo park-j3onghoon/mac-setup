@@ -1,4 +1,4 @@
-"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 고정 위치, 오류, 원자적 저장, 프로세스 확인.
+"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 고정 위치, 오류, 원자적 저장, 전환 표시, 프로세스 확인.
 
 중계기는 자동 터미널마다 새 Python으로 뜨고 실행기는 codex를 부를 때마다 뜨므로 이 모듈은 표준 라이브러리만
 import한다(12-01 점검 P-082, P-071).
@@ -21,8 +21,11 @@ DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 # 감독이 공유 서버의 계정을 바꾸는 동안 그 서버의 중계기가 터미널의 새 모델 호출을 붙잡게 하는 표시 파일.
 # 공유 소켓과 같은 폴더에 두고 {"pid": 쓴 감독, "expires_at": 만료 시각(epoch 초)}을 담는다.
 SWITCH_GATE = "switch-gate.json"
-# 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초).
-SWITCH_HOLD_SECONDS = 10
+# 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초). 전환은 보통 1초 안에 끝나고 감독이 표시를 지우면
+# 바로 풀린다. 이 값은 감독이 답 없는 서버를 기다리는 전환 전체를 덮는다: 유휴 재확인 2초, 로그인과 사용량·계정 확인
+# 각 30초, 실패하면 되돌리기의 계정 읽기 세 번과 로그인 각 30초, 이전 계정 토큰(다른 조회가 쥔 잠금 최대 40초와
+# 갱신 8초)까지 약 262초다(12-01 계산).
+SWITCH_HOLD_SECONDS = 300
 # macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
 # p_starttime(struct timeval)이다.
 KERN_PROC_PID = (1, 14, 1)
@@ -57,6 +60,22 @@ def save(value, path=STATE_FILE, *, durable=False):
             os.unlink(temporary)
 
 
+def is_switching_accounts(gate):
+    """새 모델 호출 요청마다 부르므로 표시가 없을 때는 파일을 한 번 여는 것으로 끝낸다."""
+    try:
+        mark = json.loads(gate.read_bytes())
+    except FileNotFoundError:
+        return False
+    if mark['expires_at'] <= time.time():
+        return False
+    try:
+        os.kill(mark['pid'], 0)
+    except (ProcessLookupError, PermissionError):
+        # 표시를 쓴 감독이 끝났다. 그 pid를 다른 사용자의 프로세스가 다시 쓰면 PermissionError다.
+        return False
+    return True
+
+
 def peer_process(connection):
     # Darwin의 LOCAL_PEERPID=2, LOCAL_PEERCRED=1은 연결한 상대의 커널 정보를 돌려준다.
     pid = connection.getsockopt(0, 2)
@@ -74,7 +93,8 @@ def process_start(pid):
     상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
     sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
     """
-    # ctypes는 import에 중계기마다 약 3ms와 0.4MiB가 들어(12-01 측정) 중계기는 drain을 보고할 때만 불러온다.
+    # ctypes는 import에 약 3ms와 0.4MiB가 들어(12-01 측정) 쓰는 프로세스만 불러온다. 오래 사는 중계기는 시작할 때
+    # 불러 둔다(idle.main).
     import ctypes
     if not isinstance(pid, int) or pid < 2:
         return None

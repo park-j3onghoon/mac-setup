@@ -7,6 +7,7 @@ import re
 import stat
 import threading
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -156,8 +157,20 @@ class ProfileTest(unittest.TestCase):
                          (7, 3, {}))
         runtime.client.request.assert_called_once_with('account/rateLimits/read', timeout=20)
         company.tokens.assert_called_once_with()
-        company.close.assert_called_once_with()
+        company.release.assert_called_once_with()
         company.usage.assert_not_called()
+
+    def test_shared_server_usage_without_an_account_id_is_identified_by_account_read(self):
+        """공유 서버의 사용량 응답에 accountId가 없으면 같은 연결의 account/read workspace로 계정을 확인한다."""
+        from supervisor import server_usage
+        answers = {'account/rateLimits/read': {'accountId': None, 'rateLimits': {'primary': {'usedPercent': 7}}},
+                   'account/read': {'workspaceRouting': {'chatgptAccountId': 'company-id'}}}
+        runtime = Mock()
+        runtime.client.request.side_effect = lambda method, *args, **kwargs: answers[method]
+
+        sample = server_usage(runtime, Mock(account_id='company-id'))
+
+        self.assertEqual((sample['used_percent'], sample['account_id']), (7, 'company-id'))
 
     def test_shared_server_usage_of_another_workspace_is_not_the_server_account_usage(self):
         """공유 서버의 사용량이 그 계정의 워크스페이스가 아니면 그 계정의 조회 실패로 본다."""
@@ -254,6 +267,75 @@ class ProfileTest(unittest.TestCase):
 
             with self.assertRaises(LoginExpired):
                 profile.usage()
+
+    def refreshing_profile(self, credential, clock):
+        """선제 갱신 요청(account/read refreshToken)이 응답 없이 시간을 넘긴 회사 프로필."""
+        slow = Mock(closed=False)
+        slow.request.side_effect = UsageUnavailable('Codex account/read timed out')
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]):
+            profile = Profile('company', Path('/unused'))
+            profile.client = slow
+            profile.tokens()
+        return profile, slow
+
+    def test_active_account_usage_keeps_a_server_that_may_be_saving_a_refreshed_login(self):
+        """공유 서버로 활성 계정 사용량을 읽은 뒤에도, 응답 없이 끝난 갱신을 저장 중일 수 있는 프로필 서버는 끄지 않고
+        새 로그인이 저장된 다음 조회에서 끈다."""
+        from supervisor import server_usage
+        credential = {'accessToken': 'before', 'chatgptAccountId': 'company-id', 'chatgptPlanType': 'fixture',
+                      'expires': time.time() + 200}
+        clock = [1000.0]
+        runtime = Mock()
+        runtime.client.request.return_value = {'accountId': 'company-id', 'rateLimits': {'primary': {'usedPercent': 7}}}
+        profile, slow = self.refreshing_profile(credential, clock)
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]):
+            self.assertEqual(server_usage(runtime, profile)['used_percent'], 7)
+            slow.close.assert_not_called()
+
+            credential.update(accessToken='rotated', expires=time.time() + 3600)
+            server_usage(runtime, profile)
+
+        slow.close.assert_called_once_with()
+
+    def test_supervisor_exit_waits_until_a_pending_refresh_is_saved(self):
+        """감독이 끝날 때 응답 없는 갱신을 저장 중일 수 있으면 새 로그인이 저장될 때까지 기다린 뒤 프로필 서버를 끈다."""
+        credential = {'accessToken': 'before', 'chatgptAccountId': 'company-id', 'chatgptPlanType': 'fixture',
+                      'expires': time.time() + 200}
+        clock = [1000.0]
+        profile, slow = self.refreshing_profile(credential, clock)
+        waits = []
+        def wait(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+            if len(waits) == 3:
+                credential.update(accessToken='rotated')
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('profiles.time.sleep', side_effect=wait):
+            profile.close()
+
+        self.assertEqual(len(waits), 3)
+        slow.close.assert_called_once_with()
+
+    def test_supervisor_exit_stops_an_unanswered_server_once_the_grace_period_ends(self):
+        """새 로그인이 저장되지 않아도 답 없는 프로필 서버는 남은 유예가 지나면 끈다."""
+        credential = {'accessToken': 'before', 'chatgptAccountId': 'company-id', 'chatgptPlanType': 'fixture',
+                      'expires': time.time() + 200}
+        clock = [1000.0]
+        profile, slow = self.refreshing_profile(credential, clock)
+        clock[0] += 30
+        def wait(seconds):
+            clock[0] += seconds
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('profiles.time.sleep', side_effect=wait):
+            profile.close()
+
+        self.assertGreaterEqual(clock[0], 1000 + ANSWER_GRACE)
+        self.assertLess(clock[0], 1000 + ANSWER_GRACE + 1)
+        slow.close.assert_called_once_with()
 
     def test_unanswered_refresh_keeps_the_server_until_it_saves_the_rotated_login(self):
         """갱신 요청이 시간 초과돼도 서버를 내리지 않고, 서버가 새 로그인을 저장하면 같은 서버로 이어서 조회한다."""

@@ -35,7 +35,7 @@ class LauncherRecoveryTests(unittest.TestCase):
                 "def report(*_):\n"
                 f"    print(sorted(set(sys.modules) & {account_modules!r}), flush=True)\n"
                 "    os._exit(0)\n"
-                "os.execv = report\n"
+                "os.execv = os.execve = report\n"
                 "launcher.main(sys.argv[1:])\n")
         environment = {name: value for name, value in os.environ.items() if name not in ('CODEX_HOME', 'CODEX_ACCOUNT')}
         for extra, arguments in (({'CODEX_HOME': '/chosen'}, ['exec', 'hello']), ({}, ['--version'])):
@@ -118,7 +118,8 @@ class DirectSelectionTests(unittest.TestCase):
                 ensure.assert_not_called()
 
     def test_local_provider_does_not_require_shared_settings(self):
-        with patch.dict(launcher.os.environ, {}, clear=True), patch.object(launcher.os, 'execv', side_effect=SystemExit):
+        with patch.dict(launcher.os.environ, {}, clear=True), patch.object(launcher.os, 'execv', side_effect=SystemExit), \
+                patch.object(launcher.os, 'execve', side_effect=SystemExit):
             with self.assertRaises(SystemExit):
                 launcher.main(['--oss', '--local-provider=ollama'])
             account_launch.load_settings.assert_not_called()

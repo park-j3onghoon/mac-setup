@@ -35,9 +35,11 @@ else
   ok "Homebrew 감지됨"
 fi
 
-# Brewfile 기반 패키지 설치
+# Brewfile 기반 패키지 설치. 다시 돌릴 때 이미 있는 패키지는 올리지 않는다(업그레이드는 brew upgrade로 따로).
+# brew bundle은 기본으로 brew upgrade를 하므로, 아래 python 블록보다 먼저 python을 올려 전환기 Keychain 보관본을
+# 다시 승인하게 하고, 정리(cleanup)가 떠 있는 Codex 중계기의 옛 표준 라이브러리를 지운다.
 log "Brewfile 기반 패키지 설치 (시간이 걸립니다)"
-brew bundle --file="$REPO_DIR/mac/Brewfile"
+brew bundle install --no-upgrade --file="$REPO_DIR/mac/Brewfile"
 ok "Brewfile 완료"
 
 # Claude 계정 전환기 서비스·Stop 훅·zsh 관리 실행기는 python@3.14로 돈다. 다른 formula의 의존성으로만
@@ -185,6 +187,18 @@ done
 if [ ! -e "$HOME/.codex/config.toml" ]; then
   cp "$REPO_DIR/codex/config.toml" "$HOME/.codex/config.toml"
   ok "copy: $HOME/.codex/config.toml"
+fi
+
+# 자동 전환 실행기는 회사 홈의 config.toml로 공유 서버를 연다(없으면 "Company configuration is missing"으로 멈춘다).
+# codex login은 auth.json만 쓰므로 없을 때만 공개 사본을 시작점으로 복사한다. 회사 홈은 전환기 설정에서 읽는다.
+if company_home="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import profiles; print(profiles.load_settings().homes["company"])' "$REPO_DIR/codex/account-switcher")"; then
+  if [ ! -e "$company_home/config.toml" ]; then
+    mkdir -p -m 700 "$company_home"
+    cp "$REPO_DIR/codex/config.toml" "$company_home/config.toml"
+    ok "copy: $company_home/config.toml"
+  fi
+else
+  warn "회사 Codex 홈을 읽지 못해 config.toml을 만들지 않았습니다: private/codex/account-switcher/config.json을 확인하세요"
 fi
 
 # Codex는 규칙 폴더의 심링크를 읽지 않으므로(0.168·0.169 collect_policy_files) 적용할 규칙은 복사한다.

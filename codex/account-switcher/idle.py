@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 
-from base import DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, peer_process, save
+from base import (DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
+                  peer_process, save)
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -876,7 +877,11 @@ class Proxy:
             detail = response['error'].get('message', '')
             gone = detail in (f'thread not found: {target}', f'no rollout found for thread id {target}',
                               'thread no longer available')
-            retry_closing = ('is closing; retry' in detail and now < self.wake_retry_limits.get(target, now))
+            # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다(지금까지 기다린 시간 + 0.1초).
+            # 다음 재시도가 재시도 창을 넘으면 그 resume은 이미 지난 기한으로 나가므로 지금 그만둔다.
+            limit = self.wake_retry_limits.get(target, now)
+            retry_at = now + (now - (limit - WAKE_RETRY_SECONDS)) + .1
+            retry_closing = 'is closing; retry' in detail and retry_at < limit
             retry_timeout = timed_out and target not in self.retried_timeouts
             if retry_timeout:
                 self.retried_timeouts.add(target)
@@ -884,10 +889,7 @@ class Proxy:
                 self.retried_timeouts.discard(target)
             for owner in owners:
                 if retry_closing:
-                    # 닫히는 중인 서버에 같은 resume을 쌓지 않도록 간격을 0.1초부터 두 배씩 늘린다
-                    # (지금까지 기다린 시간 + 0.1초).
-                    started = self.wake_retry_limits[target] - WAKE_RETRY_SECONDS
-                    self.wakeups[owner] = now + (now - started) + .1
+                    self.wakeups[owner] = retry_at
                     continue
                 if retry_timeout:
                     self.wakeups[owner] = now + 5
@@ -927,7 +929,7 @@ class Proxy:
                 raise
             self.discoveries.pop(thread_id, None)
             parent = thread.get('parentThreadId')
-            if parent and parent not in self.idle.threads:
+            if parent and not self.owns(parent):
                 self.release_foreign(thread_id)
             elif parent and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
@@ -1157,7 +1159,7 @@ class Proxy:
         # 자식부터 회수한다. parent의 loaded 자식 검사가 끝날 때까지 parent는 유지된다.
         if method == "thread/started":
             parent = params["thread"].get("parentThreadId")
-            if parent and parent not in self.idle.threads:
+            if parent and not self.owns(parent):
                 self.release_foreign(params["thread"]["id"])
                 return
             if parent and params["thread"]["id"] not in self.idle.threads:
@@ -1170,6 +1172,13 @@ class Proxy:
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
+
+    def owns(self, thread_id):
+        """이 터미널이 추적하거나 지금 다시 여는(thread/resume 응답 전) 대화다. 재접속 직후에는 부모의 resume 응답보다
+        그 대화가 띄운 하위 에이전트의 알림이 먼저 올 수 있다."""
+        return thread_id in self.idle.threads or any(
+            method == 'thread/resume' and params.get('threadId') == thread_id
+            for method, params in self.client_requests.values())
 
     def release_foreign(self, thread_id):
         """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""
@@ -1245,22 +1254,6 @@ class Proxy:
             if not self.owner_counts[owner]:
                 del self.owner_counts[owner]
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
-
-
-def is_switching_accounts(gate):
-    """새 모델 호출 요청마다 부르므로 표시가 없을 때는 파일을 한 번 여는 것으로 끝낸다."""
-    try:
-        mark = json.loads(gate.read_bytes())
-    except FileNotFoundError:
-        return False
-    if mark['expires_at'] <= time.time():
-        return False
-    try:
-        os.kill(mark['pid'], 0)
-    except (ProcessLookupError, PermissionError):
-        # 표시를 쓴 감독이 끝났다. 그 pid를 다른 사용자의 프로세스가 다시 쓰면 PermissionError다.
-        return False
-    return True
 
 
 def remove_stale_proxies(base):
@@ -1411,9 +1404,17 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                     endpoint.parent.rmdir()
 
 
-if __name__ == "__main__":
+def main(arguments):
+    # 중계기는 터미널이 열린 동안 며칠씩 살고, 그사이 Homebrew가 이 Python을 올리면 옛 표준 라이브러리를 지운다.
+    # drain 보고가 쓰는 ctypes(base.process_start)를 지금 불러 두지 않으면 그 뒤 첫 보고의 import가 실패해 중계기가
+    # 끝나고 터미널 소켓이 지워진다. 중계기마다 0.3~0.6MiB와 3~4ms가 든다(12-01 측정, 3.10·3.14).
+    import ctypes  # noqa: F401
     # Logout and restarts send SIGTERM or SIGHUP; exiting through serve() removes the socket folder.
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda *_: sys.exit(0))
-    serve(sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]),
-          int(sys.argv[5]) if len(sys.argv) > 5 else None)
+    serve(arguments[0], arguments[1], float(arguments[2]), int(arguments[3]),
+          int(arguments[4]) if len(arguments) > 4 else None)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -75,6 +76,42 @@ class ProxyStatusTest(unittest.TestCase):
                 worker.join(timeout=5)
 
             self.assertGreater(refreshed, written - 10**10)
+
+
+class ProxyUpgradeTest(unittest.TestCase):
+    def test_proxy_reports_a_drain_after_homebrew_removes_its_python_library(self):
+        """중계기는 며칠씩 살고 그사이 Homebrew 업그레이드가 그 Python의 표준 라이브러리를 지울 수 있다.
+        중계기를 시작한 뒤 새 import가 모두 실패해도 drain을 보고한다."""
+        child = textwrap.dedent('''
+            import os, socket, sys, types
+            sys.path.insert(0, sys.argv[1])
+            import idle
+
+            class LibraryRemoved:
+                def find_spec(self, name, path=None, target=None):
+                    raise ModuleNotFoundError(f'No module named {name!r}')
+
+            def serve(*arguments):
+                sys.meta_path.insert(0, LibraryRemoved())
+                server, _ = socket.socketpair()
+                proxy = types.SimpleNamespace(upstream=types.SimpleNamespace(socket=server), drain_reported=False)
+                idle.Proxy.report_drain(proxy)
+                print(proxy.drain_reported, os.getpid())
+
+            idle.serve = serve
+            idle.DRAIN_REPORT = sys.argv[2]
+            idle.main(['server.sock', 'tui.sock', '900', str(os.getpid())])
+        ''')
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / 'drain.json'
+
+            result = subprocess.run([sys.executable, '-c', child, str(Path(__file__).parent), str(report)],
+                                    capture_output=True, text=True, timeout=30)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = json.loads(report.read_text())
+            self.assertEqual(result.stdout.split(), ['True', str(written['pid'])])
+            self.assertTrue(written['pid_start'])
 
 
 class ProxyConnectionTest(unittest.TestCase):

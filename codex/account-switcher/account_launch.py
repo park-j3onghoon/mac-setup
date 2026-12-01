@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from base import BINARY
+from base import BINARY, SWITCH_GATE, is_switching_accounts
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
 from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
@@ -285,6 +285,13 @@ def launch_session_store(arguments, settings):
     name = arguments[position]
     print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
           f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
+    # 이 명령은 터미널 중계기를 거치지 않고 공유 서버에 바로 가므로(queue는 턴을 시작한다), 감독이 계정을 바꾸는
+    # 동안에는 중계기처럼 여기서 기다린다. 표시의 만료와 감독 pid 확인이 기다림을 끝낸다.
+    gate = SOCKET.with_name(SWITCH_GATE)
+    if is_switching_accounts(gate):
+        print("[codex] Waiting for the account switch to finish", file=sys.stderr)
+        while is_switching_accounts(gate):
+            time.sleep(.05)
     command = terminal_command(SOCKET, state.get("runtime_version"))
     os.execve(command[0], [*command, *arguments[:position + 1], "--remote", "unix://" + str(SOCKET),
                            *arguments[position + 1:]], dict(os.environ, CODEX_HOME=str(RUNTIME)))
@@ -302,7 +309,16 @@ def shell_overrides():
         values["CMUX_CODEX_PID"] = str(os.getpid())
     values.update((name, os.environ[name]) for name in CONTEXT_VARIABLES if name in os.environ)
     return [part for name, value in values.items()
-            for part in ("-c", f'shell_environment_policy.set.{name}={json.dumps(value)}')]
+            for part in ("-c", f'shell_environment_policy.set.{name}={toml_string(value)}')]
+
+
+def toml_string(value):
+    """Codex reads a -c value as TOML. A TOML basic string escapes only the quote, the backslash and control
+    characters. json.dumps writes a character outside the BMP as a surrogate pair, which TOML rejects; Codex
+    0.172 then keeps the text between the outer quotes, so its escapes stay literal (config_override.rs)."""
+    return '"' + ''.join('\\' + char if char in '"\\' else
+                         f'\\u{ord(char):04x}' if char < ' ' or char == '\x7f' else char
+                         for char in value) + '"'
 
 
 def report_runtime_update(started_at=0):
@@ -468,13 +484,18 @@ def launch(arguments, options, local_provider):
                   f"For personal: CODEX_ACCOUNT=personal codex {command}", file=sys.stderr)
     if explicit == "auto" and command in SESSION_STORE:
         return launch_session_store(arguments, settings)
-    automatic = explicit == "auto" and interactive(arguments) and "--no-daemon" not in options
-    unsupported = option_without_remote(options)
-    if automatic and unsupported:
-        print(f"[codex] The shared server does not accept {unsupported}; "
-              "this session stays on the account selected now.", file=sys.stderr)
-    elif automatic:
-        return launch_automatic(arguments, settings)
+    if explicit == "auto" and interactive(arguments):
+        unsupported = "--no-daemon" if "--no-daemon" in options else option_without_remote(options)
+        if not unsupported:
+            return launch_automatic(arguments, settings)
+        if command in ("resume", "fork"):
+            # Automatic sessions are kept only by the shared server; a selected account's home has none of them.
+            raise UsageUnavailable(f"Automatic sessions live on the shared server, which cannot {command} them "
+                                   f"with {unsupported}; run it without that option")
+        if unsupported != "--no-daemon":
+            print(f"[codex] The shared server does not accept {unsupported}; this session runs on the account "
+                  "selected below and is saved with that account's sessions, not the automatic ones.",
+                  file=sys.stderr)
     if explicit != "auto":
         selected = explicit
     else:

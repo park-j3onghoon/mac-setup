@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from base import SWITCH_GATE
+from base import SWITCH_GATE, SWITCH_HOLD_SECONDS
 from policy import DEFAULT_POLICY, UsageUnavailable
 from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
@@ -1223,13 +1223,13 @@ class SwitchingTest(unittest.TestCase):
         self.assertNotIn('account/login/start', [call.args[0] for call in self.runtime.client.request.call_args_list])
 
     def test_terminals_hold_new_turns_from_the_final_idle_check_through_the_login(self):
-        """감독은 마지막 유휴 확인부터 로그인과 그 확인까지 공유 소켓 옆에 전환 표시(자기 pid, 10초 안의 만료)를 두고
-        끝나면 지운다. 터미널 중계기는 그동안 새 턴을 붙잡는다."""
+        """감독은 마지막 유휴 확인부터 로그인과 그 확인까지 공유 소켓 옆에 전환 표시(자기 pid, 전환 전체를 덮는 만료)를
+        두고 끝나면 지운다. 터미널 중계기는 그동안 새 턴을 붙잡는다."""
         gate = self.runtime.socket.with_name(SWITCH_GATE)
         seen = []
         def request(method, params=None, **kwargs):
             mark = json.loads(gate.read_text()) if gate.exists() else None
-            seen.append((method, mark and (mark['pid'], 0 < mark['expires_at'] - time.time() <= 10)))
+            seen.append((method, mark and (mark['pid'], 0 < mark['expires_at'] - time.time() <= SWITCH_HOLD_SECONDS)))
             if method == 'thread/loaded/list':
                 return {'data': []}
             if method == 'account/read':
