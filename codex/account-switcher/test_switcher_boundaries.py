@@ -316,7 +316,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
                 self.assertEqual(all(self.rt.upgrade_checks(client)), safe)
 
     def test_adopted_logged_out_replacement_restores_checkpoint(self):
-        self.rt.socket.touch()
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(self.rt.socket))
         self.rt.active = None
         with (
             patch.object(runtime, 'prepare_home'),

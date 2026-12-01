@@ -520,6 +520,16 @@ class RuntimeStabilityTest(unittest.TestCase):
               patch.object(supervisor, 'collect', side_effect=samples), patch.object(supervisor, 'save')):
             supervisor.monitor(self.rt, self.profiles, stop, saved)
 
+    def test_moved_aside_socket_path_is_recorded_in_the_state(self):
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket='/auto/auto.sock.not-socket-1')
+        saved = {}
+
+        with patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'monitor', return_value=False):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), saved, profiles.DEFAULT_SETTINGS)
+
+        self.assertEqual(saved['displaced_socket'], '/auto/auto.sock.not-socket-1')
+
     def test_stuck_draining_still_polls_accounts(self):
         saved = {'upgrade_status': 'draining', 'drain_started_at': 850}
         self.rt.interrupt_running_turns = Mock(return_value=[])

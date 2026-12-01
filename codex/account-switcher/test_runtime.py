@@ -143,6 +143,27 @@ class HomeTest(unittest.TestCase):
             self.assertEqual(rpc.call_count, 2)
             spawn.return_value.terminate.assert_not_called()
 
+    def test_non_socket_at_the_socket_path_is_moved_aside_before_a_new_server_starts(self):
+        """공유 소켓 자리에 일반 파일이나 폴더가 있으면 이름을 바꿔 옮기고 새 서버를 띄운다."""
+        for make in (Path.touch, Path.mkdir):
+            with self.subTest(make.__name__), tempfile.TemporaryDirectory(dir='/tmp') as directory:
+                server = Runtime({}, home=directory, binary=Path(sys.executable))
+                make(server.socket)
+                listener = socket.socket(socket.AF_UNIX)
+                self.addCleanup(listener.close)
+                def launch(*args, **kwargs):
+                    listener.bind(str(server.socket))
+                    return Mock(pid=4321, **{'poll.return_value': None})
+                with patch('runtime.prepare_home'), patch('runtime.preserve_server_package', return_value='/fixture'), \
+                        patch('runtime.subprocess.Popen', side_effect=launch) as spawn, patch('runtime.Rpc'), \
+                        patch('runtime.process_start', return_value='new-start'):
+
+                    server.start()
+
+                displaced = Path(server.displaced_socket)
+                self.assertEqual((displaced.parent, displaced.is_dir()), (server.home, make is Path.mkdir))
+                spawn.assert_called_once()
+
     def test_standalone_launcher_inherits_capacity_for_more_than_256_open_files(self):
         """CODEX_HOME을 지정한 --no-daemon도 exec 전에 파일 한도를 보완한다."""
         with tempfile.TemporaryDirectory() as directory:
@@ -211,18 +232,20 @@ finally:
     def test_existing_runtime_is_reattached_without_restarting_conversations(self):
         """감독 프로세스만 바뀌면 실행 중인 서버와 대화를 그대로 사용한다."""
         profiles = {name: Mock(account_id=name) for name in ("company", "personal")}
-        runtime = Runtime(profiles, home=Path("/auto"))
-        with patch("runtime.prepare_home"), patch.object(Path, "exists", return_value=True), \
-             patch("runtime.socket.socket"), patch("runtime.os.kill"), \
-             patch('runtime.peer_process', return_value=(4321, 'original')), \
-             patch('runtime.process_start', return_value='original'), \
-             patch("runtime.Rpc") as rpc, patch("runtime.subprocess.Popen") as popen:
-            rpc.return_value.request.return_value = {
-                "account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "company"}}
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            runtime = Runtime(profiles, home=Path(directory))
+            listener.bind(str(runtime.socket))
+            listener.listen(1)
+            with patch("runtime.prepare_home"), patch("runtime.os.kill"), \
+                 patch('runtime.peer_process', return_value=(4321, 'original')), \
+                 patch('runtime.process_start', return_value='original'), \
+                 patch("runtime.Rpc") as rpc, patch("runtime.subprocess.Popen") as popen:
+                rpc.return_value.request.return_value = {
+                    "account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "company"}}
 
-            runtime.start()
-            running = runtime.running()
-            runtime.close()
+                runtime.start()
+                running = runtime.running()
+                runtime.close()
 
         self.assertTrue(running)
         self.assertEqual(runtime.pid, 4321)

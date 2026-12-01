@@ -352,6 +352,8 @@ def run_runtimes(profiles, stop, state, settings):
             runtime.start(restore_account=state.get("restore_account"))
             if isinstance(runtime.restore_error, str):
                 state['restore_error'] = runtime.restore_error
+            if isinstance(runtime.displaced_socket, str):
+                state['displaced_socket'] = runtime.displaced_socket
             same_runtime = (runtime.pid, runtime.pid_start) == (state.get("runtime_pid"), state.get("runtime_pid_start"))
             if same_runtime and state.get('upgrade_status') in DRAIN_STATUSES and not state.get('drain_signal_sent'):
                 state['upgrade_status'] = 'verifying_drain'

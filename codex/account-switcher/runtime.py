@@ -334,6 +334,7 @@ class Runtime:
         self.rejected_continuations = {}
         self.continuation_error = None
         self.restore_error = None
+        self.displaced_socket = None
         self.package_cleanup_error = None
         self.server_binary = None
         self.socket_connected = False
@@ -372,7 +373,12 @@ class Runtime:
             self.load_continuations()
         except UsageUnavailable as error:
             self.continuation_error = str(error)
-        if self.socket.exists():
+        if self.socket.exists() and not self.socket.is_socket():
+            # 복원이나 수동 작업으로 생긴 파일·폴더는 지우지 않고 옮긴 뒤 그 자리에 새 서버를 띄운다.
+            displaced = self.socket.with_name(f'{self.socket.name}.not-socket-{time.time_ns()}')
+            self.socket.rename(displaced)
+            self.displaced_socket = str(displaced)
+        if self.socket.is_socket():
             probe = socket.socket(socket.AF_UNIX)
             try:
                 probe.settimeout(2)
