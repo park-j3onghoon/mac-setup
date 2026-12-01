@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -236,7 +237,7 @@ class AuthStabilityTests(unittest.TestCase):
     def test_invalid_optional_deadline_does_not_interrupt_tick(self):
         self.state.save('measurement_error', {'retry_at': 'tomorrow'})
         meter = Mock()
-        with patch('switcher.review_if_due'), contextlib.redirect_stdout(io.StringIO()):
+        with patch('monitoring.review_if_due'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(switcher.measure_and_review(self.app, meter, {'reason': 'ok'}, 60), 60)
         meter.record.assert_called_once()
 
@@ -251,7 +252,7 @@ class AuthStabilityTests(unittest.TestCase):
             stream.write(b'partial')
             raise KeyboardInterrupt()
         with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), \
-                patch('switcher.plistlib.dump', side_effect=partial), self.assertRaises(KeyboardInterrupt):
+                patch('plistlib.dump', side_effect=partial), self.assertRaises(KeyboardInterrupt):
             switcher.install_service(self.app)
         destination = self.root / 'Library/LaunchAgents' / (switcher.LABEL + '.plist')
         self.assertFalse(destination.exists())
@@ -265,7 +266,7 @@ class AuthStabilityTests(unittest.TestCase):
         with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), patch('switcher.subprocess.run', side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
             switcher.install_service(self.app)
         with destination.open('rb') as file:
-            self.assertEqual(switcher.plistlib.load(file)['Label'], switcher.LABEL)
+            self.assertEqual(plistlib.load(file)['Label'], switcher.LABEL)
 
     def test_uninstall_matches_state_and_executable(self):
         with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), patch('switcher.subprocess.run', return_value=Mock(returncode=0)) as run, contextlib.redirect_stdout(io.StringIO()):
@@ -347,7 +348,7 @@ class AuthStabilityTests(unittest.TestCase):
     def test_manual_measurement_honors_measurement_and_legacy_deadlines(self):
         for name, field in [('measurement_error','retry_at'), ('runtime','retry_after')]:
             self.state.save(name, {field: NOW + 60})
-            with patch('switcher.time.time', return_value=NOW), patch('switcher.observe') as query, contextlib.redirect_stdout(io.StringIO()):
+            with patch('switcher.time.time', return_value=NOW), patch('measurement.observe') as query, contextlib.redirect_stdout(io.StringIO()):
                 switcher.run_app_command(SimpleNamespace(command='measure-once'), self.state, self.app)
             query.assert_not_called()
             self.state.save(name, {})

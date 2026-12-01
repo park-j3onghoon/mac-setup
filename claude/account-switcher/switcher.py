@@ -3,14 +3,11 @@
 
 import argparse
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import random
 import re
 import select
@@ -25,15 +22,10 @@ import threading
 from threading import Event
 import time
 
-from api import Anthropic, ApiError
 from compatibility import FAILURE as COMPATIBILITY_FAILURE
 from compatibility import IncompatibleLayout
 from macos import (Keychain, KeychainError, SavedCredentialError, TransientKeychainError,
                    UnusableLoginError, Vault, system_awake)
-from measurement import Measurement, observe, summarize
-from monitoring import review_if_due, start as start_monitoring
-from refresh import ALTERNATE_PROFILE_ENV, record_switch
-from service import Switcher, refresh_generation
 from storage import (LiveClaude, LockBusy, State, SwitcherError, UnreadableStateFile, email_key, fingerprint,
                      read_json)
 
@@ -77,6 +69,7 @@ def parser():
 
 
 def check_environment():
+    from refresh import ALTERNATE_PROFILE_ENV
     present = [name for name in ALTERNATE_PROFILE_ENV if os.environ.get(name)]
     if present:
         raise SwitcherError('Default subscription profile required; unset: ' + ', '.join(present))
@@ -138,6 +131,9 @@ def vault_namespace(state, previous_root=None):
 
 
 def build(state, allow_interaction=False):
+    # Imported here: status, resume and the other state commands need no HTTP or TLS modules.
+    from api import Anthropic
+    from service import Switcher
     config = state.load('config')
     namespace = vault_namespace(state)
     vault = Vault(Keychain(allow_interaction), namespace)
@@ -206,14 +202,14 @@ def measurement_deadline(state):
         return {}, 0
 
 
-@dataclass
 class PollLog:
     """What the service last reported, so service.log, switcher_health.json and runtime.json change with it."""
-    outcome: tuple = None
-    health: dict = None
-    health_at: float = 0
-    problem: bool = True  # runtime.json may hold a blocked_reason; unknown when the service starts
-    halted: bool = False
+
+    def __init__(self, *, halted=False):
+        self.outcome = self.health = None
+        self.health_at = 0
+        self.problem = True  # runtime.json may hold a blocked_reason; unknown when the service starts
+        self.halted = halted
 
 
 def tick_once(app, apply, log):
@@ -329,6 +325,9 @@ def clear_problem(app, log):
 
 def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped=False):
     """Return the next delay. Measurement uses no-UI reads and encrypted saved bundles."""
+    from api import ApiError
+    from measurement import observe
+    from monitoring import review_if_due
     error, retry_at = measurement_deadline(app.state)
     remaining = max(app.state.load('runtime').get('retry_after', 0),
                     retry_at) - time.time()
@@ -535,6 +534,8 @@ def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, ha
 
 
 def run(app, apply):
+    from concurrent.futures import ThreadPoolExecutor
+    from measurement import Measurement
     stopping = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopping.set())
@@ -619,6 +620,7 @@ def metadata_refusal(app, report):
 
 
 def install_service(app):
+    import plistlib
     if app.state.root.resolve() != hook_state_dir():
         raise SwitcherError(f'The Stop hooks and the zsh launcher read {hook_state_dir()}; install the service '
                             'from that state directory or set ACCOUNT_SWITCHER_STATE_DIR for them first')
@@ -725,6 +727,7 @@ def uninstall_service(state):
 
 
 def _remove_service(state, destination):
+    import plistlib
     if not destination.exists() or destination.is_symlink():
         raise SwitcherError('Owned service plist was not found')
     with destination.open('rb') as stream:
@@ -749,9 +752,11 @@ def run_state_command(args, state):
     elif args.command == 'status':
         show_status(state)
     elif args.command == 'measure-status':
+        from measurement import summarize
         print(json.dumps(summarize(state), indent=2))
     elif args.command == 'monitor-start':
-        print(json.dumps(start_monitoring(state, args.days), indent=2))
+        from monitoring import start
+        print(json.dumps(start(state, args.days), indent=2))
     elif args.command == 'monitor-status':
         print(json.dumps(state.load('monitoring'), indent=2))
     elif args.command == 'service-uninstall':
@@ -803,6 +808,7 @@ def save_current_login(app):
 
 
 def enroll(app, role):
+    from refresh import record_switch
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
     with waiting_writer_operation(app):
@@ -846,6 +852,7 @@ def capture_new_login(app, expected):
 def doctor(app):
     """Exit 0 when everything is verified, 1 when something is broken and EX_TEMPFAIL (75) when only
     the profile server could not answer now (429, network, a saved token that expired meanwhile)."""
+    from service import refresh_generation
     app.check_version()
     blob, account = app.live.read()
     unverified = {}
@@ -887,6 +894,7 @@ def doctor(app):
 def owner_verified(app, bundle, email, unverified):
     """True when the profile server confirms the token's owner; None, with the reason in `unverified`,
     when it cannot answer now. A broken or foreign token still raises."""
+    from api import ApiError
     try:
         app.verify_identity(bundle)
     except ApiError as error:
@@ -898,6 +906,7 @@ def owner_verified(app, bundle, email, unverified):
 
 
 def installed_service_arguments():
+    import plistlib
     plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
     if not plist.is_file():
         return []
@@ -965,6 +974,7 @@ def run_app_command(args, state, app):
             raise
         print(json.dumps(report, indent=2))
     elif args.command == 'measure-once':
+        from measurement import Measurement, observe
         with state.lock('daemon'):
             measurement = Measurement(state, Path(app.config['config_home']) / 'projects')
             now = time.time()

@@ -66,7 +66,7 @@ class ServiceLoopTests(unittest.TestCase):
                 patch('switcher.time.monotonic', side_effect=lambda: self.mac.monotonic), \
                 patch('switcher.system_awake', side_effect=lambda: self.mac.awake), \
                 patch('switcher.StateChanges', return_value=contextlib.nullcontext(folder)), \
-                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement') as measurement, \
+                patch('switcher.tick_once', side_effect=tick), patch('measurement.Measurement') as measurement, \
                 patch('switcher.measure_and_review', self.measure):
             self.measurement = measurement.return_value
             run(self.app, True)
@@ -308,7 +308,7 @@ class DamagedStateFileTests(unittest.TestCase):
                 patch('switcher.time.monotonic', side_effect=lambda: self.mac.monotonic), \
                 patch('switcher.system_awake', return_value=True), patch('switcher.notify'), \
                 patch('switcher.StateChanges', return_value=contextlib.nullcontext(StateFolder(self.mac, []))), \
-                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \
+                patch('switcher.tick_once', side_effect=tick), patch('measurement.Measurement'), \
                 patch('switcher.measure_and_review'), contextlib.redirect_stdout(io.StringIO()):
             run(self.app, True)
         return reports

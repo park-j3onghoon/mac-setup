@@ -37,8 +37,8 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.app.api.refresh.call_count, 2)
 
     def test_rate_limit_survives_new_measurement_instance(self):
-        with patch('switcher.observe', return_value={'retry_after_seconds': 1800}) as query, \
-                patch('switcher.review_if_due'):
+        with patch('measurement.observe', return_value={'retry_after_seconds': 1800}) as query, \
+                patch('monitoring.review_if_due'):
             for _ in range(2):
                 meter = Mock()
                 meter.record.return_value = {}
@@ -47,7 +47,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state.load('measurement_error')['retry_after_seconds'], 1800)
 
     def test_measurement_write_error_and_clean_ticks(self):
-        with patch('switcher.review_if_due'):
+        with patch('monitoring.review_if_due'):
             meter = Mock()
             meter.record.side_effect = OSError('disk')
             measure_and_review(self.app, meter, {'reason': 'ready'}, 60)

@@ -316,5 +316,28 @@ class EnrollmentTests(unittest.TestCase):
                 self.assertEqual(len(waited), 1)
 
 
+class StateCommandImportTests(unittest.TestCase):
+    def test_state_commands_load_no_http_or_service_modules(self):
+        """status, resume, monitor-status는 상태 파일만 다루므로 HTTP·TLS·서비스·측정 모듈을 가져오지 않는다."""
+        probe = ('import runpy, sys\n'
+                 'script, folder, name = sys.argv[1:]\n'
+                 'sys.argv = [script, "--state-dir", folder, name]\n'
+                 'try:\n'
+                 '    runpy.run_path(script, run_name="__main__")\n'
+                 'except SystemExit:\n'
+                 '    pass\n'
+                 'print(sorted({"http.client", "ssl", "api", "service", "measurement", "concurrent.futures"}'
+                 ' & set(sys.modules)))\n')
+        with tempfile.TemporaryDirectory() as folder:
+            State(Path(folder) / 'state').save('config', {'primary': 'personal@example.com'})
+            for name in ('status', 'resume', 'monitor-status'):
+                with self.subTest(command=name):
+                    result = subprocess.run([sys.executable, '-B', '-c', probe, str(Path(switcher.__file__).resolve()),
+                                             str(Path(folder) / 'state'), name],
+                                            capture_output=True, text=True, timeout=60)
+
+                    self.assertEqual(result.stdout.splitlines()[-1], '[]')
+
+
 if __name__ == '__main__':
     unittest.main()
