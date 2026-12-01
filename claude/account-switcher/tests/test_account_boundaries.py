@@ -254,9 +254,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_private_item_failure_outside_candidate_read_remains_retryable(self):
         """전환 트랜잭션을 읽을 때의 전용 보관소 장애도 네이티브 인증 잠금으로 기록하지 않는다."""
-        vault = Vault.__new__(Vault)
-        vault.namespace = 'fixture'
-        vault.keychain = Mock()
+        vault = Vault(Mock(), 'fixture')
         vault.keychain.read.side_effect = KeychainError('temporary saved item error')
         with self.assertRaises(SavedCredentialError) as failure:
             vault.read('__transaction__')

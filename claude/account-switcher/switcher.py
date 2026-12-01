@@ -51,6 +51,8 @@ def parser():
     for name in ('status', 'doctor', 'authorize', 'service-install', 'service-uninstall',
                  'measure-once', 'measure-status', 'monitor-status', 'resume', 'restore-enrollment'):
         commands.add_parser(name)
+    commands.add_parser('migrate-vault-security',
+                        help='move the saved logins to /usr/bin/security items any Python can read')
     migration = commands.add_parser('migrate-vault')
     migration.add_argument('--from-state-dir', type=Path, required=True)
     monitor = commands.add_parser('monitor-start')
@@ -115,7 +117,7 @@ def vault_namespace(state, previous_root=None):
             names = set(state.load('roster')) | {'__transaction__'}
             names.update(config[key] for key in ('primary', 'fallback') if key in config)
             def populated(namespace):
-                vault = Vault(keychain, namespace)
+                vault = Vault(keychain, namespace, security_store=security_store(state))
                 return any(vault.read(name) is not None for name in names)
             if saved and namespace != candidate and populated(namespace):
                 raise SwitcherError('Destination vault already contains enrolled credentials')
@@ -125,10 +127,47 @@ def vault_namespace(state, previous_root=None):
         return candidate
 
 
+def security_store(state):
+    """Whether migrate-vault-security moved the saved logins to /usr/bin/security items."""
+    return state.load('vault_store').get('store') == 'security'
+
+
+def migrate_vault_security(state):
+    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE), then delete the
+    item the old Python owned. macOS may ask once per item here, with the operator present."""
+    with state.lock('daemon'), state.lock():
+        if security_store(state):
+            print('Saved logins already use /usr/bin/security items.')
+            return
+        config = state.load('config')
+        if not config:
+            raise SwitcherError('Run init first')
+        keychain = Keychain(True)
+        namespace = vault_namespace(state)
+        legacy = Vault(keychain, namespace)
+        moved = Vault(keychain, namespace, security_store=True)
+        copied = []
+        for name in dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
+                                   '__transaction__')):
+            value = legacy.read(name)
+            if value is not None:
+                moved.write(name, value)
+                copied.append(name)
+        state.save('vault_store', {'store': 'security', 'migrated_at': time.time()})
+        kept = []
+        for name in copied:
+            try:
+                legacy.delete(name)
+            except SavedCredentialError:
+                kept.append(name)
+    print(f'Moved {len(copied)} saved logins to /usr/bin/security items; the service reads only those now.'
+          + (f' Could not delete {len(kept)} old items; they are no longer read.' if kept else ''))
+
+
 def build(state, allow_interaction=False):
     config = state.load('config')
     namespace = vault_namespace(state)
-    vault = Vault(Keychain(allow_interaction), namespace)
+    vault = Vault(Keychain(allow_interaction), namespace, security_store=security_store(state))
     live = LiveClaude(config['config_home'], config['config_path'], vault)
     return Switcher(config, state, live, vault, Anthropic())
 
@@ -533,6 +572,8 @@ def run_state_command(args, state):
     elif args.command == 'migrate-vault':
         with state.lock('daemon'), state.lock():
             vault_namespace(state, args.from_state_dir)
+    elif args.command == 'migrate-vault-security':
+        migrate_vault_security(state)
     elif args.command == 'resume':
         # Clear a Keychain halt only after confirming `security find-generic-password` works.
         print(json.dumps({'cleared': state.load('halt') or None}, indent=2))

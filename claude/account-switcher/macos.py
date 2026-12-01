@@ -16,14 +16,26 @@ SECURITY = '/usr/bin/security'
 SECURITY_STDIN_LIMIT = 4032
 MAX_CREDENTIAL_BYTES = 262144
 CTL_KERN, KERN_PROCARGS2 = 1, 49  # <sys/sysctl.h>
+ITEM_NOT_FOUND = 44  # security's exit status for errSecItemNotFound (-25300)
+# errSecAuthFailed and errSecInteractionNotAllowed: the item's access list wants a prompt this process
+# may not show. A locked keychain answers the same, so its unlock state tells the two apart.
+ACCESS_DENIED = (-25293, -25308)
 
 
 class KeychainError(RuntimeError):
     pass
 
 
+class KeychainDenied(KeychainError):
+    """macOS refused this executable an item without a prompt."""
+
+
 class SavedCredentialError(KeychainError):
     """The switcher's private saved item was inaccessible."""
+
+
+class SavedCredentialDenied(SavedCredentialError):
+    """macOS refused this Python the saved logins: a Homebrew upgrade changed the Python that owns them."""
 
 
 class TransientKeychainError(KeychainError):
@@ -142,6 +154,11 @@ class Keychain:
         finally:
             self.cf.CFRelease(keychain)
 
+    def failure(self, action, status):
+        denied = status in ACCESS_DENIED and self.locked() is False
+        return (KeychainDenied if denied else KeychainError)(
+            f'Keychain {action} denied or unavailable: status={status}')
+
     def constant(self, name):
         library = self.cf if name.startswith('kCF') else self.sec
         return C.c_void_p.in_dll(library, name).value
@@ -189,7 +206,7 @@ class Keychain:
             if status == -25300:
                 return None
             if status:
-                raise KeychainError(f'Keychain read denied or unavailable: status={status}')
+                raise self.failure('read', status)
             try:
                 raw = C.string_at(self.cf.CFDataGetBytePtr(result),
                                   self.cf.CFDataGetLength(result))
@@ -214,7 +231,7 @@ class Keychain:
                 finally:
                     self.release(added, added_owned)
             if status:
-                raise KeychainError(f'Keychain write denied or unavailable: status={status}')
+                raise self.failure('write', status)
         finally:
             self.release(query, owned)
             self.release(attrs, attr_owned)
@@ -226,7 +243,7 @@ class Keychain:
         try:
             status = self.sec.SecItemDelete(query)
             if status not in (0, -25300):
-                raise KeychainError(f'Keychain delete failed: status={status}')
+                raise self.failure('delete', status)
         finally:
             self.release(query, owned)
 
@@ -255,12 +272,34 @@ class Keychain:
 
 
 
+class FrameworkItem:
+    """One item through Security.framework. Its access list admits only the executable that created it."""
+
+    def __init__(self, keychain, service, account):
+        self.keychain, self.service, self.account = keychain, service, account
+
+    def find(self):
+        return self.keychain.read(self.service, self.account)
+
+    def write_item(self, value):
+        self.keychain.write(self.service, self.account, value)
+
+    def delete(self):
+        self.keychain.delete(self.service, self.account)
+
+
 class Vault:
     SERVICE = 'local.mac-setup.claude-account-switcher'
+    # SERVICE items admit only the Python that created them, and a Homebrew upgrade changes its cdhash.
+    # Items /usr/bin/security creates carry its partition (apple-tool:) like Claude's own login item, so
+    # any Python reads them through security without a prompt. switcher.py migrate-vault-security moves
+    # the items; the same user's processes could already read SERVICE items by running that Python.
+    SECURITY_SERVICE = SERVICE + '.security'
 
-    def __init__(self, keychain, namespace):
+    def __init__(self, keychain, namespace, *, security_store=False):
         self.keychain = keychain
         self.namespace = namespace
+        self.security_store = security_store
         self.username = getpass.getuser()
         self.writer_lock_directory = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.claude'
         self.native = NativeKeychain(keychain, self.username)
@@ -279,23 +318,33 @@ class Vault:
         return self.keychain.read(CLAUDE_SERVICE, self.username)
 
     def read(self, name):
-        return self.saved_item(self.keychain.read, name)
+        return self.saved_item(self.item(name).find)
 
     def write(self, name, value):
-        self.saved_item(self.keychain.write, name, value)
+        self.saved_item(self.item(name).write_item, value)
 
     def delete(self, name):
-        self.saved_item(self.keychain.delete, name)
+        self.saved_item(self.item(name).delete)
 
-    def saved_item(self, operation, name, *args):
+    def item(self, name):
+        account = f'{self.namespace}:{name}'
+        if self.security_store:
+            return NativeKeychain(self.keychain, account, service=self.SECURITY_SERVICE)
+        return FrameworkItem(self.keychain, self.SERVICE, account)
+
+    def saved_item(self, operation, *args):
         try:
-            return operation(self.SERVICE, f'{self.namespace}:{name}', *args)
+            return operation(*args)
+        except KeychainDenied as exc:
+            raise SavedCredentialDenied(
+                f'{exc}; this Python lost access to the saved logins. Stop the service, '
+                'run switcher.py migrate-vault-security, then start the service') from exc
         except KeychainError as exc:
             raise SavedCredentialError(str(exc)) from exc
 
 
 class NativeKeychain:
-    """Read and write Claude's login item with /usr/bin/security, as Claude Code does.
+    """Read and write an item with /usr/bin/security, as Claude Code does for its login item.
 
     Claude Code reads the item with /usr/bin/security, whose Keychain partition is
     "apple-tool:". A write from any other binary replaces the item's partition list
@@ -319,12 +368,21 @@ class NativeKeychain:
             raise TransientKeychainError('Default user Keychain is locked; retry after unlock')
 
     def read(self):
+        value = self.find()
+        if value is None:
+            raise KeychainError(f'Native Claude credential read failed: status={ITEM_NOT_FOUND}')
+        return value
+
+    def find(self):
+        """The item's JSON object, or None when the keychain has no such item."""
         try:
             self.require_unlocked()
             result = self.runner([SECURITY, 'find-generic-password',
                                   '-s', self.service, '-a', self.username, '-w'],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                                  check=False)
+            if result.returncode == ITEM_NOT_FOUND:
+                return None
             if result.returncode:
                 self.require_unlocked()
                 raise KeychainError(f'Native Claude credential read failed: status={result.returncode}')
@@ -336,6 +394,16 @@ class NativeKeychain:
             return value
         except (OSError, ValueError, subprocess.SubprocessError):
             raise KeychainError('Native Claude credential read failed') from None
+
+    def delete(self):
+        try:
+            self.require_unlocked()
+            result = self.runner([SECURITY, 'delete-generic-password', '-s', self.service, '-a', self.username],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            raise KeychainError('Keychain delete through security failed') from None
+        if result.returncode not in (0, ITEM_NOT_FOUND):
+            raise KeychainError(f'Keychain delete through security failed: status={result.returncode}')
 
     def write(self, value):
         if not isinstance(value, dict) or not isinstance(value.get('claudeAiOauth'), dict):

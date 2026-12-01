@@ -6,12 +6,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from compatibility import FAILURE
-from helpers import NOW, make_app
-from macos import KeychainError, system_awake
+from helpers import NOW, MemoryVault, make_app
+from macos import KeychainError, SavedCredentialDenied, system_awake
 from storage import SwitcherError
 from refresh import switch_pending
 from switcher import (HALT_POLL_SECONDS, halts_keychain_work,
-                      run, run_state_command, tick_once)
+                      run, run_state_command, security_store, tick_once)
 
 
 class PreferencePollingTests(unittest.TestCase):
@@ -153,6 +153,31 @@ class KeychainHaltServiceTests(unittest.TestCase):
         run_state_command(SimpleNamespace(command='resume'), self.app.state)
         # then
         self.assertEqual(self.app.state.load('halt'), {})
+
+    def test_denied_saved_logins_block_without_halting(self):
+        """Python이 바뀌어 보관본을 거부당하면 승인창 위험이 없어 halt하지 않고, 재승인이 필요한 오류로 따로 남긴 채 다시 시도한다."""
+        self.app.tick = Mock(side_effect=SavedCredentialDenied('run switcher.py migrate-vault-security'))
+
+        _, delay, _ = tick_once(self.app, True, None)
+
+        health = self.app.state.load('switcher_health')
+        self.assertEqual((health['state'], health['error_type'], delay), ('blocked', 'SavedCredentialDenied', 60))
+        self.assertFalse(self.app.state.load('halt'))
+
+    def test_vault_migration_moves_saved_logins_to_security_items(self):
+        """migrate-vault-security는 보관본을 /usr/bin/security 항목으로 옮기고 옛 항목을 지우며, 그 뒤로는 새 항목만 쓴다."""
+        state = self.app.state
+        state.save('config', self.app.config)
+        legacy, moved = MemoryVault(), MemoryVault()
+        legacy.values = {email: self.app.vault.read(email) for email in self.app.accounts}
+        expected, moved.values = dict(legacy.values), {}
+
+        with patch('switcher.Keychain'), patch('switcher.Vault', side_effect=lambda keychain, namespace,
+                                                    security_store=False: moved if security_store else legacy):
+            run_state_command(SimpleNamespace(command='migrate-vault-security'), state)
+
+        self.assertEqual((moved.values, legacy.values), (expected, {}))
+        self.assertTrue(security_store(state))
 
 
 class RecordSwitchTests(unittest.TestCase):
