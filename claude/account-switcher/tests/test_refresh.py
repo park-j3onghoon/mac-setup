@@ -1271,6 +1271,42 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
+    def test_the_old_process_of_a_recorded_relaunch_is_not_taken_for_the_new_one(self):
+        """12-01 재시작 검토 3: `/exit`가 세션을 끝내지 못한 채 다시 띄우기 기록이 남으면, 다음 도우미가 아직 도는 옛 프로세스를 새로 뜬 프로세스로 보고 옛 계정 세션에 이어하기를 넣었다. 기록의 옛 프로세스가 아직 돌면 그 기록을 버리고 재시작부터 한다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = FakeRunner(fixture)
+        restart = fixture.restart(runner)
+        fixture.state.save(restart.relaunching, {
+            'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100, 'pid': 101,
+            'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000), 'since': SWITCHED_AT,
+            'unfinished': None, 'at': fixture.clock() - 300, 'tries': 0})
+
+        outcome = restart.run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_shell_that_shows_itself_in_front_while_claude_still_exits_waits_for_the_process_to_end(self):
+        """12-01 재시작 검토 3: job control 없이 claude를 띄운 zsh는 claude가 끝나는 중에도 전면(+)으로 보여, 도우미가 아직 끝나지 않은 옛 프로세스를 다시 뜬 세션으로 받아들이고 명령을 넣지 않았다. 옛 프로세스가 사라진 뒤 명령을 넣고 새 프로세스를 기다린다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        runner.foreground = True
+
+        def exit_after_two_seconds(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste'] and json.loads(argv[3])['text'] == '/exit':
+                runner.typed.append('/exit')
+                fixture.clock.at(fixture.clock() + 2, (fixture.home / 'sessions' / '101.json').unlink)
+                return Mock(returncode=0, stdout=json.dumps({'submitted': True}))
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(exit_after_two_seconds).run()
+
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        self.assertEqual((outcome, runner.typed),
+                         ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()

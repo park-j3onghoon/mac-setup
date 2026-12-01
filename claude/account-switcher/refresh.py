@@ -1028,8 +1028,12 @@ class SelfRestart:
 
     def _run(self):
         relaunching = self.state.load_record(self.relaunching)
-        if relaunching:
+        if relaunching and self.retry(lambda: self.left(relaunching)):
             return self.start_recorded(relaunching)
+        if relaunching and self.clock() - relaunching.get('at', 0) <= RESTART_TIMEOUT_SECONDS:
+            return 'relaunch_failed:not_exited'  # the exit may still be ending the process
+        if relaunching:  # the exit did not end the session: restart it from the start
+            self.drop_relaunch()
         pending = self.pending()
         if pending:
             return self.confirm(pending)
@@ -1216,17 +1220,18 @@ class SelfRestart:
         shell = self.retry(lambda: parent_shell(pid, self.runner))
         if not (command and shell):
             return 'restart_refused:not_relaunchable'
-        self.state.save(self.relaunching, {
-            'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
-            'pid': pid, 'procStart': self.last_session['procStart'], 'startedAt': self.last_session['startedAt'],
-            'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0})
+        record = {'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
+                  'pid': pid, 'procStart': self.last_session['procStart'], 'startedAt': self.last_session['startedAt'],
+                  'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0}
+        self.state.save(self.relaunching, record)
         if not self.type('/exit'):
             self.drop_relaunch()
             return 'not_ready'
 
         def exited():
-            """True once the shell holds the pane, the outcome once the helper declined the question."""
-            if '+' in process_state(shell, self.runner)[0]:
+            """True once the shell holds the pane and the process left, the outcome once the helper declined the
+            question. A zsh without job control shows itself in front while Claude still exits."""
+            if '+' in process_state(shell, self.runner)[0] and self.left(record):
                 return True
             screen = self.terminal.read_screen(self.pane, QUESTION_LINES)
             if not offers_stop_tasks(screen):
@@ -1239,20 +1244,41 @@ class SelfRestart:
 
         result = self.wait(exited, RESTART_TIMEOUT_SECONDS)
         if result is True:
-            return self.start_again()
+            return self.start_again(record)
         if result:  # the helper declined the question and the session stays
             self.drop_relaunch()
-        return result or 'relaunch_failed:not_exited'
+            return result
+        if not self.retry(lambda: self.left(record)):
+            self.drop_relaunch()
+            return 'restart_refused:not_exited'  # the session goes on in the process /exit went to
+        return 'relaunch_failed:not_exited'
 
-    def start_again(self):
-        """Type the recorded command into the session's shell whenever the shell holds the pane, at most
-        RELAUNCH_TRIES times in all; None once the session registers, else the outcome."""
+    def left(self, record):
+        """True once the process `/exit` went to is gone: its registration removed, or its pid now another
+        process. A record from before 12-01 names none."""
+        if record.get('pid') is None:
+            return True
+        try:
+            entry = json.loads((self.config_home / 'sessions' / f"{record['pid']}.json").read_text())
+        except FileNotFoundError:
+            return True
+        except ValueError:
+            raise SessionUnavailable('Session registry temporarily unreadable') from None
+        return (entry.get('sessionId') != self.session_id
+                or process_start(record['pid'], self.runner) != record['procStart'])
+
+    def start_again(self, exit_record):
+        """Type the recorded command into the session's shell whenever the shell holds the pane and the process
+        `/exit` went to is gone, at most RELAUNCH_TRIES times in all; None once another process registers the
+        session, else the outcome. The exited process still registered is not the session started again
+        (12-01 review 3)."""
         def started():
             session = live_session(self.config_home, self.session_id, self.runner)
-            if session:
+            if session and (session['pid'], session['startedAt']) != (exit_record.get('pid'), exit_record.get('startedAt')):
                 return session
             record = self.state.load_record(self.relaunching)
-            if record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]:
+            if (record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]
+                    and self.left(record)):
                 self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + record['command'] + '\r')
                 self.state.save(self.relaunching, dict(record, tries=record['tries'] + 1))
             return None
@@ -1268,7 +1294,7 @@ class SelfRestart:
 
     def start_recorded(self, record):
         """Start the session a helper exited and could not start again, then continue it."""
-        outcome = self.start_again()
+        outcome = self.start_again(record)
         if outcome:
             return outcome
         return self.continue_restarted({'since': record['since'], 'unfinished': record['unfinished']})
