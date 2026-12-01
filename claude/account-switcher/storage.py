@@ -23,6 +23,12 @@ ABANDONED_LOCK_SECONDS = 60
 # against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
 # open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
 _owner_records = threading.local()
+# What an operator does when another switcher process holds one of these locks.
+LOCK_ADVICE = {
+    'daemon': 'stop the background service first (switcher.py service-uninstall; service-install '
+              'starts it again), then run this again',
+    'operation': 'another switcher command is changing accounts; retry in a few seconds',
+}
 
 
 class SwitcherError(RuntimeError):
@@ -164,7 +170,8 @@ class State:
                     flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
                     fcntl.flock(fd, flags)
                 except BlockingIOError:
-                    raise LockBusy(f'Another switcher process holds {name}') from None
+                    advice = f'; {LOCK_ADVICE[name]}' if name in LOCK_ADVICE else ''
+                    raise LockBusy(f'Another switcher process holds {name}{advice}') from None
                 if transient:
                     # A contender can open the old inode just before its owner unlinks it.
                     try:

@@ -1,5 +1,6 @@
 import contextlib
 import io
+from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -200,6 +201,20 @@ class KeychainHaltServiceTests(unittest.TestCase):
         health = self.app.state.load('switcher_health')
         self.assertEqual((health['state'], health['error_type'], delay), ('blocked', 'SavedCredentialDenied', 60))
         self.assertFalse(self.app.state.load('halt'))
+
+    def test_commands_that_need_the_service_stopped_say_so(self):
+        """서비스가 도는 동안 measure-once, migrate-vault, migrate-vault-security는 서비스를 먼저 멈추라고 알린다."""
+        from storage import LockBusy
+        from switcher import run_app_command
+        commands = ((run_app_command, SimpleNamespace(command='measure-once')),
+                    (run_state_command, SimpleNamespace(command='migrate-vault', from_state_dir=Path('/old'))),
+                    (run_state_command, SimpleNamespace(command='migrate-vault-security')))
+        with self.app.state.lock('daemon'):
+            for run_command, args in commands:
+                with self.subTest(command=args.command), self.assertRaises(LockBusy) as raised:
+                    run_command(args, self.app.state, *(() if run_command is run_state_command else (self.app,)))
+
+                self.assertIn('stop the background service first', str(raised.exception))
 
     def test_vault_migration_moves_saved_logins_to_security_items(self):
         """migrate-vault-security는 보관본을 /usr/bin/security 항목으로 옮기고 옛 항목을 지우며, 그 뒤로는 새 항목만 쓴다."""
