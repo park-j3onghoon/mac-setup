@@ -40,6 +40,19 @@ log "Brewfile 기반 패키지 설치 (시간이 걸립니다)"
 brew bundle --file="$REPO_DIR/mac/Brewfile"
 ok "Brewfile 완료"
 
+# Claude 계정 전환기 서비스·Stop 훅·zsh 관리 실행기는 python@3.14로 돈다. 다른 formula의 의존성으로만
+# 남으면 brew autoremove가 지워 셋이 함께 멈추므로 직접 설치로 표시한다. 이미 있으면 업그레이드하지 않는다:
+# 새 버전은 실행 파일 서명이 달라져 전환기 Keychain 보관본을 다시 승인해야 한다.
+if brew list --versions python@3.14 >/dev/null 2>&1; then
+  if brew tab --installed-on-request python@3.14 >/dev/null; then
+    ok "python@3.14: 직접 설치로 표시"
+  else
+    warn "python@3.14를 직접 설치로 표시하지 못했습니다: brew tab --installed-on-request python@3.14"
+  fi
+else
+  brew install python@3.14
+fi
+
 # ---- 2. Oh My Zsh + zsh 플러그인 ----
 log "Oh My Zsh 설치 확인"
 if [ ! -d "$HOME/.oh-my-zsh" ]; then

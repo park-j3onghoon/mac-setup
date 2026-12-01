@@ -353,7 +353,7 @@ class AuthStabilityTests(unittest.TestCase):
     def test_doctor_fails_for_invalid_saved_bundle(self):
         self.app.compatibility = {'version': 'fixture'}
         self.app.vault.write(self.fallback, {})
-        with contextlib.redirect_stdout(io.StringIO()) as result:
+        with contextlib.redirect_stdout(io.StringIO()) as result, patch('switcher.Path.home', return_value=self.root):
             self.assertEqual(switcher.doctor(self.app), 1)
         self.assertFalse(json.loads(result.getvalue())['registered'][self.fallback])
 

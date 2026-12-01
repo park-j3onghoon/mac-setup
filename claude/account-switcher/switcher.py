@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -598,9 +599,42 @@ def doctor(app):
             registered[email] = False
         else:
             registered[email] = True
+    interpreters = {path: interpreter_status(path) for path in service_interpreters(app)}
     print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
-                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered}, indent=2))
-    return 0 if live_verified and all(registered.values()) else 1
+                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered,
+                      'interpreters': interpreters}, indent=2))
+    healthy = live_verified and all(registered.values()) and set(interpreters.values()) <= {'ok'}
+    return 0 if healthy else 1
+
+
+def service_interpreters(app):
+    """The Python that launchd starts the service with and the ones Claude runs refresh_hook.py with."""
+    paths = []
+    plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
+    if plist.is_file():
+        with plist.open('rb') as stream:
+            paths += plistlib.load(stream).get('ProgramArguments', [])[:1]
+    settings = Path(app.config['config_home']) / 'settings.json'
+    if settings.is_file():
+        for groups in read_json(settings).get('hooks', {}).values():
+            for group in groups:
+                paths += [shlex.split(hook['command'])[0] for hook in group.get('hooks', [])
+                          if 'refresh_hook.py' in hook.get('command', '')]
+    return paths
+
+
+def interpreter_status(command):
+    """A Homebrew Python installed only as another formula's dependency leaves with `brew autoremove`."""
+    path = shutil.which(command)
+    if path is None:
+        return 'missing'
+    for folder in Path(path).resolve().parents:
+        receipt = folder / 'INSTALL_RECEIPT.json'
+        if receipt.is_file():
+            if read_json(receipt).get('installed_on_request'):
+                return 'ok'
+            return f'removable by brew autoremove; run: brew tab --installed-on-request {folder.parent.name}'
+    return 'ok'
 
 
 def run_app_command(args, state, app):
