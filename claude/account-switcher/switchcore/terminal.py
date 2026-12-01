@@ -5,7 +5,8 @@ from typing import Protocol
 
 
 class TerminalUnavailable(OSError):
-    """The pane could not be read now; a later read may work."""
+    """The terminal could not read the pane or refused to type into it now, typing nothing; a later
+    try may work."""
 
 
 class Terminal(Protocol):
@@ -20,16 +21,18 @@ class Terminal(Protocol):
 
     def submit(self, pane: str, text: str) -> None:
         """Type text and Enter in one request, so nothing the user types can fall between them.
-        OSError when the terminal does not confirm the submit: the text may have been typed. Only
-        code constants go in, and a session's own quoted command line once its shell holds the
-        pane; never text from settings or transcripts, since a Claude Code prompt runs a line that
-        starts with ! as a shell command."""
+        TerminalUnavailable when the terminal refused the request; another OSError when it does not
+        confirm the submit: the text may have been typed. Only code constants go in, and a session's
+        own quoted command line once its shell holds the pane; never text from settings or
+        transcripts, since a Claude Code prompt runs a line that starts with ! as a shell command."""
 
     def press_enter(self, pane: str) -> None:
-        """Press Enter alone, to take the choice a Claude Code question has selected. OSError when
-        the terminal does not take the key."""
+        """Press Enter alone, to take the choice a Claude Code question has selected.
+        TerminalUnavailable when the terminal refused the key; another OSError when it may have
+        taken it unconfirmed."""
 
     def type_keys(self, pane: str, keys: str) -> None:
         """Send keys as typed, control characters included and without bracketed paste, in one
-        request, so a shell's line editor reads them. OSError when the terminal does not take
-        them. Only code constants and a session's own quoted command line go in."""
+        request, so a shell's line editor reads them. TerminalUnavailable when the terminal refused
+        them; another OSError when it may have taken them unconfirmed. Only code constants and a
+        session's own quoted command line go in."""

@@ -837,7 +837,7 @@ class SelfRestartTests(unittest.TestCase):
 
         outcome = fixture.restart(runner).run()
 
-        self.assertEqual(outcome, 'not_ready')
+        self.assertEqual(outcome, 'not_ready:CalledProcessError')
         self.assertEqual(normal.typed, [])
 
     def test_session_with_a_recently_written_subagent_is_not_restarted(self):
@@ -961,6 +961,73 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
         # then
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_slow_look_outside_the_waits_is_tried_again(self):
+        """11-30 12:21 전환에서 도우미 16개가 함께 돌 때 입력 직전 마지막 화면 읽기나 대기 기록 확인의 ps가 시간 초과되면 도우미가 오류로 끝났다. 한 번 느린 확인은 다시 보고 `/restart`를 넣는다."""
+        for slow in ('read-screen', 'ps'):
+            with self.subTest(slow=slow):
+                fixture = SessionFixture(Path(self.tmp.name) / slow)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                normal = FakeRunner(fixture)
+                calls = {'read-screen': 0, 'ps': 0}
+
+                def runner(argv, **kwargs):
+                    called = 'ps' if argv[0] == '/bin/ps' else argv[1]
+                    calls[called] = calls.get(called, 0) + 1
+                    # The first ps checks the receipt; the second screen read is the last look before typing.
+                    if (slow, calls[slow]) in (('ps', 1), ('read-screen', 2)) and called == slow:
+                        raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+                    return normal(argv, **kwargs)
+
+                restart = fixture.restart(runner)
+                if slow == 'ps':
+                    fixture.state.save(restart.receipt, {'phase': 'waiting', 'pid': 101, 'procStart': STARTED,
+                                                         'startedAt': int(fixture.started_at() * 1000),
+                                                         'since': SWITCHED_AT})
+
+                outcome = restart.run()
+
+                self.assertEqual((outcome, normal.typed), ('restarted', ['/restart']))
+
+    def test_a_continue_the_terminal_refused_is_typed_by_the_next_helper(self):
+        """cmux가 입력 요청을 거부하면(비정상 종료) 아무것도 들어가지 않았으므로 한 번만 넣는 기록을 남기지 않아, 다음 도우미가 같은 끊김에 이어하기 문구를 넣는다. 제출만 확인하지 못했으면 들어갔을 수 있어 기록을 남긴다."""
+        fixture = self.fixture()
+        refusing = FakeRunner(fixture)
+
+        def refused(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                return Mock(returncode=1, stdout='')
+            return refusing(argv, **kwargs)
+
+        with self.assertRaises(OSError):
+            fixture.restart(refused).type(RESUME_PROMPT, once_for='entry-uuid-1')
+        normal = FakeRunner(fixture)
+        typed = fixture.restart(normal).type(RESUME_PROMPT, once_for='entry-uuid-1')
+
+        self.assertEqual((typed, normal.typed), (True, [RESUME_PROMPT]))
+        unconfirmed = Mock(side_effect=lambda argv, **kwargs: (
+            Mock(returncode=0, stdout='{"submitted":false}') if argv[1:3] == ['rpc', 'terminal.paste']
+            else normal(argv, **kwargs)))
+        with self.assertRaises(OSError):
+            fixture.restart(unconfirmed).type(RESUME_PROMPT, once_for='entry-uuid-2')
+        self.assertFalse(fixture.restart(normal).type(RESUME_PROMPT, once_for='entry-uuid-2'))
+
+    def test_a_cmux_outside_the_usual_places_is_used_and_a_missing_one_is_logged(self):
+        """cmux 앱이 다른 위치에 있으면 cmux가 터미널에 넣어 주는 CLI 경로(CMUX_BUNDLED_CLI_PATH)를 쓰고, CLI를 끝내 못 찾으면 도우미가 TypeError로 죽지 않고 원인을 남겨 끝낸다."""
+        cli = Path(self.tmp.name) / 'cmux'
+        cli.write_text('')
+        with patch('switchcore.cmux.CMUX_PATHS', ()), patch.dict(os.environ, CMUX_BUNDLED_CLI_PATH=str(cli)):
+            self.assertEqual(CmuxTerminal().path, str(cli))
+        fixture = self.fixture()
+        runner = FakeRunner(fixture)
+        with patch('switchcore.cmux.CMUX_PATHS', ()), patch.dict(os.environ, CMUX_BUNDLED_CLI_PATH=''):
+            restart = SelfRestart(fixture.state, fixture.home, SESSION, SURFACE, CmuxTerminal(runner=runner),
+                                  runner, sleep=fixture.clock.sleep, clock=fixture.clock)
+
+        outcome = restart.run()
+
+        self.assertEqual((outcome, runner.typed), ('not_ready:TerminalUnavailable', []))
 
 
 class ResumeTests(unittest.TestCase):

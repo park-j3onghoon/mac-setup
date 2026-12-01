@@ -70,6 +70,10 @@ SWITCH_TIMEOUT_SECONDS = 900
 READY_TIMEOUT_SECONDS = 600
 RESTART_TIMEOUT_SECONDS = 120
 WAIT_STEP_SECONDS = 3
+# How long a single look or keystroke is tried again after a slow or refused ps or cmux call: the 16
+# helpers of the 2026-11-30 12:21 switch finished within 24 seconds, and one that gave up on a slow
+# read-screen left its session on the old account for 2.6 hours.
+RETRY_SECONDS = 30
 # A session stopped at a limit ends no later turn to retry from (Claude Code waits for the reset
 # itself), so past READY_TIMEOUT_SECONDS its helper goes on looking for the restart window, less often.
 LIMIT_WAIT_STEP_SECONDS = 30
@@ -671,6 +675,11 @@ class SessionUnavailable(OSError):
     pass
 
 
+# Failures a later look may not have: a slow or failed ps, a registry or transcript being rewritten,
+# and a terminal that could not read the pane or refused to type into it.
+TRANSIENT = (subprocess.TimeoutExpired, subprocess.CalledProcessError, SessionUnavailable, TerminalUnavailable)
+
+
 class SessionEnded(Exception):
     pass
 
@@ -696,6 +705,7 @@ class SelfRestart:
         self.ancestors = None
         self.first_lookup = self.monotonic()
         self.last_resumed = None
+        self.last_failure = None
         self.receipt = receipt_name(session_id, pane)
 
     def session(self):
@@ -813,13 +823,13 @@ class SelfRestart:
             return (current and current['startedAt'] > pending['startedAt']
                     and current['startedAt'] >= pending['since'] * 1000)
 
-        if not restarted():
+        if not self.retry(restarted):
             session = self.ready_before(pending['since'])
             if not session:
                 # 2026-11-25 02:46: subagents kept the session busy until the window passed in
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
-                return self.continue_after_window() if self.limited() else 'not_ready'
+                return self.continue_after_window() if self.limited() else self.unready('not_ready')
             refusals = self.refusals()
             unfinished = self.unfinished_id()
             if unfinished:
@@ -834,7 +844,7 @@ class SelfRestart:
                 typed = self.type('/restart', only_if=lambda: not restarted())
                 if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
                     return 'restart_unconfirmed' if typed else 'not_ready'
-            if not restarted() and not self.relaunch():
+            if not self.retry(restarted) and not self.relaunch():
                 self.state.save(self.receipt, {'phase': 'restart_refused', 'since': pending['since'],
                                                'session_id': self.session_id})
                 return 'restart_refused'
@@ -875,7 +885,7 @@ class SelfRestart:
             command = relaunch_command(process_arguments(pid), self.session_id)
         except OSError:  # the process ended meanwhile
             return False
-        shell = parent_shell(pid, self.runner)
+        shell = self.retry(lambda: parent_shell(pid, self.runner))
         if not (command and shell and self.type('/exit')):
             return False
 
@@ -931,7 +941,7 @@ class SelfRestart:
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
         result = self.wait(due, REFRESH_WINDOW_SECONDS)
         if result is None:
-            return 'resume_not_ready'
+            return self.unready('resume_not_ready')
         if isinstance(result, str):
             return result
 
@@ -999,47 +1009,75 @@ class SelfRestart:
         too cannot loop through the hook."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        if (self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
-                and self.type(CONTINUE_PROMPT, only_if=self.limited)):
+        if not self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
+            return self.unready('continuation_deferred')
+        if self.type(CONTINUE_PROMPT, only_if=self.limited):
             return 'continued_after_window'
         return 'continuation_deferred'
 
     def type(self, text, only_if=None, *, once_for=None):
-        """Type text with Enter in one request when a last look finds the input box empty."""
+        """Type text with Enter in one request when a last look finds the input box empty; look and
+        type again after a slow look or a terminal that refused the request."""
         key = 'continue-' + hashlib.sha256(self.session_id.encode()).hexdigest()[:32] if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            if key and self.state.load(key).get('entry') == once_for:
+            return self.retry(lambda: self.type_once(text, only_if, key, once_for))
+
+    def type_once(self, text, only_if, key, once_for):
+        typed = self.state.load(key) if key else {}
+        if key and typed.get('entry') == once_for:
+            return False
+        if only_if and not only_if():
+            return False
+        if getattr(self, 'require_foreground', False):
+            session = self.session()
+            if not session or '+' not in process_state(session['pid'], self.runner)[0]:
                 return False
-            if only_if and not only_if():
-                return False
-            if getattr(self, 'require_foreground', False):
-                session = self.session()
-                if not session or '+' not in process_state(session['pid'], self.runner)[0]:
-                    return False
-            if not self.input_empty():
-                return False
-            if key:
-                # A terminal submission may succeed before its reply or transcript is visible.
-                self.state.save(key, {'entry': once_for})
+        if not self.input_empty():
+            return False
+        if key:
+            # A terminal submission may succeed before its reply or transcript is visible.
+            self.state.save(key, {'entry': once_for})
+        try:
             self.terminal.submit(self.pane, text)
-            return True
+        except TerminalUnavailable:
+            if key:
+                self.state.save(key, typed)
+            raise
+        return True
+
+    def retry(self, call):
+        """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
+        deadline = self.monotonic() + RETRY_SECONDS
+        while True:
+            try:
+                return call()
+            except TRANSIENT:
+                if self.monotonic() >= deadline:
+                    raise
+            self.sleep(WAIT_STEP_SECONDS)
 
     def wait(self, check, timeout, step=WAIT_STEP_SECONDS):
         """Check immediately, then back off to 30 seconds; every check reads fresh state."""
         deadline = self.monotonic() + timeout
         while True:
+            self.last_failure = None
             try:
                 result = check()
                 if result:
                     return result
-            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, SessionUnavailable):
+            except TRANSIENT as error:
                 # 2026-11-16 11:08: many sessions stopped at a limit at once and five helpers gave
                 # up on one slow ps; a slow check only means "not ready yet".
-                pass
+                self.last_failure = type(error).__name__
             if self.monotonic() >= deadline:
                 return None
             self.sleep(min(step, max(0, deadline - self.monotonic())))
             step = min(step * 2, LIMIT_WAIT_STEP_SECONDS)
+
+    def unready(self, outcome):
+        """outcome, with the error of the last look when that look failed rather than found the session
+        busy (2026-12-01: 61 not_ready outcomes and none told why)."""
+        return f'{outcome}:{self.last_failure}' if self.last_failure else outcome
 
     def ready(self):
         """The quiet session when its own current prompt is visible and empty, else None."""
@@ -1064,10 +1102,7 @@ class SelfRestart:
         return input_ready(self.screen())
 
     def screen(self):
-        try:
-            return self.terminal.read_screen(self.pane, 12)
-        except TerminalUnavailable as error:
-            raise SessionUnavailable('Could not read the terminal screen') from error
+        return self.terminal.read_screen(self.pane, 12)
 
     def quiet_session(self):
         session = self.session()

@@ -1,6 +1,7 @@
 """cmux, the default terminal: its surface is the pane (cmux 0.64.22)."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -11,7 +12,10 @@ CMUX_PATHS = ('/opt/homebrew/bin/cmux', '/Applications/cmux.app/Contents/Resourc
 
 
 def find_cmux():
-    return next((path for path in CMUX_PATHS if Path(path).is_file()), None)
+    """The CLI of the cmux app a process runs in: cmux 0.64.22 puts its path in its terminals'
+    CMUX_BUNDLED_CLI_PATH, also for an app outside /Applications."""
+    paths = (os.environ.get('CMUX_BUNDLED_CLI_PATH'), *CMUX_PATHS)
+    return next((path for path in paths if path and Path(path).is_file()), None)
 
 
 class CmuxTerminal:
@@ -22,7 +26,10 @@ class CmuxTerminal:
         return environment.get('CMUX_SURFACE_ID') or None
 
     def read_screen(self, pane, lines):
-        result = self._run('read-screen', '--surface', pane, '--lines', str(lines))
+        try:
+            result = self._run('read-screen', '--surface', pane, '--lines', str(lines))
+        except subprocess.TimeoutExpired as error:
+            raise TerminalUnavailable('cmux did not answer the screen read in time') from error
         if result.returncode:
             raise TerminalUnavailable('Could not read the terminal screen')
         return result.stdout
@@ -30,22 +37,29 @@ class CmuxTerminal:
     def submit(self, pane, text):
         # cmux dispatches the paste and its submit key together on its main actor. It has no
         # empty-input precondition, so only text typed after the caller's last look can mix in.
-        result = self._run('rpc', 'terminal.paste', json.dumps({
+        result = self._send('rpc', 'terminal.paste', json.dumps({
             'surface_id': pane, 'text': text, 'submit_key': 'enter'}))
-        if result.returncode:
-            raise OSError(f'cmux rpc failed: status={result.returncode}')
         if json.loads(result.stdout).get('submitted') is not True:
             raise OSError('cmux accepted the paste without confirming submission')
 
     def press_enter(self, pane):
-        result = self._run('send-key', '--surface', pane, 'enter')
-        if result.returncode:
-            raise OSError(f'cmux send-key failed: status={result.returncode}')
+        self._send('send-key', '--surface', pane, 'enter')
 
     def type_keys(self, pane, keys):
-        result = self._run('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
+        self._send('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
+
+    def _send(self, *args):
+        """Run a command that types into a pane. A command cmux ends with an error status typed
+        nothing; one it does not answer in time may still have been typed."""
+        try:
+            result = self._run(*args)
+        except subprocess.TimeoutExpired as error:
+            raise OSError(f'cmux {args[0]} did not answer in time; it may have been typed') from error
         if result.returncode:
-            raise OSError(f'cmux rpc failed: status={result.returncode}')
+            raise TerminalUnavailable(f'cmux {args[0]} failed: status={result.returncode}')
+        return result
 
     def _run(self, *args):
+        if self.path is None:
+            raise TerminalUnavailable('cmux CLI not found')
         return self.runner([self.path, *args], capture_output=True, text=True, timeout=10, check=False)
