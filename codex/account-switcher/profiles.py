@@ -3,7 +3,6 @@
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import json
 import math
 import os
