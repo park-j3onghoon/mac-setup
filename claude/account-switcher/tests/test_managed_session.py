@@ -86,6 +86,19 @@ class ManagedSessionTests(unittest.TestCase):
             self.assertTrue(claim_continuation(state, 'same', 11))
             self.assertFalse(claim_continuation(state, 'late', 10))
 
+    def test_a_torn_recovery_record_reopens_the_conversation_without_a_prompt_and_is_saved_again(self):
+        """복구 기록 파일이 깨져 있으면 이어하기 지시 없이 대화를 다시 열고, 기록을 새로 저장해 다음 인계는 그대로 한다."""
+        with tempfile.TemporaryDirectory() as directory, patch('managed_session.notice'):
+            state = State(Path(directory) / 'state')
+            (state.root / 'resume_prompts.json').write_text('')
+            calls = []
+
+            claim_continuation(state, 'same', 10, launch=calls.append)
+            claim_continuation(state, 'other', 10, launch=calls.append)
+
+            self.assertEqual(calls, [False, True])
+            self.assertEqual(state.load('resume_prompts')['pending'], ['other'])
+
     def test_claim_is_durable_before_a_recovery_process_can_start(self):
         with tempfile.TemporaryDirectory() as directory:
             state = State(Path(directory) / 'state')

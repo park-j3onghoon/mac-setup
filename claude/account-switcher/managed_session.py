@@ -100,8 +100,15 @@ def claim_continuation(state, sid, since, launch=None, *, projects=None, generat
     # deterministic marker appears in the transcript; another terminal must not resend it.
     received = projects is not None and receipt_in_history(projects, sid, since, generation) is True
     with state.lock('resume-prompts', blocking=True):
-        previous = state.load('resume_prompts')
-        marker = state.load('session_refresh')
+        try:
+            previous = state.load('resume_prompts')
+        except ValueError:
+            # A torn record cannot tell which recovery went in already: reopen without one and start the
+            # record again.
+            notice(f'복구 기록을 읽지 못해 대화 {sid}를 이어하기 지시 없이 다시 엽니다. 마지막 입력을 확인해 주세요.')
+            state.save('resume_prompts', {'since': since, 'generation': generation, 'sessions': []})
+            return launch(False) if launch else False
+        marker = state.load_record('session_refresh')
         current = marker.get('since')
         if generation is not None and marker.get('generation') != generation:
             return launch(False) if launch else False
@@ -291,7 +298,7 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                     # opens a day for each session.
                     stamp = file_stamp(state.root / 'session_refresh.json')
                     if stamp != marker_stamp:
-                        marker, marker_stamp = state.load('session_refresh'), stamp
+                        marker, marker_stamp = state.load_record('session_refresh'), stamp
                     since, generation = marker.get('since'), marker.get('generation')
                     advanced = marker.get('generation', 0) > initial_generation
                     registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
