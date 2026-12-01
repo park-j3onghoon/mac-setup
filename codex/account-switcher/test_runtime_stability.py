@@ -14,7 +14,6 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-import base
 import profiles
 import rpc
 import runtime
