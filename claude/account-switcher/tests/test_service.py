@@ -282,6 +282,17 @@ class ServiceTests(unittest.TestCase):
                                             'work@example.com': 'inactive_token_needs_refresh'})
         self.assertEqual(app.api.refreshes, 0)
 
+    def test_blocked_active_account_switches_to_the_other_one_past_the_threshold(self):
+        """두 계정이 모두 기준 이상이어도 지금 계정이 100%로 막혔고 다른 계정은 막히지 않았으면 실제로 그 계정으로 바꾼다."""
+        app = self.app
+        app.api.percent.update({'token-personal': 100, 'token-work': 96})
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'active_blocked', True))
+        self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
+
     def test_runtime_records_each_decision_without_a_second_report_file(self):
         """주기의 결정 이유와 교체 여부는 runtime.json에만 남기고, 같은 내용을 담던 last_report.json은 쓰지 않는다."""
         app = self.app

@@ -13,7 +13,7 @@ from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
-from switchcore.policy import POLICIES, Decision, poll_interval
+from switchcore.policy import POLICIES, Decision, PriorityPolicy, poll_interval
 from switchcore.quota import Usage, Window
 from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
@@ -92,6 +92,8 @@ class Switcher:
         self.policy = pick('policy', config.get('policy', DEFAULT_POLICY_NAME), CLAUDE_POLICIES)(
             config['threshold'], config['poll_seconds'])
         self.pinned_policy = PinnedAccountPolicy(config['threshold'], config['poll_seconds'])
+        # Moving off an account at 100% or locked admits any reading below 100% (active_blocked).
+        self.unblocked_policy = PriorityPolicy(100, config['poll_seconds'])
 
         self._last_preference = None
 
@@ -413,7 +415,7 @@ class Switcher:
             self.vault.delete('__transaction__')
 
     def switch_to(self, expected, target_email, now, reading=None, token_id=None, *, clock=None,
-                  preference=None):
+                  preference=None, policy=None):
         """Preflight outside Claude's locks, then commit a recoverable local swap."""
         self.ensure_writer_enabled()
         clock = clock or (lambda: now)
@@ -430,7 +432,8 @@ class Switcher:
             reading = self.read_usage(target_email, target['oauth'], clock)
         elif fingerprint(target['oauth']) != token_id:
             raise RetryLater('Target credential changed after the quota reading; retry later')
-        policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
+        if policy is None:
+            policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
         if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked():
@@ -665,9 +668,10 @@ class Switcher:
             runtime['preference_at'] = preference.get('requested_at')
         self.state.save('runtime', runtime)
         if switch:
+            admitting = self.unblocked_policy if decision.reason == 'active_blocked' else policy
             report['switched'] = self.switch_to(active, decision.target, now, readings[decision.target],
                                                 reading_tokens[decision.target], clock=clock,
-                                                preference=preference)
+                                                preference=preference, policy=admitting)
             runtime = self.state.load('runtime')
             if not report['switched']:
                 report['reason'] = runtime['reason'] = 'preference_replaced'

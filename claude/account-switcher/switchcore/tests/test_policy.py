@@ -82,6 +82,26 @@ class PolicyTests(unittest.TestCase):
         # then
         self.assertEqual(result, Decision(None, 'no_verified_capacity'))
 
+    def test_blocked_active_account_moves_to_one_past_the_threshold_but_not_blocked(self):
+        """두 계정이 모두 기준 이상이어도 지금 계정이 100%나 잠금으로 막혔고 다른 계정은 막히지 않았으면 그 계정으로 넘긴다."""
+        blocked = Usage(NOW, (Window('five_hour', 100, NOW + 300), Window('seven_day', 50, NOW + 86400)))
+        locked = Usage(NOW, (Window('five_hour', 20, NOW + 300, True), Window('seven_day', 50, NOW + 86400)))
+        for active_reading in (blocked, locked):
+            with self.subTest(active=active_reading):
+                readings = {'personal': active_reading, 'work': usage(20, weekly=96)}
+
+                result = choose('personal', readings)
+
+                self.assertEqual(result, Decision('work', 'active_blocked'))
+
+    def test_accounts_past_the_threshold_stay_while_the_active_one_still_answers(self):
+        """지금 계정이 막히지 않았거나 다른 계정도 막혔으면 둘 다 기준 이상일 때처럼 지금 계정에 머문다."""
+        for active, other in ((usage(97), usage(20, weekly=96)), (usage(100), usage(100))):
+            with self.subTest(active=active, other=other):
+                result = choose('personal', {'personal': active, 'work': other})
+
+                self.assertEqual(result, Decision(None, 'no_verified_capacity'))
+
     def test_stale_primary_is_not_selected(self):
         """오래된 사용량으로 개인 계정이 비어 있다고 판단하지 않는다."""
         # given

@@ -58,9 +58,7 @@ class PriorityPolicy:
     def choose(self, order, active, readings, now):
         primary, *fallbacks = order
         reading = readings.get(primary)
-        known_block = (reading is not None and 0 <= now - reading.checked_at <= self.max_age and
-                       any((w.blocked or (w.percent is not None and w.percent >= self.threshold))
-                           and (w.resets_at is None or w.resets_at > now) for w in reading.windows))
+        known_block = reading is not None and self.reached(reading, now, self.threshold)
         if reading is None or (not self.verified(reading, now) and not known_block):
             return Decision(active, 'primary_unverified')
         if self.available(reading, now):
@@ -69,12 +67,28 @@ class PriorityPolicy:
             reading = readings.get(fallback)
             if reading is not None and self.available(reading, now):
                 return Decision(fallback, 'fallback_available')
+        # Every account is past the threshold, which keeps the active one to avoid ping-pong; but an
+        # active account at 100% or locked answers nothing while another may still have a few percent.
+        if readings.get(active) is not None and self.reached(readings[active], now, 100):
+            for name in order:
+                if name != active and readings.get(name) is not None and self.below(readings[name], now, 100):
+                    return Decision(name, 'active_blocked')
         return Decision(None, 'no_verified_capacity')
 
     def available(self, usage, now):
+        return self.below(usage, now, self.threshold)
+
+    def below(self, usage, now, limit):
+        """A verified reading under `limit` percent on every window, none locked or past its reset."""
         return self.verified(usage, now) and all(
-            w.percent < self.threshold and not w.blocked and (w.resets_at is None or w.resets_at > now)
+            w.percent < limit and not w.blocked and (w.resets_at is None or w.resets_at > now)
             for w in usage.windows)
+
+    def reached(self, usage, now, limit):
+        """A recent reading with a window not yet reset that is locked or at `limit` percent."""
+        return 0 <= now - usage.checked_at <= self.max_age and any(
+            (w.blocked or (w.percent is not None and w.percent >= limit))
+            and (w.resets_at is None or w.resets_at > now) for w in usage.windows)
 
     def poll_seconds(self, usage):
         return _tiered_poll_seconds(usage, self.threshold, self.shortest_poll)
