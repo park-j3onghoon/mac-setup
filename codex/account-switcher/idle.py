@@ -1411,9 +1411,17 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                     endpoint.parent.rmdir()
 
 
-if __name__ == "__main__":
+def main(arguments):
+    # 중계기는 터미널이 열린 동안 며칠씩 살고, 그사이 Homebrew가 이 Python을 올리면 옛 표준 라이브러리를 지운다.
+    # drain 보고가 쓰는 ctypes(base.process_start)를 지금 불러 두지 않으면 그 뒤 첫 보고의 import가 실패해 중계기가
+    # 끝나고 터미널 소켓이 지워진다. 중계기마다 0.3~0.6MiB와 3~4ms가 든다(12-01 측정, 3.10·3.14).
+    import ctypes  # noqa: F401
     # Logout and restarts send SIGTERM or SIGHUP; exiting through serve() removes the socket folder.
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda *_: sys.exit(0))
-    serve(sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]),
-          int(sys.argv[5]) if len(sys.argv) > 5 else None)
+    serve(arguments[0], arguments[1], float(arguments[2]), int(arguments[3]),
+          int(arguments[4]) if len(arguments) > 4 else None)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

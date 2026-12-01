@@ -74,7 +74,8 @@ def process_start(pid):
     상태 파일에 남은 값과 비교하므로 이전에 쓰던 `ps -o lstart=`(LC_ALL=C, TZ=UTC)와 같은 문자열을 돌려준다.
     sysctl은 하위 프로세스 없이 다른 사용자의 프로세스도 읽는다.
     """
-    # ctypes는 import에 중계기마다 약 3ms와 0.4MiB가 들어(12-01 측정) 중계기는 drain을 보고할 때만 불러온다.
+    # ctypes는 import에 약 3ms와 0.4MiB가 들어(12-01 측정) 쓰는 프로세스만 불러온다. 오래 사는 중계기는 시작할 때
+    # 불러 둔다(idle.main).
     import ctypes
     if not isinstance(pid, int) or pid < 2:
         return None
