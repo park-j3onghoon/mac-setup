@@ -9,7 +9,7 @@ import sys
 import time
 
 from policy import UsageUnavailable
-from profiles import ANSWER_GRACE, credentials, saved_token
+from profiles import ANSWER_GRACE, credentials, saved_token, usage_account
 from state import snapshot
 
 
@@ -38,10 +38,11 @@ def read_snapshot(binary, profile, timeout=20):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
-        result = receive_usage(process, timeout, lambda: saved_token(profile) != saved['accessToken'])
-        if result.get('accountId') != expected or credentials(profile)['chatgptAccountId'] != expected:
+        result, account = receive_usage(process, timeout, lambda: saved_token(profile) != saved['accessToken'])
+        owner = usage_account(result, lambda: account)
+        if owner != expected or credentials(profile)['chatgptAccountId'] != expected:
             raise UsageUnavailable("Usage does not belong to the saved workspace")
-        return snapshot(result)
+        return snapshot(dict(result, accountId=owner))
     finally:
         process.terminate()
         try:
@@ -59,6 +60,7 @@ def receive_usage(process, timeout, login_saved):
     })
     deadline = time.monotonic() + timeout
     waiting = False
+    usage = None
     buffer = b""
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
@@ -80,9 +82,17 @@ def receive_usage(process, timeout, login_saved):
                 buffer += block
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
-                    result = handle_message(process, line)
-                    if result is not None:
-                        return result
+                    answer = handle_message(process, line)
+                    if answer is None:
+                        continue
+                    request_id, result = answer
+                    if request_id == 3:
+                        return usage, result
+                    if result.get('accountId') is not None:
+                        return result, None
+                    # usage_account needs this connection's account/read to name the login.
+                    usage = result
+                    send(process, "account/read", 3, {"refreshToken": False})
     raise UsageUnavailable("Usage lookup timed out; no account was selected")
 
 
@@ -100,7 +110,7 @@ def handle_message(process, line):
             process.stdin.write((json.dumps(reply) + '\n').encode())
             process.stdin.flush()
         return None
-    if type(request_id) is not int or request_id not in (1, 2) or not ('result' in message or 'error' in message):
+    if type(request_id) is not int or request_id not in (1, 2, 3) or not ('result' in message or 'error' in message):
         return None
     if "error" in message:
         # Never include server diagnostics: they may contain credential details.
@@ -112,4 +122,4 @@ def handle_message(process, line):
     result = message.get("result")
     if not isinstance(result, dict):
         raise UsageUnavailable("The usage response was invalid")
-    return result
+    return request_id, result

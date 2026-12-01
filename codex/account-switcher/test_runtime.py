@@ -746,6 +746,16 @@ class SwitchingTest(unittest.TestCase):
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
 
+    def test_switch_without_an_account_id_in_usage_is_verified_by_account_read(self):
+        """전환 뒤 사용량 응답에 accountId가 없으면 같은 연결의 account/read workspace로 확인한다."""
+        self.runtime.client.request.side_effect = [
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}},
+            {"type": "chatgptAuthTokens"}, {"accountId": None, "rateLimits": {"primary": {"usedPercent": 10}}},
+            {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'personal'}},
+        ]
+        self.assertTrue(self.runtime.select("personal"))
+        self.assertEqual(self.runtime.active, "personal")
+
     def test_activity_during_the_final_quota_check_postpones_login(self):
         self.runtime.client.request.return_value = {'data': []}
         def quota():

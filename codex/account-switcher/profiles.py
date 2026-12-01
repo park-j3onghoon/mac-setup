@@ -101,6 +101,14 @@ def credentials(home):
         raise LoginUnreadable("Saved ChatGPT login cannot be read") from error
 
 
+def usage_account(result, read_account):
+    # Codex 0.172.0 fills account/rateLimits/read's accountId only "when supplied by the backend";
+    # account/read on the same connection names the same login in workspaceRouting.chatgptAccountId.
+    if result.get('accountId') is not None:
+        return result['accountId']
+    return (read_account().get('workspaceRouting') or {}).get('chatgptAccountId')
+
+
 def saved_token(home):
     try:
         return credentials(home)['accessToken']
@@ -295,17 +303,18 @@ class Profile:
             client, account_id = self._connect(), self.account_id
         try:
             result = client.request("account/rateLimits/read", timeout=20)
+            owner = usage_account(result, lambda: client.request("account/read", {"refreshToken": False}, timeout=20))
         except (OSError, UsageUnavailable) as error:
             with self.lock:
                 if self.client is client:
                     self._settle(client, error, token)
             raise
         with self.lock:
-            if self.client is not client or self.account_id != account_id or result.get("accountId") != account_id:
+            if self.client is not client or self.account_id != account_id or owner != account_id:
                 if self.client is client:
                     self._disconnect()
                 raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
-        return snapshot(result)
+        return snapshot(dict(result, accountId=owner))
 
     def close(self):
         with self.lock:

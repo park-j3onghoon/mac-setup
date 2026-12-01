@@ -61,7 +61,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIsNone(handle_message(process, b'{"id":2,"method":"server/question","params":{}}'))
         reply = json.loads(process.stdin.getvalue())
         self.assertEqual((reply['id'], reply['error']['code']), (2, -32601))
-        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), {'quota': 1})
+        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), (2, {'quota': 1}))
 
     def test_server_errors_do_not_echo_secrets(self):
         with self.assertRaises(UsageUnavailable) as error:
@@ -543,6 +543,17 @@ for line in sys.stdin:
 ''')
             with patch('usage.ANSWER_GRACE', 10), redirect_stderr(StringIO()):
                 self.assertEqual(read_usage(fake, root, timeout=.2), 42)
+
+    def test_direct_usage_without_an_account_id_is_identified_by_account_read(self):
+        """직접 조회의 사용량 응답에 accountId가 없으면 같은 서버의 account/read workspace로 확인한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        print('{"id":2,"result":{"accountId":null,"rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
+    elif message["method"] == "account/read":
+        print(json.dumps({"id": message["id"], "result": {"account": {"type": "chatgpt"},
+              "workspaceRouting": {"chatgptAccountId": "fixture"}}}), flush=True)
+''')
+            self.assertEqual(read_usage(fake, root, timeout=2), 42)
 
     def test_direct_lookup_stops_waiting_once_the_server_saves_a_refreshed_login(self):
         """답을 기다리는 동안 서버가 새 로그인을 저장하면 더 기다리지 않고 정리한다."""

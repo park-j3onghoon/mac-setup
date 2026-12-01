@@ -275,6 +275,35 @@ class ProfileTest(unittest.TestCase):
         server.close.assert_not_called()
         spawn.assert_not_called()
 
+    def test_usage_without_an_account_id_is_identified_on_the_same_connection(self):
+        """사용량 응답에 accountId가 없으면 같은 연결의 account/read workspace로 계정을 확인한다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 9_999_999_999}
+        def answer(method, *args, **kwargs):
+            if method == 'account/rateLimits/read':
+                return {'accountId': None, 'rateLimits': {'primary': {'usedPercent': 10}}}
+            return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+        server = Mock(closed=False)
+        server.request.side_effect = answer
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)):
+            profile = Profile('company', Path('/unused'))
+            profile.client = server
+            result = profile.usage()
+
+        self.assertEqual((result['used_percent'], result['account_id']), (10, 'company'))
+
+    def test_usage_without_any_account_identity_is_not_trusted(self):
+        """accountId와 workspace가 모두 없으면 다른 계정의 사용량일 수 있어 쓰지 않는다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 9_999_999_999}
+        server = Mock(closed=False)
+        server.request.side_effect = [{'rateLimits': {'primary': {'usedPercent': 10}}}, {'account': None}]
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)):
+            profile = Profile('company', Path('/unused'))
+            profile.client = server
+            with self.assertRaises(UsageUnavailable):
+                profile.usage()
+
     def test_ended_server_is_started_again_only_after_a_pause(self):
         """서버 프로세스가 끝나면 바로 다시 띄우지 않고 잠시 뒤 새 서버로 조회한다."""
         credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',

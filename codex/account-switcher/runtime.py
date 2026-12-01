@@ -19,7 +19,7 @@ import threading
 import time
 
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
-from profiles import BINARY, DEFAULT_SETTINGS
+from profiles import BINARY, DEFAULT_SETTINGS, usage_account
 from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
 
@@ -831,7 +831,8 @@ class Runtime:
                 self.login(tokens)
             login_sent = True
             verified = self.client.request("account/rateLimits/read")
-            if verified.get("accountId") != profile.account_id:
+            owner = usage_account(verified, lambda: self.client.request("account/read", {"refreshToken": False}))
+            if owner != profile.account_id:
                 raise UsageUnavailable("Runtime account verification did not match")
             if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
                 raise UsageUnavailable('Runtime rejected the target workspace capacity')
