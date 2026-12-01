@@ -466,14 +466,15 @@ class WakeSchedule(dict):
         self.changed()
 
 
-class MaintenanceReply(queue.Queue):
+class MaintenanceReply(queue.SimpleQueue):
     def __init__(self, owner):
-        super().__init__(maxsize=1)
         self.owner = owner
 
-    def _put(self, response):
-        super()._put(response)
+    def put(self, response, block=True, timeout=None):
+        super().put(response)
         self.owner.wake_dirty = True
+
+    put_nowait = put
 
 
 class Proxy:
@@ -534,7 +535,7 @@ class Proxy:
     def request(self, method, params):
         self.serial += 1
         request_id = self.prefix + str(self.serial)
-        response = queue.Queue(maxsize=1)
+        response = queue.SimpleQueue()
         self.pending[request_id] = response
         try:
             self.send('server', json.dumps({"id": request_id, "method": method, "params": params}).encode())
@@ -775,7 +776,7 @@ class Proxy:
     def begin_request(self, method, params):
         self.serial += 1
         request_id = self.prefix + str(self.serial)
-        self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.Queue(maxsize=1)
+        self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.SimpleQueue()
         self.send('server', json.dumps({'id': request_id, 'method': method, 'params': params}).encode())
         return request_id
 
@@ -909,10 +910,7 @@ class Proxy:
         self.client.close()
         self.upstream.close()
         for response in list(self.pending.values()):
-            try:
-                response.put_nowait({'error': {'message': 'Proxy connection ended'}})
-            except queue.Full:
-                pass
+            response.put_nowait({'error': {'message': 'Proxy connection ended'}})
 
     def unsubscribing(self, owner):
         with self.unsubscribe_lock:

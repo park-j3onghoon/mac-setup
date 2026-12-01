@@ -193,7 +193,7 @@ class Rpc:
         with self.lock:
             self.serial += 1
             request_id = self.serial
-            response = queue.Queue(maxsize=1)
+            response = queue.SimpleQueue()
             self.pending[request_id] = response
         try:
             message = {"id": request_id, "method": method, "params": params or {}}
@@ -286,7 +286,7 @@ class Rpc:
                 elif self.notification and 'method' in message:
                     self.notification(message['method'], message.get('params') or {})
                 del message, line
-        except (OSError, EOFError, ValueError, queue.Full):
+        except (OSError, EOFError, ValueError):
             pass
         finally:
             self.wake_reader()
@@ -296,10 +296,7 @@ class Rpc:
                 # Nobody is left to deliver replies; later requests must fail now, not time out.
                 self.closed = True
                 for target in self.pending.values():
-                    try:
-                        target.put_nowait({'_connection_closed': True})
-                    except queue.Full:
-                        pass
+                    target.put_nowait({'_connection_closed': True})
             if self.process:
                 self.close_process()
                 self.close_wakeup()
