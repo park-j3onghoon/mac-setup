@@ -48,6 +48,8 @@ DIFF_HEADER = re.compile(br'^\s*\{\s*"method"\s*:\s*"turn/diff/updated"\s*,\s*"p
                          br'(?:\s*"turnId"\s*:\s*"[\w.-]{1,128}"\s*,)?\s*"diff"\s*:\s*"')
 DIFF_END = re.compile(br'\s*\}\s*\}\s*\Z')
 DIFF_VALUE = re.compile(br'"diff"\s*:\s*"')
+# A routed diff message ends within this many bytes of its diff's closing quote.
+DIFF_TAIL = 8192
 
 
 def diff_route(payload):
@@ -55,26 +57,29 @@ def diff_route(payload):
     field = header or DIFF_VALUE.search(payload, 0, 4096)
     if not field:
         return None
-    cursor = field.end()
-    while (quote := payload.find(b'"', cursor)) >= 0:
+    # A JSON string holds only escaped quotes, so the first unescaped quote after the opening one closes the
+    # diff; looking for it only in the tail keeps a diff full of escaped quotes from costing a Python loop each.
+    quote = payload.find(b'"', max(field.end(), len(payload) - DIFF_TAIL))
+    while quote >= 0:
         escape = quote
-        while escape > cursor and payload[escape - 1] == 92:
+        while escape > field.end() and payload[escape - 1] == 92:
             escape -= 1
         if (quote - escape) % 2 == 0:
-            if header and DIFF_END.fullmatch(payload, quote + 1):
-                return {'method': 'turn/diff/updated', 'params': {'threadId': header[1].decode()}}
-            if field.end() + len(payload) - quote <= 8192:
-                try:
-                    envelope = json.loads(payload[:field.end()] + payload[quote:])
-                except ValueError:
-                    return None
-                if (isinstance(envelope, dict) and 'id' not in envelope
-                        and envelope.get('method') == 'turn/diff/updated'
-                        and isinstance(envelope.get('params'), dict)
-                        and envelope['params'].get('diff') == ''):
-                    return routing(envelope, 'server')
             break
-        cursor = quote + 1
+        quote = payload.find(b'"', quote + 1)
+    if quote < 0:
+        return None
+    if header and DIFF_END.fullmatch(payload, quote + 1):
+        return {'method': 'turn/diff/updated', 'params': {'threadId': header[1].decode()}}
+    try:
+        envelope = json.loads(payload[:field.end()] + payload[quote:])
+    except ValueError:
+        return None
+    if (isinstance(envelope, dict) and 'id' not in envelope
+            and envelope.get('method') == 'turn/diff/updated'
+            and isinstance(envelope.get('params'), dict)
+            and envelope['params'].get('diff') == ''):
+        return routing(envelope, 'server')
     return None
 
 

@@ -98,6 +98,20 @@ class RecoveryContract(unittest.TestCase):
         self.assertIs(forwarded, payload)
         self.assertIsNone(diff_route(payload[:-1] + b',"id":1}'))
 
+    def test_lockfile_diff_full_of_escaped_quotes_routes_without_walking_it(self):
+        """이스케이프 따옴표가 수십만 개인 9 MiB lockfile diff도 본문을 훑지 않고 라우팅한다."""
+        diff = '+    "resolved": "https://registry.example/pkg/-/pkg-1.0.0.tgz",\n' * 140000
+        for message in ({'method': 'turn/diff/updated', 'params': {'threadId': 'one', 'turnId': 't', 'diff': diff}},
+                        {'params': {'diff': diff, 'threadId': 'one'}, 'method': 'turn/diff/updated'}):
+            payload = json.dumps(message, separators=(',', ':')).encode()
+            with self.subTest(first=next(iter(message))):
+                started = time.process_time()
+                route = diff_route(payload)
+                elapsed = time.process_time() - started
+
+                self.assertEqual(route, {'method': 'turn/diff/updated', 'params': {'threadId': 'one'}})
+                self.assertLess(elapsed, .02)
+
     def test_explicit_empty_environment_and_late_resume(self):
         proxy = Proxy(Mock(), Mock(), 60)
         def send(side, message):
