@@ -1008,5 +1008,22 @@ class ReviewBotTest(unittest.TestCase):
         self.notify.assert_called_once()
 
 
+class GitHubReviewTest(unittest.TestCase):
+    def test_posts_every_comment_with_its_range_and_without_local_draft_metadata(self):
+        line = {'path': 'app.py', 'line': 3, 'side': 'RIGHT', 'body': '코멘트'}
+        span = {**line, 'line': 9, 'start_line': 7, 'start_side': 'RIGHT'}
+        draft = {'repo': REPO, 'number': 7, 'base_commit': NEW_HEAD,
+                 'commit_id': HEAD, 'event': 'APPROVE', 'body': 'LGTM!',
+                 'comments': [{**line, 'number': 1, 'severity': 'INFO'}, {**span, 'number': 2}]}
+        response = subprocess.CompletedProcess([], 0, json.dumps({'html_url': REVIEW_URL}), '')
+
+        with mock.patch.object(review_bot, 'run_command', return_value=response) as transport:
+            url = review_bot.send_review(REPO, 7, draft)
+
+        self.assertEqual(url, REVIEW_URL)
+        self.assertEqual(json.loads(transport.call_args.kwargs['input']),
+                         {'commit_id': HEAD, 'event': 'APPROVE', 'body': 'LGTM!', 'comments': [line, span]})
+
+
 if __name__ == '__main__':
     unittest.main()

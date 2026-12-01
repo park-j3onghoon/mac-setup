@@ -980,8 +980,11 @@ def my_reviews(repo, number, login):
 
 def send_review(repo, number, draft):
     """리뷰 한 건을 올려 주소를 돌려준다. 거절되면 응답 본문을 담은 ReviewRejected."""
+    payload = {key: draft[key] for key in ('commit_id', 'event', 'body')}
+    fields = ('path', 'line', 'side', 'body', 'start_line', 'start_side')
+    payload['comments'] = [{key: comment[key] for key in fields if key in comment} for comment in draft['comments']]
     result = run_command(['gh', 'api', '-X', 'POST', f'repos/{repo}/pulls/{number}/reviews', '--input', '-'],
-                         input=json.dumps(draft, ensure_ascii=False), check=False)
+                         input=json.dumps(payload, ensure_ascii=False), check=False)
     if result.returncode == 0:
         return json.loads(result.stdout)['html_url']
     status = re.search(r'HTTP (\d{3})', result.stderr)
