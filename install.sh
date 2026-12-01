@@ -35,9 +35,11 @@ else
   ok "Homebrew 감지됨"
 fi
 
-# Brewfile 기반 패키지 설치
+# Brewfile 기반 패키지 설치. 다시 돌릴 때 이미 있는 패키지는 올리지 않는다(업그레이드는 brew upgrade로 따로).
+# brew bundle은 기본으로 brew upgrade를 하므로, 아래 python 블록보다 먼저 python을 올려 전환기 Keychain 보관본을
+# 다시 승인하게 하고, 정리(cleanup)가 떠 있는 Codex 중계기의 옛 표준 라이브러리를 지운다.
 log "Brewfile 기반 패키지 설치 (시간이 걸립니다)"
-brew bundle --file="$REPO_DIR/mac/Brewfile"
+brew bundle install --no-upgrade --file="$REPO_DIR/mac/Brewfile"
 ok "Brewfile 완료"
 
 # Claude 계정 전환기 서비스·Stop 훅·zsh 관리 실행기는 python@3.14로 돈다. 다른 formula의 의존성으로만
