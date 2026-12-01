@@ -19,6 +19,10 @@ from state import RUNTIME, load, lock_before, request_usage
 
 
 LABEL = 'local.codex-account-switcher'
+# 다시 등록이 계속 거부되면 간격을 2초에서 30분까지 늘려 이만큼 시도하고 감시를 끝낸다. 대기 표시는 남아
+# 다음 codex 실행이 다시 시도한다.
+RELOAD_ATTEMPTS = 12
+RELOAD_RETRY_LIMIT = 1800
 
 
 def running(state):
@@ -81,6 +85,7 @@ def start_reload_watcher(pending):
 def finish_pending_reload():
     target = f'gui/{os.getuid()}/{LABEL}'
     pending = service_plist().with_suffix('.reload-pending')
+    failures = 0
     while pending.exists():
         try:
             registered = job_status(target)
@@ -92,11 +97,18 @@ def finish_pending_reload():
                     # Recheck the job after registering so a recycled PID cannot strand this watcher.
                     if job_pid(job_status(target).stdout) == pid:
                         watcher.control([], 1, None)
+                if job_pid(job_status(target).stdout) not in (None, pid):
+                    # launchd가 끝난 감독을 옛 구성으로 곧바로 다시 띄웠다. 그 감독을 또 기다리지 않고 지금 다시 등록한다.
+                    launchctl('bootout', target)
             install_service(watch=False)
-        except (OSError, subprocess.TimeoutExpired, UsageUnavailable):
-            pass
+        except (OSError, subprocess.TimeoutExpired, UsageUnavailable) as error:
+            failures += 1
+            if pending.exists():
+                pending.write_text(f'{type(error).__name__}: {error}\n')
+            if failures >= RELOAD_ATTEMPTS:
+                return
         if pending.exists():
-            time.sleep(2)
+            time.sleep(min(2 * 2 ** max(failures - 1, 0), RELOAD_RETRY_LIMIT))
 
 
 def install_service(*, watch=True, deadline=None):
@@ -163,7 +175,7 @@ def install_registration(destination, watch):
                 # 설정 오류로 스스로 멈춘 감독은 launchd가 다시 띄우지 않으므로 이 실행이 띄운다.
                 result = launchctl('kickstart', target)
                 if result.returncode:
-                    raise UsageUnavailable(f'Could not start the stopped supervisor: status={result.returncode}')
+                    raise UsageUnavailable(f'Could not start the stopped supervisor: {refusal(result)}')
             return
         if already_loaded and (not inactive or job_pid(output)):
             # Reload only once launchd reports that the existing supervisor has exited.
@@ -186,11 +198,11 @@ def install_registration(destination, watch):
         if replace_loaded:
             result = launchctl('bootout', target)
             if result.returncode:
-                raise UsageUnavailable("Could not replace the obsolete supervisor registration")
+                raise UsageUnavailable(f"Could not replace the obsolete supervisor registration: {refusal(result)}")
             removed = True
         result = launchctl('bootstrap', domain, str(destination))
         if result.returncode and job_status(target).returncode:
-            raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+            raise UsageUnavailable(f'Automatic supervisor registration failed: {refusal(result)}')
     except (OSError, subprocess.SubprocessError, UsageUnavailable):
         if original is not None:
             publish_registration(destination, original)
@@ -200,6 +212,16 @@ def install_registration(destination, watch):
                     raise UsageUnavailable('Previous service file restored; supervisor bootstrap failed')
         raise
     pending.unlink(missing_ok=True)
+
+
+def refusal(result):
+    """launchctl이 거부한 이유: 종료 코드와 그 오류 출력, launchd가 이 작업을 꺼 뒀으면 켜는 곳."""
+    error = result.stderr.strip() if isinstance(result.stderr, str) else ''
+    reason = f'status={result.returncode} {error}'.rstrip()
+    disabled = launchctl('print-disabled', f'gui/{os.getuid()}').stdout
+    if isinstance(disabled, str) and re.search(rf'^\s*"{re.escape(LABEL)}" => (?:disabled|true)\s*$', disabled, re.M):
+        reason += '; launchd has it disabled: allow it in System Settings > General > Login Items'
+    return reason
 
 
 def ensure(settings):

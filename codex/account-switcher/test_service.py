@@ -3,6 +3,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -133,6 +134,96 @@ class ServiceTest(unittest.TestCase):
         """서비스를 등록하지 않는 exec, 상태 명령, 감독 시작은 plist 모듈을 불러오지 않는다."""
         code = "import sys, launcher, service, supervisor; assert 'plistlib' not in sys.modules, 'plistlib'"
         subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent, check=True)
+
+    def installed(self, home):
+        """감독을 처음 등록해 plist를 쓰고 그 등록을 보이는 launchctl print 출력을 돌려준다."""
+        with patch('service.Path.home', return_value=home), \
+                patch('service.subprocess.run', side_effect=lambda arguments, **_: Mock(
+                    returncode=0 if arguments[1] == 'bootstrap' else 113, stdout='', stderr='')):
+            service.install_service()
+        arguments = plistlib.loads((home / 'Library/LaunchAgents/local.codex-account-switcher.plist')
+                                   .read_bytes())['ProgramArguments']
+        return ('properties = runatload | inferred program\n\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n'
+                'arguments = {\n' + ''.join(f'\t{argument}\n' for argument in arguments) + '}\n')
+
+    def watch_reload(self, home, launchctl):
+        """재등록 감시를 돌리고 (launchctl 하위 명령, 기다린 초, 끝났는지, 남은 대기 표시 내용)을 돌려준다.
+        5초 안에 안 끝나면 대기 표시를 지워 멈춘다."""
+        commands, waits = [], []
+        pending = home / 'Library/LaunchAgents/local.codex-account-switcher.reload-pending'
+        pending.touch()
+
+        def run(arguments, **kwargs):
+            commands.append(arguments[1])
+            return launchctl(arguments[1])
+
+        with patch('service.Path.home', return_value=home), patch('service.subprocess.run', side_effect=run), \
+                patch('service.time.sleep', side_effect=waits.append):
+            watcher = threading.Thread(target=service.finish_pending_reload, daemon=True)
+            watcher.start()
+            watcher.join(5)
+            finished = not watcher.is_alive()
+            left = pending.read_text() if pending.exists() else None
+            pending.unlink(missing_ok=True)
+            watcher.join(5)
+        return commands, waits, finished, left
+
+    def test_reload_after_launchd_restarted_the_supervisor_with_the_old_settings(self):
+        """기다리던 감독이 끝나자 launchd가 옛 구성으로 곧바로 다시 띄웠으면, 그 새 PID를 또 기다리지 않고 지금 다시 등록한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            registration = self.installed(home)
+            first = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.3)'])
+            self.addCleanup(first.wait)
+            loaded = [True]
+
+            def launchctl(command):
+                if command == 'print':
+                    pid = first.pid if first.poll() is None else 99_999_999
+                    output = f'state = running\npid = {pid}\n{registration}'
+                    return Mock(returncode=0 if loaded[0] else 113, stdout=output if loaded[0] else '', stderr='')
+                loaded[0] = command == 'bootstrap'
+                return Mock(returncode=0, stdout='', stderr='')
+
+            commands, _, finished, left = self.watch_reload(home, launchctl)
+
+        self.assertEqual((finished, left), (True, None))
+        self.assertEqual(commands[-3:], ['bootout', 'print', 'bootstrap'])
+
+    def test_refused_reload_backs_off_records_the_reason_and_gives_up(self):
+        """launchd가 등록을 계속 거부하면 감시는 간격을 늘리고 거부 이유를 대기 표시에 남기며, 정한 횟수 뒤 끝난다."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.installed(home)
+            refused = 'Bootstrap failed: 5: Input/output error'
+
+            def launchctl(command):
+                return Mock(returncode={'print': 113, 'bootstrap': 5}.get(command, 0), stdout='',
+                            stderr=refused if command == 'bootstrap' else '')
+
+            with patch('service.RELOAD_ATTEMPTS', 4):
+                commands, waits, finished, left = self.watch_reload(home, launchctl)
+
+        self.assertTrue(finished)
+        self.assertEqual(waits, [2, 4, 8])
+        self.assertIn(refused, left)
+        self.assertEqual(commands.count('bootstrap'), 4)
+
+    def test_refused_registration_shows_launchd_reason_and_the_login_items_switch(self):
+        """launchd가 감독 등록을 거부하면 launchctl이 준 이유와, 로그인 항목에서 꺼져 있으면 그 안내를 보인다."""
+        refused = 'Bootstrap failed: 5: Input/output error'
+        outputs = {'print': Mock(returncode=113, stdout='', stderr=''),
+                   'bootstrap': Mock(returncode=5, stdout='', stderr=refused + '\n'),
+                   'print-disabled': Mock(returncode=0, stderr='',
+                                          stdout='\tdisabled services = {\n\t\t"local.codex-account-switcher" => disabled\n\t}\n')}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('service.Path.home', return_value=Path(directory)), \
+                patch('service.subprocess.run', side_effect=lambda arguments, **_: outputs[arguments[1]]), \
+                self.assertRaises(service.UsageUnavailable) as raised:
+            service.install_service()
+
+        self.assertIn(refused, str(raised.exception))
+        self.assertIn('Login Items', str(raised.exception))
 
     def test_reused_pid_and_stale_heartbeat_are_not_healthy(self):
         """PID가 살아 있어도 시작 시각과 최근 heartbeat가 모두 일치해야 준비 상태다."""
