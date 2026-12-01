@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from compatibility import FAILURE
 from helpers import NOW, MemoryVault, make_app
-from macos import KeychainError, NativeKeychain, SavedCredentialDenied, system_awake
+from macos import ITEM_NOT_FOUND, KeychainError, NativeKeychain, SavedCredentialDenied, Vault, system_awake
 from storage import SwitcherError
 from refresh import switch_pending
 from switcher import HALT_POLL_SECONDS, halts_keychain_work, run_state_command, security_store, tick_once
@@ -135,6 +135,24 @@ class KeychainHaltServiceTests(unittest.TestCase):
 
         self.assertEqual(len(shown), 1)
         self.assertIn(str(lock), shown[0])
+
+    def test_failed_saved_login_read_from_security_items_halts(self):
+        """보관본을 security 항목에서 읽다 실패하면(승인창이나 거부일 수 있다) 주기마다 security를 다시 띄우지 않도록 halt한다."""
+        store = Vault(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture', security_store=True)
+        self.app.vault.read = store.read
+        runs = []
+
+        def denied(command, **kwargs):
+            runs.append(command)
+            return Mock(returncode=ITEM_NOT_FOUND if command[5].endswith(':__transaction__') else 51, stdout=b'')
+
+        with patch('macos.subprocess.run', side_effect=denied), patch('switcher.system_awake', return_value=True):
+            _, _, log = tick_once(self.app, True, None)
+            polled = len(runs)
+            tick_once(self.app, True, log)
+
+        self.assertIn('status=51', self.app.state.load('halt').get('reason', ''))
+        self.assertEqual(len(runs), polled)
 
     def test_keychain_error_during_tick_saves_a_halt(self):
         """주기 실행 중 키체인 오류가 나면 halt를 남겨 다음 주기부터 로그인 정보를 읽지 않게 한다."""

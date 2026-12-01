@@ -405,6 +405,21 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(result['source'], 'measurement_only')
             self.assertEqual(set(result['usage']), set(app.accounts))
 
+    def test_halted_measurement_reads_only_the_live_login_without_a_prompt(self):
+        """멈춘 동안 측정은 승인창 없는 읽기로 지금 로그인만 재고, 승인창이 뜰 수 있는 보관본(security 항목) 읽기는 하지 않는다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            app.vault.read_active_for_measurement = app.vault.read_active
+            app.state.save('halt', {'reason': 'Keychain read failed'})
+
+            with patch.object(app.vault, 'read', wraps=app.vault.read) as read, \
+                    patch('measurement.time.time', return_value=NOW):
+                result = observe(app)
+
+            read.assert_not_called()
+            self.assertEqual(set(result['usage']), {'personal@example.com'})
+            self.assertEqual(result['errors'], {'work@example.com': 'writer_halted'})
+
     def test_unchanged_claude_config_is_parsed_once_and_a_login_change_is_still_seen(self):
         """측정 조회는 ~/.claude.json이 그대로면 한 번만 파싱하고, 조회 중 로그인이 바뀌면 지금처럼 알아챈다."""
         with tempfile.TemporaryDirectory() as tmp:

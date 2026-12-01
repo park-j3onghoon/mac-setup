@@ -352,8 +352,13 @@ def observe(app):
         active = ({'account': account, 'oauth': blob['claudeAiOauth']}
                   if isinstance(blob, dict) and isinstance(blob.get('claudeAiOauth'), dict) else None)
         settle_until = app.state.load('runtime').get('settle_until', 0)
+        # While halted, nothing reads a saved login: in /usr/bin/security items that read can show a prompt.
+        halted = bool(app.state.halt())
         for candidate in app.accounts:
             try:
+                if halted and not (candidate == email and active):
+                    errors[candidate] = 'writer_halted'
+                    continue
                 bundle = active if candidate == email and active else app.vault.read(candidate)
                 if bundle is None:
                     errors[candidate] = 'not_enrolled'
@@ -373,8 +378,7 @@ def observe(app):
                         raise SwitcherError('Login changed during measurement; retry later')
                     bundle = app.refresh_inactive(candidate, bundle, time.time(), measurement=True)
                 app.verify_identity(bundle)
-                if (candidate == email and active and app.vault.read(email) != active
-                        and not app.state.halt()):
+                if candidate == email and active and not halted and app.vault.read(email) != active:
                     current = app.vault.read_active_for_measurement()
                     if current and current.get('claudeAiOauth') == active['oauth'] and not login.changed():
                         app.backup_active(email, active)

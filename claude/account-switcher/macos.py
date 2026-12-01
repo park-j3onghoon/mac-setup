@@ -356,7 +356,13 @@ class Vault:
             raise SavedCredentialDenied(
                 f'{exc}; this Python lost access to the saved logins. Stop the service, '
                 'run switcher.py migrate-vault-security, then start the service') from exc
+        except (TransientKeychainError, UnusableLoginError) as exc:
+            raise SavedCredentialError(str(exc)) from exc
         except KeychainError as exc:
+            if self.security_store:
+                # Unlike the no-UI framework read, a failed or slow security run can be a prompt: the error
+                # halts the polls (halts_keychain_work) rather than showing it again every minute.
+                raise
             raise SavedCredentialError(str(exc)) from exc
 
 
