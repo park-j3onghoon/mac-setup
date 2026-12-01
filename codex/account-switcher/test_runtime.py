@@ -1636,7 +1636,7 @@ class MonitorTest(unittest.TestCase):
                 self.assertGreater(min(pauses[1:]), 2)
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
-        """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
+        """다크 웨이크(그래픽 없는 잠깐 깸)에는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
         clock, polled, switched = [1000], [], []
         stop = Mock()
         stop.is_set.side_effect = lambda: clock[0] > 1010
@@ -1657,7 +1657,87 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(polled, [1006])
         self.assertEqual(switched[0], (1006, 'personal'))
-        awake.assert_called_with(unknown=False)
+
+    def test_unknown_power_state_defers_work_for_a_minute_and_leaves_the_reason(self):
+        """pmset이 전원 상태를 계속 알려 주지 않으면 60초 동안은 다크 웨이크처럼 조회와 전환을 미루고, 그 뒤에는
+        깨어 있다고 보고 조회하고 전환하며 상태 파일에 그 이유를 남긴다."""
+        clock, polled, switched = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1070
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda name, **_: switched.append((clock[0], name)) or True
+        state = {}
+
+        def collect(*_):
+            polled.append(clock[0])
+            return {'company': usage(95, 9999, clock[0]), 'personal': usage(10, 9999, clock[0])}, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', return_value=None):
+            monitor(runtime, {}, stop, state)
+
+        self.assertEqual(polled[0], 1060)
+        self.assertEqual(switched[0], (1060, 'personal'))
+        self.assertIn('pmset', state['power_state_error'])
+
+    def test_unknown_power_state_is_counted_again_after_each_sleep(self):
+        """pmset이 계속 모르면 잠자기 뒤에는 깬 시간으로 60초를 다시 센다. 그 안에 끝나는 다크 웨이크(2~45초)에는
+        조회하지 않는다."""
+        wall, monotonic, polled = [1000], [50], []
+        stop, slept = Mock(), []
+        def wait(seconds):
+            wall[0] += seconds
+            monotonic[0] += seconds
+            if wall[0] >= 1100 and not slept:
+                slept.append(wall[0])
+                wall[0] += 3600
+        stop.wait.side_effect = wait
+        stop.is_set.side_effect = lambda: monotonic[0] > 50 + 100 + 45
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+
+        def collect(*_):
+            polled.append(monotonic[0])
+            return {'company': usage(10, 99999, wall[0]), 'personal': usage(10, 99999, wall[0])}, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: wall[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: monotonic[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), patch('supervisor.poll_delay', return_value=1), \
+             patch('supervisor.system_awake', return_value=None):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(min(polled), 50 + 60)
+        self.assertEqual([at for at in polled if at > 50 + 100], [])
+
+    def test_power_state_is_asked_again_only_after_a_sleep(self):
+        """전환을 기다리며 2초마다 깨는 동안 pmset은 처음 한 번만 묻고, 그사이 잠들었다 깨면(벽시계만 앞섬) 다시 묻는다."""
+        wall, monotonic = [1000], [50]
+        stop, slept = Mock(), []
+        def wait(seconds):
+            wall[0] += seconds
+            monotonic[0] += seconds
+            if wall[0] >= 1600 and not slept:
+                slept.append(wall[0])
+                wall[0] += 3600
+        stop.wait.side_effect = wait
+        stop.is_set.side_effect = lambda: monotonic[0] > 50 + 1200
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = False
+        fresh = {'company': usage(95, 99999, 1000), 'personal': usage(10, 99999, 1000)}
+
+        with patch('supervisor.time.time', side_effect=lambda: wall[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: monotonic[0]), \
+             patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', return_value=True) as awake:
+            monitor(runtime, {}, stop, {})
+
+        self.assertGreater(runtime.select.call_count, 20)
+        self.assertEqual(awake.call_count, 2)
 
     def test_immediate_request_survives_failure_and_is_consumed_on_success(self):
         """즉시 전환은 일시 오류 뒤 재시도까지 유지하고 성공 뒤에는 자동 규칙으로 돌아온다."""

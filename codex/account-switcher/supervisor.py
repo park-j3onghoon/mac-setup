@@ -41,6 +41,10 @@ STATE_REFRESH_SECONDS = 240
 UPGRADE_RETRY_LIMIT = 1800
 # 할 일이 없을 때 감독 루프가 자는 가장 긴 시간. 한도 실패 알림과 공유 서버 종료를 이 안에 본다.
 QUIET_SECONDS = 15
+# 벽시계가 단조 시계(잠자는 동안 멈춘다)보다 이만큼 더 가면 그사이 잠들었다고 본다.
+SLEEP_GAP_SECONDS = 5
+# pmset이 전원 상태를 이만큼 계속 알려 주지 않으면 깨어 있다고 본다. 다크 웨이크는 2~45초였다(12-01 pmset 기록).
+POWER_UNKNOWN_SECONDS = 60
 # 감독이 같은 이유로 거듭 실패하면 launchd가 다시 띄우는 간격을 10초에서 이 간격까지 늘린다.
 RESTART_LIMIT_SECONDS = 600
 # 앞선 실패가 이 시간 안이면 같은 이유의 연속 실패로 센다.
@@ -87,6 +91,37 @@ class Wakeup:
         with self.condition:
             self.condition.wait_for(lambda: self.stopped, timeout)
             return self.stopped
+
+
+class Wakefulness:
+    """감독이 네트워크 일(사용량 조회와 그 안의 선제 토큰 갱신, 전환)을 해도 되는지.
+
+    다크 웨이크(뚜껑을 닫은 동안의 그래픽 없는 깨움)는 잠자기 뒤에만 오므로 pmset은 처음과 잠자기 뒤에만 묻고,
+    완전히 깬 것을 확인하면 다음 잠자기까지 다시 묻지 않는다. pmset이 실패하거나 모르는 문구를 내면 깬 뒤 그 상태가
+    POWER_UNKNOWN_SECONDS 이어질 때까지 다크 웨이크처럼 미루고 그 뒤에는 깨어 있다고 본다.
+    """
+
+    def __init__(self):
+        self.confirmed = False
+        self.unknown_since = None
+        self.wall, self.monotonic = time.time(), time.monotonic()
+
+    def fully_awake(self):
+        wall, monotonic = time.time(), time.monotonic()
+        if (wall - self.wall) - (monotonic - self.monotonic) > SLEEP_GAP_SECONDS:
+            # 모르는 상태도 깬 뒤부터 다시 센다. 그래야 pmset이 계속 모를 때도 다크 웨이크에는 일하지 않는다.
+            self.confirmed, self.unknown_since = False, None
+        self.wall, self.monotonic = wall, monotonic
+        if not self.confirmed:
+            awake = system_awake(unknown=None)
+            if awake is None:
+                if self.unknown_since is None:
+                    self.unknown_since = monotonic
+                awake = monotonic - self.unknown_since >= POWER_UNKNOWN_SECONDS
+            else:
+                self.unknown_since = None
+            self.confirmed = awake
+        return self.confirmed
 
 
 def watch_folder(folder, stop):
@@ -195,6 +230,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
         next_poll, first_usage = 0, None
 
     state.setdefault("preferred", "company")
+    power = Wakefulness()
     next_poll = 0 if first_usage is None else math.inf
     next_account_check = 0
     next_release = 0
@@ -365,9 +401,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             next_limit_check = now + 15
             check_limited = True
         # 다크 웨이크에는 조회와 그 안의 선제 토큰 갱신, 전환을 미룬다. 응답 전에 다시 잠들면 갱신 결과를
-        # 잃을 수 있다. 전원 상태를 모르면 깨어 있다고 보지 않는다(Claude 재시작 도우미와 같은 판정).
+        # 잃을 수 있다.
         dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
-                and not system_awake(unknown=False))
+                and not power.fully_awake())
+        if power.unknown_since is None:
+            state.pop('power_state_error', None)
+        else:
+            state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
+                                          f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
             lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
                                             runtime.active, state['preferred'], policy, now)

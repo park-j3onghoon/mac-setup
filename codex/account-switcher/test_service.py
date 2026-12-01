@@ -138,6 +138,15 @@ class ServiceTest(unittest.TestCase):
                 self.assertRaisesRegex(service.UsageUnavailable, r'\(status degraded; company: Timeout; personal: Timeout\)'):
             self.ensure(Path(directory), [waiting] * 3)
 
+    def test_service_waiting_for_an_unknown_power_state_says_so(self):
+        """전원 상태를 몰라 조회를 미루는 감독을 기다리다 끝나면 그 이유도 알린다."""
+        waiting = {'status': 'starting', 'active': None,
+                   'power_state_error': 'pmset -g systemstate did not report the power state'}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('service.time.monotonic', side_effect=[0, 0, 100]), \
+                self.assertRaisesRegex(service.UsageUnavailable, r'\(status starting; pmset -g systemstate did not'):
+            self.ensure(Path(directory), [waiting] * 3)
+
     def test_commands_that_do_not_register_the_service_skip_plistlib(self):
         """서비스를 등록하지 않는 exec, 상태 명령, 감독 시작은 plist 모듈을 불러오지 않는다."""
         code = "import sys, launcher, account_launch, service, supervisor; assert 'plistlib' not in sys.modules, 'plistlib'"

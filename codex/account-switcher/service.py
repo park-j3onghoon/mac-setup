@@ -304,9 +304,10 @@ def serving(state):
 
 
 def unready_reason(state):
-    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 계정별 조회 실패를 한 줄로."""
+    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 전원 상태를 몰라 조회를 미루는 이유, 계정별 조회 실패를 한 줄로."""
     failure = (state.get('settings_error') or state.get('last_failure')) if state.get('status') == 'failed' else None
-    return '; '.join([f"status {state.get('status', 'not started')}", *([failure] if failure else []),
+    reasons = [failure, state.get('power_state_error')]
+    return '; '.join([f"status {state.get('status', 'not started')}", *(reason for reason in reasons if reason),
                       *(f'{name}: {error}' for name, error in state.get('errors', {}).items())])
 
 
