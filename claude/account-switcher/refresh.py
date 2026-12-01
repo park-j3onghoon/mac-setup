@@ -27,10 +27,17 @@ from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
+# Logins other than the default subscription; 2.1.333 adds its gateway, AWS, Google Cloud and Mantle
+# providers, federation and tokens passed as file descriptors. The CLAUDE_CODE_USE_ prefix alone would
+# also take switches such as CLAUDE_CODE_USE_POWERSHELL_TOOL.
 ALTERNATE_PROFILE_ENV = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
                          'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
                          'ANTHROPIC_PROFILE', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
-                         'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
+                         'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_GATEWAY',
+                         'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+                         'CLAUDE_CODE_USE_MANTLE', 'ANTHROPIC_FEDERATION_RULE_ID',
+                         'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+                         'CLAUDE_CODE_OAUTH_REFRESH_TOKEN')
 # What to check before going on, after a restart or an interruption.
 CONTINUE_STEPS = (
     '먼저 마지막 요청, 실행 중인 프로세스와 남은 결과를 '

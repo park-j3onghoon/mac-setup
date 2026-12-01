@@ -1583,6 +1583,16 @@ class StuckSessionTests(unittest.TestCase):
         """등록 파일이 남아 있어도 프로세스가 끝나 그 환경을 읽지 못하면 뺀다."""
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ended=True), [])
 
+    def test_a_session_on_a_provider_or_gateway_of_claude_code_2_1_333_is_left_out(self):
+        """2.1.333의 새 인증 경로(게이트웨이, AWS·Google Cloud·Mantle 공급자, federation, 파일 기술자 토큰)로 띄운 세션은 기본 구독 로그인을 쓰지 않으므로 다른 프로필처럼 뺀다."""
+        for variable in ('CLAUDE_CODE_USE_GATEWAY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_MANTLE',
+                         'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'ANTHROPIC_FEDERATION_RULE_ID',
+                         'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR'):
+            with self.subTest(variable=variable):
+                environment = f'CMUX_SURFACE_ID={SURFACE} {variable}=1'
+
+                self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=environment), [])
+
     def test_a_session_in_tmux_is_left_out_also_outside_a_switch(self):
         """cmux 창 안의 tmux에서 도는 세션은 창에 다른 tmux 창이 보일 수 있으므로, 전환 분배처럼 1분 점검에서도 뺀다."""
         environment = f'CMUX_SURFACE_ID={SURFACE} TMUX=/private/tmp/tmux-501/default,1,0'
