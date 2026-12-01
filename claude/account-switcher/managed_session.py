@@ -208,7 +208,7 @@ def file_stamp(path):
     return info.st_mtime_ns, info.st_size
 
 
-def run_session(binary, args, options, state, config_home, interval=2):
+def run_session(binary, args, options, state, terminal, config_home, interval=2):
     child = None
     stopping = None
     projects = config_home / 'projects'
@@ -231,7 +231,6 @@ def run_session(binary, args, options, state, config_home, interval=2):
     sid = None
     continuation = None
     handled_switch = None
-    terminal = pick('terminal', configured_terminal(state), TERMINALS)()
     pane = terminal.pane_in(env) if not (env.get('TMUX') or env.get('STY')) else None
     try:
         while stopping is None:
@@ -385,11 +384,13 @@ def main(binary, args):
                   and (root / 'config.json').is_file())
         if manage:
             state = State(root)
-    except (OSError, SwitcherError):
+            terminal = pick('terminal', configured_terminal(state), TERMINALS)()
+    except (OSError, ValueError, SwitcherError):
+        # An unreadable setting must not keep Claude from starting: it runs unmanaged.
         manage = False
     if not manage:
         os.execv(binary, [binary, *args])
-    return run_session(binary, args, options, state, Path.home() / '.claude')
+    return run_session(binary, args, options, state, terminal, Path.home() / '.claude')
 
 
 if __name__ == '__main__':

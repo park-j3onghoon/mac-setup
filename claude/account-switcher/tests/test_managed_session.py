@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 from managed_session import (Handoff, claim_continuation, finish_receipt, main, receipt_in_history, recovery_message,
                              run_session, resume_options, switch_target, wait_exit)
-from refresh import LIMIT_WAIT_STEP_SECONDS
+from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS
+from switchcore.cmux import CmuxTerminal
 from storage import State
 
 
@@ -26,6 +27,24 @@ class ManagedSessionTests(unittest.TestCase):
                                 cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)
 
         self.assertEqual(result.stdout.strip(), '[]')
+
+    def test_an_unusable_terminal_setting_runs_claude_unmanaged(self):
+        """config.json의 terminal이 지원하지 않는 이름이거나 config.json을 읽지 못하면 관리하지 않고 원래 CLI를 그대로 띄운다."""
+        environment = {key: value for key, value in os.environ.items() if key not in ALTERNATE_PROFILE_ENV}
+        for config in ('{"terminal": "kitty"}', '{"terminal": '):
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / 'state'
+                State(root)
+                (root / 'config.json').write_text(config)
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch('managed_session.state_dir', return_value=root), \
+                        patch('managed_session.os.isatty', return_value=True), \
+                        patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), \
+                        patch('managed_session.os.execv', side_effect=SystemExit('exec')) as execv:
+                    with self.assertRaises(SystemExit):
+                        main('/fixture/claude', ['--model', 'opus'])
+
+                execv.assert_called_once_with('/fixture/claude', ['/fixture/claude', '--model', 'opus'])
 
     def test_another_profile_runs_claude_unmanaged(self):
         """API 키 같은 다른 프로필 설정이 있으면 관리하지 않고 원래 CLI를 그대로 띄운다."""
@@ -172,7 +191,7 @@ class ManagedSessionTests(unittest.TestCase):
                  patch('managed_session.wait_exit', side_effect=[None, 0]), \
                  patch('managed_session.time.time', side_effect=[100, 201]), \
                  patch('managed_session.switch_target') as target:
-                self.assertEqual(run_session('fixture', [], [], state, root, .1), 0)
+                self.assertEqual(run_session('fixture', [], [], state, CmuxTerminal(), root, .1), 0)
             target.assert_not_called()
             launch.assert_called_once()
 
@@ -208,7 +227,7 @@ class ManagedSessionTests(unittest.TestCase):
                  patch('managed_session.background_work', return_value=False), \
                  patch('managed_session.SelfRestart', return_value=ui), \
                  patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
-                self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
+                self.assertEqual(run_session(sys.executable, [], [], state, CmuxTerminal(), root, .1), 0)
             ui.type.assert_called_once_with('/exit')
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
@@ -246,7 +265,7 @@ class ManagedSessionTests(unittest.TestCase):
                  patch('managed_session.process_children', return_value={}), \
                  patch('managed_session.SelfRestart', return_value=ui), \
                  patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
-                self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
+                self.assertEqual(run_session(sys.executable, [], [], state, CmuxTerminal(), root, .1), 0)
 
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
@@ -284,7 +303,7 @@ class ManagedSessionTests(unittest.TestCase):
              patch('managed_session.subprocess.Popen', return_value=child), \
              patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'), \
              patch.multiple('managed_session', process_children=Mock(return_value={}), **patches):
-            run_session(binary, [], [], state, root, 2)
+            run_session(binary, [], [], state, CmuxTerminal(), root, 2)
         return child
 
     def register(self, root, **fields):
@@ -357,7 +376,7 @@ class ManagedSessionTests(unittest.TestCase):
                  patch('managed_session.signal.signal', side_effect=set_signal), \
                  patch('managed_session.time.monotonic', side_effect=[0, 0, 11]), \
                  patch('managed_session.notice') as notice:
-                self.assertEqual(run_session('fixture', [], [], state, root, .1), 143)
+                self.assertEqual(run_session('fixture', [], [], state, CmuxTerminal(), root, .1), 143)
             child.send_signal.assert_called_once_with(signal.SIGTERM)
             self.assertIn('4242', notice.call_args.args[0])
             launch.assert_called_once()
@@ -454,7 +473,7 @@ sys.exit(77)
                          patch('managed_session.process_children', return_value={}), \
                          patch('managed_session.notice', side_effect=on_notice):
                         rc = run_session(str(fixture), ['--effort', 'max', 'old task'],
-                                         ['--effort', 'max'], state, home, interval=.03)
+                                         ['--effort', 'max'], state, CmuxTerminal(), home, interval=.03)
                 finally:
                     change.join(4)
                 self.assertEqual(rc, 0)

@@ -77,7 +77,7 @@ class TerminalHandoffTests(unittest.TestCase):
             state = State(root / 'state')
             driver = ('from pathlib import Path; import sys; import managed_session as m; '
                       'p=Path(sys.argv[1]); m.process_children=lambda _:{}; '
-                      'sys.exit(m.run_session(str(p / "claude"), [], [], m.State(p / "state"), p / "config", .02))')
+                      'sys.exit(m.run_session(str(p / "claude"), [], [], m.State(p / "state"), m.TERMINALS["cmux"](), p / "config", .02))')
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             try:
