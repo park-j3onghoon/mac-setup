@@ -45,9 +45,10 @@ class DoctorTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.app = make_app(self.root)
         self.app.compatibility = {'version': 'fixture'}
-        home = patch('switcher.Path.home', return_value=self.root)
-        home.start()
-        self.addCleanup(home.stop)
+        for patcher in (patch('switcher.Path.home', return_value=self.root),
+                        patch('switcher.hook_state_dir', return_value=self.app.state.root.resolve())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def install_plist(self, interpreter):
         agents = self.root / 'Library/LaunchAgents'
@@ -124,6 +125,17 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(self.app.api.profile.call_count, 1)
         self.assertRegex(report['unverified'][fallback], r'^http_429, retry in (59\d|600) s$')
 
+    def test_service_installed_for_another_state_folder_than_the_hooks_fails(self):
+        """설치된 서비스의 상태 폴더가 훅이 읽는 폴더와 다르면 doctor가 실패하고 두 경로를 보인다."""
+        self.install_plist(fake_python(self.root, on_request=True))
+
+        with patch('switcher.hook_state_dir', return_value=self.root / 'default-state'):
+            code, report = self.doctor()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report['state_dir'], {'service': str(self.app.state.root.resolve()),
+                                               'hooks': str(self.root / 'default-state')})
+
     def test_python_installed_on_request_passes(self):
         """직접 설치로 표시된 Python을 쓰면 doctor가 통과한다."""
         interpreter = fake_python(self.root, on_request=True)
@@ -132,6 +144,51 @@ class DoctorTests(unittest.TestCase):
         code, report = self.doctor()
 
         self.assertEqual((code, report['interpreters']), (0, {interpreter: 'ok'}))
+
+
+class ServiceInstallTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app = make_app(self.root)
+        self.primary, self.fallback = self.app.accounts
+        for patcher in (patch('switcher.Path.home', return_value=self.root),
+                        patch('switcher.hook_state_dir', return_value=self.app.state.root.resolve())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_rate_limited_check_names_the_account_and_when_to_retry(self):
+        """설치 전 조회가 429면 거부 메시지에 계정별 오류와 다시 할 시각을 적는다."""
+        self.app.api.failed_tokens.add('token-work')
+
+        with self.assertRaises(switcher.SwitcherError) as refused:
+            switcher.install_service(self.app)
+
+        deadline = self.app.state.load('api_backoff')[self.fallback]['usage']
+        retry = time.strftime('%H:%M:%S', time.localtime(deadline))
+        self.assertIn(f'{self.fallback}=http_429', str(refused.exception))
+        self.assertIn(f'retry service-install after {retry}', str(refused.exception))
+
+    def test_other_failures_are_named_without_a_retry_time(self):
+        """429가 아닌 오류가 섞이면 계정별 오류만 적고 다시 할 시각은 적지 않는다."""
+        self.app.vault.delete(self.fallback)
+
+        with self.assertRaises(switcher.SwitcherError) as refused:
+            switcher.install_service(self.app)
+
+        self.assertIn(f'{self.fallback}=not_enrolled', str(refused.exception))
+        self.assertNotIn('retry service-install', str(refused.exception))
+
+    def test_state_folder_that_the_hooks_do_not_read_is_refused(self):
+        """훅과 zsh 관리 실행기가 읽지 않는 상태 폴더로는 서비스를 설치하지 않는다(재시작과 인계가 조용히 멈춘다)."""
+        with patch('switcher.hook_state_dir', return_value=self.root / 'default-state'), \
+                patch('switcher.subprocess.run') as launchctl:
+            with self.assertRaisesRegex(switcher.SwitcherError, 'ACCOUNT_SWITCHER_STATE_DIR'):
+                switcher.install_service(self.app)
+
+        launchctl.assert_not_called()
+        self.assertFalse((self.root / 'Library/LaunchAgents').exists())
 
 
 class DamagedStateCommandTests(unittest.TestCase):

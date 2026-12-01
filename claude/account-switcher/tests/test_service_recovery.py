@@ -80,7 +80,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(self.app.api.refreshes, 0)
 
     def test_timeout_after_bootstrap_can_be_retried(self):
-        with patch('switcher.Path.home', return_value=self.root), \
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), \
                 patch.object(self.app, 'tick', return_value={'errors': {}, 'usage': dict.fromkeys(self.app.accounts)}), \
                 patch('switcher.subprocess.run', side_effect=[
                     subprocess.TimeoutExpired('bootstrap', 10), Mock(returncode=1),

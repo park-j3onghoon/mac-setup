@@ -147,6 +147,7 @@ class WriterConsistencyTests(unittest.TestCase):
         saved['oauth']['expiresAt'] = 1
         self.app.vault.write(self.standby, saved)
         with patch('switcher.Path.home', return_value=self.root), \
+                patch('switcher.hook_state_dir', return_value=self.app.state.root.resolve()), \
                 patch('switcher.subprocess.run', return_value=Mock(returncode=0)):
             switcher.install_service(self.app)
         self.assertEqual(self.app.api.refreshes, 1)

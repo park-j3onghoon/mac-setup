@@ -585,7 +585,29 @@ def run(app, apply):
                 set_aside(app.state, error)
 
 
+def hook_state_dir():
+    """The state folder the Stop hooks and the zsh launcher read (refresh_hook.state_dir)."""
+    return Path(os.environ.get('ACCOUNT_SWITCHER_STATE_DIR') or DEFAULT_STATE).resolve()
+
+
+def metadata_refusal(app, report):
+    """Why service installation stops: each account's error, and when to retry if only rate limits remain."""
+    limits = app.state.load('api_backoff')
+    errors = {email: report['errors'].get(email, 'no_usage_reading') for email in app.accounts
+              if email in report['errors'] or email not in report['usage']}
+    message = ('Both account metadata checks must succeed before service installation: '
+               + ', '.join(f'{email}={error}' for email, error in errors.items()))
+    deadlines = [limits.get(email, {}).get(report['error_stages'].get(email, 'usage'), 0)
+                 for email in errors if errors[email] == 'http_429']
+    if len(deadlines) == len(errors) and min(deadlines) > time.time():
+        message += f"; retry service-install after {time.strftime('%H:%M:%S', time.localtime(max(deadlines)))}"
+    return message
+
+
 def install_service(app):
+    if app.state.root.resolve() != hook_state_dir():
+        raise SwitcherError(f'The Stop hooks and the zsh launcher read {hook_state_dir()}; install the service '
+                            'from that state directory or set ACCOUNT_SWITCHER_STATE_DIR for them first')
     roster = app.state.load('roster')
     if not all(roster.get(e, {}).get('registered') for e in app.accounts):
         raise SwitcherError('Enroll both accounts before installing the background service')
@@ -605,7 +627,7 @@ def install_service(app):
                 app.refresh_inactive(email, saved, time.time())
         report = app.tick(apply=False)
     if report['errors'] or set(report['usage']) != set(app.accounts):
-        raise SwitcherError('Both account metadata checks must succeed before service installation')
+        raise SwitcherError(metadata_refusal(app, report))
     directory = Path.home() / 'Library/LaunchAgents'
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f'{LABEL}.plist'
@@ -834,12 +856,16 @@ def doctor(app):
             registered[email] = owner_verified(app, bundle, email, unverified)
         except (SwitcherError, KeychainError, ValueError):
             registered[email] = False
-    interpreters = {path: interpreter_status(path) for path in service_interpreters(app)}
+    arguments = installed_service_arguments()
+    interpreters = {path: interpreter_status(path) for path in service_interpreters(app, arguments)}
+    state_dir = {'service': arguments[arguments.index('--state-dir') + 1] if '--state-dir' in arguments else None,
+                 'hooks': str(hook_state_dir())}
     print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
                       'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered,
-                      'unverified': unverified, 'interpreters': interpreters}, indent=2))
+                      'unverified': unverified, 'interpreters': interpreters, 'state_dir': state_dir}, indent=2))
     checks = [live_verified, *registered.values()]
-    if False in checks or set(interpreters.values()) - {'ok'}:
+    if (False in checks or set(interpreters.values()) - {'ok'}
+            or state_dir['service'] not in (None, state_dir['hooks'])):
         return 1
     return EX_TEMPFAIL if None in checks else 0
 
@@ -857,13 +883,17 @@ def owner_verified(app, bundle, email, unverified):
     return True
 
 
-def service_interpreters(app):
-    """The Python that launchd starts the service with and the ones Claude runs refresh_hook.py with."""
-    paths = []
+def installed_service_arguments():
     plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
-    if plist.is_file():
-        with plist.open('rb') as stream:
-            paths += plistlib.load(stream).get('ProgramArguments', [])[:1]
+    if not plist.is_file():
+        return []
+    with plist.open('rb') as stream:
+        return plistlib.load(stream).get('ProgramArguments', [])
+
+
+def service_interpreters(app, arguments):
+    """The Python that launchd starts the service with and the ones Claude runs refresh_hook.py with."""
+    paths = arguments[:1]
     settings = Path(app.config['config_home']) / 'settings.json'
     if settings.is_file():
         for groups in read_json(settings).get('hooks', {}).values():

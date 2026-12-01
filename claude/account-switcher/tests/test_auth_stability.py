@@ -242,7 +242,7 @@ class AuthStabilityTests(unittest.TestCase):
 
     def test_install_accepts_exhausted_but_successful_quota_results(self):
         self.app.api.percent = dict.fromkeys(self.app.api.percent, 100)
-        with patch('switcher.Path.home', return_value=self.root), patch('switcher.subprocess.run', return_value=Mock(returncode=0)) as run, contextlib.redirect_stdout(io.StringIO()):
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), patch('switcher.subprocess.run', return_value=Mock(returncode=0)) as run, contextlib.redirect_stdout(io.StringIO()):
             switcher.install_service(self.app)
         self.assertEqual(run.call_args.args[0][1], 'bootstrap')
 
@@ -250,7 +250,8 @@ class AuthStabilityTests(unittest.TestCase):
         def partial(value, stream):
             stream.write(b'partial')
             raise KeyboardInterrupt()
-        with patch('switcher.Path.home', return_value=self.root), patch('switcher.plistlib.dump', side_effect=partial), self.assertRaises(KeyboardInterrupt):
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), \
+                patch('switcher.plistlib.dump', side_effect=partial), self.assertRaises(KeyboardInterrupt):
             switcher.install_service(self.app)
         destination = self.root / 'Library/LaunchAgents' / (switcher.LABEL + '.plist')
         self.assertFalse(destination.exists())
@@ -261,13 +262,13 @@ class AuthStabilityTests(unittest.TestCase):
         destination = directory / (switcher.LABEL + '.plist')
         destination.touch(mode=0o600)
         replies = [Mock(returncode=1), Mock(returncode=0)]
-        with patch('switcher.Path.home', return_value=self.root), patch('switcher.subprocess.run', side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), patch('switcher.subprocess.run', side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
             switcher.install_service(self.app)
         with destination.open('rb') as file:
             self.assertEqual(switcher.plistlib.load(file)['Label'], switcher.LABEL)
 
     def test_uninstall_matches_state_and_executable(self):
-        with patch('switcher.Path.home', return_value=self.root), patch('switcher.subprocess.run', return_value=Mock(returncode=0)) as run, contextlib.redirect_stdout(io.StringIO()):
+        with patch('switcher.Path.home', return_value=self.root), patch('switcher.hook_state_dir', return_value=self.state.root.resolve()), patch('switcher.subprocess.run', return_value=Mock(returncode=0)) as run, contextlib.redirect_stdout(io.StringIO()):
             switcher.install_service(self.app)
             run.reset_mock()
             with self.assertRaisesRegex(SwitcherError, 'another'):
