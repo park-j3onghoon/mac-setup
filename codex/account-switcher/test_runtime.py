@@ -335,6 +335,31 @@ server.wait()
 '''
 
 
+class WakeupTest(unittest.TestCase):
+    def test_request_file_wakes_the_sleeping_supervisor(self):
+        """감독이 다음 할 일까지 자는 동안 상태 폴더에 요청 파일이 저장되면 기다리지 않고 바로 깬다."""
+        with tempfile.TemporaryDirectory() as directory:
+            folder, stop, written = Path(directory), supervisor.Wakeup(), threading.Event()
+            watcher = threading.Thread(target=supervisor.watch_folder, args=(folder, stop), daemon=True)
+            watcher.start()
+
+            def request():
+                while not written.wait(.1):
+                    save({'preferred': 'personal'}, folder / 'preference.json')
+
+            writer = threading.Thread(target=request, daemon=True)
+            writer.start()
+            began = time.monotonic()
+            stopped = stop.wait(10)
+            waited = time.monotonic() - began
+            written.set()
+            stop.set()
+            watcher.join(5)
+            writer.join(5)
+
+        self.assertEqual((stopped, waited < 2, watcher.is_alive()), (False, True, False))
+
+
 class ServerPriorityTest(unittest.TestCase):
     def test_server_and_its_commands_leave_the_background_priority_of_the_supervisor(self):
         """감독이 백그라운드 우선순위(PRI 4)여도 공유 서버는 같은 PID로 일반 우선순위(PRI 31)가 되고 그 서버가 띄운 명령도 따른다."""
@@ -1207,6 +1232,29 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
 
+    def test_quiet_loop_sleeps_until_its_next_task(self):
+        """할 일이 없으면 2초마다 깨지 않고 다음 할 일(조회, 구독 정리, 상태 저장) 시각까지, 길어도 15초까지 잔다."""
+        clock, pauses = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1600
+
+        def wait(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY, idle_pending=False)
+        runtime.select.return_value = True
+        runtime.continue_limited.return_value = True
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=lambda *_: ({'company': usage(10, 9999, clock[0])}, {})), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertLessEqual(len(pauses), 50)
+        self.assertEqual(max(pauses), 15)
+        self.assertGreater(min(pauses[1:]), 2)
+
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
         clock, polled, switched = [1000], [], []
@@ -1444,11 +1492,13 @@ class MonitorTest(unittest.TestCase):
         self.runtime.select.assert_not_called()
 
     def test_unchanged_status_writes_heartbeat_but_preference_is_saved_immediately(self):
-        """변화가 없으면 240초마다 저장하고(실행기는 300초까지 믿는다) 수동 선택은 다음 2초 주기에 바로 기록한다."""
+        """변화가 없으면 240초마다 저장하고(실행기는 300초까지 믿는다) 수동 선택은 그 파일이 저장돼 감독이 깨면 바로 기록한다."""
         clock = [1000]
         stop = Mock()
         stop.is_set.side_effect = lambda: clock[0] > 1260
-        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        # 1010에 preference.json이 저장되면 watch_folder가 자던 루프를 깨운다.
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(
+            0, min(clock[0] + seconds, 1010) if clock[0] < 1010 else clock[0] + seconds)
         runtime = Mock(active='company', policy=DEFAULT_POLICY)
         runtime.select.return_value = True
         fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
@@ -1614,8 +1664,7 @@ class MonitorTest(unittest.TestCase):
                     patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
                     patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
                     patch('supervisor.registered_accounts', side_effect=failure), \
-                    patch('supervisor.threading', Mock(Event=Mock(return_value=stop), Thread=threading.Thread)), \
-                    patch('supervisor.signal.signal'):
+                    patch('supervisor.Wakeup', return_value=stop), patch('supervisor.signal.signal'):
                 codes = [supervisor.main() for _ in range(3)]
             state = load(root / 'account-switcher.json')
 
@@ -1632,8 +1681,7 @@ class MonitorTest(unittest.TestCase):
                     patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
                     patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
                     patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture stop')), \
-                    patch('supervisor.threading', Mock(Event=Mock(return_value=Mock()), Thread=threading.Thread)), \
-                    patch('supervisor.signal.signal'):
+                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'):
                 supervisor.main()
             state = load(root / 'account-switcher.json')
 

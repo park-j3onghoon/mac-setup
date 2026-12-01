@@ -2,11 +2,13 @@
 """Monitor saved plan limits and switch idle automatic Codex sessions."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import fcntl
 import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -36,6 +38,8 @@ IMMEDIATE_REQUEST_SECONDS = 120
 STATE_REFRESH_SECONDS = 240
 # 새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 이 간격까지 늘려 다시 본다.
 UPGRADE_RETRY_LIMIT = 1800
+# 할 일이 없을 때 감독 루프가 자는 가장 긴 시간. 한도 실패 알림과 공유 서버 종료를 이 안에 본다.
+QUIET_SECONDS = 15
 # 감독이 같은 이유로 거듭 실패하면 launchd가 다시 띄우는 간격을 10초에서 이 간격까지 늘린다.
 RESTART_LIMIT_SECONDS = 600
 # 앞선 실패가 이 시간 안이면 같은 이유의 연속 실패로 센다.
@@ -47,6 +51,56 @@ SAVE_TEMPORARY = re.compile(r'\.(?:.+?\.json-(?P<pid>\d+)|usage)-\w+')
 # 감독 루프가 조회 응답(계정당 최대 20~28초)을 기다리지 않도록 조회는 이 상주 작업자에서 돈다.
 # 조회 한 번(collect)과 그 안의 계정별 조회 두 건이 함께 돌 자리다.
 USAGE_LOOKUPS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='codex-usage')
+
+
+class Wakeup:
+    """감독의 멈춤 신호. 루프의 wait()는 멈출 때뿐 아니라 wake()에도 일찍 돌아온다.
+
+    신호 처리기가 같은 스레드에서 set()을 불러도 막히지 않게 재진입 잠금을 쓴다."""
+
+    def __init__(self):
+        self.condition = threading.Condition(threading.RLock())
+        self.stopped = self.woken = False
+
+    def set(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+
+    def is_set(self):
+        return self.stopped
+
+    def wake(self):
+        with self.condition:
+            self.woken = True
+            self.condition.notify_all()
+
+    def wait(self, timeout):
+        with self.condition:
+            self.condition.wait_for(lambda: self.stopped or self.woken, timeout)
+            self.woken = False
+            return self.stopped
+
+    def sleep(self, timeout):
+        """wake()에는 돌아오지 않는 wait. 다른 스레드가 루프의 깨움을 가로채지 않는다."""
+        with self.condition:
+            self.condition.wait_for(lambda: self.stopped, timeout)
+            return self.stopped
+
+
+def watch_folder(folder, stop):
+    """상태 폴더의 항목이 바뀌면(요청 파일 저장, 소켓 생성과 삭제) 멈출 때까지 감독 루프를 깨운다."""
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        with closing(select.kqueue()) as queue:
+            queue.control([select.kevent(descriptor, filter=select.KQ_FILTER_VNODE,
+                                         flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                         fflags=select.KQ_NOTE_WRITE)], 0, 0)
+            while not stop.is_set():
+                if queue.control(None, 1, 1):
+                    stop.wake()
+    finally:
+        os.close(descriptor)
 
 
 def collect(profiles, runtime, names):
@@ -426,7 +480,20 @@ def monitor(runtime, profiles, stop, state):
             state['updated_at'] = time.time()
             save(state)
             saved_content, saved_at = content, state['updated_at']
-        stop.wait(2)
+        # 진행 중인 일(조회, 전환 대기, 이어하기, 다크 웨이크)이 있으면 2초 뒤 다시 보고, 조용하면 다음 할 일
+        # 시각까지 잔다. 요청 파일과 소켓이 바뀌면 watch_folder가 깨우고, 한도 실패 알림과 서버 종료는
+        # QUIET_SECONDS 안에 본다.
+        if (lookup is not None or dark or check_limited or desired not in (None, runtime.active)
+                or runtime.idle_pending is True):
+            stop.wait(2)
+            continue
+        due = [next_poll, next_release, saved_at + STATE_REFRESH_SECONDS, now + QUIET_SECONDS,
+               *(retry_at for _, retry_at in retry_registration.values() if retry_at > now)]
+        if state.get("runtime_version") and state.get("upgrade_status") not in DRAIN_STATUSES:
+            due.append(next_upgrade)
+        if state.get("upgrade_status") == "drain_timeout":
+            due.append(next_interrupt)
+        stop.wait(max(0, min(due) - time.time()))
 
 
 def loaded_sources():
@@ -511,15 +578,16 @@ def main():
                          updated_at=time.time())
             save(state)
             return 0
-        stop = threading.Event()
+        stop = Wakeup()
         heartbeat_path = RUNTIME / 'supervisor-heartbeat'
         def heartbeat():
-            while not stop.wait(25):
+            while not stop.sleep(25):
                 try:
                     heartbeat_path.touch(mode=0o600)
                 except OSError:
                     pass
         pulse = threading.Thread(target=heartbeat, daemon=True)
+        watcher = threading.Thread(target=watch_folder, args=(RUNTIME, stop), daemon=True)
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
         profiles = {}
@@ -534,6 +602,7 @@ def main():
             save(state)
             heartbeat_path.touch(mode=0o600)
             pulse.start()
+            watcher.start()
             bindings = registered_accounts(settings.homes, RUNTIME, state)
             profiles = {name: Profile(name, home, bindings_dir=RUNTIME, account_id=bindings.get(name))
                         for name, home in settings.homes.items()}
@@ -550,8 +619,9 @@ def main():
             stop.wait(min(10 * 2 ** (count - 1), RESTART_LIMIT_SECONDS) - 10)
         finally:
             stop.set()
-            if pulse.ident is not None:
-                pulse.join()
+            for thread in (pulse, watcher):
+                if thread.ident is not None:
+                    thread.join()
             for profile in profiles.values():
                 profile.close()
             if state.get("status") != "failed":
