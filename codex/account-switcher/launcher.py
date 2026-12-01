@@ -27,6 +27,11 @@ MANAGEMENT = {
     "apply", "a", "exec-server", "migrate-rollouts", "migrate-nfs-db", "help",
     "queue", "archive", "delete", "unarchive",
 }
+# Shell commands keep the interpreter, cloud account and cluster this terminal selected. The server's
+# TRACE log records each command's environment, so names marking secrets are never passed.
+CONTEXT_VARIABLES = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+                     "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "KUBECONFIG")
+SECRET_MARKS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
 
 
 def show_status(settings=DEFAULT_SETTINGS):
@@ -208,6 +213,10 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     state = ensure(settings)
     print(f"[codex] {state['active']}; automatic switching enabled ({settings.threshold:g}%, idle turns)",
           file=sys.stderr)
+    withheld = sorted(name for name in os.environ if any(mark in name.upper() for mark in SECRET_MARKS))
+    if withheld:
+        print(f"[codex] Shell commands run on the shared server without {', '.join(withheld)}. "
+              "To use them: CODEX_ACCOUNT=company codex", file=sys.stderr)
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
     # A remote terminal sends no directory unless told, and the thread then runs in the
     # server's own directory (measured on 0.168.0, 2026-11-13).
@@ -215,22 +224,22 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     command = terminal_command(SOCKET)
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
-                           *cmux_tab_overrides(), *arguments], environment)
+                           *shell_overrides(), *arguments], environment)
 
 
-def cmux_tab_overrides():
-    # The server runs this terminal's shell commands, so they cannot inherit its cmux tab the way a
-    # local terminal's commands do; pass the tab and this process (execve keeps the pid) so they can
-    # act on their own terminal. cmux refuses processes it did not start unless they carry the tab's
-    # socket capability (measured 2026-11-16). A remote terminal sends shell_environment_policy with
-    # thread/start and resume (0.169.0).
-    if not os.environ.get("CMUX_SURFACE_ID"):
-        return []
-    values = {name: os.environ[name] for name in ("CMUX_SURFACE_ID", "CMUX_SOCKET_CAPABILITY")
-              if name in os.environ}
-    values["CMUX_CODEX_PID"] = str(os.getpid())
+def shell_overrides():
+    # The server runs this terminal's shell commands, so they cannot inherit its environment the way a
+    # local terminal's commands do. A remote terminal sends shell_environment_policy with thread/start
+    # and resume (0.169.0). cmux refuses processes it did not start unless they carry the tab's socket
+    # capability (measured 2026-11-16); execve keeps this pid for the terminal.
+    values = {}
+    if os.environ.get("CMUX_SURFACE_ID"):
+        values = {name: os.environ[name] for name in ("CMUX_SURFACE_ID", "CMUX_SOCKET_CAPABILITY")
+                  if name in os.environ}
+        values["CMUX_CODEX_PID"] = str(os.getpid())
+    values.update((name, os.environ[name]) for name in CONTEXT_VARIABLES if name in os.environ)
     return [part for name, value in values.items()
-            for part in ("-c", f'shell_environment_policy.set.{name}="{value}"')]
+            for part in ("-c", f'shell_environment_policy.set.{name}={json.dumps(value)}')]
 
 
 def report_runtime_update(started_at=0):

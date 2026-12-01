@@ -264,6 +264,30 @@ class LauncherTest(unittest.TestCase):
             "--cd", "/chosen",
         ])
 
+    def test_shell_commands_get_the_terminal_context_but_not_its_secrets(self):
+        """셸 명령은 터미널의 PATH와 가상환경·클라우드·클러스터 선택을 받고, 비밀 이름의 변수는 이름만 알린다."""
+        terminal = {"PATH": "/venv/bin:/usr/bin", "VIRTUAL_ENV": "/venv", "AWS_PROFILE": "staging",
+                    "KUBECONFIG": "/kube/config", "GITHUB_TOKEN": "hidden", "AWS_SECRET_ACCESS_KEY": "hidden",
+                    "LESS": "-R"}
+        notice = StringIO()
+        with patch("service.ensure", return_value={"active": "company"}), \
+             patch.dict(launcher.os.environ, terminal, clear=True), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(notice):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic(["--cd", "/chosen"])
+
+        self.assertEqual(run.call_args.args[1][1:], [
+            "--remote", "unix://" + str(SOCKET),
+            "-c", 'shell_environment_policy.set.PATH="/venv/bin:/usr/bin"',
+            "-c", 'shell_environment_policy.set.VIRTUAL_ENV="/venv"',
+            "-c", 'shell_environment_policy.set.AWS_PROFILE="staging"',
+            "-c", 'shell_environment_policy.set.KUBECONFIG="/kube/config"',
+            "--cd", "/chosen",
+        ])
+        self.assertIn("AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN", notice.getvalue())
+        self.assertNotIn("hidden", notice.getvalue())
+
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
         self.assertFalse(launcher.interactive(["--cd=/project", "exec", "do work"]))
