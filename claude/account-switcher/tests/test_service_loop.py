@@ -85,11 +85,27 @@ class ServiceLoopTests(unittest.TestCase):
         return lambda: setattr(self.mac, 'awake', value)
 
     def test_wake_from_sleep_polls_once_the_mac_is_fully_awake(self):
-        """540초 대기 중 맥이 잠들었다 깨면, 남은 대기(깨어 있던 시간 기준)를 채우지 않고 완전히 깬 뒤 바로 조회한다."""
-        ticks = self.run_service(2, [(1060, self.sleep(1800))])
+        """540초 대기 중 맥이 잠들었다 깨면, 짧게 잤든 대기보다 길게 잤든 남은 대기(깨어 있던 시간 기준)를 채우지 않고 완전히 깬 뒤 바로 조회한다."""
+        for slept in (120, 1800):
+            with self.subTest(slept=slept):
+                self.ticks.clear()
+                self.mac = Mac()
 
-        self.assertEqual(ticks[0], 0)
-        self.assertLessEqual(ticks[1], 60 + CHECK_SECONDS)
+                ticks = self.run_service(2, [(1060, self.sleep(slept))])
+
+                self.assertEqual(ticks[0], 0)
+                self.assertLessEqual(ticks[1], 60 + CHECK_SECONDS)
+
+    def test_wake_into_a_dark_wake_waits_for_the_full_wake(self):
+        """잠에서 깬 것이 다크 웨이크면 바로 조회하지 않고, 완전히 깬 뒤 조회한다."""
+        def dark_wake():
+            self.mac.wall += 120
+            self.mac.awake = False
+
+        ticks = self.run_service(2, [(1060, dark_wake), (1100, self.awake(True))])
+
+        self.assertGreaterEqual(ticks[1], 100)
+        self.assertLessEqual(ticks[1], 100 + CHECK_SECONDS)
 
     def test_dark_wake_defers_the_poll_until_the_mac_is_fully_awake(self):
         """조회할 때가 다크 웨이크(뚜껑 닫힘)면 대시보드 요청이 없는 한 미루고, 완전히 깨면 바로 조회한다."""
