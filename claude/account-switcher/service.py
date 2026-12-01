@@ -656,13 +656,19 @@ class Switcher:
         if apply and not enrolled:
             raise SwitcherError('Enroll both accounts before enabling automatic switching')
         active_error = None
+        # Claude Code renews its own token on its next request. Until then a lookup with the expired one
+        # answers 401, which says nothing about the login needing a new sign-in (the measurement path skips
+        # it the same way).
+        live_expiry = active['oauth'].get('expiresAt')
+        expired = isinstance(live_expiry, (int, float)) and live_expiry <= (now + 120) * 1000
         try:
             if not active['oauth'].get('accessToken'):
                 raise EmptyLogin('Claude Code emptied the active login; /login or a switch replaces it')
-            self.verify_identity(active, clock())
+            if not expired:
+                self.verify_identity(active, clock())
         except (ApiError, EmptyLogin) as error:
             active_error = error
-        if apply and active_error is None and not backed_up:
+        if apply and active_error is None and not backed_up and not expired:
             # Capture Claude's latest token generation, never a startup-time copy.
             with self.live.locked():
                 latest, identity = self.live.read()
@@ -708,6 +714,9 @@ class Switcher:
                 if (isinstance(login_end, (int, float))
                         and login_end / 1000 - now < LOGIN_EXPIRY_NOTICE_SECONDS):
                     expiring[candidate] = login_end / 1000
+                if candidate == email and expired:
+                    errors[candidate] = 'active_token_needs_native_refresh'
+                    continue
                 if candidate != email:
                     refresh_generation(bundle)
                 expiry = bundle['oauth'].get('expiresAt')

@@ -236,6 +236,31 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.app = make_app(self.directory.name)
 
+    def test_expired_live_token_waits_for_claude_code_instead_of_switching(self):
+        """Claude Code가 아직 갱신하지 않아 만료되기만 한 지금 로그인은 그 토큰으로 조회하지 않고, 401을 재로그인 근거로 삼아 넘기지 않는다."""
+        from api import ApiError
+        app = self.app
+        app.api.percent['token-personal'] = 50
+        usage = app.api.usage
+        sent = []
+
+        def rejects_expired(oauth, now):
+            sent.append(oauth['accessToken'])
+            if oauth['expiresAt'] <= now * 1000:
+                raise ApiError('usage', 401)
+            return usage(oauth, now)
+
+        app.api.usage = rejects_expired
+        app.tick(apply=True, now=NOW)
+        sent.clear()
+
+        report = app.tick(apply=True, now=NOW + 86410)
+
+        self.assertEqual((report['target'], report['switched']), ('personal@example.com', False))
+        self.assertEqual(report['errors']['personal@example.com'], 'active_token_needs_native_refresh')
+        self.assertNotIn('token-personal', sent)
+        self.assertEqual(app.vault.active_writes, 0)
+
     def test_emptied_login_is_replaced_by_the_other_saved_account(self):
         """Claude Code가 갱신을 거절당해 기본 로그인의 접근 토큰을 비우면, 다른 계정이 이번 주기에 여유가 확인될 때 그 저장 로그인을 넣는다."""
         app = self.app
