@@ -9,6 +9,9 @@ import pwd
 import subprocess
 import sys
 
+# Codex 감독도 같은 판정을 쓰도록 공용 코드에 둔다. 이 모듈에서 가져오던 곳은 그대로 쓴다.
+from switchcore.power import system_awake  # noqa: F401
+
 CLAUDE_SERVICE = 'Claude Code-credentials'
 SECURITY = '/usr/bin/security'
 # Claude Code 2.1.323 passes the command to `security -i` on stdin up to this length,
@@ -28,21 +31,6 @@ class SavedCredentialError(KeychainError):
 
 class TransientKeychainError(KeychainError):
     """The default user keychain is temporarily locked or unavailable."""
-
-
-def system_awake(runner=subprocess.run, *, unknown=True):
-    """False in a dark wake: a lid-closed maintenance wake runs without graphics."""
-    try:
-        result = runner(['/usr/bin/pmset', '-g', 'systemstate'], capture_output=True, text=True,
-                        timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return unknown
-    prefix = 'Current System Capabilities are:'
-    for line in result.stdout.splitlines() if result.returncode == 0 else ():
-        if line.strip().startswith(prefix):
-            capabilities = line.split(':', 1)[1].split()
-            return 'Graphics' in capabilities if capabilities else unknown
-    return unknown
 
 
 def process_arguments(pid):

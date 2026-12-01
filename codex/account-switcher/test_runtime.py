@@ -27,6 +27,13 @@ def usage(percent, resets, observed):
     }}}, observed_at=observed)
 
 
+def isolate_supervisor(test):
+    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset)에 따라 달라지지 않게 늘 깨어 있다고 둔다."""
+    awake = patch('supervisor.system_awake', return_value=True)
+    awake.start()
+    test.addCleanup(awake.stop)
+
+
 class StateTest(unittest.TestCase):
     def test_reset_time_and_observation_are_preserved(self):
         value = usage(91, 200, 100)
@@ -859,6 +866,33 @@ class SwitchingTest(unittest.TestCase):
 
 
 class MonitorTest(unittest.TestCase):
+    def setUp(self):
+        isolate_supervisor(self)
+
+    def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
+        """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
+        clock, polled, switched = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1010
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda name, **_: switched.append((clock[0], name)) or True
+        fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(_):
+            polled.append(clock[0])
+            return fresh, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', side_effect=lambda **_: clock[0] >= 1006) as awake:
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(polled, [1006])
+        self.assertEqual(switched[0], (1006, 'personal'))
+        awake.assert_called_with(unknown=False)
+
     def test_immediate_request_survives_failure_and_is_consumed_on_success(self):
         """즉시 전환은 일시 오류 뒤 재시도까지 유지하고 성공 뒤에는 자동 규칙으로 돌아온다."""
         clock, forces = [1000], []

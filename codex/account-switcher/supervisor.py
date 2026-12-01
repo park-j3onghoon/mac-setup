@@ -10,6 +10,7 @@ import threading
 import time
 
 from switchcore.policy import StrictPriorityPolicy
+from switchcore.power import system_awake
 from policy import UsageUnavailable, choose, is_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
@@ -222,7 +223,11 @@ def monitor(runtime, profiles, stop, state):
         if now >= next_limit_check and runtime.take_limit_failure() is True:
             next_poll = 0
             next_limit_check = now + 15
-        if now >= next_poll:
+        # 다크 웨이크에는 조회와 그 안의 선제 토큰 갱신, 전환을 미룬다. 응답 전에 다시 잠들면 갱신 결과를
+        # 잃을 수 있다. 전원 상태를 모르면 깨어 있다고 보지 않는다(Claude 재시작 도우미와 같은 판정).
+        dark = ((now >= next_poll or desired not in (None, runtime.active))
+                and not system_awake(unknown=False))
+        if now >= next_poll and not dark:
             previous_desired = desired
             fresh, errors = collect(profiles)
             state["errors"] = errors
@@ -287,7 +292,7 @@ def monitor(runtime, profiles, stop, state):
                                      for name, value in state['accounts'].items()}
             check_limited = True
         state["desired"] = desired
-        if (desired is not None and time.time() >= retry_switch_at
+        if (desired is not None and time.time() >= retry_switch_at and not (dark and desired != runtime.active)
                 and "account_error" not in state):
             try:
                 old = runtime.active

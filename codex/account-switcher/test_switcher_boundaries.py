@@ -25,6 +25,7 @@ import runtime
 import service
 import state
 import supervisor
+from test_runtime import isolate_supervisor
 
 
 def fixture_reload_process():
@@ -46,6 +47,7 @@ def fixture_reload_process():
 
 class SwitcherBoundaryTest(unittest.TestCase):
     def setUp(self):
+        isolate_supervisor(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)

@@ -19,10 +19,12 @@ import supervisor
 from unix_ws import wait_ready, write_all
 from policy import UsageUnavailable
 from test_rpc import connect
+from test_runtime import isolate_supervisor
 
 
 class RuntimeStabilityTest(unittest.TestCase):
     def setUp(self):
+        isolate_supervisor(self)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
