@@ -1043,6 +1043,33 @@ class SelfRestartTests(unittest.TestCase):
 
                 self.assertEqual((outcome, runner.typed), ('continued_after_restart', [CONTINUE_PROMPT]))
 
+    def test_a_switch_while_a_limit_stop_waits_for_its_continue_restarts_the_session_for_it_first(self):
+        """한도 멈춤의 이어하기를 재시작 없이 넣으려고 기다리는 동안(전환 뒤 다시 뜬 세션, 기간이 지난 세션) 새 전환이 오면, 그 세션을 맡은 이 도우미 때문에 새 전환의 분배가 세션을 건너뛴다. 도우미는 기다림을 끝내고 새 전환으로 다시 띄운 뒤 이어서 넣어, 이어간 턴이 새 계정으로 돈다."""
+        stopped_at = SWITCHED_AT + REFRESH_WINDOW_SECONDS - 300
+        for case, started_at, stop, now in (
+                ('restarted', SWITCHED_AT + 300, SWITCHED_AT - 100, SWITCHED_AT + 400),
+                ('window', SWITCHED_AT - 600, stopped_at, stopped_at)):
+            with self.subTest(case=case):
+                fixture = SessionFixture(Path(self.tmp.name) / case, status='waiting', started_at=started_at)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error(at=stop))
+                fixture.clock.now = now
+                runner = FakeRunner(fixture, children='201 101 /bin/zsh\n' if case == 'window' else '')
+                runner.screen_text = screen('❯ 잠깐') if case == 'restarted' else screen()
+                next_switch = now + 450
+
+                def switch_and_free_the_session():
+                    record_switch(fixture.state, next_switch)
+                    runner.children, runner.screen_text = '', screen()
+
+                fixture.clock.at(next_switch, switch_and_free_the_session)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed),
+                                 ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+                self.assertGreater(fixture.started_at(), next_switch)
+
     def test_limit_stopped_session_without_a_switch_is_left_alone(self):
         """한도에 멈췄어도 전환이 끝내 오지 않으면(두 계정 모두 한도 등) 다시 띄워도 같은 계정이므로 아무것도 넣지 않는다."""
         # given

@@ -1001,9 +1001,14 @@ class SelfRestart:
         return bool(session and session.get('startedAt', 0) / 1000 < since)
 
     def run(self):
-        """Wait for the switch and a quiet moment, restart, and continue after a limit stop."""
+        """Wait for the switch and a quiet moment, restart, and continue after a limit stop. A wait to continue
+        without a restart ends when a newer switch comes (None), and the helper starts over for that switch:
+        holding the session, it made the switch's dispatch pass the session by."""
         try:
-            return self._run()
+            while True:
+                outcome = self._run()
+                if outcome:
+                    return outcome
         except SessionEnded as ended:
             return f'session_ended:{ended}'
 
@@ -1026,9 +1031,7 @@ class SelfRestart:
         if was_limited and self.started_after_stop():
             return self.continue_limit_stop('continued_after_restart')
         if not was_limited and waits_to_continue(saved, switch_pending(self.state, self.clock())):
-            outcome = self.continue_deferred(saved)
-            if outcome:
-                return outcome
+            return self.continue_deferred(saved)
 
         def awaiting_switch():
             if self.needed():
@@ -1111,8 +1114,8 @@ class SelfRestart:
     def continue_deferred(self, receipt):
         """Type the continue a helper put off after restarting the session for the pending switch, once the
         session is quiet with an empty input box, while the turn the restart cut is still the last one and no
-        continue went in for it. None when a newer switch comes first: this helper holds the session, so the
-        switch's dispatch passed it by, and the restart for that switch continues the turn."""
+        continue went in for it. None when a newer switch comes first: the restart for it continues the
+        turn."""
         unfinished = receipt['unfinished']
 
         def still_cut():
@@ -1391,10 +1394,20 @@ class SelfRestart:
         session's own token has expired, and Claude Code 2.1.331 renews it from the credential store,
         taking the stored login when it differs from the one it held
         (`tengu_oauth_token_refresh_race_resolved`); a process started after the switch holds the new
-        login already. Once per stop, so a stop on the live account too cannot loop through the hook."""
+        login already. Once per stop, so a stop on the live account too cannot loop through the hook. None
+        when a newer switch comes first: the session may hold an older login, and the restart for that switch
+        continues the stop."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        if not self.wait(self.ready_or_stalled, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
+        since = last_switch(self.state)
+
+        def due():
+            return 'switched' if last_switch(self.state) != since else self.ready_or_stalled()
+
+        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        if result == 'switched':
+            return None
+        if not result:
             return self.gave_up(self.unready('continuation_deferred'))
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
             return outcome
