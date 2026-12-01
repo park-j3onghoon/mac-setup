@@ -62,7 +62,7 @@ def parser():
     step = security.add_mutually_exclusive_group()
     step.add_argument('--revert', action='store_true', help='copy them back and read the old items again')
     step.add_argument('--delete-old', action='store_true',
-                      help='delete the old items; no --revert after this')
+                      help='delete the old items the service no longer reads')
     migration = commands.add_parser('migrate-vault')
     migration.add_argument('--from-state-dir', type=Path, required=True)
     monitor = commands.add_parser('monitor-start')
@@ -172,11 +172,7 @@ def migrate_vault_security(state):
             raise SwitcherError('macOS denied reading an old saved login, so nothing moved. Run '
                                 'migrate-vault-security again and allow each prompt, or run it with the Python '
                                 'that made the saved logins') from error
-        registered = [email for email, entry in state.load('roster').items() if entry.get('registered')]
-        missing = [email for email in registered if values.get(email) is None]
-        if missing:
-            raise SwitcherError('No saved login found to move for ' + ', '.join(missing)
-                                + '; the service keeps the old items')
+        require_every_registered_login(state, values, 'the service keeps the old items')
         mirror(values, new)
         state.save('vault_store', {'store': 'security', 'migrated_at': time.time()})
     print('Copied the saved logins to /usr/bin/security items; the service reads only those now. '
@@ -191,14 +187,17 @@ def revert_vault_security(state):
             print('Saved logins already use the old items.')
             return
         old, new, names = vault_stores(state)
-        mirror({name: new.read(name) for name in names}, old)
+        values = {name: new.read(name) for name in names}
+        require_every_registered_login(state, values, 'the service keeps the /usr/bin/security items')
+        mirror(values, old)
         state.save('vault_store', {'store': 'framework', 'reverted_at': time.time()})
     print('The service reads the old saved logins again; the /usr/bin/security items stay unused.')
 
 
 def delete_old_vault_items(state):
-    """Delete the old items after migrate-vault-security; --revert has nothing to go back to after this.
-    Run by a Python other than the one that made them, macOS may ask once per item here too."""
+    """Delete the old items, which the service no longer reads after migrate-vault-security. --revert still
+    works afterwards: it writes the current /usr/bin/security items back as old items. Run by a Python other
+    than the one that made them, macOS may ask once per item here too."""
     with state.lock('daemon'), state.lock():
         if not security_store(state):
             raise SwitcherError('The old saved logins are still in use; run migrate-vault-security first')
@@ -212,6 +211,14 @@ def delete_old_vault_items(state):
     print('Deleted the old saved logins.'
           + (f' Could not delete {len(kept)}; they are not read, and Keychain Access can delete them '
              f'({Vault.SERVICE}).' if kept else ''))
+
+
+def require_every_registered_login(state, values, kept):
+    """Refuse a move that would leave a registered account without its saved login."""
+    missing = [email for email, entry in state.load('roster').items()
+               if entry.get('registered') and values.get(email) is None]
+    if missing:
+        raise SwitcherError('No saved login found to move for ' + ', '.join(missing) + '; ' + kept)
 
 
 def vault_stores(state):

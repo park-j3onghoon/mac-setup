@@ -295,6 +295,30 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.assertNotIn('Stop the service', str(raised.exception))
         self.assertFalse(security_store(self.app.state))
 
+    def test_revert_without_every_registered_login_keeps_the_security_items_in_use(self):
+        """--revert도 등록된 계정의 security 항목이 하나라도 없으면 옛 항목을 건드리지 않고 저장소를 그대로 둔다."""
+        legacy, moved = self.saved_vaults()
+        self.migrate(legacy, moved)
+        del moved.values['work@example.com']
+        before = dict(legacy.values)
+
+        with self.assertRaisesRegex(SwitcherError, 'work@example.com'):
+            self.migrate(legacy, moved, '--revert')
+
+        self.assertEqual(legacy.values, before)
+        self.assertTrue(security_store(self.app.state))
+
+    def test_revert_still_works_after_the_old_items_were_deleted(self):
+        """--delete-old 뒤에도 --revert는 지금의 security 항목을 옛 항목으로 다시 써서 되돌린다."""
+        legacy, moved = self.saved_vaults()
+        self.migrate(legacy, moved)
+        self.migrate(legacy, moved, '--delete-old')
+
+        self.migrate(legacy, moved, '--revert')
+
+        self.assertEqual(legacy.values, moved.values)
+        self.assertFalse(security_store(self.app.state))
+
     def test_old_vault_items_are_deleted_only_on_request(self):
         """옛 항목은 --delete-old로만 지우고, 아직 옛 항목을 쓰는 동안에는 지우지 않는다."""
         legacy, moved = self.saved_vaults()
