@@ -20,14 +20,20 @@ class IncompatibleLayout(SwitcherError):
     """The installed binary or configuration has a different credential contract."""
 
 
+def binary_identity(executable):
+    """The installed binary's path, device, inode, size and modification time; a reinstall changes it."""
+    path = Path(executable).resolve(strict=True)
+    info = path.stat()
+    return [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
 def check(executable, config_home, accounts, previous=None, runner=None):
     runner = subprocess.run if runner is None else runner
     if (Path(config_home) / '.config.json').exists():
         raise IncompatibleLayout('Legacy Claude config layout needs a separate compatibility check')
     try:
-        path = Path(executable).resolve(strict=True)
-        info = path.stat()
-        identity = [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        identity = binary_identity(executable)
+        path = Path(identity[0])
         if previous and previous.get('binary_identity') == identity:
             # The same binary reads the login the same way, and every tick still reads it through
             # /usr/bin/security (macos.NativeKeychain.read), which halts when it fails. Running

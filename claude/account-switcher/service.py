@@ -8,7 +8,8 @@ import math
 import time
 
 from api import ApiError, unrecognized_windows
-from compatibility import check as check_compatibility
+from compatibility import FAILURE as COMPATIBILITY_FAILURE
+from compatibility import IncompatibleLayout, binary_identity, check as check_compatibility
 from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
@@ -101,6 +102,7 @@ class Switcher:
         self.unblocked_policy = PriorityPolicy(100, config['poll_seconds'])
 
         self._last_preference = None
+        self.compatibility_failure = None
 
     def account_key(self, email):
         return next((e for e in self.accounts if email_key(email) == email_key(e)), email)
@@ -335,10 +337,33 @@ class Switcher:
         return renewed
 
     def check_version(self, *, recovery_email=None):
+        """Run the compatibility check only for a binary or login it has not answered for yet. A pass is
+        kept in compatibility.json for the next process; a definite failure only in this process, since
+        the operator fixes it outside (a generic FAILURE may be a dark wake and is tried again)."""
         accounts = self.accounts + (recovery_email,) if recovery_email else self.accounts
-        self.compatibility = check_compatibility(
-            self.config['claude_executable'], self.config['config_home'], accounts,
-            getattr(self, 'compatibility', None))
+        executable = self.config['claude_executable']
+        if self.compatibility_failure and self.compatibility_failure[0] == self.compatibility_key(executable):
+            raise self.compatibility_failure[1]
+        previous = getattr(self, 'compatibility', None) or self.state.load('compatibility')
+        try:
+            result = check_compatibility(executable, self.config['config_home'], accounts, previous)
+        except IncompatibleLayout:
+            raise
+        except SwitcherError as error:
+            if str(error) != COMPATIBILITY_FAILURE:
+                self.compatibility_failure = (self.compatibility_key(executable), error)
+            raise
+        if result != previous:
+            self.state.save('compatibility', result)
+        self.compatibility = result
+
+    def compatibility_key(self, executable):
+        """The binary and the login a compatibility answer belongs to; None while the binary is missing."""
+        try:
+            identity = binary_identity(executable)
+        except OSError:
+            return None
+        return identity, read_json(self.live.config).get('oauthAccount')
 
     def prepare_write(self, journal, *, allow_network=True):
         self.ensure_writer_enabled()

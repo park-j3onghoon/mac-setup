@@ -5,8 +5,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+from unittest.mock import patch
+
 from compatibility import MARKERS, check
+from helpers import make_app
 from macos import KeychainError, NativeKeychain
+from service import Switcher
 from storage import SwitcherError
 
 
@@ -54,6 +58,43 @@ class CompatibilityTests(unittest.TestCase):
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):
             check(str(self.binary), self.home, ('work@example.com',), runner=self.runner)
+
+
+class CompatibilityReuseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = make_app(tmp.name)
+        binary = Path(tmp.name) / 'claude'
+        binary.write_bytes(b'\0'.join(MARKERS))
+        self.parts = (dict(app.config, claude_executable=str(binary)), app.state, app.live, app.vault, app.api)
+
+    def test_failed_check_runs_again_only_after_the_binary_or_login_changes(self):
+        """같은 실행 파일과 로그인에서 실패한 호환성 검사는 다시 Claude CLI를 띄우지 않고, 로그인이 바뀌면 다시 검사한다."""
+        app = Switcher(*self.parts)
+        failure = SwitcherError('Installed Claude CLI cannot read the configured subscription login')
+        with patch('service.check_compatibility', side_effect=failure) as check:
+            for _ in range(3):
+                with self.assertRaises(SwitcherError):
+                    app.check_version()
+            calls = check.call_count
+            app.live.write_account(app.vault.read('work@example.com')['account'])
+            with self.assertRaises(SwitcherError):
+                app.check_version()
+
+        self.assertEqual((calls, check.call_count), (1, 2))
+
+    def test_passed_check_is_reused_by_a_new_process(self):
+        """통과한 검사 결과를 상태 파일에 남겨, 다시 뜬 서비스나 수동 명령은 같은 실행 파일이면 Claude CLI를 띄우지 않는다."""
+        runner = Mock(side_effect=[
+            Mock(stdout='2.1.333 (Claude Code)\n'),
+            Mock(stdout=json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'personal@example.com'}))])
+        with patch('compatibility.subprocess.run', runner):
+            Switcher(*self.parts).check_version()
+            restarted = Switcher(*self.parts)
+            restarted.check_version()
+
+        self.assertEqual((runner.call_count, restarted.compatibility['version']), (2, '2.1.333'))
 
 
 def hex_of(value):
