@@ -31,6 +31,8 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+# 감독이 이만큼 안에 읽은 대상 계정 값은 로그인 직전에 다시 조회하지 않는다.
+RECENT_READING_SECONDS = 10
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
@@ -799,7 +801,7 @@ class Runtime:
             self.idle_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-maintenance')
         return self.idle_pool
 
-    def select(self, name, *, force=False):
+    def select(self, name, *, force=False, reading=None):
         if self.client.closed or self.must_observe_account:
             self.observe_account()
             self.must_observe_account = False
@@ -816,7 +818,8 @@ class Runtime:
         if not force and not self.idle_ready(name, tokens):
             return False
         now = time.time()
-        used = profile.usage()['used_percent']
+        recent = reading is not None and 0 <= now - reading['observed_at'] <= RECENT_READING_SECONDS
+        used = reading['used_percent'] if recent else profile.usage()['used_percent']
         initial_capacity = self.active is None and self.initial_threshold_account == name and used < 100
         if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')

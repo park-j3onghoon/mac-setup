@@ -882,6 +882,22 @@ class SwitchingTest(unittest.TestCase):
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
 
+    def test_reading_from_the_same_cycle_is_not_read_again_before_login(self):
+        """감독이 방금 읽은 대상 계정 값이 있으면 로그인 전에 다시 조회하지 않고, 유휴를 기다리느라 늦어진 전환만 다시 읽는다."""
+        for age, lookups in ((1, 0), (60, 1)):
+            with self.subTest(age=age):
+                self.profiles['personal'].usage.reset_mock()
+                self.runtime.active, self.runtime.observed_account_id = 'company', None
+                self.runtime.client.request.side_effect = [
+                    {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}},
+                    {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
+                ]
+
+                with patch('runtime.time.time', return_value=2000):
+                    switched = self.runtime.select('personal', reading=usage(10, 9999, 2000 - age))
+
+                self.assertEqual((switched, self.profiles['personal'].usage.call_count), (True, lookups))
+
     def test_activity_during_the_final_quota_check_postpones_login(self):
         self.runtime.client.request.return_value = {'data': []}
         def quota():
@@ -1170,7 +1186,7 @@ class MonitorTest(unittest.TestCase):
         stop.is_set.side_effect = lambda: clock[0] >= 1183
         stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
 
-        def select(name, *, force=False):
+        def select(name, *, force=False, reading=None):
             forces.append(force)
             if len(forces) == 1:
                 raise UsageUnavailable('transient fixture failure')
@@ -1276,7 +1292,7 @@ class MonitorTest(unittest.TestCase):
                     requested={"preferred": "personal", "requested_at": 999, "immediate": True})
 
                 self.assertEqual(selected, [target])
-                self.runtime.select.assert_called_once_with(target, force=force)
+                self.runtime.select.assert_called_once_with(target, force=force, reading=state['accounts'][target])
                 self.assertEqual(state["active"], target)
 
     def observe_external_login(self, response, fresh, errors):
@@ -1426,7 +1442,7 @@ class MonitorTest(unittest.TestCase):
         runtime.process.poll.return_value = None
         selected = []
 
-        def select(name, *, force=False):
+        def select(name, *, force=False, reading=None):
             selected.append(name)
             runtime.active = name
             return True

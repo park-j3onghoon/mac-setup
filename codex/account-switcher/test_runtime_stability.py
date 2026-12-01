@@ -406,7 +406,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.release_subscriptions = Mock(return_value=True)
         self.rt.observe_account = Mock()
         self.rt.continue_limited = Mock(return_value=True)
-        def choose(name, *, force):
+        def choose(name, *, force, reading):
             self.rt.active = name
             return True
         self.rt.select = Mock(side_effect=choose)

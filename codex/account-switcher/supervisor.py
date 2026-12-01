@@ -355,7 +355,8 @@ def monitor(runtime, profiles, stop, state):
                 old = runtime.active
                 changed = runtime.select(desired, force=state.get('preference_immediate', False)
                                          and desired == state["preferred"]
-                                         and 0 <= time.time() - state['preference_at'] <= IMMEDIATE_REQUEST_SECONDS)
+                                         and 0 <= time.time() - state['preference_at'] <= IMMEDIATE_REQUEST_SECONDS,
+                                         reading=state.get('accounts', {}).get(desired))
                 if changed and runtime.active == state['preferred']:
                     state.pop('preference_immediate', None)
                 if changed and old != runtime.active:
