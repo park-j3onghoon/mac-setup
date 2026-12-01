@@ -2178,6 +2178,23 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
         start.assert_not_called()
 
+    def test_fixed_settings_stop_showing_the_old_settings_error(self):
+        """설정을 고친 뒤 다른 이유로 실패하면 실행기는 지난 설정 오류가 아니라 지금 실패 이유를 보인다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save({'status': 'failed', 'settings_error': 'Invalid switcher setting: threshold'},
+                 root / 'account-switcher.json')
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
+                    patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture failure')), \
+                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'):
+                supervisor.main()
+            state = load(root / 'account-switcher.json')
+
+        self.assertNotIn('settings_error', state)
+        self.assertIn('UsageUnavailable: fixture failure', service.unready_reason(state))
+
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}
         selected, state = self.run_monitor([(first, {}), ({}, {"company": "Timeout"})])

@@ -663,6 +663,7 @@ def main():
                          updated_at=time.time())
             save(state)
             return 0
+        state.pop('settings_error', None)
         stop = Wakeup()
         heartbeat_path = RUNTIME / 'supervisor-heartbeat'
         def heartbeat():
