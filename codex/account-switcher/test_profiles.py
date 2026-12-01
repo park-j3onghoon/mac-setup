@@ -160,6 +160,18 @@ class ProfileTest(unittest.TestCase):
         company.release.assert_called_once_with()
         company.usage.assert_not_called()
 
+    def test_shared_server_usage_without_an_account_id_is_identified_by_account_read(self):
+        """공유 서버의 사용량 응답에 accountId가 없으면 같은 연결의 account/read workspace로 계정을 확인한다."""
+        from supervisor import server_usage
+        answers = {'account/rateLimits/read': {'accountId': None, 'rateLimits': {'primary': {'usedPercent': 7}}},
+                   'account/read': {'workspaceRouting': {'chatgptAccountId': 'company-id'}}}
+        runtime = Mock()
+        runtime.client.request.side_effect = lambda method, *args, **kwargs: answers[method]
+
+        sample = server_usage(runtime, Mock(account_id='company-id'))
+
+        self.assertEqual((sample['used_percent'], sample['account_id']), (7, 'company-id'))
+
     def test_shared_server_usage_of_another_workspace_is_not_the_server_account_usage(self):
         """공유 서버의 사용량이 그 계정의 워크스페이스가 아니면 그 계정의 조회 실패로 본다."""
         from supervisor import collect

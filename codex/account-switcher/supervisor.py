@@ -26,7 +26,7 @@ from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
 from policy import UsageUnavailable, choose, is_available, percent_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
-                      registered_accounts)
+                      registered_accounts, usage_account)
 from runtime import Runtime, missing_link_targets, process_start, server_package_cache
 from service import source_revision
 from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
@@ -130,9 +130,10 @@ def server_usage(runtime, profile):
     profile.tokens()
     profile.release()
     result = runtime.client.request("account/rateLimits/read", timeout=20)
-    if result.get("accountId") != profile.account_id:
+    owner = usage_account(result, lambda: runtime.client.request("account/read", {"refreshToken": False}, timeout=20))
+    if owner != profile.account_id:
         raise RegistrationMismatch("The shared server usage belongs to another workspace")
-    return snapshot(result)
+    return snapshot(dict(result, accountId=owner))
 
 
 def check_upgrade(runtime, state):
