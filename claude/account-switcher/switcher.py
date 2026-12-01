@@ -13,6 +13,7 @@ from pathlib import Path
 import plistlib
 import random
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -44,6 +45,8 @@ ENROLL_SECONDS = 300
 LOG_BYTES = 1024 * 1024
 RATE_LIMIT_JITTER = .1
 HEALTH_REFRESH_SECONDS = 3600
+CHECK_SECONDS = 10  # how soon a wake from sleep, the end of a dark wake or a stop is noticed
+SLEEP_GAP_SECONDS = 5
 
 
 def parser():
@@ -207,6 +210,7 @@ class PollLog:
     health: dict = None
     health_at: float = 0
     problem: bool = True  # runtime.json may hold a blocked_reason; unknown when the service starts
+    halted: bool = False
 
 
 def tick_once(app, apply, log):
@@ -218,7 +222,7 @@ def tick_once(app, apply, log):
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
             'threshold': app.config['threshold']})
-        log.health = None
+        log.health, log.halted = None, True
         report_problem(app, log, f"halted: {halt.get('reason')}")
         return None, HALT_POLL_SECONDS, log
     try:
@@ -233,9 +237,10 @@ def tick_once(app, apply, log):
             'observed_at': time.time(), 'state': 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        halted = halt_on_writer_error(app, apply, exc)
-        report_problem(app, log, f'halted: {exc}' if halted else str(exc))
+        log.halted = halt_on_writer_error(app, apply, exc)
+        report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
         return None, max(60, getattr(exc, 'retry_after', 0)), log
+    log.halted = False
     save_running_health(app, health, report, log)
     clear_problem(app, log)
     outcome = (report['active'], report['target'], report['reason'],
@@ -416,16 +421,105 @@ def reading_requested(app, since):
     return not isinstance(value, bool) and isinstance(value, (int, float)) and value > since
 
 
+def requested_preference(app):
+    try:
+        return app.preference()
+    except SwitcherError:
+        return None
+
+
+def poll_requested_at(app, requested, since, halted):
+    """When a dashboard request (a new preference.json, a usage_request.json after `since`) or a resume
+    that emptied halt.json lets the next poll start; None without one."""
+    if app.state.load('halt'):
+        return None  # A halted service keeps its backoff even when a request is pending.
+    if halted:
+        return time.time()
+    if requested_preference(app) == requested and not reading_requested(app, since):
+        return None
+    return max(time.time(), app.state.load('runtime').get('retry_after', 0))
+
+
+class Wakefulness:
+    """Whether the Mac is fully awake. pmset is asked only after a sleep: a dark wake follows one."""
+
+    def __init__(self, awake):
+        self.awake = awake
+        self.confirmed = False
+        self.wall, self.monotonic = time.time(), time.monotonic()
+
+    def woke_from_sleep(self):
+        """Whether the Mac slept since the last look: the wall clock ran ahead of the monotonic one."""
+        wall, monotonic = time.time(), time.monotonic()
+        slept = (wall - self.wall) - (monotonic - self.monotonic) > SLEEP_GAP_SECONDS
+        self.wall, self.monotonic = wall, monotonic
+        self.confirmed = self.confirmed and not slept
+        return slept
+
+    def fully_awake(self):
+        self.woke_from_sleep()
+        self.confirmed = self.confirmed or self.awake()
+        return self.confirmed
+
+
+class StateChanges:
+    """Wakes the service when a file in the state folder is replaced: preference.json and usage_request.json
+    from the dashboard, halt.json from resume (kqueue NOTE_WRITE on the folder). Without kqueue every
+    wait ends as a possible change."""
+
+    def __init__(self, folder):
+        self.queue = None
+        if hasattr(select, 'kqueue'):
+            self.folder = os.open(folder, os.O_EVTONLY)
+            self.queue = select.kqueue()
+            self.queue.control([select.kevent(self.folder, select.KQ_FILTER_VNODE,
+                                              select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.queue is not None:
+            self.queue.close()
+            os.close(self.folder)
+
+    def wait(self, timeout, stopping):
+        if self.queue is None:
+            stopping.wait(timeout)
+            return True
+        return bool(self.queue.control(None, 1, timeout))
+
+
+def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, halted):
+    """Return when the next poll may start: `delay` has passed on the monotonic or the wall clock, or the
+    Mac woke from sleep, and the Mac is fully awake. The monotonic clock stops while the Mac sleeps, and
+    a dark wake (lid closed) serves no session. A dashboard request or a resume starts it regardless."""
+    wall_due, monotonic_due = time.time() + delay, time.monotonic() + delay
+    due, asked_at = False, None
+    while not stopping.is_set():
+        due = due or power.woke_from_sleep() or time.time() >= wall_due or time.monotonic() >= monotonic_due
+        if asked_at is not None and time.time() >= asked_at:
+            return
+        if due and power.fully_awake():
+            return
+        timeout = CHECK_SECONDS if due else min(CHECK_SECONDS, wall_due - time.time(),
+                                                monotonic_due - time.monotonic())
+        if asked_at is not None:
+            timeout = min(timeout, asked_at - time.time())
+        if changes.wait(max(0, timeout), stopping):
+            asked_at = poll_requested_at(app, requested, ticked_at, halted)
+
+
 def run(app, apply):
     stopping = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopping.set())
-    last_outcome = None
     measurement = Measurement(app.state, Path(app.config['config_home']) / 'projects')
     mode_lock = (app.state.lock('claude-account-writer', directory=writer_directory(app))
                  if apply else app.state.lock('observer'))
     with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()), \
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor:
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor, \
+            StateChanges(app.state.root) as changes:
         measuring = None
         overlap = None
         skipped = False
@@ -441,7 +535,12 @@ def run(app, apply):
             'mode': 'apply' if apply else 'observe',
             'poll_seconds': app.config['poll_seconds'],
             'supported_version': app.config['supported_version']})
+        power = Wakefulness(system_awake)
+        log, delay, requested, ticked_at = PollLog(), 0, requested_preference(app), time.time()
         while not stopping.is_set():
+            wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, log.halted)
+            if stopping.is_set():
+                break
             if apply:
                 try:
                     rotate_logs(app.state)
@@ -450,15 +549,12 @@ def run(app, apply):
             if time.monotonic() >= next_lock_cleanup:
                 app.state.prune_restart_locks()
                 next_lock_cleanup = time.monotonic() + 3600
-            try:
-                requested = app.preference()
-            except SwitcherError:
-                requested = None
+            requested = requested_preference(app)
             ticked_at = time.time()
             if measuring is not None and not measuring.done():
                 overlap.set()
                 skipped = True
-            report, delay, last_outcome = tick_once(app, apply, last_outcome)
+            report, delay, log = tick_once(app, apply, log)
             if apply and (measuring is None or measuring.done()):
                 if measuring is not None:
                     try:
@@ -469,18 +565,6 @@ def run(app, apply):
                 measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
                                            overlap=overlap, skipped=skipped)
                 skipped = False
-            deadline = time.monotonic() + delay
-            while not stopping.is_set() and time.monotonic() < deadline:
-                try:
-                    changed = app.preference() != requested
-                except SwitcherError:
-                    changed = False
-                if changed or reading_requested(app, ticked_at):
-                    # A halted service must keep its backoff even when a request is pending.
-                    if (not app.state.load('halt')
-                            and time.time() >= app.state.load('runtime').get('retry_after', 0)):
-                        break
-                stopping.wait(min(2, max(0, deadline - time.monotonic())))
 
 
 def install_service(app):

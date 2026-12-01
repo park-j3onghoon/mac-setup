@@ -10,7 +10,7 @@ from compatibility import IncompatibleLayout
 from helpers import NOW, make_app
 from macos import system_awake
 from measurement import Measurement, observe, summarize
-from switcher import halts_keychain_work, install_service, measure_and_review, run
+from switcher import PollLog, halts_keychain_work, install_service, measure_and_review, run
 
 
 class ServiceRecoveryTests(unittest.TestCase):
@@ -105,8 +105,8 @@ class ServiceRecoveryTests(unittest.TestCase):
             else:
                 self.assertFalse(orphan.exists())
                 event.set()
-            return None, 0, None
+            return None, 0, PollLog()
         with patch('switcher.Event', return_value=event), patch('switcher.signal.signal'), \
-                patch('switcher.time.monotonic', side_effect=lambda: at[0]), \
+                patch('switcher.time.monotonic', side_effect=lambda: at[0]), patch('switcher.system_awake', return_value=True), \
                 patch('switcher.tick_once', side_effect=tick), patch('switcher.measure_and_review', return_value=0):
             run(self.app, False)

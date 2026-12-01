@@ -8,7 +8,148 @@ from unittest.mock import Mock, patch
 from helpers import make_app
 from macos import KeychainError
 from storage import SwitcherError
-from switcher import tick_once
+from switcher import CHECK_SECONDS, PollLog, run, tick_once
+
+
+class Mac:
+    """The two clocks the service reads; sleep moves only the wall clock, as mach_absolute_time stops."""
+
+    def __init__(self):
+        self.wall = self.monotonic = 1000.0
+        self.awake = True
+
+    def run(self, seconds):
+        self.wall += seconds
+        self.monotonic += seconds
+
+
+class StateFolder:
+    """A kqueue stand-in that plays scheduled events at monotonic times: `sleep` (only the wall clock moves,
+    the wait goes on), `awake` (pmset's answer changes) and file writes, which end the wait."""
+
+    def __init__(self, mac, events):
+        self.mac, self.events = mac, sorted(events, key=lambda event: event[0])
+
+    def wait(self, timeout, stopping):
+        end = self.mac.monotonic + timeout
+        while self.events and self.events[0][0] <= end:
+            at, action = self.events.pop(0)
+            self.mac.run(max(0, at - self.mac.monotonic))
+            if action() == 'written':
+                return True
+        self.mac.run(max(0, end - self.mac.monotonic))
+        return False
+
+
+class ServiceLoopTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app = make_app(temp.name)
+        self.mac = Mac()
+        self.ticks = []
+
+    def run_service(self, polls, events=(), delay=540, log=None):
+        """Run the service until `polls` polls started; return their monotonic times."""
+        stop = Mock()
+        stop.is_set.side_effect = lambda: len(self.ticks) >= polls
+
+        def tick(*_):
+            self.ticks.append(self.mac.monotonic)
+            return None, delay, log or PollLog()
+
+        folder = StateFolder(self.mac, events)
+        with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
+                patch('switcher.time.time', side_effect=lambda: self.mac.wall), \
+                patch('switcher.time.monotonic', side_effect=lambda: self.mac.monotonic), \
+                patch('switcher.system_awake', side_effect=lambda: self.mac.awake), \
+                patch('switcher.StateChanges', return_value=contextlib.nullcontext(folder)), \
+                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \
+                patch('switcher.measure_and_review', return_value=delay):
+            run(self.app, True)
+        return [at - 1000 for at in self.ticks]
+
+    def write(self, name, value):
+        def action():
+            self.app.state.save(name, value)
+            return 'written'
+        return action
+
+    def sleep(self, seconds):
+        return lambda: setattr(self.mac, 'wall', self.mac.wall + seconds)
+
+    def awake(self, value):
+        return lambda: setattr(self.mac, 'awake', value)
+
+    def test_wake_from_sleep_polls_once_the_mac_is_fully_awake(self):
+        """540초 대기 중 맥이 잠들었다 깨면, 남은 대기(깨어 있던 시간 기준)를 채우지 않고 완전히 깬 뒤 바로 조회한다."""
+        ticks = self.run_service(2, [(1060, self.sleep(1800))])
+
+        self.assertEqual(ticks[0], 0)
+        self.assertLessEqual(ticks[1], 60 + CHECK_SECONDS)
+
+    def test_dark_wake_defers_the_poll_until_the_mac_is_fully_awake(self):
+        """조회할 때가 다크 웨이크(뚜껑 닫힘)면 대시보드 요청이 없는 한 미루고, 완전히 깨면 바로 조회한다."""
+        self.mac.awake = False
+
+        ticks = self.run_service(1, [(1025, self.awake(True))])
+
+        self.assertGreaterEqual(ticks[0], 25)
+        self.assertLessEqual(ticks[0], 25 + CHECK_SECONDS)
+
+    def test_dashboard_request_polls_even_in_a_dark_wake(self):
+        """대시보드의 지금 확인 요청은 다크 웨이크에서도 바로 조회한다."""
+        self.mac.awake = False
+
+        ticks = self.run_service(1, [(1005, self.write('usage_request', {'requested_at': 1005}))])
+
+        self.assertEqual(ticks, [5])
+
+    def test_waiting_reads_request_files_only_when_the_folder_changes(self):
+        """조회 사이에는 상태 폴더가 바뀔 때만 preference.json과 usage_request.json을 읽고, ID 변경 요청은 그 자리에서 깨운다."""
+        load = self.app.state.load
+        names = []
+        self.app.state.load = lambda name, *args: names.append(name) or load(name, *args)
+
+        ticks = self.run_service(2, [(1100, self.write('preference', {'preferred': 'work@example.com'}))])
+
+        self.assertEqual(ticks, [0, 100])
+        self.assertLessEqual(names.count('preference') + names.count('usage_request'), 4)
+
+    def test_resume_ends_the_halt_wait_at_once(self):
+        """halt 중(300초 간격) resume이 halt.json을 비우면 남은 간격을 기다리지 않고 바로 다시 조회한다."""
+        self.app.state.save('halt', {'reason': 'denied'})
+
+        ticks = self.run_service(2, [(1030, self.write('halt', {}))], delay=300, log=PollLog(halted=True))
+
+        self.assertEqual(ticks, [0, 30])
+
+    def test_new_preference_wakes_polling_but_preserves_retry_after(self):
+        """새 ID 요청은 대기를 깨우되 서버가 정한 재시도 시각까지 기다린다."""
+        for retry_after, expected in ((0, [0, 2]), (1015, [0, 15])):
+            with self.subTest(retry_after=retry_after):
+                self.ticks.clear()
+                self.mac = Mac()
+                self.app.state.save('runtime', {'retry_after': retry_after})
+
+                ticks = self.run_service(2, [(1002, self.write('preference', {'preferred': 'work@example.com',
+                                                                               'requested_at': retry_after}))],
+                                         delay=60)
+
+                self.assertEqual(ticks, expected)
+
+    def test_usage_request_reads_once_soon_but_preserves_retry_after(self):
+        """대시보드의 지금 확인 요청은 대기를 깨워 한도를 바로 읽되, 서버가 정한 재시도 시각을 지키고 같은 요청으로 두 번 읽지 않는다."""
+        for retry_after, expected in ((0, [0, 2, 62]), (1010, [0, 10, 70])):
+            with self.subTest(retry_after=retry_after):
+                self.ticks.clear()
+                self.mac = Mac()
+                self.app.state.save('runtime', {'retry_after': retry_after})
+
+                ticks = self.run_service(3, [(1002, self.write('usage_request', {'requested_at': 1002}))],
+                                         delay=60)
+
+                self.assertEqual(ticks, expected)
 
 
 class ProblemReportTests(unittest.TestCase):
