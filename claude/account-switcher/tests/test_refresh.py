@@ -1273,19 +1273,24 @@ class SelfRestartTests(unittest.TestCase):
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
     def test_the_old_process_of_a_recorded_relaunch_is_not_taken_for_the_new_one(self):
-        """12-01 재시작 검토 3: `/exit`가 세션을 끝내지 못한 채 다시 띄우기 기록이 남으면, 다음 도우미가 아직 도는 옛 프로세스를 새로 뜬 프로세스로 보고 옛 계정 세션에 이어하기를 넣었다. 기록의 옛 프로세스가 아직 돌면 그 기록을 버리고 재시작부터 한다."""
-        fixture = self.fixture(status='waiting')
-        fixture.transcript(user_text('작업해 줘'), limit_error())
-        runner = FakeRunner(fixture)
-        restart = fixture.restart(runner)
-        fixture.state.save(restart.relaunching, {
-            'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100, 'pid': 101,
-            'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000), 'since': SWITCHED_AT,
-            'unfinished': None, 'at': fixture.clock() - 300, 'tries': 0})
+        """12-01 재시작 검토 3: `/exit`가 세션을 끝내지 못한 채 다시 띄우기 기록이 남으면, 다음 도우미가 아직 도는 옛 프로세스를 새로 뜬 프로세스로 보고 옛 계정 세션에 이어하기를 넣었다. 기록의 옛 프로세스가 아직 돌면 2분까지는 끝나기를 기다리고(아무것도 넣지 않음), 그 뒤에는 기록을 버리고 재시작부터 한다."""
+        for age, expected, kept in ((30, ('not_ready:exiting', []), True),
+                                    (300, ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]), False)):
+            with self.subTest(age=age):
+                fixture = SessionFixture(Path(self.tmp.name) / str(age), status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = FakeRunner(fixture)
+                restart = fixture.restart(runner)
+                fixture.state.save(restart.relaunching, {
+                    'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100, 'pid': 101,
+                    'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000), 'since': SWITCHED_AT,
+                    'unfinished': None, 'at': fixture.clock() - age, 'tries': 0})
 
-        outcome = restart.run()
+                outcome = restart.run()
 
-        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+                self.assertEqual((outcome, runner.typed), expected)
+                self.assertEqual(bool(fixture.state.load_record(restart.relaunching)), kept)
 
     def test_a_shell_that_shows_itself_in_front_while_claude_still_exits_waits_for_the_process_to_end(self):
         """12-01 재시작 검토 3: job control 없이 claude를 띄운 zsh는 claude가 끝나는 중에도 전면(+)으로 보여, 도우미가 아직 끝나지 않은 옛 프로세스를 다시 뜬 세션으로 받아들이고 명령을 넣지 않았다. 옛 프로세스가 사라진 뒤 명령을 넣고 새 프로세스를 기다린다."""
@@ -1307,6 +1312,21 @@ class SelfRestartTests(unittest.TestCase):
         relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
+
+    def test_an_exit_that_does_not_end_the_process_is_tried_again_from_the_start(self):
+        """12-01 재시작 검토 3: `/exit` 뒤 2분이 지나도 옛 프로세스가 돌면 다시 띄우기 기록을 버린다(사용자가 나중에 끝낸 세션을 되살리지 않고, 다음 도우미가 옛 프로세스를 새 세션으로 받지 않게). 거절로 남기지 않아 다음 도우미가 예전처럼 재시작부터 다시 한다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        runner.exit = lambda: None  # the exit does not end the process
+        runner.foreground = True  # a zsh without job control
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+            outcomes = [fixture.restart(runner).run(), fixture.restart(runner).run()]
+
+        self.assertEqual((outcomes, runner.typed),
+                         (['relaunch_failed:still_running'] * 2, ['/restart', '/exit', '/restart', '/exit']))
+        self.assertEqual(list(fixture.state.root.glob('relaunch-*.json')), [])
 
     def test_a_question_that_hides_part_of_its_list_is_declined(self):
         """12-01 재시작 검토 2: 2.1.333은 `/exit` 질문 목록을 화면 높이에 맞춰 자르고 「… +N items」 한 줄로 줄이는데 예약 작업은 맨 끝이라 먼저 가려진다. 가려진 항목이 있으면 예약 작업이 있을 수 있다고 보고 「Exit and stop tasks」를 고르지 않는다."""

@@ -1085,7 +1085,7 @@ class SelfRestart:
         if relaunching and self.retry(lambda: self.left(relaunching)):
             return self.start_recorded(relaunching)
         if relaunching and self.clock() - relaunching.get('at', 0) <= RESTART_TIMEOUT_SECONDS:
-            return 'relaunch_failed:not_exited'  # the exit may still be ending the process
+            return 'not_ready:exiting'  # the exit a helper typed may still be ending the process
         if relaunching:  # the exit did not end the session: restart it from the start
             self.drop_relaunch()
         pending = self.pending()
@@ -1308,8 +1308,9 @@ class SelfRestart:
             self.drop_relaunch()
             return result
         if not self.retry(lambda: self.left(record)):
+            # The session goes on in the process /exit went to: a later helper starts over, as before 12-01.
             self.drop_relaunch()
-            return 'restart_refused:not_exited'  # the session goes on in the process /exit went to
+            return 'relaunch_failed:still_running'
         return 'relaunch_failed:not_exited'
 
     def left(self, record):
