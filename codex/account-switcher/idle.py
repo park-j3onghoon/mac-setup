@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -37,6 +38,8 @@ READ_METHODS = {"thread/read", "thread/turns/list", "thread/items/list", "thread
 MODEL_OVERRIDES = {"model", "model_provider", "model_reasoning_effort"}
 GLOBAL_TRANSITIONS = {"account/login/start", "account/logout"}
 WAKE_RETRY_SECONDS = 30
+# macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
+STATUS_TOUCH_SECONDS = 6 * 3600
 SOURCE_REVISION = hashlib.sha256(b''.join(
     Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py')
 )).hexdigest()
@@ -1185,11 +1188,32 @@ class Proxy:
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
 
 
+def remove_stale_proxies(base):
+    """Folders whose recorded proxy no longer runs, left when a terminal and its proxy were killed."""
+    import shutil
+    for folder in base.glob('codex-idle-*'):
+        try:
+            os.kill(json.loads((folder / 'tui.json').read_text())['pid'], 0)
+        except ProcessLookupError:
+            shutil.rmtree(folder, ignore_errors=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
+def keep_status_file(path, stop):
+    while not stop.wait(STATUS_TOUCH_SECONDS):
+        try:
+            os.utime(path)
+        except FileNotFoundError:
+            pass
+
+
 def start_proxy(upstream, delay):
     directory = Path(tempfile.mkdtemp(prefix="codex-idle-"))
     if len(os.fsencode(directory / 'tui.sock')) >= 104:
         directory.rmdir()
         directory = Path(tempfile.mkdtemp(prefix="codex-idle-", dir="/tmp"))
+    remove_stale_proxies(directory.parent)
     endpoint = directory / "tui.sock"
     read_fd, write_fd = os.pipe()
     process = None
@@ -1241,6 +1265,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         return owner_finished
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
               'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0}
+    status_kept = threading.Event()
     def record_status():
         try:
             save(status, endpoint.with_suffix('.json'))
@@ -1257,6 +1282,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         os.chmod(endpoint, 0o600)
         listener.listen(1)
         record_status()
+        threading.Thread(target=keep_status_file, args=(endpoint.with_suffix('.json'), status_kept),
+                         daemon=True).start()
         if ready_fd is not None:
             os.write(ready_fd, b'1')
             os.close(ready_fd)
@@ -1292,6 +1319,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                 status['connected'] = False
                 record_status()
     finally:
+        status_kept.set()
         if ready_fd is not None:
             os.close(ready_fd)
         owner.close()
@@ -1309,5 +1337,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
 
 
 if __name__ == "__main__":
+    # Logout and restarts send SIGTERM or SIGHUP; exiting through serve() removes the socket folder.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(0))
     serve(sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]),
           int(sys.argv[5]) if len(sys.argv) > 5 else None)
