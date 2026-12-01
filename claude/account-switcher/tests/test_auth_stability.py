@@ -160,7 +160,7 @@ class AuthStabilityTests(unittest.TestCase):
 
     def test_interrupted_browser_retains_recoverable_previous_login(self):
         def browser(*args, **kwargs):
-            self.assertEqual(self.app.vault.read('__transaction__')['previous'],
+            self.assertEqual(self.app.journal()['previous'],
                              self.app.vault.read(self.primary))
             self.app.live.write_account({'emailAddress': 'third@example.com'})
             self.app.vault.active['claudeAiOauth'] = {'accessToken': 'third'}

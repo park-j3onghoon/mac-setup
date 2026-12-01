@@ -3,9 +3,9 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from macos import (ITEM_NOT_FOUND, Keychain, KeychainDenied, KeychainError, NativeKeychain,
-                   SavedCredentialDenied, SavedCredentialError, Vault, process_arguments, process_environment,
-                   system_awake)
+from helpers import FakeSecurity
+from macos import (Keychain, KeychainDenied, KeychainError, NativeKeychain, SavedCredentialDenied,
+                   SavedCredentialError, Vault, process_arguments, process_environment, system_awake)
 
 
 class ProcessArgumentsTests(unittest.TestCase):
@@ -35,27 +35,6 @@ class ProcessEnvironmentTests(unittest.TestCase):
 
         self.assertEqual({key: variables.get(key) for key in (*environment, 'ANTHROPIC_BASE_URL', '--max-old-space-size')},
                          dict(environment, ANTHROPIC_BASE_URL=None, **{'--max-old-space-size': None}))
-
-
-class FakeSecurity:
-    """/usr/bin/security over a dict of (service, account) items, recording each call."""
-
-    def __init__(self):
-        self.items, self.calls = {}, []
-
-    def __call__(self, command, **kwargs):
-        self.calls.append((command, kwargs))
-        if command[1] == '-i':
-            words = kwargs['input'].decode().split('"')
-            self.items[(words[3], words[1])] = bytes.fromhex(words[5])
-            return Mock(returncode=0)
-        key = (command[command.index('-s') + 1], command[command.index('-a') + 1])
-        if key not in self.items:
-            return Mock(returncode=ITEM_NOT_FOUND)
-        if command[1] == 'delete-generic-password':
-            del self.items[key]
-            return Mock(returncode=0)
-        return Mock(returncode=0, stdout=self.items[key])
 
 
 class ChildProcessTests(unittest.TestCase):

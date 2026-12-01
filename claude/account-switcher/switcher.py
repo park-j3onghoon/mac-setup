@@ -208,10 +208,10 @@ def vault_stores(state):
     config = state.load('config')
     if not config:
         raise SwitcherError('Run init first')
+    from service import JOURNAL_ITEMS
     keychain = Keychain(True)
     namespace = vault_namespace(state)
-    names = list(dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
-                                '__transaction__')))
+    names = list(dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'), *JOURNAL_ITEMS)))
     return Vault(keychain, namespace), Vault(keychain, namespace, security_store=True), names
 
 
@@ -920,13 +920,13 @@ def enroll(app, role):
     # Hold only the switcher's operation lock while the browser is open. Claude
     # must remain free to acquire its native credential locks to finish login.
     with waiting_writer_operation(app):
-        app.prepare_write(app.vault.read('__transaction__'))
+        app.prepare_write(app.journal())
         previous = save_current_login(app)
         expected = app.config[role]
         # Without a saved login there is nothing to restore, so no recovery journal either.
         intent = {'enrollment': expected, 'previous': previous}
         if previous is not None:
-            app.vault.write('__transaction__', intent)
+            app.save_journal(intent)
         try:
             result = subprocess.run([app.config['claude_executable'], 'auth', 'login',
                                      '--email', expected], timeout=ENROLL_SECONDS)
@@ -1063,7 +1063,7 @@ def run_app_command(args, state, app):
         enroll(app, args.role)
     elif args.command == 'restore-enrollment':
         with waiting_writer_operation(app):
-            intent = app.vault.read('__transaction__')
+            intent = app.journal()
             if not intent or not {'enrollment', 'restore'}.intersection(intent):
                 raise SwitcherError('No pending enrollment to restore')
             _, current = app.live.read()
