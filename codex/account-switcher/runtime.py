@@ -448,7 +448,7 @@ class Runtime:
                         break
                     except (ConnectionRefusedError, FileNotFoundError):
                         pass
-                time.sleep(0.1)
+                time.sleep(.01)
             self.socket_connected = True
             self.server_binary = server_binary
             if restore_account:

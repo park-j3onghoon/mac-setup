@@ -182,6 +182,19 @@ class HomeTest(unittest.TestCase):
                 self.assertEqual((displaced.parent, displaced.is_dir()), (server.home, make is Path.mkdir))
                 spawn.assert_called_once()
 
+    def test_new_server_socket_is_checked_every_10ms(self):
+        """새 서버를 띄운 뒤 소켓이 생겼는지 10ms마다 확인해, 서버를 시작할 때마다 평균 50ms를 그냥 기다리지 않는다."""
+        server = Runtime({}, home='/unused', binary=Path(sys.executable))
+        with patch('runtime.prepare_home'), patch('runtime.preserve_server_package', return_value='/fixture'), \
+                patch.object(Path, 'exists', side_effect=[False, False, False, True]), \
+                patch('runtime.subprocess.Popen') as spawn, patch('runtime.Rpc'), patch('runtime.time.sleep') as sleep, \
+                patch('runtime.process_start', return_value='new-start'):
+            spawn.return_value.poll.return_value = None
+
+            server.start()
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [.01, .01])
+
     def test_standalone_launcher_inherits_capacity_for_more_than_256_open_files(self):
         """CODEX_HOME을 지정한 --no-daemon도 exec 전에 파일 한도를 보완한다."""
         with tempfile.TemporaryDirectory() as directory:
