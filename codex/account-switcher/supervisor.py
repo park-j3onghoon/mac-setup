@@ -249,7 +249,9 @@ def monitor(runtime, profiles, stop, state):
             complete = True
             try:
                 complete = runtime.release_subscriptions()
-                state.pop("release_error", None)
+                # 재시도 시각을 기다리기만 한 호출은 실패 표시를 지우지 않는다. 다시 시도해 놓아야 지운다.
+                if not runtime.release_retries:
+                    state.pop("release_error", None)
             except Exception as error:
                 state["release_error"] = type(error).__name__
                 complete = not (runtime.release_ids or runtime.release_cursor or runtime.release_retries)

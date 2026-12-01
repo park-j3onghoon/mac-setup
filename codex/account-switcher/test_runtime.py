@@ -1156,6 +1156,39 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
         self.assertEqual(state['upgrade_error'], 'UsageUnavailable: The staged Codex server reported a different version')
 
+    def test_cleanup_error_stays_until_the_retried_thread_is_released(self):
+        """구독 정리 재시도를 기다리기만 한 호출은 실패 표시를 지우지 않고, 재시도가 성공해야 지운다."""
+        clock, shown = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1006
+
+        def wait(_):
+            shown.append((clock[0], state.get('release_error')))
+            clock[0] += 2
+
+        def release():
+            if clock[0] == 1000:
+                runtime.release_retries = {'thread': 5}
+                raise RpcRejected('Codex thread/unsubscribe failed')
+            if clock[0] == 1006:
+                runtime.release_retries = {}
+                return True
+            return False
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY, release_ids=[], release_cursor=None,
+                       release_retries={})
+        runtime.select.return_value = True
+        runtime.release_subscriptions.side_effect = release
+        state = {}
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', return_value=({'company': usage(10, 9999, 1000)}, {})), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, state)
+
+        failed = 'RpcRejected'
+        self.assertEqual(shown, [(1000, failed), (1002, failed), (1004, failed), (1006, None)])
+
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
         clock, polled, switched = [1000], [], []
