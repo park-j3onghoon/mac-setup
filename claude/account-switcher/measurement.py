@@ -514,19 +514,20 @@ class Measurement:
         directory = self.state.root / 'measurements'
         if directory.is_symlink():
             raise SwitcherError('Measurement directory must not be a symlink')
-        plan = self.state.load('monitoring')
-        cutoff = now - 30 * 86400
-        if plan.get('status') == 'active':
-            cutoff = min(cutoff, plan['starts_at'])
-        for old in directory.glob('*.jsonl'):
-            if old.is_symlink():
-                continue
+        days = {}
+        for path in directory.glob('*.jsonl'):
             try:
-                written_day = datetime.strptime(old.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                days[path] = datetime.strptime(path.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
             except ValueError:
                 continue
-            if written_day.timestamp() + 86400 <= cutoff:
-                old.unlink(missing_ok=True)
+        # Count the 30 days back from the newest record, so a clock jumping ahead removes nothing at once.
+        cutoff = min(now, max(days.values(), default=now) + 86400) - 30 * 86400
+        plan = self.state.load('monitoring')
+        if plan.get('status') == 'active':
+            cutoff = min(cutoff, plan['starts_at'])
+        for path, written in days.items():
+            if written + 86400 <= cutoff and not path.is_symlink():
+                path.unlink(missing_ok=True)
         self.pruned_day = day
 
 

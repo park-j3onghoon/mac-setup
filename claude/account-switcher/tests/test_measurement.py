@@ -252,6 +252,40 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(summarize(self.state)['windows'], [])
 
 
+class MeasurementRetentionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = State(Path(tmp.name) / 'state')
+        self.directory = self.state.root / 'measurements'
+        self.directory.mkdir()
+        self.meter = Measurement(self.state, Path(tmp.name) / 'projects')
+
+    def write_day(self, at):
+        day = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d')
+        (self.directory / f'{day}.jsonl').write_text('{}\n')
+        return day
+
+    def kept(self):
+        return sorted(path.stem for path in self.directory.glob('*.jsonl'))
+
+    def test_clock_jumping_a_month_ahead_keeps_the_recent_records(self):
+        """시계가 30일 넘게 앞으로 가도 마지막 기록 날짜 기준 30일 안의 측정 기록은 한 주기에 지우지 않는다."""
+        days = [self.write_day(NOW - offset * 86400) for offset in (40, 20, 0)]
+
+        self.meter.prune(NOW + 45 * 86400)
+
+        self.assertEqual(self.kept(), days[1:])
+
+    def test_records_older_than_thirty_days_still_expire(self):
+        """시계가 정상이면 30일 지난 측정 기록은 지금처럼 지운다."""
+        days = [self.write_day(NOW - offset * 86400) for offset in (40, 20, 0)]
+
+        self.meter.prune(NOW)
+
+        self.assertEqual(self.kept(), days[1:])
+
+
 class ObserverTests(unittest.TestCase):
     def test_unchanged_credentials_skip_backup_but_refresh_token_changes_are_saved(self):
         """접근 토큰이 같아도 갱신 토큰 변경은 저장하고 동일한 인증정보의 반복 저장은 생략한다."""
