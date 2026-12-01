@@ -39,6 +39,14 @@ class RecoveryContract(unittest.TestCase):
         self.assertEqual(record(previous, fresh(100))['used_percent'], 100)
         self.assertEqual(record(previous, fresh(111))['used_percent'], 2)
 
+    def test_omitted_window_without_a_known_reset_is_not_held(self):
+        """초기화 시각을 모르는 창이 응답에서 빠지면 그 사용률을 붙잡지 않는다. 붙잡으면 그 계정은 영영 기준 이상이다."""
+        previous = {'windows': {'individual': {'used_percent': 100, 'resets_at': None}}}
+
+        current = record(previous, {'observed_at': 100, 'windows': {}, 'used_percent': 2})
+
+        self.assertEqual(current['used_percent'], 2)
+
     def test_older_concurrent_allowed_sample_does_not_replace_denial(self):
         previous = {'observed_at': 103, 'ordinary_usage_allowed': False, 'windows': {}, 'used_percent': 100}
         current = {'observed_at': 101, 'ordinary_usage_allowed': True, 'windows': {}, 'used_percent': 2}
