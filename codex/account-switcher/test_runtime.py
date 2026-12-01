@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from pathlib import Path
 import resource
@@ -27,11 +28,24 @@ def usage(percent, resets, observed):
     }}}, observed_at=observed)
 
 
+class SynchronousExecutor:
+    """submit이 그 자리에서 실행해 끝난 Future를 돌려준다. 감독의 사용량 조회가 같은 반복에 반영된다."""
+
+    def submit(self, function, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(function(*args, **kwargs))
+        except Exception as error:
+            future.set_exception(error)
+        return future
+
+
 def isolate_supervisor(test):
-    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset)에 따라 달라지지 않게 늘 깨어 있다고 둔다."""
-    awake = patch('supervisor.system_awake', return_value=True)
-    awake.start()
-    test.addCleanup(awake.stop)
+    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset)와 작업 스레드 순서에 따라 달라지지 않게 한다."""
+    for patcher in (patch('supervisor.system_awake', return_value=True),
+                    patch('supervisor.USAGE_LOOKUPS', SynchronousExecutor())):
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 class StateTest(unittest.TestCase):
@@ -926,6 +940,77 @@ class SwitchingTest(unittest.TestCase):
 class MonitorTest(unittest.TestCase):
     def setUp(self):
         isolate_supervisor(self)
+
+    def test_slow_lookup_does_not_hold_up_the_loop(self):
+        """한 계정 조회가 응답하지 않아도 감독 루프는 2초 주기 일을 계속하고, 조회 결과는 도착하면 반영한다."""
+        release, looped, applied = threading.Event(), threading.Event(), threading.Event()
+        clock = [1000]
+        stop = Mock()
+        stop.is_set.side_effect = lambda: applied.is_set() or clock[0] > 100000
+
+        def wait(_):
+            clock[0] += 2
+            if clock[0] >= 1010:
+                looped.set()
+            time.sleep(.001)
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda *_, **__: applied.set() or True
+        fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(*_):
+            release.wait(5)
+            return fresh, {}
+
+        with ThreadPoolExecutor(max_workers=3) as lookups, patch('supervisor.USAGE_LOOKUPS', lookups), \
+             patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}):
+            loop = threading.Thread(target=monitor, args=(runtime, {}, stop, {}))
+            loop.start()
+            try:
+                self.assertTrue(looped.wait(2))
+                self.assertFalse(applied.is_set())
+            finally:
+                release.set()
+                loop.join(5)
+
+        self.assertTrue(applied.is_set())
+
+    def test_request_during_a_lookup_is_answered_by_the_next_lookup(self):
+        """조회 중에 들어온 exec의 즉시 조회 요청에는 진행 중이던 조회가 아니라 끝난 뒤 새로 시작한 조회로 답한다."""
+        clock, started, acknowledged = [1000], [], []
+        lookups = []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1010
+
+        def wait(_):
+            clock[0] += 2
+            if clock[0] in (1006, 1010):
+                lookups[-1].set_result(({'company': usage(10, 9999, clock[0])}, {}))
+
+        def submit(function, *args):
+            started.append(clock[0])
+            lookups.append(Future())
+            return lookups[-1]
+
+        def save(state):
+            acknowledged.append((clock[0], state.get('usage_request_at', 0)))
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        request = Path('usage-request.json')
+        with patch('supervisor.USAGE_LOOKUPS', Mock(submit=submit)), \
+             patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.changed_file', side_effect=lambda path: (
+                 {'requested_at': 1003} if path.name == request.name and clock[0] >= 1003 else {})), \
+             patch('supervisor.save', side_effect=save), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(started, [1000, 1008])
+        self.assertEqual([at for at, request_at in acknowledged if request_at == 1003][0], 1010)
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""

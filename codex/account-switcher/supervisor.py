@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import math
 import os
 import signal
 import subprocess
@@ -26,17 +27,19 @@ IMMEDIATE_REQUEST_SECONDS = 120
 STATE_REFRESH_SECONDS = 240
 # 조회가 이 오류로 실패한 계정은 다시 로그인해야 쓸 수 있다. 다른 실패는 지나갈 수 있어 지금 계정을 유지한다.
 LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
+# 감독 루프가 조회 응답(계정당 최대 20~28초)을 기다리지 않도록 조회는 이 상주 작업자에서 돈다.
+# 조회 한 번(collect)과 그 안의 계정별 조회 두 건이 함께 돌 자리다.
+USAGE_LOOKUPS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='codex-usage')
 
 
 def collect(profiles):
     snapshots, errors = {}, {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {name: pool.submit(profile.usage) for name, profile in profiles.items()}
-        for name, future in futures.items():
-            try:
-                snapshots[name] = future.result()
-            except Exception as error:
-                errors[name] = type(error).__name__
+    futures = {name: USAGE_LOOKUPS.submit(profile.usage) for name, profile in profiles.items()}
+    for name, future in futures.items():
+        try:
+            snapshots[name] = future.result()
+        except Exception as error:
+            errors[name] = type(error).__name__
     identities = [profile.account_id for profile in profiles.values() if profile.account_id is not None]
     if len(identities) != len(set(identities)):
         return {}, {name: 'DuplicateWorkspace' for name in profiles}
@@ -85,6 +88,7 @@ def monitor(runtime, profiles, stop, state):
     retry_switch_at = 0
     idle_retry_delay = 2
     desired = None
+    lookup, lookup_request = None, 0
     check_limited = False
     saved_content = None
     saved_at = 0
@@ -232,11 +236,16 @@ def monitor(runtime, profiles, stop, state):
             next_limit_check = now + 15
         # 다크 웨이크에는 조회와 그 안의 선제 토큰 갱신, 전환을 미룬다. 응답 전에 다시 잠들면 갱신 결과를
         # 잃을 수 있다. 전원 상태를 모르면 깨어 있다고 보지 않는다(Claude 재시작 도우미와 같은 판정).
-        dark = ((now >= next_poll or desired not in (None, runtime.active))
+        dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
                 and not system_awake(unknown=False))
-        if now >= next_poll and not dark:
+        if lookup is None and now >= next_poll and not dark:
+            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles), manual
+            # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
+            next_poll = math.inf
+        if lookup is not None and lookup.done():
+            fresh, errors = lookup.result()
+            lookup = None
             previous_desired = desired
-            fresh, errors = collect(profiles)
             state["errors"] = errors
             state["last_attempt_at"] = time.time()
             existing = state.get('accounts', {})
@@ -248,8 +257,8 @@ def monitor(runtime, profiles, stop, state):
                     prior = usage_history(account, prior, changed_file(RUNTIME / f'direct-usage-{name}.json'))
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
-            if manual > state.get('usage_request_at', 0):
-                state['usage_request_at'] = manual
+            if lookup_request > state.get('usage_request_at', 0):
+                state['usage_request_at'] = lookup_request
                 state['updated_at'] = time.time()
                 save(state)
             reauthentication = sorted(name for name, error in errors.items() if error in LOGIN_UNUSABLE)
@@ -291,8 +300,9 @@ def monitor(runtime, profiles, stop, state):
                 state.pop('preference_immediate', None)
             if desired != previous_desired:
                 retry_switch_at, idle_retry_delay = 0, 2
-            next_poll = time.time() + poll_delay(fresh, runtime.active, history=state.get('accounts', {}),
-                                                 policy=policy)
+            if next_poll:
+                next_poll = time.time() + poll_delay(fresh, runtime.active, history=state.get('accounts', {}),
+                                                     policy=policy)
             state["next_check_at"] = next_poll
             runtime.quota_periods = {name: max((window.get('last_reset_confirmed_at', 0)
                                       for window in known_windows(value)), default=0)
