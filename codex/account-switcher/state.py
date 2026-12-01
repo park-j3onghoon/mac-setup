@@ -130,6 +130,21 @@ def load(path=STATE_FILE):
         return {}
 
 
+def request_usage_check(home, acknowledged=0, *, coalesce=False):
+    path = home / 'usage-request.json'
+    with (home / 'usage-request.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if coalesce:
+            acknowledged = load(home / STATE_FILE.name).get('usage_request_at', 0)
+        previous = max(acknowledged, load(path).get('requested_at', 0))
+        now = time.time()
+        if coalesce and previous > acknowledged and 0 <= now - previous < 15:
+            return previous
+        requested = max(now, math.nextafter(previous, math.inf))
+        save({'requested_at': requested}, path)
+        return requested
+
+
 def read_checkpoint(path):
     """A missing first-run checkpoint is empty. An unreadable existing checkpoint is uncertain."""
     try:

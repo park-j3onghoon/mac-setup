@@ -220,6 +220,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
             patch.object(launcher, 'raise_file_limit'),
             patch.object(launcher, 'load', side_effect=read),
             patch.object(launcher, 'direct_usages', return_value={'company': 5}) as fallback,
+            patch.object(state, 'time', Mock(time=lambda: self.now)),
             patch.object(
                 launcher, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
             ),

@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 import queue
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -274,6 +276,23 @@ class ProxyTest(unittest.TestCase):
 
     def send_server(self, message):
         self.proxy.forward_server(message, json.dumps(message).encode())
+
+    def test_foreground_limit_failure_requests_a_usage_check_and_reaches_the_terminal(self):
+        with tempfile.TemporaryDirectory() as directory, patch('idle.RUNTIME', Path(directory)):
+            failure = {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {
+                'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}}}
+            payload = json.dumps(failure).encode()
+            self.proxy.receive('server', payload)
+            first = state.load(Path(directory) / 'usage-request.json')
+            self.proxy.receive('server', payload)
+
+            self.assertGreater(first.get('requested_at', 0), 0)
+            self.assertEqual(state.load(Path(directory) / 'usage-request.json'), first)
+            self.assertEqual(self.proxy.events.get_nowait()[1], payload)
+
+            state.save({'usage_request_at': first['requested_at']}, Path(directory) / 'account-switcher.json')
+            self.proxy.receive('server', payload)
+            self.assertGreater(state.load(Path(directory) / 'usage-request.json')['requested_at'], first['requested_at'])
 
     def test_draining_rejection_reaches_terminal_and_reports_its_server_once(self):
         """서버가 drain으로 새 턴을 거절하면 응답은 터미널에 그대로 전달하고, 그 서버를 감독에게 한 번만 알린다."""

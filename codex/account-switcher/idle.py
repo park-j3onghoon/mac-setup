@@ -22,7 +22,7 @@ import uuid
 
 from policy import UsageUnavailable
 from runtime import peer_process
-from state import DRAIN_REPORT, save
+from state import DRAIN_REPORT, RUNTIME, request_usage_check, save
 from unix_ws import UnixWebSocket, read_handshake
 
 
@@ -558,6 +558,15 @@ class Proxy:
             return
         params = message.get("params") or {}
         thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
+        if side == 'server' and message.get('method') == 'turn/completed':
+            turn = params.get('turn') or {}
+            if turn.get('status') == 'failed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
+                # The app-server sends this event to the terminal's subscribers. The
+                # supervisor may already have released its subscription to this thread.
+                try:
+                    request_usage_check(RUNTIME, coalesce=True)
+                except OSError:
+                    pass  # Forward the failure even when only the periodic quota check is available.
         if side == 'server' and message.get('method') == 'thread/closed':
             with self.unsubscribe_lock:
                 if thread_id in self.idle.sleeping:
