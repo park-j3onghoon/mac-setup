@@ -12,6 +12,7 @@ from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, R
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
                      ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
                      record_switch, stuck_sessions, switch_pending)
+import refresh
 from storage import State
 from switchcore.cmux import CmuxTerminal
 
@@ -1449,6 +1450,17 @@ class ResumeTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('resume_superseded', []))
 
+    def test_a_draft_holds_the_resume_without_asking_pmset_whether_the_mac_is_awake(self):
+        """입력창에 초안이 있는 동안에는 이어하기를 넣지 못하므로 Mac이 깨어 있는지(pmset)부터 묻지 않는다."""
+        fixture = self.fixture(user_text('작업해 줘'), interruption())
+        drafting = Mock(wraps=FakeRunner(fixture))
+        drafting._mock_wraps.screen_text = screen('❯ 아직 쓰는 중')
+
+        outcome = fixture.restart(drafting).resume()
+
+        self.assertEqual(outcome, 'resume_not_ready')
+        self.assertFalse([call for call in drafting.call_args_list if call.args[0][0] == '/usr/bin/pmset'])
+
     def test_background_work_does_not_hold_back_the_resume_but_an_answer_or_a_draft_does(self):
         """이어하기는 재시작과 달리 백그라운드 작업을 끊지 않아 기다리지 않지만, 응답 중이거나 입력창에 초안이 있으면 넣지 않는다."""
         fixture = self.fixture(user_text('작업해 줘'), interruption())
@@ -1476,18 +1488,18 @@ class StuckSessionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.count = 0
 
-    def found(self, *entries, environment=f'claude CMUX_SURFACE_ID={SURFACE} TERM=xterm',
-              window_open=True, ps_status=0):
-        self.count += 1
-        fixture = SessionFixture(Path(self.tmp.name) / str(self.count))
-        record_switch(fixture.state, SWITCHED_AT)
-        fixture.transcript(*entries)
-
-        def runner(argv, **kwargs):
-            return Mock(returncode=ps_status, stdout='' if ps_status else environment + '\n')
+    def found(self, *entries, environment=f'CMUX_SURFACE_ID={SURFACE} TERM=xterm', window_open=True,
+              ended=False, fixture=None):
+        if fixture is None:
+            self.count += 1
+            fixture = SessionFixture(Path(self.tmp.name) / str(self.count))
+            record_switch(fixture.state, SWITCHED_AT)
+            fixture.transcript(*entries)
+        variables = dict(word.split('=', 1) for word in environment.split())
+        reader = Mock(side_effect=OSError(3, 'No such process')) if ended else Mock(return_value=variables)
         now = SWITCHED_AT + (60 if window_open else REFRESH_WINDOW_SECONDS + 60)
-        with patch('refresh.time.time', return_value=now):
-            return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner)
+        with patch('refresh.time.time', return_value=now), patch('refresh.process_environment', reader):
+            return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock())
 
     def test_switch_scans_every_old_interactive_session_on_its_own_surface(self):
         fixture = SessionFixture(self.tmp.name)
@@ -1502,11 +1514,10 @@ class StuckSessionTests(unittest.TestCase):
             (sessions / f'{pid}.json').write_text(json.dumps(dict(original, pid=pid, sessionId=name,
                                                         kind=kind, startedAt=started * 1000)))
             (project / f'{name}.jsonl').write_text(json.dumps(user_text('work')))
-        def runner(args, **_):
-            pid = args[args.index('-p') + 1]
-            extra = ' CLAUDE_CONFIG_DIR=/custom' if pid == '105' else ''
-            return Mock(returncode=0, stdout=f'claude CMUX_SURFACE_ID=pane-{pid}{extra}')
-        results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), runner, switched_at=SWITCHED_AT)
+        def environment(pid):
+            return dict({'CMUX_SURFACE_ID': f'pane-{pid}'}, **({'CLAUDE_CONFIG_DIR': '/custom'} if pid == 105 else {}))
+        with patch('refresh.process_environment', side_effect=environment):
+            results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
         self.assertCountEqual(results, [(SESSION, 'pane-101', 101, '--switch-helper'),
                                         ('second', 'pane-102', 102, '--switch-helper')])
 
@@ -1525,9 +1536,9 @@ class StuckSessionTests(unittest.TestCase):
             cut += [user_text(RESUME_PROMPT), interruption(uuid=f'e{i + 1}')]
         retried = [user_text('작업해 줘'), limit_error(), user_text(CONTINUE_PROMPT), limit_error()]
         self.assertEqual(self.found(user_text('작업해 줘'), assistant_text('끝났습니다.')), [])
-        outside = 'claude TERM=xterm'
+        outside = 'TERM=xterm'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=outside), [])
-        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
+        managed = f'CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=managed), [])
         inherited = managed.replace('PID=101', 'PID=7')
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=inherited),
@@ -1539,7 +1550,81 @@ class StuckSessionTests(unittest.TestCase):
 
     def test_a_session_whose_process_ended_is_left_out(self):
         """등록 파일이 남아 있어도 프로세스가 끝나 그 환경을 읽지 못하면 뺀다."""
-        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ps_status=1), [])
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ended=True), [])
+
+    def test_a_session_in_tmux_is_left_out_also_outside_a_switch(self):
+        """cmux 창 안의 tmux에서 도는 세션은 창에 다른 tmux 창이 보일 수 있으므로, 전환 분배처럼 1분 점검에서도 뺀다."""
+        environment = f'CMUX_SURFACE_ID={SURFACE} TMUX=/private/tmp/tmux-501/default,1,0'
+
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=environment), [])
+
+    def test_a_switch_reaches_a_session_that_has_no_transcript_yet(self):
+        """전환 직전에 열고 아직 첫 메시지를 보내지 않은 세션(대화 기록 없음)도 이전 계정을 들고 있으므로 전환 분배에 넣는다."""
+        fixture = SessionFixture(self.tmp.name)
+
+        with patch('refresh.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            results = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
+
+        self.assertEqual(results, [(SESSION, SURFACE, 101, '--switch-helper')])
+
+    def test_the_transcript_in_the_project_folder_of_the_session_directory_decides(self):
+        """레지스트리의 작업 폴더로 만든 프로젝트 폴더의 대화 기록을 먼저 본다. 다른 프로젝트 폴더를 모두 훑지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        registry = fixture.home / 'sessions' / '101.json'
+        registry.write_text(json.dumps(dict(json.loads(registry.read_text()), cwd='/Users/test')))
+        other = fixture.home / 'projects' / '-Users-old'
+        other.mkdir()
+        (other / f'{SESSION}.jsonl').write_text(json.dumps(assistant_text('끝났습니다.')) + '\n')
+
+        self.assertEqual(self.found(fixture=fixture), [(SESSION, SURFACE, 101, '--helper')])
+
+    def test_a_cut_turn_is_walked_once_while_its_transcript_stays_the_same(self):
+        """멈춘 세션의 잘린 턴은 대화 기록이 그대로인 동안 1분 점검마다 다시 거꾸로 읽지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+
+        with patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            results = [self.found(fixture=fixture) for _ in range(2)]
+            fixture.note(user_text(RESUME_PROMPT))
+            fixture.note(interruption(uuid='e1'))
+            results.append(self.found(fixture=fixture))
+
+        self.assertEqual(results, [[(SESSION, SURFACE, 101, '--resume')]] * 3)
+        self.assertEqual(walks.call_count, 2)
+
+    def test_a_helper_that_waited_in_vain_leaves_its_stop_to_the_user(self):
+        """창이 지난 한도 멈춤과 끊긴 턴의 도우미가 입력창 초안 때문에 8시간 동안 아무것도 넣지 못하고 끝나면, 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다(전에는 8시간 폴링이 끝없이 되풀이됐다)."""
+        for stop in (dict(limit_error(), uuid='l0'), interruption()):
+            with self.subTest(stop=stop['uuid']):
+                fixture = SessionFixture(Path(self.tmp.name) / stop['uuid'])
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('작업해 줘'), stop)
+                fixture.clock.now = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 60
+                runner = FakeRunner(fixture)
+                runner.screen_text = screen('❯ 아직 쓰는 중')
+                restart = fixture.restart(runner)
+
+                outcome = restart.resume() if stop['uuid'] == 'e0' else restart.run()
+
+                self.assertIn(outcome, ('continuation_deferred', 'resume_not_ready'))
+                self.assertEqual(self.found(fixture=fixture, window_open=False), [])
+
+    def test_a_stop_a_helper_waited_on_in_vain_gets_no_helper_until_it_or_the_switch_changes(self):
+        """창이 지난 한도 멈춤이나 이어하기를 못 넣은 끊김을 8시간 기다리다 끝난 도우미가 있으면, 대화 기록 끝이나 전환이 바뀔 때까지 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='l0'))
+        fixture.state.save('stop-' + refresh.session_key(SESSION),
+                           {'entry': 'l0', 'since': SWITCHED_AT, 'outcome': 'continuation_deferred'})
+
+        skipped = self.found(fixture=fixture, window_open=False)
+        record_switch(fixture.state, SWITCHED_AT + REFRESH_WINDOW_SECONDS)
+        found = self.found(fixture=fixture, window_open=False)
+
+        self.assertEqual((skipped, found), ([], [(SESSION, SURFACE, 101, '--helper')]))
 
 if __name__ == '__main__':
     unittest.main()

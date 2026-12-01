@@ -22,7 +22,7 @@ import subprocess
 import time
 
 from launch_options import relaunch_command
-from macos import Keychain, KeychainError, NativeKeychain, process_arguments, system_awake
+from macos import Keychain, KeychainError, NativeKeychain, process_arguments, process_environment, system_awake
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 
@@ -61,6 +61,9 @@ LOGIN_UNSAVED = 'oauth_refresh_store_refused'
 RESUME_GAP_SECONDS = 30
 RESUME_ATTEMPTS = 3
 RESUME_TOTAL = 10
+STOP_PROMPTS = {'resume': RESUME_PROMPT, 'continue': CONTINUE_PROMPT}
+# The sweep's prompt counts of stopped sessions by transcript size and mtime.
+STOP_COUNTS = 'stop_counts'
 STATE = 'session_refresh'
 # Access tokens last 8 hours (2026-11-16: refreshed at 04:50 and 08:27, expiring at 12:50 and
 # 16:27); after that every session reads the live login on its next request.
@@ -545,45 +548,36 @@ def process_start(pid, runner):
 
 
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
-    """(session id, terminal pane, pid, helper mode) of each live session whose last turn stopped
-    at a limit or an interruption and that a helper can still continue. A turn end starts that
-    helper; this finds a session that stayed stopped after its helper ended (2026-11-25: ai봇
-    stayed at its limit after the restart window passed in its sleep, and an idle session has no
-    next turn)."""
+    """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
+    switch every interactive session started before it, else each one whose last turn stopped at a
+    limit or an interruption that a helper can still continue. A turn end starts that helper; this finds
+    a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
+    restart window passed in its sleep, and an idle session has no next turn)."""
     config_home, now, found, registered = Path(config_home), time.time(), [], set()
+    cache, counted = state.load(STOP_COUNTS) if switched_at is None else {}, {}
     for path in (config_home / 'sessions').glob('*.json'):
         try:
             entry = json.loads(path.read_text())
             session_id, pid = entry['sessionId'], entry['pid']
-            registered.add(session_id)
-            transcript = max((config_home / 'projects').glob(f'*/{session_id}.jsonl'),
-                             key=lambda item: item.stat().st_mtime_ns)
-            last = last_entry(transcript)
-        except (OSError, ValueError, KeyError, TypeError):  # gone, being written, or no transcript
+        except (OSError, ValueError, KeyError, TypeError):  # gone or being written
             continue
+        registered.add(session_id)
         if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
             continue
         try:
-            started = entry.get('startedAt')
-            if switched_at is not None and type(started) in (int, float) and 0 < started < switched_at * 1000:
-                mode = '--helper'
-            elif switched_at is not None:
-                continue
-            elif is_interruption(last):
-                attempts, total = prompt_counts(transcript, RESUME_PROMPT)
-                mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
-            elif is_limit_error(last):
-                # Past the window a continue goes in once; after that only a new switch can help.
-                tried = switch_pending(state, now) is None and prompt_counts(transcript, CONTINUE_PROMPT)[1]
-                mode = None if tried else '--helper'
+            if switched_at is None:
+                transcript = session_transcript(config_home, entry)
+                mode = stop_mode(state, session_id, last_entry(transcript))
             else:
-                mode = None
+                # Only the start time tells which login a session holds: one without a transcript yet
+                # (no message sent) holds the old one too.
+                started = entry.get('startedAt')
+                mode = '--helper' if type(started) in (int, float) and 0 < started < switched_at * 1000 else None
             if not mode:
                 continue
-            environment = process_environment(pid, runner)
-            if any(environment.get(key) for key in ALTERNATE_PROFILE_ENV):
-                continue
-            if switched_at and (environment.get('TMUX') or environment.get('STY')):
+            environment = process_environment(pid)
+            if (any(environment.get(key) for key in ALTERNATE_PROFILE_ENV)
+                    or environment.get('TMUX') or environment.get('STY')):
                 continue
             # A session managed_session.py reopened hands itself over; a separate Claude started
             # from inside it only inherits the variables.
@@ -593,11 +587,58 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
                 continue
             pane = terminal.pane_in(environment)
+            if pane and mode == '--resume':
+                attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
+                mode = mode if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
+            elif pane and switched_at is None and switch_pending(state, now) is None:
+                # Past the window a continue goes in once; after that only a new switch can help.
+                mode = None if stop_counts(cache, counted, session_id, transcript, 'continue')[1] else mode
         except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
             continue
-        if pane:
+        if pane and mode:
             found.append((session_id, pane, pid, '--switch-helper' if switched_at else mode))
-    return found if switched_at else found + relaunches_due(state, registered, now, runner)
+    if switched_at is not None:
+        return found
+    if counted != cache:
+        state.save(STOP_COUNTS, counted)
+    return found + relaunches_due(state, registered, now, runner)
+
+
+def session_transcript(config_home, entry):
+    """The session's transcript: first in the project folder Claude Code names after its directory, else
+    the newest one of the session in any project folder (51 on 2026-12-01)."""
+    projects = Path(config_home) / 'projects'
+    if isinstance(entry.get('cwd'), str):
+        path = projects / re.sub(r'[^A-Za-z0-9]', '-', entry['cwd']) / f"{entry['sessionId']}.jsonl"
+        if path.is_file():
+            return path
+    return max(projects.glob(f"*/{entry['sessionId']}.jsonl"), key=lambda item: item.stat().st_mtime_ns)
+
+
+def stop_mode(state, session_id, last):
+    """The helper for a turn an interruption cut (--resume) or a limit stop (--helper), unless a helper
+    already waited on this very stop in vain and no switch came since."""
+    if is_interruption(last):
+        mode = '--resume'
+    elif is_limit_error(last):
+        mode = '--helper'
+    else:
+        return None
+    gave_up = state.load('stop-' + session_key(session_id))
+    if gave_up and gave_up['entry'] == last.get('uuid') and gave_up['since'] == last_switch(state):
+        return None
+    return mode
+
+
+def stop_counts(cache, counted, session_id, transcript, prompt):
+    """prompt_counts() of the resume or continue prompt, reused while the transcript keeps its size and
+    mtime: the sweep walked a stuck session's cut turn every minute (one of 11.2 MB took 113 ms)."""
+    info = transcript.stat()
+    key = f'{session_id}/{prompt}'
+    stamp = [info.st_size, info.st_mtime_ns]
+    hit = cache.get(key)
+    counted[key] = hit if hit and hit[:2] == stamp else [*stamp, *prompt_counts(transcript, STOP_PROMPTS[prompt])]
+    return counted[key][2:]
 
 
 def relaunches_due(state, registered, now, runner):
@@ -612,14 +653,6 @@ def relaunches_due(state, registered, now, runner):
         elif '+' in process_state(record['shell'], runner)[0]:
             found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
     return found
-
-
-def process_environment(pid, runner=subprocess.run):
-    """A Claude process's environment as ps shows it; empty once the process exited."""
-    result = runner(['/bin/ps', '-E', '-p', str(pid), '-o', 'command='], capture_output=True,
-                    text=True, timeout=5, check=False)
-    words = result.stdout.split() if result.returncode == 0 else []
-    return dict(word.split('=', 1) for word in words if '=' in word)
 
 
 def parent_shell(pid, runner):
@@ -880,11 +913,11 @@ class SelfRestart:
                     raise SessionEnded('user_continued')
             return False
 
-        if not self.wait(awaiting_switch, REFRESH_WINDOW_SECONDS if was_limited else SWITCH_TIMEOUT_SECONDS):
-            return 'no_switch'
-        since = switch_pending(self.state, self.clock())
+        since = None
+        if self.wait(awaiting_switch, REFRESH_WINDOW_SECONDS if was_limited else SWITCH_TIMEOUT_SECONDS):
+            since = switch_pending(self.state, self.clock())
         if since is None:
-            return 'no_switch'
+            return self.gave_up('no_switch') if was_limited else 'no_switch'
         pending = {key: self.last_session[key] for key in ('pid', 'procStart', 'startedAt')}
         pending.update(phase='waiting', since=since, session_id=self.session_id)
         self.state.save(self.receipt, pending)
@@ -948,6 +981,19 @@ class SelfRestart:
         else:
             outcome = 'restarted_continuation_deferred'
         return self.finish(pending, outcome)
+
+    def gave_up(self, outcome):
+        """Keep the stop this helper waited on in vain, so the sweep starts no helper for it again until
+        the transcript ends otherwise or a switch comes (a helper waits up to 8 hours and polls every 30
+        seconds); return outcome."""
+        try:
+            entry = last_entry(self.transcript_path()) or {}
+        except (SessionUnavailable, FileNotFoundError):
+            return outcome
+        if entry.get('uuid'):
+            self.state.save('stop-' + session_key(self.session_id),
+                            {'entry': entry['uuid'], 'since': last_switch(self.state), 'outcome': outcome})
+        return outcome
 
     def finish(self, pending, outcome):
         """Record how the wait for this switch ended, so no later helper takes it for a wait still on."""
@@ -1085,13 +1131,14 @@ class SelfRestart:
                 return 'resume_gave_up'
             if waits_for_login(entry) and not (self.session() and self.login_stored()):
                 return None
-            return entry if system_awake(self.runner, unknown=False) and self.answerable() else None
+            # pmset only once the session waits with an empty prompt (a draft can stay for hours).
+            return entry if self.answerable() and system_awake(self.runner, unknown=False) else None
 
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
         result = self.wait(due, REFRESH_WINDOW_SECONDS)
         if result is None:
-            return self.unready('resume_not_ready')
+            return self.gave_up(self.unready('resume_not_ready'))
         if isinstance(result, str):
             return result
 
@@ -1172,7 +1219,7 @@ class SelfRestart:
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
         if not self.wait(lambda: self.ready() or self.stalled(), REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS):
-            return self.unready('continuation_deferred')
+            return self.gave_up(self.unready('continuation_deferred'))
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
             return outcome
         return 'continuation_deferred'

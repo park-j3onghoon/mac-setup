@@ -2,6 +2,7 @@
 
 import ctypes as C
 import getpass
+import itertools
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,18 @@ def system_awake(runner=subprocess.run, *, unknown=True):
 
 def process_arguments(pid):
     """Another process's argv word for word; ps joins the words with spaces."""
+    return process_strings(pid)[0]
+
+
+def process_environment(pid):
+    """Another process's environment variable by variable. `ps -E` joins argv and the environment with
+    spaces, so an argument or a value with 「KEY=」 in it read as a variable (2026-12-01: NODE_OPTIONS
+    gave a key 「--max-old-space-size」)."""
+    return dict(word.split('=', 1) for word in process_strings(pid)[1] if '=' in word)
+
+
+def process_strings(pid):
+    """(argv, environment) of another process from sysctl KERN_PROCARGS2, without starting ps."""
     libc = C.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     mib = (C.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
     size = C.c_size_t()
@@ -55,10 +68,12 @@ def process_arguments(pid):
     data = C.create_string_buffer(size.value)
     if libc.sysctl(mib, 3, data, C.byref(size), None, 0):
         raise OSError(C.get_errno(), f'Process arguments unreadable: pid={pid}')
-    # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated.
+    # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated; an
+    # empty string ends the environment.
     raw = data.raw[:size.value]
-    words = raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')
-    return [os.fsdecode(word) for word in words[:int.from_bytes(raw[:4], sys.byteorder)]]
+    words = [os.fsdecode(word) for word in raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    return words[:argc], list(itertools.takewhile(bool, words[argc:]))
 
 
 class DictionaryKeyCallbacks(C.Structure):
