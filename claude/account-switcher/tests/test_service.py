@@ -372,6 +372,30 @@ class ServiceTests(unittest.TestCase):
                          ('work@example.com', 'active_blocked', True))
         self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
 
+    def test_verified_login_is_read_once_per_poll(self):
+        """지금 로그인의 신원이 이미 확인돼 있으면 주기마다 로그인을 한 번만 읽고 그 잠금 안에서 저장본까지 맞춘다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], expiresAt=(NOW + 9 * 3600) * 1000)
+        read = app.live.read
+        app.live.read = Mock(side_effect=read)
+
+        app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(app.live.read.call_count, 1)
+        self.assertEqual(app.vault.read('personal@example.com')['oauth']['expiresAt'], (NOW + 9 * 3600) * 1000)
+
+    def test_unchanged_claude_config_is_not_parsed_again(self):
+        """~/.claude.json 바이트가 지난 읽기와 같으면 다시 파싱하지 않는다(291KB, 잠금 안에서 읽는다)."""
+        app = self.app
+        app.live.read()
+
+        with patch('storage.json.loads', side_effect=AssertionError('parsed again')):
+            _, account = app.live.read()
+
+        self.assertEqual(account['emailAddress'], 'personal@example.com')
+
     def test_runtime_records_each_decision_without_a_second_report_file(self):
         """주기의 결정 이유와 교체 여부는 runtime.json에만 남기고, 같은 내용을 담던 last_report.json은 쓰지 않는다."""
         app = self.app

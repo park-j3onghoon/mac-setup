@@ -174,12 +174,17 @@ class Switcher:
         generation = [bundle['oauth'].get(k) for k in ('accessToken', 'refreshToken')]
         return 'verified-owner-' + str(role), oauth_generation([identity, generation])
 
+    def identity_verified(self, bundle):
+        """Whether the profile check already confirmed this token generation for this account."""
+        return (getattr(self, '_verified_identities', {}).get(bundle['account'].get('emailAddress'))
+                == self.ownership_record(bundle)[1])
+
     def verify_identity(self, bundle, now=None):
         account = bundle['account']
+        if self.identity_verified(bundle):
+            return
         cache = getattr(self, '_verified_identities', {})
         record, identity = self.ownership_record(bundle)
-        if cache.get(account.get('emailAddress')) == identity:
-            return
         actual = self.request_metadata(self.account_key(account.get('emailAddress')),
                                        'profile', now, self.api.profile, bundle['oauth'])
         if not matches_identity(account, actual):
@@ -591,15 +596,20 @@ class Switcher:
             runtime = self.state.load('runtime')
         elif self.vault.read('__transaction__') is not None:
             raise SwitcherError('A pending swap needs recovery; run once --apply')
+        roster = self.state.load('roster')
+        enrolled = all(roster.get(e, {}).get('registered') for e in self.accounts)
         with self.live.locked():
             blob, account = self.live.read()
-        email = self.account_key(account['emailAddress'])
+            email = self.account_key(account['emailAddress'])
+            active = {'oauth': blob['claudeAiOauth'], 'account': account}
+            # A login verified before needs no network, so its backup follows this read under the same locks.
+            backed_up = apply and enrolled and email in self.accounts and self.identity_verified(active)
+            if backed_up:
+                self.backup_active(email, active)
         if email not in self.accounts:
             raise SwitcherError('Current Claude login is outside the configured account roster')
-        roster = self.state.load('roster')
-        if apply and any(not roster.get(e, {}).get('registered') for e in self.accounts):
+        if apply and not enrolled:
             raise SwitcherError('Enroll both accounts before enabling automatic switching')
-        active = {'oauth': blob['claudeAiOauth'], 'account': account}
         active_error = None
         try:
             if not active['oauth'].get('accessToken'):
@@ -607,7 +617,7 @@ class Switcher:
             self.verify_identity(active, clock())
         except (ApiError, EmptyLogin) as error:
             active_error = error
-        if apply and active_error is None:
+        if apply and active_error is None and not backed_up:
             # Capture Claude's latest token generation, never a startup-time copy.
             with self.live.locked():
                 latest, identity = self.live.read()

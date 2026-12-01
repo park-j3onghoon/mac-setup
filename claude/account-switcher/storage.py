@@ -1,6 +1,7 @@
 """Private non-secret state and Claude Code's existing directory-lock protocol."""
 
 from contextlib import contextmanager, ExitStack
+import copy
 import ctypes
 import errno
 import fcntl
@@ -342,6 +343,7 @@ class LiveClaude:
         self.home = Path(config_home).expanduser().resolve()
         self.config = Path(config_path).expanduser().resolve()
         self.vault = vault
+        self.parsed_config = (None, None)  # the last ~/.claude.json bytes read and their oauthAccount
 
     def locks(self):
         return [self.home / '.oauth_refresh.lock', Path(str(self.home) + '.lock'), Path(str(self.config) + '.lock')]
@@ -364,11 +366,21 @@ class LiveClaude:
         blob = self.vault.read_active()
         if not isinstance(blob, dict) or not isinstance(blob.get('claudeAiOauth'), dict):
             raise SwitcherError('Default Claude subscription login was not found')
-        config = read_json(self.config)
-        account = config.get('oauthAccount')
+        account = self.account()
         if not isinstance(account, dict) or not account.get('emailAddress'):
             raise SwitcherError('Default Claude account identity is missing')
         return blob, account
+
+    def account(self):
+        """oauthAccount of ~/.claude.json, parsed again only when the file's bytes changed: callers read it
+        under Claude's locks, and the file held 291 KB on 2026-12-01."""
+        raw = self.config.read_bytes()
+        if raw != self.parsed_config[0]:
+            config = json.loads(raw)
+            if not isinstance(config, dict):
+                raise SwitcherError(f'Expected a JSON object: {self.config.name}')
+            self.parsed_config = (raw, config.get('oauthAccount'))
+        return copy.deepcopy(self.parsed_config[1])
 
     def write_account(self, account):
         config = read_json(self.config)
