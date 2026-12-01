@@ -688,6 +688,24 @@ class ServiceTests(unittest.TestCase):
         # then
         self.assertEqual(delay, 12)
 
+    def test_unreadable_account_past_its_reset_is_retried_soon_only_once(self):
+        """읽지 못하는 계정의 마지막 사용량에 지난 초기화가 있으면, 그 초기화 뒤 한 번 읽어 본 다음에는 정상 간격으로 돌아간다."""
+        app = self.app
+        later = NOW + 86400
+        for sampled_at, expected in ((NOW - 100, 60), (NOW, 540)):
+            with self.subTest(sampled_at=sampled_at):
+                app.state.save('runtime', {
+                    'active': 'work@example.com', 'sampled_at': sampled_at,
+                    'errors': {'personal@example.com': 'http_400'},
+                    'usage': {'work@example.com': {'checked_at': sampled_at,
+                                                   'windows': [{'percent': 20, 'resets_at': later}]},
+                              'personal@example.com': {'checked_at': NOW - 7 * 3600, 'stale': True,
+                                                       'windows': [{'percent': 90, 'resets_at': NOW - 10}]}}})
+
+                delay = app.next_delay(NOW)
+
+                self.assertEqual(delay, expected)
+
     def test_poll_interval_uses_the_active_account_usage(self):
         """다음 조회 시각은 지금 쓰는 계정의 사용률로 정한다. 쓰지 않는 계정이 기준에 가까워도 앞당기지 않는다."""
         # given

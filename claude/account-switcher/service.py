@@ -724,12 +724,16 @@ class Switcher:
         if (runtime.get('target') and runtime['target'] != runtime.get('active')
                 and runtime.get('settle_until', 0) > now):
             wake = min(wake, runtime['settle_until'])
+        # A reset no cycle has sampled since calls for one early lookup; an account that stays unreadable
+        # (stale) after that waits the ordinary interval.
+        sampled_at = runtime.get('sampled_at', runtime.get('observed_at', 0))
         for usage in runtime.get('usage', {}).values():
             for window in usage.get('windows', []):
                 reset = window.get('resets_at')
                 if isinstance(reset, (int, float)) and reset > now:
                     wake = min(wake, reset + 2)
-                elif isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset:
+                elif (isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset
+                      and sampled_at <= reset):
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
         deadlines = [limits.get(key, {}).get('usage', 0) for key in self.accounts]
