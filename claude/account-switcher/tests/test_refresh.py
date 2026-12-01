@@ -1805,6 +1805,35 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
         self.assertGreaterEqual(fixture.clock(), opened)
 
+    def test_a_pmset_that_answers_nothing_holds_the_resume_only_a_minute_of_awake_time(self):
+        """pmset 출력이 바뀌거나 계속 실패해 깨어 있는지 알 수 없어도 이어하기를 끝까지 막지 않는다. 깨어 있는 시간으로 1분이 지나면 넣고, 그사이 잠들었다 깨면 다시 센다."""
+        fixture = self.fixture(user_text('작업해 줘'), tool_call(), interruption())
+        normal = FakeRunner(fixture)
+        normal.screen_text = screen('❯\u00a0Resend your message to try again')
+        started = fixture.clock()
+        # 55 awake seconds of unknown answers, then a 10-minute sleep: wall time runs, awake time does not.
+        slept_at = started + RESUME_GAP_SECONDS + 55
+        typed_at = []
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/pmset':
+                return Mock(returncode=0, stdout='Power state: a format this code does not read\n')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        def awake_time(wall=None):
+            wall = fixture.clock() if wall is None else wall
+            return wall if wall < slept_at else max(slept_at, wall - 600)
+
+        terminal = CmuxTerminal(runner=runner, path='/usr/local/bin/cmux')
+        restart = SelfRestart(fixture.state, fixture.home, SESSION, SURFACE, terminal, runner,
+                              sleep=fixture.clock.sleep, clock=fixture.clock, monotonic=awake_time)
+        outcome = restart.resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertGreaterEqual(awake_time(typed_at[0]) - awake_time(slept_at + 600), refresh.UNKNOWN_POWER_SECONDS)
+
     def test_the_try_comes_30_seconds_after_the_error(self):
         """오류가 난 뒤 30초가 지나야 넣는다."""
         fixture = self.fixture(user_text('작업해 줘'), interruption('connection_failed'))

@@ -120,6 +120,10 @@ WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 # bash and sh have no such key, so only a session started from zsh is relaunched.
 RELAUNCH_SHELL = 'zsh'
 KEEP_SHELL_DRAFT = '\x1bq'
+# A pmset that keeps giving no usable answer (its output changed, or it fails) must not hold a resume for the
+# whole window: once no answer has lasted this much awake time since the Mac last woke, it counts as awake.
+# A lid-closed maintenance wake lasts 2 to 45 seconds, so it still waits.
+UNKNOWN_POWER_SECONDS = 60
 
 
 def shell_keys(command):
@@ -992,6 +996,7 @@ class SelfRestart:
         self.registry_hint = None
         self.ancestors = None
         self.first_lookup = self.monotonic()
+        self.unknown_power = None  # (awake time of the first unknown answer since the last wake, last wall, last awake)
         self.last_resumed = None
         self.last_failure = None
         self.confirmed = {}
@@ -1383,7 +1388,6 @@ class SelfRestart:
             return f'session_ended:{ended}'
 
     def _resume(self):
-        from macos import system_awake
         # The hook starts this helper as the turn fails, before Claude Code writes the error
         # entry (2026-11-24 11:17: the transcript still ended with the prompt), so look later.
         self.sleep(RESUME_GAP_SECONDS)
@@ -1411,7 +1415,7 @@ class SelfRestart:
             if waits_for_login(entry) and not (self.session() and self.login_stored()):
                 return None
             # pmset only once the session waits with an empty prompt (a draft can stay for hours).
-            return entry if self.answerable() and system_awake(self.runner, unknown=False) else None
+            return entry if self.answerable() and self.awake() else None
 
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
@@ -1429,6 +1433,22 @@ class SelfRestart:
             self.last_resumed = result
             return 'resumed'
         return 'resume_not_ready'
+
+    def awake(self):
+        """Whether the Mac is fully awake for a resume; an unknown pmset answer counts as asleep until it has
+        lasted UNKNOWN_POWER_SECONDS of awake time since the Mac last woke."""
+        from macos import system_awake
+        state = system_awake(self.runner, unknown=None)
+        if state is not None:
+            self.unknown_power = None
+            return state
+        wall, awake = self.clock(), self.monotonic()
+        first, last_wall, last_awake = self.unknown_power or (awake, wall, awake)
+        # time.monotonic stops in sleep, so wall time running ahead of it means the Mac slept since the last look.
+        if (wall - last_wall) - (awake - last_awake) > WAIT_STEP_SECONDS:
+            first = awake
+        self.unknown_power = (first, wall, awake)
+        return awake - first >= UNKNOWN_POWER_SECONDS
 
     def transcript_path(self):
         """The hook's transcript, else the newest one of this session."""
