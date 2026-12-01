@@ -22,6 +22,10 @@ DEFAULT_POLICY_NAME = 'priority'
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 
 
+class EmptyLogin(SwitcherError):
+    """Claude Code emptied the active login's access token after its refresh was refused."""
+
+
 def matches_identity(account, actual):
     return (email_key(actual.get('email')) == email_key(account.get('emailAddress'))
             and actual.get('uuid') == account.get('accountUuid')
@@ -173,6 +177,7 @@ class Switcher:
             blob, account = self.live.read()
         if self.account_key(account['emailAddress']) != expected_email:
             raise SwitcherError(f'Log into the expected account first: {expected_email}')
+        fingerprint(blob['claudeAiOauth'])
         bundle = {'oauth': blob['claudeAiOauth'], 'account': account}
         if not refresh_generation(bundle):
             raise SwitcherError('Current login has no refresh token; authorize it before enrollment')
@@ -278,15 +283,16 @@ class Switcher:
                 raise SwitcherError('Login changed before inactive refresh; retry later')
             live = (self.vault.read_active_for_measurement() if measurement else self.vault.read_active())
             known = self.vault.read(current_email)
-            if (not isinstance(live, dict) or not isinstance(live.get('claudeAiOauth'), dict)
-                    or not known or fingerprint(live['claudeAiOauth']) != fingerprint(known['oauth'])):
+            oauth = live.get('claudeAiOauth') if isinstance(live, dict) else None
+            # An emptied login (EmptyLogin) holds no access token that could be this account's.
+            if (not isinstance(oauth, dict) or not known
+                    or (oauth.get('accessToken') and oauth['accessToken'] != known['oauth'].get('accessToken'))):
                 raise SwitcherError('Live token generation changed before inactive refresh; retry later')
             current = self.vault.read(email)
             if current != bundle:
                 raise SwitcherError('Saved token changed before inactive refresh; retry later')
-            if (fingerprint(live['claudeAiOauth']) == fingerprint(current['oauth'])
-                    or (live['claudeAiOauth'].get('refreshToken') and
-                        live['claudeAiOauth']['refreshToken'] == current['oauth'].get('refreshToken'))):
+            if any(oauth.get(key) and oauth[key] == current['oauth'].get(key)
+                   for key in ('accessToken', 'refreshToken')):
                 raise SwitcherError('Active and inactive credentials overlap; verify enrollment')
             return self._rotate(email, current, now)
 
@@ -356,7 +362,7 @@ class Switcher:
         if self.account_key(account['emailAddress']) not in {self.account_key(entry['emailAddress']) for entry in allowed}:
             raise SwitcherError('Pending swap found a different login; manual recovery required')
         recovered = next((entry['account'] for entry in (after, before)
-                          if fingerprint(oauth) == fingerprint(entry['oauth'])), None)
+                          if oauth.get('accessToken') == entry['oauth'].get('accessToken')), None)
         identity_changed = (recovered is not None
                             and self.account_key(account['emailAddress']) == self.account_key(recovered['emailAddress'])
                             and (account.get('accountUuid'), account.get('organizationUuid')) !=
@@ -426,7 +432,7 @@ class Switcher:
             blob, account = self.live.read()
             if (any(account.get(key) != expected['account'].get(key)
                     for key in ('emailAddress', 'accountUuid', 'organizationUuid'))
-                    or fingerprint(blob['claudeAiOauth']) != fingerprint(expected['oauth'])):
+                    or blob['claudeAiOauth'].get('accessToken') != expected['oauth'].get('accessToken')):
                 raise SwitcherError('Live login changed during preflight; retry on the next poll')
             before = {'oauth': blob['claudeAiOauth'], 'account': account}
             outgoing = self.account_key(account['emailAddress'])
@@ -464,17 +470,19 @@ class Switcher:
 
     def rollback_swap(self, before, target):
         current_blob, current_account = self.live.read()
-        current_fp = fingerprint(current_blob['claudeAiOauth'])
-        if (current_fp == fingerprint(target['oauth'])
+        current = current_blob['claudeAiOauth'].get('accessToken')
+        if (current == target['oauth'].get('accessToken')
                 and self.account_key(current_account['emailAddress']) in self.accounts):
             self.vault.write_active(dict(current_blob, claudeAiOauth=before['oauth']))
             self.live.write_account(before['account'])
             self.vault.delete('__transaction__')
-        elif current_fp == fingerprint(before['oauth']) and current_account == before['account']:
+        elif current == before['oauth'].get('accessToken') and current_account == before['account']:
             self.vault.delete('__transaction__')
 
     def backup_active(self, email, bundle):
-        if refresh_generation(bundle) and self.vault.read(email) != bundle:
+        # An emptied login would replace the last renewable copy with one no request can use.
+        if (bundle['oauth'].get('accessToken') and refresh_generation(bundle)
+                and self.vault.read(email) != bundle):
             self.vault.write(email, bundle)
 
     def ensure_writer_enabled(self):
@@ -523,8 +531,10 @@ class Switcher:
         active = {'oauth': blob['claudeAiOauth'], 'account': account}
         active_error = None
         try:
+            if not active['oauth'].get('accessToken'):
+                raise EmptyLogin('Claude Code emptied the active login; /login or a switch replaces it')
             self.verify_identity(active, now)
-        except ApiError as error:
+        except (ApiError, EmptyLogin) as error:
             active_error = error
         if apply and active_error is None:
             # Capture Claude's latest token generation, never a startup-time copy.
@@ -583,6 +593,8 @@ class Switcher:
                 if exc.oauth_error:
                     oauth_errors[candidate] = exc.oauth_error
                 errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'
+            except EmptyLogin:
+                errors[candidate] = 'login_empty'
             except RetryLater:
                 errors[candidate] = 'inactive_token_needs_refresh'
             except SwitcherError:
@@ -597,14 +609,18 @@ class Switcher:
         decision = policy.choose((first, fallback), email, readings, now)
         if active_error is not None:
             other = next(key for key in self.accounts if key != email)
-            if (active_error.status == 401 and preferred in (None, other) and self.vault.read(email) == active
+            replaceable = (isinstance(active_error, EmptyLogin)
+                           or (active_error.status == 401 and self.vault.read(email) == active))
+            if (replaceable and preferred in (None, other)
                     and other in readings and policy.available(readings[other], now)):
                 decision = Decision(other, 'active_reauthentication_required')
             else:
                 decision = Decision(None, 'active_authentication_unverified')
         if apply and not preferred and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
             raise SwitcherError('Fallback account ownership could not be verified')
-        reauth = [name for name, error in oauth_errors.items() if error in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')]
+        reauth = [name for name in self.accounts
+                  if oauth_errors.get(name) in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')
+                  or errors.get(name) == 'login_empty']
         report = {'observed_at': now, 'active': email, 'target': decision.target,
                   'reauthentication_required': reauth,
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,

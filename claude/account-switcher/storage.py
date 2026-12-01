@@ -278,6 +278,8 @@ class LiveClaude:
             yield
 
     def read(self):
+        """The login item and account. The access token may be empty: Claude Code 2.1.332 empties it
+        when the server refuses its refresh token, until the next /login."""
         blob = self.vault.read_active()
         if not isinstance(blob, dict) or not isinstance(blob.get('claudeAiOauth'), dict):
             raise SwitcherError('Default Claude subscription login was not found')
@@ -285,7 +287,6 @@ class LiveClaude:
         account = config.get('oauthAccount')
         if not isinstance(account, dict) or not account.get('emailAddress'):
             raise SwitcherError('Default Claude account identity is missing')
-        fingerprint(blob['claudeAiOauth'])
         return blob, account
 
     def write_account(self, account):

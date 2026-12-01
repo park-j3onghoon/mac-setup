@@ -171,6 +171,60 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.app = make_app(self.directory.name)
 
+    def test_emptied_login_is_replaced_by_the_other_saved_account(self):
+        """Claude Code가 갱신을 거절당해 기본 로그인의 접근 토큰을 비우면, 다른 계정이 이번 주기에 여유가 확인될 때 그 저장 로그인을 넣는다."""
+        app = self.app
+        saved = app.vault.read('personal@example.com')
+        app.vault.active['claudeAiOauth'] = dict(saved['oauth'], accessToken='')
+        app.api.percent['token-personal'] = 10
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'active_reauthentication_required', True))
+        self.assertEqual(app.vault.active['claudeAiOauth'], app.vault.read('work@example.com')['oauth'])
+        self.assertEqual(app.vault.active['mcpOAuth'], {'keep': 'independent-connector-secret'})
+        self.assertEqual(app.vault.read('personal@example.com'), saved)
+
+    def test_emptied_login_without_another_account_is_reported(self):
+        """비운 로그인을 대신할 계정이 없으면(고정이나 한도) 주기를 실패로 끝내지 않고 그 상태를 남긴다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        app.api.percent['token-work'] = 99
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['switched']), (None, False))
+        self.assertEqual(report['errors']['personal@example.com'], 'login_empty')
+        self.assertEqual(app.state.load('runtime')['reauthentication_required'], ['personal@example.com'])
+        self.assertEqual(app.vault.active_writes, 0)
+
+    def test_expired_other_login_is_renewed_while_the_active_login_is_empty(self):
+        """비운 기본 로그인에는 다른 계정과 겹칠 토큰이 없으니, 만료된 다른 계정 저장 로그인을 갱신해 그 계정으로 넘긴다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((app.api.refreshes, report['switched']), (1, True))
+        self.assertEqual(app.vault.active['claudeAiOauth']['refreshToken'], 'rotated-refresh-token')
+
+    def test_interrupted_replacement_of_an_emptied_login_is_recovered(self):
+        """비운 로그인을 바꾸다 프로세스가 죽어도 다음 실행이 교체를 마무리한다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        app.vault.crash_after_write = True
+        with self.assertRaises(KeyboardInterrupt):
+            app.tick(apply=True, now=NOW)
+
+        app.recover()
+
+        self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
+        self.assertIsNone(app.vault.read('__transaction__'))
+
     def test_dark_wake_defers_the_inactive_token_refresh(self):
         """다크 웨이크에서는 갱신 요청이 응답 전에 끊겨 재로그인이 필요해질 수 있어, 만료된 비활성 계정 토큰을 완전히 깬 뒤에 갱신한다."""
         app = self.app
