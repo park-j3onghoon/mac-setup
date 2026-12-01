@@ -193,12 +193,12 @@ def input_ready(screen):
     footer = [line.strip() for line in lines[i + 2:] if line.strip()]
     # The current input box ends the screen with its mode line, below notices such as a usage-limit
     # wait in varying words (2026-11-23) and the workspace name. A dialog below the mode line means
-    # the input border belongs to an older screen. Status items after the mode come and go with
-    # Claude Code versions (2.1.332: 「PR #947」, 「1 shell」); only 「esc to interrupt」 means
-    # the session is still answering.
+    # the input border belongs to an older screen. The default mode shows no mode but 「? for
+    # shortcuts」 (2.1.333). Status items after the mode come and go with Claude Code versions
+    # (2.1.332: 「PR #947」, 「1 shell」); only 「esc to interrupt」 means the session is still answering.
     return not footer or bool(re.fullmatch(
-        r'(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
-        r'(?: \(shift\+tab to cycle\))?(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
+        r'(?:(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
+        r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
 
 
 def offers_stop_tasks(screen):

@@ -432,6 +432,13 @@ class InputReadyTests(unittest.TestCase):
 
             self.assertTrue(ready, footer)
 
+    def test_the_default_mode_line_is_an_empty_input_box_too(self):
+        """기본 모드(shift+tab으로 돌리거나 다른 --permission-mode로 띄운 세션)는 모드 기호 대신 「? for shortcuts」를 쓴다. 이 줄도 빈 입력창으로 보고, 응답 중 표시가 붙으면 보지 않는다."""
+        for footer, ready in (('  ? for shortcuts', True), ('  ? for shortcuts · ← 2 agents', True),
+                              ('  ? for shortcuts · esc to interrupt', False)):
+            with self.subTest(footer=footer):
+                self.assertEqual(input_ready(screen(footer=footer)), ready)
+
     def test_a_session_still_answering_is_not_an_empty_input_box(self):
         """응답 중인 세션은 상태줄에 「esc to interrupt」가 붙으므로 입력창이 비어 있어도 넣지 않는다."""
         for footer in ('  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents',
