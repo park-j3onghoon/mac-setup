@@ -3,8 +3,8 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from macos import (ITEM_NOT_FOUND, Keychain, KeychainDenied, KeychainError, SavedCredentialDenied,
-                   SavedCredentialError, Vault, process_arguments)
+from macos import (ITEM_NOT_FOUND, Keychain, KeychainDenied, KeychainError, NativeKeychain,
+                   SavedCredentialDenied, SavedCredentialError, Vault, process_arguments, system_awake)
 
 
 class ProcessArgumentsTests(unittest.TestCase):
@@ -40,6 +40,22 @@ class FakeSecurity:
             del self.items[key]
             return Mock(returncode=0)
         return Mock(returncode=0, stdout=self.items[key])
+
+
+class ChildProcessTests(unittest.TestCase):
+    def test_security_and_pmset_are_spawned_without_forking_the_service(self):
+        """security와 pmset은 close_fds=False로 실행한다. 3.14 subprocess는 macOS에서 그래야 서비스를 fork하지 않고
+        posix_spawn하며, Python이 연 fd는 PEP 446에 따라 상속되지 않는다."""
+        security = FakeSecurity()
+        native = NativeKeychain(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture', security)
+        pmset = Mock(return_value=Mock(returncode=0, stdout='Current System Capabilities are: CPU Graphics'))
+
+        native.write_item({'claudeAiOauth': {'accessToken': 'fixture-token'}})
+        native.delete()
+        system_awake(pmset)
+
+        self.assertEqual([kwargs.get('close_fds') for _, kwargs in security.calls], [False, False, False])
+        self.assertIs(pmset.call_args.kwargs['close_fds'], False)
 
 
 class SavedLoginAccessTests(unittest.TestCase):

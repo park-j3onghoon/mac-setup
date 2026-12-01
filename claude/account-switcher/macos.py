@@ -47,7 +47,7 @@ def system_awake(runner=subprocess.run, *, unknown=True):
     """False in a dark wake: a lid-closed maintenance wake runs without graphics."""
     try:
         result = runner(['/usr/bin/pmset', '-g', 'systemstate'], capture_output=True, text=True,
-                        timeout=5, check=False)
+                        timeout=5, check=False, close_fds=False)
     except (OSError, subprocess.SubprocessError):
         return unknown
     prefix = 'Current System Capabilities are:'
@@ -361,6 +361,10 @@ class NativeKeychain:
     password on each read. On 2026-11-13 11:23 a /usr/bin/ruby writer left only
     "apple:" (securityd: "ACL partition mismatch: client apple-tool:"), which caused
     a prompt storm. Writing through /usr/bin/security keeps "apple-tool:".
+
+    Every run passes close_fds=False: macOS has no POSIX_SPAWN_CLOSEFROM, so Python otherwise forks this
+    process instead of posix_spawn (9.31 ms against 5.08 ms in the background, 12-01), and descriptors
+    Python opens are not inherited anyway (PEP 446).
     """
 
     def __init__(self, keychain, username, runner=None, *, service=None):
@@ -389,7 +393,7 @@ class NativeKeychain:
             result = self.runner([SECURITY, 'find-generic-password',
                                   '-s', self.service, '-a', self.username, '-w'],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
-                                 check=False)
+                                 check=False, close_fds=False)
             if result.returncode == ITEM_NOT_FOUND:
                 return None
             if result.returncode:
@@ -408,7 +412,8 @@ class NativeKeychain:
         try:
             self.require_unlocked()
             result = self.runner([SECURITY, 'delete-generic-password', '-s', self.service, '-a', self.username],
-                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+                                 close_fds=False)
         except (OSError, subprocess.SubprocessError):
             raise KeychainError('Keychain delete through security failed') from None
         if result.returncode not in (0, ITEM_NOT_FOUND):
@@ -430,13 +435,13 @@ class NativeKeychain:
                        f'-s "{self.service}" -X "{data}"\n')
             if len(command) <= SECURITY_STDIN_LIMIT:
                 result = self.runner([SECURITY, '-i'], input=command.encode(),
-                                     capture_output=True, timeout=5, check=False)
+                                     capture_output=True, timeout=5, check=False, close_fds=False)
             else:
                 # Same fallback as Claude Code: `security -i` cannot read a longer line.
                 result = self.runner([SECURITY, 'add-generic-password', '-U', '-a', self.username,
                                       '-s', self.service, '-X', data],
                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
-                                     check=False)
+                                     check=False, close_fds=False)
             if result.returncode:
                 self.require_unlocked()
                 raise KeychainError('Native Claude credential update failed')
