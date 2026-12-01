@@ -29,9 +29,9 @@ def restart_stub(limited=False, needed=False, interrupted=False):
 
 class HookTests(unittest.TestCase):
     def test_the_hook_loads_no_network_or_service_modules(self):
-        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드를 불러오지 않는다."""
+        """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드, OpenSSL을 싣는 hashlib, 인터페이스 선언에만 쓰는 typing을 불러오지 않는다."""
         script = ('import sys, refresh_hook; '
-                  'print(sorted(m for m in ("http.client", "ssl", "service") if m in sys.modules))')
+                  'print(sorted(m for m in ("http.client", "ssl", "service", "_hashlib", "typing") if m in sys.modules))')
 
         result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True,
                                 cwd=Path(__file__).resolve().parents[1], check=True, timeout=30)

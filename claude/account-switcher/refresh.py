@@ -13,7 +13,6 @@ import contextlib
 from datetime import datetime
 import functools
 import getpass
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,13 @@ import re
 import shlex
 import subprocess
 import time
+
+# The built-in SHA-256 names state files like hashlib does without loading OpenSSL, which cost about
+# 3 ms at every turn end (2026-12-01, Python 3.10 and 3.14).
+try:
+    from _sha2 import sha256  # Python 3.12+
+except ImportError:
+    from _sha256 import sha256  # Python 3.10, 3.11
 
 from launch_options import relaunch_command
 from macos import Keychain, KeychainError, NativeKeychain, process_arguments, process_environment, system_awake
@@ -162,12 +168,12 @@ def record_switch(state, switched_at, generation=None):
 
 
 def receipt_name(session_id, pane):
-    return 'handoff-' + hashlib.sha256(f'{session_id}/{pane}'.encode()).hexdigest()[:32]
+    return 'handoff-' + sha256(f'{session_id}/{pane}'.encode()).hexdigest()[:32]
 
 
 def session_key(session_id):
     """The part of a session's state file names that stands for it, whichever pane it is in."""
-    return hashlib.sha256(session_id.encode()).hexdigest()[:32]
+    return sha256(session_id.encode()).hexdigest()[:32]
 
 
 def note_turn_end(state, session_id, payload, now):
@@ -757,7 +763,7 @@ def process_children(runner):
     for line in result.stdout.splitlines():
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append((int(parts[0]), Path(parts[2]).name))
+            children.setdefault(int(parts[1]), []).append((int(parts[0]), parts[2].rpartition('/')[2]))
     return children
 
 
@@ -957,11 +963,9 @@ class SelfRestart:
         """This pane's receipt while it waits for the latest switch. A helper that dies while waiting
         leaves its receipt behind, and its gone process ended every helper of the next switch
         (2026-11-30 15:00)."""
-        receipt = self.state.load(self.receipt)
-        since = receipt.get('since')
-        return receipt if (receipt.get('phase') == 'waiting' and type(since) in (int, float)
-                           and since == last_switch(self.state)
-                           and 0 <= self.clock() - since <= REFRESH_WINDOW_SECONDS) else {}
+        since = switch_pending(self.state, self.clock())
+        receipt = self.state.load(self.receipt) if since is not None else {}
+        return receipt if receipt.get('phase') == 'waiting' and receipt.get('since') == since else {}
 
     def needed(self):
         """True when the latest switch happened after this session's process started."""
