@@ -125,6 +125,13 @@ class State:
         except (ValueError, SwitcherError):
             raise UnreadableStateFile(path) from None
 
+    def halt(self):
+        """halt.json. A damaged one still halts: only resume, which replaces it, lets the writer go on."""
+        try:
+            return self.load('halt')
+        except UnreadableStateFile as error:
+            return {'reason': f'{error}; the writer stays halted until resume'}
+
     def load_record(self, name):
         """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
         leave, reads as no record, so the next save repairs it instead of every reader failing on it."""

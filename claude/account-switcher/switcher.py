@@ -239,7 +239,7 @@ def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
                       'last_observation': state.load('last_observation'),
-                      'halt': state.load('halt'),
+                      'halt': state.halt(),
                       'service_settings': state.load('service_settings'),
                       'monitoring': state.load('monitoring')}, indent=2))
 
@@ -309,7 +309,7 @@ def tick_once(app, apply, log):
     """Return (report, delay, log). While halted, nothing reads Claude's login item."""
     log = log or PollLog()
     health = 'switcher_health' if apply else 'observer_health'
-    halt = app.state.load('halt')
+    halt = app.state.halt()
     if halt:
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
@@ -358,9 +358,13 @@ def tick_once(app, apply, log):
 def set_aside(state, error):
     """Move a damaged state file to <name>.corrupt so the next poll starts it afresh. A read precedes
     every write of these files, so the service could never replace one itself. config.json holds the
-    operator's settings and stays for the operator."""
+    operator's settings and stays for the operator. halt.json and roster.json stay too: a damaged halt
+    still halts until resume (State.halt), and the polls stay blocked with the roster's name rather than
+    drop both enrollments."""
     if error.path.parent != state.root or error.path.name == 'config.json':
         raise error
+    if error.path.name in ('halt.json', 'roster.json'):
+        return
     os.replace(error.path, error.path.with_name(error.path.name + '.corrupt'))
     log_line(state_file_set_aside=error.path.name)
 
@@ -552,7 +556,7 @@ def requested_preference(app):
 def poll_requested_at(app, requested, since, halted):
     """When a dashboard request (a new preference.json, a usage_request.json after `since`) or a resume
     that emptied halt.json lets the next poll start; None without one."""
-    if app.state.load('halt'):
+    if app.state.halt():
         return None  # A halted service keeps its backoff even when a request is pending.
     if halted:
         return time.time()

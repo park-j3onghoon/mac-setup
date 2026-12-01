@@ -374,7 +374,7 @@ def observe(app):
                     bundle = app.refresh_inactive(candidate, bundle, time.time(), measurement=True)
                 app.verify_identity(bundle)
                 if (candidate == email and active and app.vault.read(email) != active
-                        and not app.state.load('halt')):
+                        and not app.state.halt()):
                     current = app.vault.read_active_for_measurement()
                     if current and current.get('claudeAiOauth') == active['oauth'] and not login.changed():
                         app.backup_active(email, active)

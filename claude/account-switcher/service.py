@@ -638,7 +638,7 @@ class Switcher:
             self.vault.write(email, bundle)
 
     def ensure_writer_enabled(self):
-        if self.state.load('halt'):
+        if self.state.halt():
             raise SwitcherError('Account writer halted; resolve the cause before resume')
 
     def tick(self, apply=False, now=None):
