@@ -372,6 +372,21 @@ class ServiceTests(unittest.TestCase):
                          ('work@example.com', 'active_blocked', True))
         self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
 
+    def test_login_nearing_its_absolute_expiry_is_announced(self):
+        """저장 로그인의 refresh token 절대 만료(refreshTokenExpiresAt)가 사흘 안이면 runtime.json에 미리 알리고, 값이 없으면 알리지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['refreshTokenExpiresAt'] = (NOW + 86400) * 1000
+        app.vault.write('work@example.com', saved)
+
+        app.tick(apply=True, now=NOW)
+        first = app.state.load('runtime')['login_expires_soon']
+        app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(first, {'work@example.com': NOW + 86400})
+        self.assertEqual(app.state.load('runtime')['login_expires_soon'], {'work@example.com': NOW + 86400})
+
     def test_verified_login_is_read_once_per_poll(self):
         """지금 로그인의 신원이 이미 확인돼 있으면 주기마다 로그인을 한 번만 읽고 그 잠금 안에서 저장본까지 맞춘다."""
         app = self.app

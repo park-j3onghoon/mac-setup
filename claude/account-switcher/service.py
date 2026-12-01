@@ -23,6 +23,9 @@ DEFAULT_POLICY_NAME = 'priority'
 # Wall-clock seconds a cycle may gain over time.monotonic before it counts as slept through: its
 # readings then span the sleep, so the cycle decides nothing and polls again after waking.
 SLEEP_GAP_SECONDS = 30
+# Claude Code 2.1.333 keeps a refresh token's absolute expiry (refreshTokenExpiresAt, epoch ms) with the
+# login; the account needs a new login before then, so the runtime names it this long ahead.
+LOGIN_EXPIRY_NOTICE_SECONDS = 3 * 86400
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 
 
@@ -647,7 +650,7 @@ class Switcher:
         previous = runtime.get('usage', {})
         last = saved_usage(previous.get(other))
         readings, errors, reading_tokens, stages, oauth_errors = {}, {}, {}, {}, {}
-        kept = None
+        kept, expiring = None, {}
         for candidate in (email, other):
             # The inactive account's last reading stands in unless the rule may move to it now.
             if (candidate == other and apply and not immediate and active_error is None
@@ -669,6 +672,10 @@ class Switcher:
                     continue
                 if self.account_key(bundle.get('account', {}).get('emailAddress')) != candidate:
                     raise SwitcherError('Saved account identity is inconsistent')
+                login_end = bundle['oauth'].get('refreshTokenExpiresAt')
+                if (isinstance(login_end, (int, float))
+                        and login_end / 1000 - now < LOGIN_EXPIRY_NOTICE_SECONDS):
+                    expiring[candidate] = login_end / 1000
                 if candidate != email:
                     refresh_generation(bundle)
                 expiry = bundle['oauth'].get('expiresAt')
@@ -708,6 +715,8 @@ class Switcher:
                 errors[candidate] = 'authentication_needs_attention'
             except SavedCredentialError:
                 errors[candidate] = 'saved_credential_unavailable'
+        if kept in runtime.get('login_expires_soon', {}):
+            expiring[kept] = runtime['login_expires_soon'][kept]
         slept = clock() - now - (time.monotonic() - started) > SLEEP_GAP_SECONDS
         now = clock()
         # An inactive account not read now still orders the earliest-reset rule by its weekly reset.
@@ -732,7 +741,8 @@ class Switcher:
                   'oauth_errors': oauth_errors,
                   'usage': {e: asdict(u) for e, u in readings.items()}, 'errors': errors,
                   'unrecognized_quota_windows': {e: names for e, u in readings.items()
-                                                 if (names := unrecognized_windows(u))}}
+                                                 if (names := unrecognized_windows(u))},
+                  'login_expires_soon': expiring}
         for candidate in self.accounts:
             if candidate == kept:
                 report['usage'][candidate] = previous[candidate]
@@ -758,6 +768,7 @@ class Switcher:
                        preferred=preferred, last_preference=preference, target=decision.target,
                        error_stages=stages, oauth_errors=oauth_errors,
                        unrecognized_quota_windows=report['unrecognized_quota_windows'],
+                       login_expires_soon=expiring,
                        preference_error=self.rejected_preference and {
                            key: self.rejected_preference.get(key) for key in ('preferred', 'requested_at')})
         if getattr(self, 'writer_daemon', False):
