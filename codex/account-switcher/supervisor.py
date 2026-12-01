@@ -12,13 +12,13 @@ import time
 
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
-from policy import UsageUnavailable, choose, is_available
+from policy import UsageUnavailable, choose, is_available, percent_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
 from runtime import Runtime, prepare_home, server_package_cache
 from service import process_start
-from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_windows, load, poll_delay,
-                   preference, record, save, snapshot, usage_history)
+from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, load,
+                   poll_delay, preference, record, save, snapshot, usage_history)
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
@@ -32,11 +32,11 @@ LOGIN_UNUSABLE = (LoginUnreadable.__name__, LoginExpired.__name__)
 USAGE_LOOKUPS = ThreadPoolExecutor(max_workers=3, thread_name_prefix='codex-usage')
 
 
-def collect(profiles, runtime):
+def collect(profiles, runtime, names):
     snapshots, errors = {}, {}
     active = runtime.active
-    futures = {name: USAGE_LOOKUPS.submit(server_usage, runtime, profile) if name == active
-               else USAGE_LOOKUPS.submit(profile.usage) for name, profile in profiles.items()}
+    futures = {name: USAGE_LOOKUPS.submit(server_usage, runtime, profiles[name]) if name == active
+               else USAGE_LOOKUPS.submit(profiles[name].usage) for name in names}
     for name, future in futures.items():
         try:
             snapshots[name] = future.result()
@@ -104,7 +104,7 @@ def monitor(runtime, profiles, stop, state):
     retry_switch_at = 0
     idle_retry_delay = 2
     desired = None
-    lookup, lookup_request = None, 0
+    lookup, lookup_request, lookup_names = None, 0, set()
     check_limited = False
     saved_content = None
     saved_at = 0
@@ -255,7 +255,9 @@ def monitor(runtime, profiles, stop, state):
         dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
                 and not system_awake(unknown=False))
         if lookup is None and now >= next_poll and not dark:
-            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime), manual
+            lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
+                                            runtime.active, state['preferred'], policy, now)
+            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime, lookup_names), manual
             # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
             next_poll = math.inf
         if lookup is not None and lookup.done():
@@ -273,20 +275,29 @@ def monitor(runtime, profiles, stop, state):
                     prior = usage_history(account, prior, changed_file(RUNTIME / f'direct-usage-{name}.json'))
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
+            unread = set(profiles) - lookup_names
+            # 읽지 않은 계정 중 마지막 값이 기준 이상인 계정은 그 창의 초기화나 지출 한도 해제 전에는 쓸 수
+            # 없으므로 그 값으로 판단한다. 기준 아래라 읽지 않은 계정은 판단에 필요해지면 바로 다시 읽는다.
+            readings = {**{name: history[name] for name in unread
+                           if name in history and not percent_available(history[name]['used_percent'], policy, now)},
+                        **fresh}
             if lookup_request > state.get('usage_request_at', 0):
                 state['usage_request_at'] = lookup_request
                 state['updated_at'] = time.time()
                 save(state)
-            reauthentication = sorted(name for name, error in errors.items() if error in LOGIN_UNUSABLE)
+            reauthentication = sorted({name for name, error in errors.items() if error in LOGIN_UNUSABLE}
+                                      | (set(state.get('reauthentication_required', [])) & unread))
             if reauthentication:
                 state['reauthentication_required'] = reauthentication
             else:
                 state.pop('reauthentication_required', None)
             try:
-                desired = choose({name: value["used_percent"] for name, value in fresh.items()},
+                desired = choose({name: value["used_percent"] for name, value in readings.items()},
                                  preferred=state["preferred"], policy=policy, unusable=reauthentication)
+                repoll = False
             except UsageUnavailable:
-                desired = None
+                repoll = bool(unread - readings.keys())
+                desired = previous_desired if repoll else None
             try:
                 previous = state.setdefault('last_observed_active', state.get('active', runtime.active))
                 runtime.observe_account()
@@ -306,17 +317,19 @@ def monitor(runtime, profiles, stop, state):
                         desired = name
                         break
             runtime.initial_threshold_account = None
-            if len(fresh) == 2 and not any(usable(v) for v in fresh.values()):
+            if len(readings) == 2 and not any(usable(v) for v in readings.values()):
                 desired = runtime.active
                 if desired is None and isinstance(policy, StrictPriorityPolicy):
                     desired = next((name for name in (state['preferred'], *profiles)
-                                    if fresh[name]['used_percent'] < 100), None)
+                                    if readings[name]['used_percent'] < 100), None)
                     runtime.initial_threshold_account = desired
-            if state['preferred'] in fresh and not usable(fresh[state['preferred']]):
+            if state['preferred'] in readings and not usable(readings[state['preferred']]):
                 state.pop('preference_immediate', None)
             if desired != previous_desired:
                 retry_switch_at, idle_retry_delay = 0, 2
-            if next_poll:
+            if repoll:
+                next_poll = 0
+            elif next_poll:
                 next_poll = time.time() + poll_delay(fresh, runtime.active, history=state.get('accounts', {}),
                                                      policy=policy)
             state["next_check_at"] = next_poll

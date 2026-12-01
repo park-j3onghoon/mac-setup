@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from policy import DEFAULT_POLICY, UsageUnavailable
 from rpc import RpcRejected
 from runtime import CONTINUE_PROMPT, Runtime, all_idle, prepare_home
-from state import load, poll_delay, record, save, snapshot
+from state import accounts_to_read, load, poll_delay, record, save, snapshot
 import supervisor
 from supervisor import monitor
 from switchcore.policy import StrictPriorityPolicy
@@ -101,6 +101,43 @@ class StateTest(unittest.TestCase):
         delay = poll_delay(accounts, active="company", now=100)
 
         self.assertEqual((accounts["company"]["used_percent"], delay), (100, 60))
+
+    def test_lookups_read_only_the_accounts_whose_reading_can_change_the_choice(self):
+        """지금 계정과 우선 계정은 늘 읽고, 기준 아래인 우선 계정을 쓰는 동안 다른 계정은 540초를 넘기기 전에만, 창 사용률로
+        막힌 계정은 알려진 초기화 뒤에만, 지출 한도로 막힌 계정은 30분마다 읽는다."""
+        now, later = 100_000, 900_000
+        spend_blocked = snapshot({"rateLimits": {"spendControlReached": True, "primary": {
+            "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
+        failed = {"company": "Timeout"}
+        cases = (
+            ("no server account", None, {"company": usage(85, later, now), "personal": usage(10, later, now - 100)}, {},
+             {"company", "personal"}),
+            ("preferred below the threshold", "company",
+             {"company": usage(85, later, now), "personal": usage(10, later, now - 100)}, {}, {"company"}),
+            ("other reading would age past 540 s", "company",
+             {"company": usage(85, later, now), "personal": usage(10, later, now - 450)}, {}, {"company", "personal"}),
+            ("preferred at the threshold", "company",
+             {"company": usage(95, later, now), "personal": usage(10, later, now - 100)}, {}, {"company", "personal"}),
+            ("preferred lookup failed", "company",
+             {"company": usage(85, later, now - 120), "personal": usage(10, later, now - 100)}, failed,
+             {"company", "personal"}),
+            ("preferred waits for its window reset", "personal",
+             {"company": usage(95, later, now - 100), "personal": usage(10, later, now)}, {}, {"personal"}),
+            ("preferred below the threshold is read", "personal",
+             {"company": usage(50, later, now - 100), "personal": usage(10, later, now)}, {}, {"company", "personal"}),
+            ("spending block rechecked after 30 minutes", "personal",
+             {"company": record(None, spend_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
+        )
+        for name, active, accounts, errors, expected in cases:
+            with self.subTest(name):
+                due = accounts_to_read(("company", "personal"), accounts, errors, active, "company",
+                                       DEFAULT_POLICY, now)
+
+                self.assertEqual(due, expected)
+        self.assertEqual(accounts_to_read(("company", "personal"), {"company": record(None, spend_blocked),
+                                                                     "personal": usage(10, later, now)},
+                                          {}, "personal", "company", DEFAULT_POLICY, now + 1800),
+                         {"company", "personal"})
 
     def test_only_metadata_is_written_with_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1011,6 +1048,54 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(started, [1000, 1008])
         self.assertEqual([at for at, request_at in acknowledged if request_at == 1003][0], 1010)
+
+    def run_lookups(self, state, active, percents, until):
+        """state로 시작해 until까지 감독을 돌리고 (조회 시각, 읽은 계정)과 전환 대상을 돌려준다."""
+        clock, reads, selected = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > until
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 2)
+        runtime = Mock(active=active, policy=DEFAULT_POLICY)
+
+        def select(name, **_):
+            if name != runtime.active:
+                selected.append(name)
+            runtime.active = name
+            return True
+
+        def collect(_profiles, _runtime, names):
+            reads.append((clock[0], sorted(names)))
+            return {name: usage(percents(name, clock[0]), 9_999_999, clock[0]) for name in names}, {}
+
+        runtime.select.side_effect = select
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.changed_file', return_value={}), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {'company': Mock(), 'personal': Mock()}, stop, state)
+        return reads, selected
+
+    def test_other_account_is_read_at_once_when_the_preferred_reaches_the_threshold(self):
+        """기준 아래인 회사를 쓰는 동안 개인은 540초를 넘기기 전에만 읽다가, 회사가 기준에 닿으면 바로 개인까지 읽어 넘긴다."""
+        both = ['company', 'personal']
+
+        reads, switched = self.run_lookups({'preferred': 'company'}, 'company',
+                                           lambda name, at: 10 if name == 'personal' else (85 if at < 1100 else 95),
+                                           until=1130)
+
+        self.assertEqual(reads, [(1000, both), (1120, ['company']), (1122, both)])
+        self.assertEqual(switched, ['personal'])
+
+    def test_preferred_account_blocked_until_its_reset_is_not_read_but_still_decides(self):
+        """창 사용률로 막힌 회사는 알려진 초기화 전에는 다시 읽지 않고 마지막 값으로 판단한다(개인도 기준 이상이면 지금 계정 유지)."""
+        for personal in (10, 95):
+            with self.subTest(personal=personal):
+                state = {'preferred': 'company', 'accounts': {'company': usage(95, 9_999_999, 900),
+                                                              'personal': usage(personal, 9_999_999, 900)}}
+
+                reads, switched = self.run_lookups(state, 'personal', lambda name, _: personal, until=1010)
+
+                self.assertEqual(reads, [(1000, ['personal'])])
+                self.assertEqual((switched, state['desired'], state['status']), ([], 'personal', 'ready'))
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
         """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""

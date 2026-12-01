@@ -8,13 +8,16 @@ from pathlib import Path
 import tempfile
 import time
 
-from policy import DEFAULT_POLICY, UsageUnavailable, account_usage, limit_buckets, limit_windows, utilization
-from switchcore.policy import poll_interval
+from policy import (DEFAULT_POLICY, UsageUnavailable, account_usage, limit_buckets, limit_windows,
+                    percent_available, utilization)
+from switchcore.policy import LONGEST_POLL_SECONDS, poll_interval
 
 
 RUNTIME = Path.home() / ".codex-auto"
 STATE_FILE = RUNTIME / "account-switcher.json"
 DRAIN_REPORT = RUNTIME / "runtime-draining.json"
+# 관리자가 지출 한도 차단을 풀었는지는 이 간격으로만 다시 본다.
+SPENDING_BLOCK_RECHECK_SECONDS = 1800
 _cache = {}
 
 
@@ -145,6 +148,51 @@ def poll_delay(accounts, active=None, now=None, *, history=None, policy=DEFAULT_
               if window.get("resets_at") and window["resets_at"] > now]
     interval = poll_interval(policy, account_usage(accounts.get(active)))
     return max(1, min([interval, *future]))
+
+
+def accounts_to_read(names, accounts, errors, active, preferred, policy, now):
+    """The accounts a usage lookup reads: all of them without a known server account, otherwise the
+    server's account and each other account whose reading can still change the choice.
+
+    An account blocked by a window waits for that window's known reset (poll_delay looks again just
+    after it) and one under a spending block is read every SPENDING_BLOCK_RECHECK_SECONDS. While the
+    preferred account serves below the threshold the policy never needs the other one, which is read
+    only before its reading would age past LONGEST_POLL_SECONDS (the workspace dashboard trusts a
+    reading for 10 minutes); once the preferred one reaches the threshold the next lookup reads both.
+    """
+    if active not in names:
+        return set(names)
+    current = accounts.get(active)
+    preferred_serves = (active == preferred and current is not None and active not in errors
+                        and percent_available(current['used_percent'], policy, now))
+    return {name for name in names if name == active or not reading_waits(
+        accounts.get(name), current if preferred_serves else None, policy, now)}
+
+
+def reading_waits(account, serving, policy, now):
+    """Whether an inactive account's last reading decides as well as a new one would; serving is the
+    preferred account's reading while it serves below the threshold, else None."""
+    if account is None:
+        return False
+    age = now - account['observed_at']
+    if account.get('spend_control_reached') is True or account.get('ordinary_usage_allowed') is False:
+        return age < SPENDING_BLOCK_RECHECK_SECONDS
+    if blocked_until(account, policy, now) is not None:
+        return True
+    return serving is not None and age + poll_interval(policy, account_usage(serving)) <= LONGEST_POLL_SECONDS
+
+
+def blocked_until(account, policy, now):
+    """When every window at the threshold has reset; None when no window blocks or one has no known
+    future reset."""
+    ends = []
+    for window in known_windows(account):
+        if percent_available(window['used_percent'], policy, now):
+            continue
+        if not window.get('resets_at') or window['resets_at'] <= now:
+            return None
+        ends.append(window['resets_at'])
+    return max(ends, default=None)
 
 
 def load(path=STATE_FILE):

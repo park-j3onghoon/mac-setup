@@ -83,6 +83,11 @@ def is_available(account, policy, now):
     return policy.available(account_usage(account), now)
 
 
+def percent_available(used_percent, policy, now):
+    """Whether the rule would let a profile at this used percentage be switched to, however old the reading."""
+    return policy.available(to_usage(used_percent, now), now)
+
+
 def choose(usages, preferred="company", policy=DEFAULT_POLICY, *, unusable=()):
     """The profile to use from fresh used percentages; UsageUnavailable when the rule decides none.
 

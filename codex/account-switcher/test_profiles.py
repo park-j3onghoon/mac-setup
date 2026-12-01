@@ -124,7 +124,7 @@ class ProfileTest(unittest.TestCase):
         profiles = {name: Mock(account_id='same') for name in ('company', 'personal')}
         for profile in profiles.values():
             profile.usage.return_value = {'used_percent': 10}
-        snapshots, errors = collect(profiles, Mock(active=None))
+        snapshots, errors = collect(profiles, Mock(active=None), profiles)
         self.assertEqual(snapshots, {})
         self.assertEqual(set(errors.values()), {'DuplicateWorkspace'})
 
@@ -136,7 +136,7 @@ class ProfileTest(unittest.TestCase):
         company, personal = Mock(account_id='company-id'), Mock(account_id='personal-id')
         personal.usage.return_value = {'used_percent': 3, 'account_id': 'personal-id'}
 
-        snapshots, errors = collect({'company': company, 'personal': personal}, runtime)
+        snapshots, errors = collect({'company': company, 'personal': personal}, runtime, ('company', 'personal'))
 
         self.assertEqual((snapshots['company']['used_percent'], snapshots['personal']['used_percent'], errors),
                          (7, 3, {}))
@@ -151,7 +151,7 @@ class ProfileTest(unittest.TestCase):
         runtime = Mock(active='company')
         runtime.client.request.return_value = {'accountId': 'other', 'rateLimits': {'primary': {'usedPercent': 7}}}
 
-        snapshots, errors = collect({'company': Mock(account_id='company-id')}, runtime)
+        snapshots, errors = collect({'company': Mock(account_id='company-id')}, runtime, ('company',))
 
         self.assertEqual((snapshots, errors), ({}, {'company': 'RegistrationMismatch'}))
 
