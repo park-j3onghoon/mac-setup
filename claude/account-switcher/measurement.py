@@ -265,6 +265,23 @@ class TokenTail:
                 'basis': 'newly_observed_cumulative_counter_increments'}
 
 
+class ConfigLogin:
+    """~/.claude.json's oauthAccount as first read. The file is about 300 KB, so a later comparison
+    parses it again only after its inode, size or modification time changed."""
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = self.stat()
+        self.account = read_json(path).get('oauthAccount', {})
+
+    def stat(self):
+        info = os.stat(self.path)
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def changed(self):
+        return self.stat() != self.identity and read_json(self.path).get('oauthAccount') != self.account
+
+
 def observe(app):
     """Metadata-only fallback while the account writer's compatibility guard is closed."""
     started = time.time()
@@ -274,7 +291,8 @@ def observe(app):
     except (SwitcherError, ValueError, OSError):
         threshold = None
     with app.writer_operation():
-        account = read_json(app.live.config).get('oauthAccount', {})
+        login = ConfigLogin(app.live.config)
+        account = login.account
         email = app.account_key(account.get('emailAddress'))
         if email not in app.accounts:
             raise SwitcherError('Current login is outside the measurement roster')
@@ -282,7 +300,7 @@ def observe(app):
             blob = app.vault.read_active_for_measurement()
         except KeychainError:
             blob = None
-        if read_json(app.live.config).get('oauthAccount') != account:
+        if login.changed():
             raise SwitcherError('Login changed during measurement; retry later')
         active = ({'account': account, 'oauth': blob['claudeAiOauth']}
                   if isinstance(blob, dict) and isinstance(blob.get('claudeAiOauth'), dict) else None)
@@ -304,15 +322,14 @@ def observe(app):
                     if time.time() < settle_until:
                         errors[candidate] = 'inactive_token_needs_refresh'
                         continue
-                    if read_json(app.live.config).get('oauthAccount') != account:
+                    if login.changed():
                         raise SwitcherError('Login changed during measurement; retry later')
                     bundle = app.refresh_inactive(candidate, bundle, time.time(), measurement=True)
                 app.verify_identity(bundle)
                 if (candidate == email and active and app.vault.read(email) != active
                         and not app.state.load('halt')):
                     current = app.vault.read_active_for_measurement()
-                    if (current and current.get('claudeAiOauth') == active['oauth']
-                            and read_json(app.live.config).get('oauthAccount') == account):
+                    if current and current.get('claudeAiOauth') == active['oauth'] and not login.changed():
                         app.backup_active(email, active)
                 reading = app.read_usage(candidate, bundle['oauth'], time.time())
                 readings[candidate] = asdict(reading)
@@ -321,7 +338,7 @@ def observe(app):
                 retry[candidate] = exc.retry_after
             except (SwitcherError, KeychainError):
                 errors[candidate] = 'authentication_needs_attention'
-        changed = read_json(app.live.config).get('oauthAccount') != account
+        changed = login.changed()
     return {'observed_at': started, 'active': email, 'switched': False,
             'usage': readings, 'errors': errors, 'identity_changed': changed,
             'retry_after_seconds': min(retry.values()) if len(retry) == len(app.accounts) else 0,

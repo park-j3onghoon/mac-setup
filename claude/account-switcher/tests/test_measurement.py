@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from helpers import NOW, make_app
 from macos import KeychainError, Vault
 from measurement import Measurement, TokenTail, observe, quota_deltas, summarize
-from storage import State
+from storage import State, read_json
 from transcript_usage import project
 
 
@@ -349,6 +349,21 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(app.vault.active_writes, 0)
             self.assertEqual(result['source'], 'measurement_only')
             self.assertEqual(set(result['usage']), set(app.accounts))
+
+    def test_unchanged_claude_config_is_parsed_once_and_a_login_change_is_still_seen(self):
+        """측정 조회는 ~/.claude.json이 그대로면 한 번만 파싱하고, 조회 중 로그인이 바뀌면 지금처럼 알아챈다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            app.vault.read_active_for_measurement = app.vault.read_active
+            config = app.live.config
+            with patch('measurement.read_json', wraps=read_json) as parsed, patch('measurement.time.time', return_value=NOW):
+                observe(app)
+                once = [call.args[0] for call in parsed.call_args_list].count(config)
+                app.api.before_usage = lambda: app.live.write_account(app.vault.read('work@example.com')['account'])
+                changed = observe(app)['identity_changed']
+
+            self.assertEqual(once, 1)
+            self.assertTrue(changed)
 
     def test_native_reader_refuses_to_open_a_prompt_without_existing_grant(self):
         keychain = Mock()
