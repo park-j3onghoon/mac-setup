@@ -107,9 +107,12 @@ def request_pending(preference, runtime):
 
 
 def rate_limit_streak(limits, operation, now):
-    """Server 429 answers in a row for one account's operation; ten quiet minutes forgive one."""
-    quiet = now - limits.get(operation + '_429_at', now)
-    return max(0, limits.get(operation + '_429s', 0) - int(quiet // RATE_LIMIT_QUIET_SECONDS))
+    """Server 429 answers in a row for one account's operation; ten quiet minutes forgive one. A streak
+    recorded after now (the clock went back) counts as none, as backoff_deadline drops such a deadline."""
+    at = limits.get(operation + '_429_at', now)
+    if now < at:
+        return 0
+    return max(0, limits.get(operation + '_429s', 0) - int((now - at) // RATE_LIMIT_QUIET_SECONDS))
 
 
 def saved_usage(value):

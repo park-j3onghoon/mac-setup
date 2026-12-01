@@ -52,6 +52,15 @@ class UsageRateLimitTests(unittest.TestCase):
         self.assertEqual(set(spaced.values()), {120})
         self.assertEqual(self.app.state.load('api_backoff')[read], {'usage': NOW + 240, 'usage_since': NOW + 120})
 
+    def test_a_clock_set_back_does_not_lengthen_the_spacing(self):
+        """시계를 되돌리면 그 뒤 429 기록은 쌓인 것으로 보지 않는다. 하루 되돌린 뒤의 429도 첫 429처럼 120초만 기다린다."""
+        self.app.tick(apply=True, now=NOW)
+        earlier = NOW - 86400 + 200
+
+        self.app.tick(apply=True, now=earlier)
+
+        self.assertEqual(self.waits(earlier)[self.app.config['primary']], 120)
+
     def test_longer_retry_after_still_wins(self):
         """서버가 정한 Retry-After가 늘린 대기보다 길면 그 시각까지 기다린다."""
         self.app.api.usage = lambda oauth, now: (_ for _ in ()).throw(ApiError('usage', 429, 1800))
