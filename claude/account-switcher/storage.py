@@ -1,7 +1,6 @@
 """Private non-secret state and Claude Code's existing directory-lock protocol."""
 
 from contextlib import contextmanager, ExitStack
-import ctypes
 import errno
 import fcntl
 import hashlib
@@ -9,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import stat
-import tempfile
 import threading
 import time
 
@@ -50,6 +48,8 @@ def write_json(path, value):
 
 
 def write_text(path, raw):
+    # tempfile brings shutil and its compression modules, 11 ms of each turn-end hook (2026-12-01).
+    import tempfile
     path = Path(path)
     if path.is_symlink():
         raise SwitcherError(f'Refusing to replace a symlink: {path.name}')
@@ -86,6 +86,14 @@ class State:
         if path.is_symlink():
             raise SwitcherError('State files must not be symlinks')
         return read_json(path) if path.exists() else ({} if default is None else default)
+
+    def load_record(self, name):
+        """A record that a later save replaces. An empty or torn file, which a crash or a hand edit can
+        leave, reads as no record, so the next save repairs it instead of every reader failing on it."""
+        try:
+            return self.load(name)
+        except ValueError:
+            return {}
 
     def save(self, name, data):
         write_json(self.root / f'{name}.json', data)
@@ -202,6 +210,7 @@ def directory_identity(path):
 
 @contextmanager
 def owned_directory_lock(path, timeout, owner_fd):
+    import ctypes  # only the service takes Claude's locks, so a turn-end hook does not load it
     deadline = time.monotonic() + timeout
     # Record the inode before publishing it. A crash before publication leaves only staging.
     staged = path.with_name(path.name + '.switcher-staging')

@@ -676,7 +676,7 @@ class SelfRestartTests(unittest.TestCase):
         fixture.transcript(user_text('폰 써'), limit_error(at=stopped_at))
         runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n')
 
-        with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
+        with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
         relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
@@ -695,7 +695,7 @@ class SelfRestartTests(unittest.TestCase):
                                              'startedAt': int(fixture.started_at() * 1000),
                                              'since': SWITCHED_AT})
 
-        with patch('refresh.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
             outcome = restart.run()
 
         self.assertEqual((outcome, runner.typed[0], runner.pressed),
@@ -835,7 +835,7 @@ class SelfRestartTests(unittest.TestCase):
         fixture.transcript(user_text('작업해 줘'), limit_error())
         runner = RefusingRunner(fixture)
 
-        with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
+        with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
         relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
@@ -853,7 +853,7 @@ class SelfRestartTests(unittest.TestCase):
                 fixture.transcript(user_text('작업해 줘'), limit_error())
                 runner = RefusingRunner(fixture, shell=shell)
 
-                with patch('refresh.process_arguments', return_value=arguments):
+                with patch('macos.process_arguments', return_value=arguments):
                     outcomes = [fixture.restart(runner).run() for _ in range(2)]
 
                 self.assertEqual((outcomes, runner.typed), (['restart_refused'] * 2, ['/restart']))

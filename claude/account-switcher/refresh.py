@@ -11,7 +11,6 @@ ends normally starts the count again.
 
 import contextlib
 from datetime import datetime
-import getpass
 import hashlib
 import json
 import os
@@ -22,9 +21,9 @@ import subprocess
 import time
 
 from launch_options import relaunch_command
-from macos import Keychain, KeychainError, NativeKeychain, process_arguments, system_awake
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
+# Each turn-end hook imports this module, so macos (ctypes) is imported where a helper uses it.
 
 DEFAULT_TERMINAL = 'cmux'
 ALTERNATE_PROFILE_ENV = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
@@ -99,7 +98,7 @@ RULE_MIN_DASHES = 10
 
 
 def record_switch(state, switched_at, generation=None):
-    previous = state.load(STATE)
+    previous = state.load_record(STATE)
     latest = previous.get('generation', 0)
     if generation is None:
         generation = latest + 1
@@ -112,7 +111,7 @@ def receipt_name(session_id, pane):
 
 
 def last_switch(state):
-    since = state.load(STATE).get('since')
+    since = state.load_record(STATE).get('since')
     return since if isinstance(since, (int, float)) else None
 
 
@@ -655,6 +654,8 @@ class SelfRestart:
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
                                self.last_session or self.registry_hint, self.ancestors)
+        if session is None and self.last_session is None and self.ancestors is not None:
+            session = self.session_in_pane()
         if session:
             self.last_session = session
         else:
@@ -674,6 +675,15 @@ class SelfRestart:
             if result.returncode == 0 and result.stdout.strip() != self.last_session['procStart']:
                 raise SessionEnded
         return session
+
+    def session_in_pane(self):
+        """The conversation's one live registration while its process runs in this pane, though the hook's
+        process chain missed it (2026-11-26~27: 55 helpers of one session ended 21 seconds after its turn
+        ends)."""
+        session = live_session(self.config_home, self.session_id, self.runner)
+        if session and self.terminal.pane_in(process_environment(session['pid'], self.runner)) == self.pane:
+            return session
+        return None
 
     def limited(self, *, retry_replacement=True):
         def check():
@@ -705,7 +715,7 @@ class SelfRestart:
         """This pane's receipt while it waits for the latest switch. A helper that dies while waiting
         leaves its receipt behind, and its gone process ended every helper of the next switch
         (2026-11-30 15:00)."""
-        receipt = self.state.load(self.receipt)
+        receipt = self.state.load_record(self.receipt)
         since = receipt.get('since')
         return receipt if (receipt.get('phase') == 'waiting' and type(since) in (int, float)
                            and since == last_switch(self.state)
@@ -730,7 +740,7 @@ class SelfRestart:
         pending = self.pending()
         if pending:
             return self.confirm(pending)
-        saved = self.state.load(self.receipt)
+        saved = self.state.load_record(self.receipt)
         if saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state):
             return 'restart_refused'
         was_limited = self.limited()
@@ -823,6 +833,7 @@ class SelfRestart:
         """Exit the session and start it again from its shell with the command line of its process;
         True once the new process registers. A session exited here is quiet or stalled at a limit, so
         the `/exit` question about its background work gets 「Exit and stop tasks」."""
+        from macos import process_arguments
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
@@ -859,6 +870,7 @@ class SelfRestart:
             return 'session_ended'
 
     def _resume(self):
+        from macos import system_awake
         # The hook starts this helper as the turn fails, before Claude Code writes the error
         # entry (2026-11-24 11:17: the transcript still ended with the prompt), so look later.
         self.sleep(RESUME_GAP_SECONDS)
@@ -909,6 +921,8 @@ class SelfRestart:
     def login_stored(self):
         """True while Claude's stored login holds an access token. A locked Keychain counts as none:
         `security` would ask for its password."""
+        import getpass
+        from macos import Keychain, KeychainError, NativeKeychain
         try:
             if self.keychain is None:
                 self.keychain = Keychain(False)
@@ -959,7 +973,7 @@ class SelfRestart:
         """Type text with Enter in one request when a last look finds the input box empty."""
         key = 'continue-' + hashlib.sha256(self.session_id.encode()).hexdigest()[:32] if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            if key and self.state.load(key).get('entry') == once_for:
+            if key and self.state.load_record(key).get('entry') == once_for:
                 return False
             if only_if and not only_if():
                 return False
