@@ -393,6 +393,8 @@ def rotate_logs(state):
     for name in ('service.log', 'service-error.log'):
         path = state.root / name
         try:
+            if path.stat().st_size <= LOG_BYTES:
+                continue
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             continue

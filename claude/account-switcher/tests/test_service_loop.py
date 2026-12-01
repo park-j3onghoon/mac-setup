@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 from helpers import make_app
 from macos import KeychainError
 from storage import SwitcherError
-from switcher import CHECK_SECONDS, PollLog, run, tick_once
+from switcher import CHECK_SECONDS, PollLog, rotate_logs, run, tick_once
 
 
 class Mac:
@@ -337,3 +338,17 @@ class DamagedStateFileTests(unittest.TestCase):
 
         self.assertEqual(set(self.app.state.load('roster')), set(self.app.accounts))
         self.assertIsNotNone(reports[-1])
+
+
+class LogRotationTests(unittest.TestCase):
+    def test_small_logs_are_only_measured(self):
+        """서비스 로그가 한도(1MB) 아래면 루프마다 열지 않고 크기만 본다."""
+        with tempfile.TemporaryDirectory() as folder:
+            state = make_app(folder).state
+            for name in ('service.log', 'service-error.log'):
+                (state.root / name).write_text('line\n')
+
+            with patch('switcher.os.open', wraps=os.open) as opened:
+                rotate_logs(state)
+
+            opened.assert_not_called()
