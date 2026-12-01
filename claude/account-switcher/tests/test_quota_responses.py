@@ -17,6 +17,16 @@ class MetadataRegressionTests(unittest.TestCase):
         self.assertFalse(PriorityPolicy(90, 60).available(reading, 1000))
         self.assertEqual(len({window.name for window in reading.windows}), 2)
 
+    def test_weekly_only_plan_is_verified_without_a_five_hour_window(self):
+        """5시간 한도가 없는 주간 전용 요금제(five_hour가 null)도 주간 창이 있으면 확인된 사용량이다."""
+        response = {'five_hour': None, 'seven_day': {'utilization': 44, 'resets_at': 4000},
+                    'limits': [{'kind': 'weekly_scoped', 'percent': 0, 'scope': {'model': 'x'}, 'resets_at': 4000}]}
+
+        reading = parse_usage(response, 1000)
+
+        self.assertTrue(PriorityPolicy(90, 60).available(reading, 1000))
+        self.assertEqual([w.name for w in reading.windows], ['seven_day', '{"model": "x"}'])
+
     def test_limits_this_code_does_not_know_yet_still_bind(self):
         """새 seven_day_* 키나 모르는 limits kind도 사용률이 오면 창으로 넣고 locked_reason이면 막힘으로 보며, 그 이름을 따로 알린다."""
         response = {'five_hour': {'utilization': 10}, 'seven_day': {'utilization': 40},

@@ -96,8 +96,9 @@ def parse_usage(data, now):
             window = Window(window.name, None if None in percents else max(percents),
                             min(resets, default=None), previous.blocked or window.blocked)
         combined[window.name] = window
-    for required in ('five_hour', 'seven_day'):
-        combined.setdefault(required, Window(required, None, None))
+    # Every plan reports the weekly window, so a reading without it proves no capacity. A weekly-only plan
+    # reports no five_hour window (one of the two accounts in runtime.json, 2026-12-01), so it may be missing.
+    combined.setdefault('seven_day', Window('seven_day', None, None))
     return Usage(now, tuple(combined.values()))
 
 
