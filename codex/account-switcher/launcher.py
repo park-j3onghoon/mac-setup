@@ -404,6 +404,34 @@ def without_cmux_hooks(arguments):
     return rest
 
 
+def wait_for_fresh_usage(state):
+    """Ask the running supervisor for a new reading: the latest state, and whether it answered."""
+    from service import running
+    deadline = time.monotonic() + 150
+    request_path = RUNTIME / 'usage-request.json'
+    with (RUNTIME / 'usage-request.lock').open('a') as lock:
+        lock_before(lock, deadline)
+        previous = max(state.get('usage_request_at', 0), load(request_path).get('requested_at', 0))
+        requested = max(time.time(), math.nextafter(previous, math.inf))
+        save({'requested_at': requested}, request_path)
+    # A request can arrive during an existing poll. Budget for both polls.
+    next_health_check = time.monotonic() + 1
+    while state.get('usage_request_at', 0) < requested:
+        if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
+            break
+        if time.monotonic() >= next_health_check:
+            if not running(state):
+                break
+            next_health_check = time.monotonic() + 1
+        if time.monotonic() >= deadline:
+            if running(state):
+                raise UsageUnavailable('Timed out waiting for fresh profile usage')
+            break
+        time.sleep(.2)
+        state = load()
+    return state, state.get('usage_request_at', 0) >= requested
+
+
 def main(arguments):
     raise_file_limit()
     own = without_cmux_hooks(arguments)
@@ -468,29 +496,11 @@ def main(arguments):
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
-            deadline = time.monotonic() + 150
-            request_path = RUNTIME / 'usage-request.json'
-            with (RUNTIME / 'usage-request.lock').open('a') as lock:
-                lock_before(lock, deadline)
-                previous = max(state.get('usage_request_at', 0), load(request_path).get('requested_at', 0))
-                requested = max(time.time(), math.nextafter(previous, math.inf))
-                save({'requested_at': requested}, request_path)
-            # A request can arrive during an existing poll. Budget for both polls.
-            next_health_check = time.monotonic() + 1
-            while state.get('usage_request_at', 0) < requested:
-                if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
-                    break
-                if time.monotonic() >= next_health_check:
-                    if not running(state):
-                        break
-                    next_health_check = time.monotonic() + 1
-                if time.monotonic() >= deadline:
-                    if running(state):
-                        raise UsageUnavailable('Timed out waiting for fresh profile usage')
-                    break
-                time.sleep(.2)
-                state = load()
-            if state.get('usage_request_at', 0) >= requested:
+            # The supervisor checks again within the policy's interval, so a reading before that is current.
+            current = time.time() < state.get('next_check_at', 0) and not state.get('errors')
+            if not current:
+                state, current = wait_for_fresh_usage(state)
+            if current:
                 for name, info in state.get('accounts', {}).items():
                     if name not in state.get('errors', {}) and info.get('account_id'):
                         usages[name] = info['used_percent']

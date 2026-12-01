@@ -297,6 +297,26 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], ["app-server"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
 
+    def test_exec_uses_a_supervisor_reading_still_inside_its_policy_interval(self):
+        """감독의 마지막 조회가 정책 간격 안이면 exec는 새 조회를 요청하지 않고 그 값으로 고른다."""
+        now = 1_000_000.0
+        state = {"next_check_at": now + 300, "errors": {}, "accounts": {
+            "company": {"used_percent": 95, "account_id": "company"},
+            "personal": {"used_percent": 5, "account_id": "personal"}}}
+        with patch.dict(launcher.os.environ, {}, clear=True), \
+             patch.object(launcher, "load", return_value=state), \
+             patch("service.running", return_value=True), \
+             patch.object(launcher.time, "time", return_value=now), \
+             patch.object(launcher, "save", side_effect=AssertionError("requested a fresh reading")), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+             redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                launcher.main(["exec", "do work"])
+
+        self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["personal"]))
+
     def test_interactive_session_uses_automatic_runtime(self):
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher, "launch_automatic", return_value=0) as run:
