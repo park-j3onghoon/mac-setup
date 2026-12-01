@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -12,7 +13,8 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from launch_options import resume_options
-from refresh import CONTINUE_PROMPT, SelfRestart, SessionEnded, background_work, completed, latest_message, process_children, transcript_lines
+from refresh import (CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, WAIT_STEP_SECONDS, SelfRestart, SessionEnded, background_work,
+                     completed, latest_message, process_children, transcript_lines)
 from refresh_hook import configured_terminal, state_dir
 from switchcore.choices import TERMINALS, pick
 from storage import State, SwitcherError, read_json
@@ -183,6 +185,30 @@ def switch_target(pid, launched, since, config_home, session=None, *, advanced=F
                    entry.get('uuid'), since, background, pid, session['startedAt'], generation)
 
 
+def wait_exit(child, timeout):
+    """The child's exit code once it exits within timeout, else None. The kernel reports the exit:
+    Popen.wait(timeout) polls waitpid about 22 times a second (CPython 3.14.7)."""
+    queue = select.kqueue()
+    try:
+        if child.poll() is None:
+            queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                         select.KQ_NOTE_EXIT)], 1, timeout)
+    except ProcessLookupError:
+        pass  # it exited after the poll
+    finally:
+        queue.close()
+    return child.poll()
+
+
+def file_stamp(path):
+    """What changes when a state file is saved again, or None while it does not exist."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
 def run_session(binary, args, options, state, config_home, interval=2):
     child = None
     stopping = None
@@ -244,17 +270,17 @@ def run_session(binary, args, options, state, config_home, interval=2):
                 child = launch(False)
             if stopping is not None:
                 child.send_signal(stopping)
-            restart = None
+            restart = handoff = None
             exit_requested = False
             registry = None
+            marker, marker_stamp, missed = {}, None, None
+            check_at, step = 0.0, WAIT_STEP_SECONDS
             shutdown_deadline = None
             warned_shutdown = False
             while True:
-                try:
-                    code = child.wait(timeout=interval)
+                code = wait_exit(child, interval)
+                if code is not None:
                     break
-                except subprocess.TimeoutExpired:
-                    pass
                 if stopping is not None:
                     if shutdown_deadline is None:
                         shutdown_deadline = time.monotonic() + 10
@@ -263,25 +289,39 @@ def run_session(binary, args, options, state, config_home, interval=2):
                         warned_shutdown = True
                     continue
                 try:
-                    marker = state.load('session_refresh')
-                    since = marker.get('since')
+                    # The switch record changes a few times a day; reading it every 2 seconds took 43,200
+                    # opens a day for each session.
+                    stamp = file_stamp(state.root / 'session_refresh.json')
+                    if stamp != marker_stamp:
+                        marker, marker_stamp = state.load('session_refresh'), stamp
+                    since, generation = marker.get('since'), marker.get('generation')
                     advanced = marker.get('generation', 0) > initial_generation
                     registry = read_json(config_home / 'sessions' / f'{child.pid}.json')
                     if restart and registry.get('sessionId') != restart.sid:
-                        restart = None
+                        restart = handoff = None
                     if since is None or (not advanced and since in (initial_switch, handled_switch)):
                         continue
-                    if restart is None or (since, marker.get('generation')) != (restart.since, restart.generation):
-                        target = switch_target(child.pid, launched, since, config_home, registry,
-                                               advanced=advanced, generation=marker.get('generation'))
-                        if not target or not os.access(binary, os.X_OK) or child.poll() is not None:
+                    if restart is None or (since, generation) != (restart.since, restart.generation):
+                        # A session without its first message is no target until it sends one, which
+                        # changes its registration.
+                        if (since, generation, registry) == missed:
                             continue
-                        restart = target
+                        target = switch_target(child.pid, launched, since, config_home, registry,
+                                               advanced=advanced, generation=generation)
+                        if not target:
+                            missed = (since, generation, registry)
+                            continue
+                        if not os.access(binary, os.X_OK) or child.poll() is not None:
+                            continue
+                        restart, check_at, step = target, 0.0, WAIT_STEP_SECONDS
+                        if pane:
+                            handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
+                            handoff.registry_hint = {'pid': child.pid}
                         notice('계정이 바뀌었습니다. 작업과 초안을 마치면 같은 대화를 이어갑니다. '
                                '직접 준비를 마쳤다면 /exit 해도 됩니다.')
-                    if pane and not exit_requested:
-                        handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
-                        handoff.registry_hint = {'pid': child.pid}
+                    # ps, lsof and a screen read: back off as the helpers do while work or a draft remains.
+                    if handoff and not exit_requested and time.monotonic() >= check_at:
+                        check_at, step = time.monotonic() + step, min(step * 2, LIMIT_WAIT_STEP_SECONDS)
                         if handoff.ready() and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
                             exit_requested = True
                             if not handoff.type('/exit'):

@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from managed_session import (Handoff, claim_continuation, finish_receipt, receipt_in_history, recovery_message, run_session,
-                             resume_options, switch_target)
+                             resume_options, switch_target, wait_exit)
+from refresh import LIMIT_WAIT_STEP_SECONDS
 from storage import State
 
 
@@ -146,8 +147,8 @@ class ManagedSessionTests(unittest.TestCase):
             state = State(root / 'state')
             state.save('session_refresh', {'since': 200})
             child = Mock()
-            child.wait.side_effect = [subprocess.TimeoutExpired('fixture', .1), 0]
             with patch('managed_session.subprocess.Popen', return_value=child) as launch, \
+                 patch('managed_session.wait_exit', side_effect=[None, 0]), \
                  patch('managed_session.time.time', side_effect=[100, 201]), \
                  patch('managed_session.switch_target') as target:
                 self.assertEqual(run_session('fixture', [], [], state, root, .1), 0)
@@ -160,22 +161,24 @@ class ManagedSessionTests(unittest.TestCase):
             state = State(root / 'state')
             child, resumed = Mock(pid=4242), Mock(pid=4224)
             child.poll.return_value = None
-            resumed.wait.return_value = 0
             steps = iter(['draft', 'ready', 'exiting', 'exit'])
-            def wait(timeout):
+            clock = [0.0]
+            def exit_code(process, timeout):
+                if process is resumed:
+                    return 0
+                clock[0] += LIMIT_WAIT_STEP_SECONDS  # past the next readiness check
                 step = next(steps)
                 if step == 'draft':
                     state.save('session_refresh', {'since': 120})
-                if step == 'exit':
-                    return 0
-                raise subprocess.TimeoutExpired('fixture', timeout)
-            child.wait.side_effect = wait
+                return 0 if step == 'exit' else None
             handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid, 100_000)
             (root / 'sessions').mkdir()
             (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
             ui = Mock()
             ui.ready.side_effect = [None, True]
             with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+                 patch('managed_session.wait_exit', side_effect=exit_code), \
+                 patch('managed_session.time.monotonic', lambda: clock[0]), \
                  patch('managed_session.subprocess.Popen', side_effect=[child, resumed]) as launch, \
                  patch('managed_session.switch_target', return_value=handoff), \
                  patch('managed_session.latest_message', return_value={'type': 'assistant', 'uuid': 'done',
@@ -201,21 +204,20 @@ class ManagedSessionTests(unittest.TestCase):
             os.utime(agents / 'agent-old.jsonl', (three_days_ago, three_days_ago))
             child, resumed = Mock(pid=4242), Mock(pid=4224)
             child.poll.return_value = None
-            resumed.wait.return_value = 0
             steps = iter(['switch', 'exit'])
 
-            def wait(timeout):
-                if next(steps) == 'exit':
+            def exit_code(process, timeout):
+                if process is resumed or next(steps) == 'exit':
                     return 0
                 state.save('session_refresh', {'since': 120})
-                raise subprocess.TimeoutExpired('fixture', timeout)
-            child.wait.side_effect = wait
+                return None
             handoff = Handoff('test-session', root, False, 'previous', 120, False, child.pid, int(time.time() * 1000))
             (root / 'sessions').mkdir()
             (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
             ui = Mock()
             ui.ready.return_value = True
             with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+                 patch('managed_session.wait_exit', side_effect=exit_code), \
                  patch('managed_session.subprocess.Popen', side_effect=[child, resumed]) as launch, \
                  patch('managed_session.switch_target', return_value=handoff), \
                  patch('managed_session.latest_message', return_value={'type': 'assistant', 'uuid': 'done',
@@ -226,6 +228,91 @@ class ManagedSessionTests(unittest.TestCase):
                 self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
 
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
+
+    def test_waiting_for_claude_returns_its_exit_code_or_none_after_the_timeout(self):
+        """Claude가 끝나면 기다리던 중에도 바로 종료 코드를 받고, 아직 돌면 기다린 시간 뒤 None을 받는다."""
+        running = subprocess.Popen(['/bin/sleep', '30'])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        ending = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.2); raise SystemExit(3)'])
+        started = time.monotonic()
+
+        codes = [wait_exit(running, .2), wait_exit(ending, 20), wait_exit(ending, 20)]
+
+        self.assertEqual(codes, [None, 3, 3])
+        self.assertLess(time.monotonic() - started, 10)
+
+    def run_handoff(self, root, state, steps, binary='fixture', **patches):
+        """run_session over a child that runs for len(steps) waits of 2 seconds on a fake clock, each wait
+        first calling its step, then exits. Only an executable binary is reopened after a switch."""
+        clock = [0.0]
+        child = Mock(pid=4242)
+        child.poll.return_value = None
+        waits = iter(steps)
+
+        def exit_code(process, timeout):
+            clock[0] += 2
+            step = next(waits, None)
+            if step is None:
+                return 0
+            step()
+            return None
+        with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+             patch('managed_session.wait_exit', side_effect=exit_code), \
+             patch('managed_session.time.monotonic', lambda: clock[0]), \
+             patch('managed_session.subprocess.Popen', return_value=child), \
+             patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'), \
+             patch.multiple('managed_session', process_children=Mock(return_value={}), **patches):
+            run_session(binary, [], [], state, root, 2)
+        return child
+
+    def register(self, root, **fields):
+        (root / 'sessions').mkdir(exist_ok=True)
+        (root / 'sessions' / '4242.json').write_text(json.dumps({'pid': 4242, 'sessionId': 'test-session', **fields}))
+
+    def test_an_unchanged_switch_record_is_not_read_again(self):
+        """전환 기록 파일이 그대로면 2초마다 다시 열지 않고, 바뀌면 그때 다시 읽는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            state.save('session_refresh', {'since': 100})
+            switch = lambda: state.save('session_refresh', {'since': 150})
+            with patch.object(state, 'load', wraps=state.load) as load:
+                self.run_handoff(root, state, [Mock(), Mock(), switch, Mock(), Mock()])
+
+            reads = [call for call in load.call_args_list if call.args == ('session_refresh',)]
+            self.assertEqual(len(reads), 4)  # at launch, first look, after the switch, at exit
+
+    def test_a_session_without_its_first_message_is_looked_up_again_only_when_its_registration_changes(self):
+        """첫 메시지가 없어 인계 대상이 아닌 세션은 2초마다 대상을 다시 찾지 않고, 등록이 바뀌면 그때 다시 찾는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            switch = lambda: state.save('session_refresh', {'since': time.time()})
+            first_message = lambda: self.register(root, status='busy')
+            target = Mock(return_value=None)
+
+            self.run_handoff(root, state, [switch, Mock(), Mock(), first_message, Mock(), Mock()], switch_target=target)
+
+            self.assertEqual(target.call_count, 2)
+
+    def test_a_session_not_ready_for_the_handoff_is_checked_less_often(self):
+        """인계 준비가 안 된 세션(초안, 백그라운드 작업)은 확인 간격을 3초에서 30초까지 늘린다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            since = time.time()
+            switch = lambda: state.save('session_refresh', {'since': since})
+            ui = Mock()
+            ui.ready.return_value = None
+            handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
+
+            self.run_handoff(root, state, [switch] + [Mock()] * 59, sys.executable,
+                             switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
+
+            self.assertEqual(ui.ready.call_count, 7)  # at 2, 6, 12, 24, 48, 78 and 108 seconds of 120
 
     def test_slow_explicit_shutdown_reports_the_owned_pid_and_does_not_start_a_second_child(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -239,15 +326,13 @@ class ManagedSessionTests(unittest.TestCase):
             child = Mock(pid=4242)
             child.poll.return_value = None
             steps = iter(['signal', 'wait', 'exit'])
-            def wait(timeout):
+            def exit_code(process, timeout):
                 step = next(steps)
                 if step == 'signal':
                     hooks[signal.SIGTERM](signal.SIGTERM, None)
-                if step == 'exit':
-                    return -signal.SIGTERM
-                raise subprocess.TimeoutExpired('fixture', timeout)
-            child.wait.side_effect = wait
+                return -signal.SIGTERM if step == 'exit' else None
             with patch('managed_session.subprocess.Popen', return_value=child) as launch, \
+                 patch('managed_session.wait_exit', side_effect=exit_code), \
                  patch('managed_session.signal.signal', side_effect=set_signal), \
                  patch('managed_session.time.monotonic', side_effect=[0, 0, 11]), \
                  patch('managed_session.notice') as notice:
