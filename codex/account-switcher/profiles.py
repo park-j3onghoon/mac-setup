@@ -207,14 +207,12 @@ class Profile:
             self._disconnect()
             self.restart_at = now + RESTART_DELAY
         if self.unanswered is not None:
-            deadline, token = self.unanswered
-            if saved_token(self.home) != token:
-                self.unanswered = None
-            elif now < deadline:
+            if self._may_be_saving():
                 raise UsageUnavailable(f'The {self.name} login server has not answered; '
                                        'it may still be saving a refreshed login')
-            else:
+            if saved_token(self.home) == self.unanswered[1]:
                 self._disconnect()
+            self.unanswered = None
         if self.client is None:
             if now < self.restart_at:
                 raise UsageUnavailable(f'The {self.name} login server stopped; it starts again shortly')
@@ -225,6 +223,13 @@ class Profile:
                 self.restart_at = now + RESTART_DELAY
                 raise
         return self.client
+
+    def _may_be_saving(self):
+        """요청에 답하지 않은 이 서버가 회전된 refresh token을 아직 저장하지 않았고 유예도 남았다."""
+        if self.unanswered is None or self.client is None:
+            return False
+        deadline, token = self.unanswered
+        return time.monotonic() < deadline and saved_token(self.home) == token
 
     def _settle(self, client, error, token):
         """서버가 답한 오류는 연결을 유지하고, 답이 없으면 그 서버가 갱신 중일 수 있어 내리지 않고 기다린다."""
@@ -239,7 +244,8 @@ class Profile:
             if self.bindings_dir is not None:
                 registered_accounts({self.name: self.home}, self.bindings_dir,
                                     registration=(self.name, current))
-            self._disconnect()
+            if not self._may_be_saving():
+                self._disconnect()
             self.account_id = current
             self.failed_refresh = None
 
@@ -329,9 +335,20 @@ class Profile:
                 raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
         return snapshot(dict(result, accountId=owner))
 
-    def close(self):
+    def release(self):
+        """서버를 끄되, 응답 없던 갱신을 아직 저장 중일 수 있으면 다음 release나 _connect가 끄도록 남겨 둔다."""
         with self.lock:
-            self._disconnect()
+            if not self._may_be_saving():
+                self._disconnect()
+
+    def close(self):
+        """서버를 끈다. 응답 없던 갱신을 저장 중일 수 있으면 새 로그인이 저장되거나 남은 유예가 지날 때까지 기다린다."""
+        while True:
+            with self.lock:
+                if not self._may_be_saving():
+                    self._disconnect()
+                    return
+            time.sleep(.5)
 
     def _disconnect(self):
         self.unanswered = None

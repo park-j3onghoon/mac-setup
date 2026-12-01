@@ -128,7 +128,7 @@ def server_usage(runtime, profile):
     계정 하나만 남는다(서버마다 약 272초마다 모델 목록을 받아 604KB 캐시를 다시 쓴다).
     """
     profile.tokens()
-    profile.close()
+    profile.release()
     result = runtime.client.request("account/rateLimits/read", timeout=20)
     if result.get("accountId") != profile.account_id:
         raise RegistrationMismatch("The shared server usage belongs to another workspace")
