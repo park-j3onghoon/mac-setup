@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from launch_options import relaunch_command
 from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
                      ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
@@ -1151,6 +1152,29 @@ class SelfRestartTests(unittest.TestCase):
             due = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), RefusingRunner(fixture))
 
         self.assertEqual((due, fixture.state.load(restart.relaunching)), ([], {}))
+
+    def test_options_new_in_claude_code_2_1_333_survive_a_relaunch(self):
+        """2.1.333의 새 실행 옵션 하나 때문에 다시 띄우기를 통째로 포기하지 않는다. 2.1.333 자신의 재시작처럼 값 옵션과 플래그는 그대로 넘기고, 디버그 출력과 시작할 세션을 고르는 옵션은 --resume이 대신하므로 뺀다."""
+        arguments = [CLAUDE, '--plugin-url', 'https://plugins.example/a.zip', '--betas', 'beta-a', 'beta-b',
+                     '--file', 'file_1:doc.txt', '-d', 'hooks', '--debug-file', '/tmp/debug.log',
+                     '--remote-control', 'phone', '--teleport', 'web-1', '--bare', '--', 'old task']
+
+        command = relaunch_command(arguments, SESSION)
+
+        self.assertEqual(command, shlex.join([CLAUDE, '--resume', SESSION, '--plugin-url', 'https://plugins.example/a.zip',
+                                              '--betas', 'beta-a', 'beta-b', '--file', 'file_1:doc.txt',
+                                              '--debug-file', '/tmp/debug.log', '--remote-control', 'phone', '--bare']))
+
+    def test_tool_rules_each_restart_appended_again_are_relaunched_once(self):
+        """2.1.333의 `/restart`는 세션의 --allowed-tools 규칙을 재시작마다 argv에 다시 붙인다(12-01: 같은 규칙 24개가 192개까지). 다시 띄울 명령에는 같은 옵션과 값을 한 번만 넣는다."""
+        rules = ['mcp__computer-use__click', 'mcp__computer-use__type']
+        arguments = [CLAUDE, '--allowed-tools', *rules, '--model', 'opus']
+        for _ in range(3):
+            arguments += [part for rule in rules for part in ('--allowed-tools', rule)]
+
+        command = relaunch_command(arguments, SESSION)
+
+        self.assertEqual(command, shlex.join([CLAUDE, '--resume', SESSION, '--allowed-tools', *rules, '--model', 'opus']))
 
     def test_refused_restart_leaves_the_terminal_input_untouched(self):
         fixture = self.fixture(status='waiting')
