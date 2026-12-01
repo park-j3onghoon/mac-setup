@@ -734,6 +734,17 @@ class ContinueTest(unittest.TestCase):
         self.runtime.continue_limited()
         self.assertEqual(len(self.started()), 2)
 
+    def test_unconfirmed_continuation_is_reported_without_failing_later_batches(self):
+        """응답을 잃은 이어하기는 확인 필요 건수로만 남고, 그 대화가 loaded로 남아 있어도 다음 배치는 정상 완료한다."""
+        self.answer({'t1': ('idle', LIMITED)})
+        self.runtime.uncertain_continuations, self.runtime.continued = {'t1': 'turn-1'}, {'t1': 'turn-1'}
+
+        completed = [self.runtime.continue_batch(self.runtime.client) for _ in range(3)]
+
+        self.assertEqual(completed, [True] * 3)
+        self.assertEqual(self.started(), [])
+        self.assertEqual(self.runtime.uncertain_continuations, {'t1': 'turn-1'})
+
     def test_uncertain_turn_start_is_not_blindly_replayed(self):
         """응답을 잃은 재개는 이미 실행됐을 수 있으므로 같은 한도 오류로 중복 전송하지 않는다."""
         self.answer({'t1': ('idle', LIMITED)})
@@ -747,8 +758,7 @@ class ContinueTest(unittest.TestCase):
         self.runtime.client.request.side_effect = request
         with self.assertRaises(UsageUnavailable):
             self.runtime.continue_limited()
-        with self.assertRaises(UsageUnavailable):
-            self.runtime.continue_limited()
+        self.runtime.continue_batch(self.runtime.client)
         self.assertEqual(len(self.started()), 1)
         self.assertEqual(self.runtime.uncertain_continuations, {'t1': 'turn-1'})
         self.answer({'t1': ('idle', {'data': [{'id': 'new-turn', 'status': 'completed'}]})})

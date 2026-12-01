@@ -985,9 +985,8 @@ class Runtime:
                         continue
                     self.continuation_missing = None
                     self.continuation_started = self.continuation_failed = False
-                    unresolved = bool(self.uncertain_continuations.keys() & self.continuation_seen)
                     self.continuation_seen.clear()
-                    if failed or unresolved:
+                    if failed:
                         raise UsageUnavailable('Some limited threads could not be continued')
                     return True
                 page = scan_request(client, 'thread/loaded/list',
