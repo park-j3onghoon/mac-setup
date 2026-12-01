@@ -14,7 +14,7 @@ import time
 
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
-from runtime import raise_file_limit, server_package_cache
+from runtime import missing_link_targets, raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
 from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usage_history
@@ -111,7 +111,15 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
+    warn_missing_shared_items(sys.stdout)
     return int(all(name in state.get('errors', {}) for name in settings.homes))
+
+
+def warn_missing_shared_items(stream, prefix=''):
+    missing = missing_link_targets()
+    if missing:
+        print(f"{prefix}Links in {RUNTIME} point to missing files, so automatic sessions run without: "
+              + ", ".join(missing), file=stream)
 
 
 VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
@@ -208,6 +216,7 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     state = ensure(settings)
     print(f"[codex] {state['active']}; automatic switching enabled ({settings.threshold:g}%, idle turns)",
           file=sys.stderr)
+    warn_missing_shared_items(sys.stderr, '[codex] ')
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
     # A remote terminal sends no directory unless told, and the thread then runs in the
     # server's own directory (measured on 0.168.0, 2026-11-13).

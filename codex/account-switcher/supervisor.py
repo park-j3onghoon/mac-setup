@@ -12,7 +12,7 @@ import time
 from switchcore.policy import StrictPriorityPolicy
 from policy import UsageUnavailable, choose, is_available
 from profiles import Profile, RegistrationMismatch, load_settings, registered_accounts
-from runtime import Runtime, prepare_home, server_package_cache
+from runtime import Runtime, missing_link_targets, server_package_cache
 from service import process_start
 from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_windows, load, poll_delay,
                    preference, record, save, usage_history)
@@ -224,6 +224,7 @@ def monitor(runtime, profiles, stop, state):
             fresh, errors = collect(profiles)
             state["errors"] = errors
             state["last_attempt_at"] = time.time()
+            state['missing_link_targets'] = missing_link_targets(RUNTIME)
             existing = state.get('accounts', {})
             history = dict(existing)
             for name, value in fresh.items():
@@ -386,7 +387,6 @@ def main():
                          updated_at=time.time())
             save(state)
             return
-        prepare_home(config=settings.server_config)
         for prefix in (f'.{STATE_FILE.name}-', '.continuation-receipts.json-', '.usage-request.json-',
                        '.profile-registration.json-', '.profile-registration-company.json-',
                        '.profile-registration-personal.json-', '.continuation-followups.json-', '.usage-',

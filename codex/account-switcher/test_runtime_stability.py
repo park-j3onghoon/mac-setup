@@ -5,6 +5,7 @@ import json
 import os
 import resource
 from pathlib import Path
+import shutil
 import socket
 import tempfile
 import threading
@@ -407,6 +408,40 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.assertIsNone(self.rt.active)
         with self.assertRaises(UsageUnavailable):
             self.rt.observe_account()
+
+    def test_missing_company_config_blocks_the_automatic_server(self):
+        """새 맥처럼 회사 config.toml이 없으면 끊긴 링크를 만들지 않고 자동 서버 시작을 막는다."""
+        home = self.home / 'runtime'
+
+        with self.assertRaisesRegex(UsageUnavailable, 'Company configuration is missing'):
+            runtime.prepare_home(home, self.home, config=self.home / 'company/config.toml')
+
+        self.assertFalse((home / 'config.toml').is_symlink())
+
+    def test_links_to_removed_shared_items_are_reported(self):
+        """개인 홈을 지우고 로그인만 다시 만들면 끊긴 공유 링크(지침, 스킬)를 이름으로 알린다."""
+        shared, company, home = self.home / 'personal', self.home / 'company', self.home / 'runtime'
+        for folder in (shared, company, shared / 'skills'):
+            folder.mkdir()
+        (company / 'config.toml').touch()
+        (shared / 'AGENTS.md').touch()
+        runtime.prepare_home(home, shared, config=company / 'config.toml')
+        shutil.rmtree(shared)
+        shared.mkdir()
+        (shared / 'auth.json').touch()
+
+        runtime.prepare_home(home, shared, config=company / 'config.toml')
+
+        self.assertEqual(runtime.missing_link_targets(home), ['AGENTS.md', 'skills'])
+
+    def test_usage_poll_records_shared_links_whose_targets_are_missing(self):
+        (self.home / 'AGENTS.md').symlink_to(self.home / 'removed')
+        saved = {}
+
+        with patch.object(supervisor, 'RUNTIME', self.home):
+            self.monitor(saved, [{'company': 2}])
+
+        self.assertEqual(saved['missing_link_targets'], ['AGENTS.md'])
 
     def test_migrate_regular_config_preserves_original_contents(self):
         fixed, shared = self.home / 'company.toml', self.home / 'runtime'

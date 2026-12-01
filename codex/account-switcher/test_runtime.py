@@ -294,6 +294,9 @@ class PackagedRuntimeTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.home = self.root / "auto"
         self.home.mkdir()
+        self.config = self.root / "company" / "config.toml"
+        self.config.parent.mkdir()
+        self.config.touch()
         self.binary = self.root / "codex"
         rpc = patch("runtime.Rpc")
         rpc.start()
@@ -329,7 +332,7 @@ with socket.socket(socket.AF_UNIX) as server:
         return release
 
     def start_server(self):
-        runtime = Runtime({}, home=self.home, binary=self.binary)
+        runtime = Runtime({}, home=self.home, binary=self.binary, server_config=self.config)
         self.addCleanup(runtime.stop)
         runtime.start()
         return runtime
@@ -1185,11 +1188,11 @@ class MonitorTest(unittest.TestCase):
                 patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.load", return_value={}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
-                patch("supervisor.prepare_home") as prepare:
+                patch("supervisor.Runtime") as server:
             supervisor.main()
 
         self.assertEqual((saved[-1]["status"], saved[-1]["settings_error"]), ("failed", reason))
-        prepare.assert_not_called()
+        server.assert_not_called()
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}

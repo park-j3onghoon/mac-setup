@@ -30,6 +30,8 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+# 자동 세션이 개인 홈(~/.codex)과 함께 쓰는 지침, 스킬, 훅, 실행 규칙이다.
+SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
 
 
 class CleanupBudgetReached(Exception):
@@ -73,6 +75,8 @@ def raise_file_limit():
 
 
 def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
+    if not Path(config).exists():
+        raise UsageUnavailable(f'Company configuration is missing: {config}')
     home = Path(home)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     home.chmod(0o700)
@@ -107,11 +111,16 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
             link.unlink()
     for name, source in sources.items():
         link_missing(home / name, source)
-    for name in ("AGENTS.md", "skills", "agents", "rules",
-                 "plugins", "packages", "hooks.json", ".hook-trust"):
+    for name in SHARED_ITEMS:
         target = home / name
         if not target.exists() and not target.is_symlink() and (shared / name).exists():
             link_missing(target, shared / name)
+
+
+def missing_link_targets(home=RUNTIME):
+    home = Path(home)
+    links = [home / 'config.toml', *home.glob('*.config.toml'), *(home / name for name in SHARED_ITEMS)]
+    return sorted(link.name for link in links if link.is_symlink() and not link.exists())
 
 
 def link_missing(target, source):
