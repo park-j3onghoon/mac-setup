@@ -24,6 +24,7 @@ import time
 
 from launch_options import relaunch_command
 from macos import Keychain, KeychainError, NativeKeychain, process_arguments, process_environment, system_awake
+from storage import LockBusy
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 
@@ -72,6 +73,10 @@ RESUME_TOTAL = 10
 STOP_PROMPTS = {'resume': RESUME_PROMPT, 'continue': CONTINUE_PROMPT}
 # The sweep's prompt counts of stopped sessions by transcript size and mtime.
 STOP_COUNTS = 'stop_counts'
+# State files kept per session under session_key(): the once-per-stop record and its lock, the stop a
+# helper gave up on, and the background work reported at the turn end.
+SESSION_RECORDS = ('continue-', 'stop-', 'tasks-')
+RECORD_DAYS = 7
 STATE = 'session_refresh'
 # Access tokens last 8 hours (2026-11-16: refreshed at 04:50 and 08:27, expiring at 12:50 and
 # 16:27); after that every session reads the live login on its next request.
@@ -631,7 +636,24 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
         return found
     if counted != cache:
         state.save(STOP_COUNTS, counted)
+    prune_session_records(state, registered, now)
     return found + relaunches_due(state, registered, now, runner)
+
+
+def prune_session_records(state, registered, now):
+    """Remove the records of a session no longer registered once they stayed untouched for RECORD_DAYS,
+    as storage.prune_handoffs does for receipts; nothing removed them (2026-12-01: 11 continue pairs)."""
+    active = {session_key(session_id) for session_id in registered}
+    for prefix in SESSION_RECORDS:
+        for path in state.root.glob(f'{prefix}*.json'):
+            try:
+                if path.stem.removeprefix(prefix) in active or now - path.stat().st_mtime < RECORD_DAYS * 86400:
+                    continue
+                with state.lock(path.stem):
+                    path.unlink()
+                    path.with_suffix('.lock').unlink()
+            except (OSError, LockBusy):
+                continue
 
 
 def session_transcript(config_home, entry):

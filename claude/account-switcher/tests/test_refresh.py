@@ -1673,6 +1673,27 @@ class StuckSessionTests(unittest.TestCase):
         """등록 파일이 남아 있어도 프로세스가 끝나 그 환경을 읽지 못하면 뺀다."""
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), ended=True), [])
 
+    def test_the_records_of_a_session_gone_for_a_week_are_removed(self):
+        """세션별 기록(이어하기 1회 기록과 잠금, 포기한 멈춤, 턴 끝 작업 수)은 그 세션이 등록에서 사라지고 일주일 동안 그대로면 지운다. 살아 있는 세션과 최근 기록은 남긴다."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝났습니다.'))
+        week_ago = SWITCHED_AT - 8 * 86400
+        names = {('continue-', 'gone-old'): week_ago, ('stop-', 'gone-old'): week_ago, ('tasks-', 'gone-new'): SWITCHED_AT,
+                 ('continue-', SESSION): week_ago}
+        for (prefix, session_id), at in names.items():
+            path = fixture.state.root / f'{prefix}{refresh.session_key(session_id)}.json'
+            path.write_text('{}')
+            os.utime(path, (at, at))
+            if prefix == 'continue-':
+                path.with_suffix('.lock').write_text('')
+
+        self.found(fixture=fixture)
+
+        left = sorted(path.name.split('-')[0] + ('-live' if refresh.session_key(SESSION) in path.name else '')
+                      + path.suffix for path in fixture.state.root.glob('*-*.*') if path.name.startswith(('continue', 'stop', 'tasks')))
+        self.assertEqual(left, ['continue-live.json', 'continue-live.lock', 'tasks.json'])
+
     def test_a_session_on_a_provider_or_gateway_of_claude_code_2_1_333_is_left_out(self):
         """2.1.333의 새 인증 경로(게이트웨이, AWS·Google Cloud·Mantle 공급자, federation, 파일 기술자 토큰)로 띄운 세션은 기본 구독 로그인을 쓰지 않으므로 다른 프로필처럼 뺀다."""
         for variable in ('CLAUDE_CODE_USE_GATEWAY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_MANTLE',
