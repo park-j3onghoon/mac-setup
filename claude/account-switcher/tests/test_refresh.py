@@ -9,10 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from launch_options import relaunch_command
-from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
+from refresh import (CONTINUE_PROMPT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
                      ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
-                     record_switch, stuck_sessions, switch_pending)
+                     record_switch, shell_keys, stuck_sessions, switch_pending)
 import refresh
 from storage import State
 from switchcore.cmux import CmuxTerminal
@@ -848,7 +848,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]))
         self.assertEqual((outcome, runner.typed, runner.pressed),
                          ('restarted_and_continued', ['/exit', relaunch, CONTINUE_PROMPT], ['enter']))
         self.assertGreaterEqual(fixture.started_at(pid=102), stopped_at + TASK_GRACE_SECONDS)
@@ -1097,7 +1097,8 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]))
+        self.assertTrue(relaunch.startswith('\x1bq ' + CLAUDE))  # zsh hist_ignore_space keeps it out of the history
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
@@ -1119,7 +1120,7 @@ class SelfRestartTests(unittest.TestCase):
 
     def test_a_restart_claude_code_refuses_or_ignores_ends_by_its_reason(self):
         """2.1.333이 `/restart`를 거부한 이유대로 처리한다. 모르는 명령이거나 2분 동안 아무 답이 없으면 셸에서 다시 띄우고, 보이지 않는 작업이 돌면 그 작업처럼 기다리며, Remote Control 연결은 사용자에게 둔다."""
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]))
         for note, expected in ((UNKNOWN_COMMAND, ('restarted', ['/restart', '/exit', relaunch])),
                                (None, ('restarted', ['/restart', '/exit', relaunch])),
                                (BACKGROUND_WORK, ('not_ready:background_work', ['/restart'])),
@@ -1189,7 +1190,7 @@ class SelfRestartTests(unittest.TestCase):
 
     def test_a_command_that_did_not_start_the_session_from_its_shell_is_typed_again(self):
         """`/exit` 뒤 셸에 넣은 명령을 cmux가 거부하거나(아무것도 안 들어감) Claude Code가 뜨지 않고 셸이 다시 창을 잡으면, 같은 명령을 다시 넣어 세션을 띄운다."""
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]))
         for failure in ('refused', 'not_started'):
             with self.subTest(failure=failure):
                 fixture = SessionFixture(Path(self.tmp.name) / failure, status='waiting')
@@ -1236,7 +1237,7 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
 
         self.assertEqual(due, [(SESSION, SURFACE, 100, '--helper')])
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]))
         self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
     def test_a_recorded_relaunch_of_a_session_that_runs_again_is_dropped(self):
@@ -1268,7 +1269,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(sweep_during_exit).run()
 
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]))
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
@@ -1312,7 +1313,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(exit_after_two_seconds).run()
 
-        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]) + '\r'
+        relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *OPTIONS]))
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
@@ -1395,7 +1396,7 @@ class SelfRestartTests(unittest.TestCase):
                    'CMUX_CLAUDE_HOOK_CMUX_BIN=/Applications/cmux.app/bin/cmux',
                    '/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"', CLAUDE, '--resume', SESSION, *OPTIONS]
         self.assertEqual((outcome, runner.typed[2], modes),
-                         ('restarted_and_continued', KEEP_SHELL_DRAFT + shlex.join(command) + '\r', ['0o600']))
+                         ('restarted_and_continued', shell_keys(shlex.join(command)), ['0o600']))
 
     def test_local_command_output_after_a_finished_turn_gets_no_continue(self):
         """12-01 재시작 검토 6: 끝난 턴 뒤에 사용자가 `/mcp` 같은 로컬 명령을 돌리면 Claude Code는 그 명령과 출력을 isMeta 없는 user 항목으로 남긴다. 모델이 답하지 않는 항목이라 끊긴 요청으로 보지 않고 `/restart`만 넣는다."""

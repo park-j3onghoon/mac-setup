@@ -120,6 +120,12 @@ WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 # bash and sh have no such key, so only a session started from zsh is relaunched.
 RELAUNCH_SHELL = 'zsh'
 KEEP_SHELL_DRAFT = '\x1bq'
+
+
+def shell_keys(command):
+    """The keys that start command from zsh: push-line first, and a leading space so zsh's
+    hist_ignore_space keeps the command, with its `--mcp-config` value, out of the history file."""
+    return KEEP_SHELL_DRAFT + ' ' + command + '\r'
 # What cmux's claude wrapper exports before it execs Claude (cmux 0.64.22 Resources/bin/cmux-claude-wrapper):
 # the hooks it adds run "${CMUX_CLAUDE_HOOK_CMUX_BIN:-cmux}", cmux keeps how the agent was launched, and
 # CMUX_CLAUDE_PID is the wrapper's own pid, which exec makes Claude's.
@@ -1344,7 +1350,7 @@ class SelfRestart:
             record = self.state.load_record(self.relaunching)
             if (record.get('tries', RELAUNCH_TRIES) < RELAUNCH_TRIES and '+' in process_state(record['shell'], self.runner)[0]
                     and self.left(record)):
-                self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + record['command'] + '\r')
+                self.terminal.type_keys(self.pane, shell_keys(record['command']))
                 self.state.save(self.relaunching, dict(record, tries=record['tries'] + 1))
             return None
 
