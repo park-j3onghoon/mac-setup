@@ -188,13 +188,22 @@ def session_key(session_id):
     return sha256(session_id.encode()).hexdigest()[:32]
 
 
-def note_turn_end(state, session_id, payload, now):
+def note_turn_end(state, session_id, payload, now, started_at):
     """Keep for the session's helpers how much background work Claude Code 2.1.333 reported at its turn
     end: the Stop hook's `background_tasks` also counts MCP tasks, workflows, teammates and remote
-    agents, which ps and lsof cannot see. StopFailure reports none, so after it the count is unknown."""
+    agents, which ps and lsof cannot see. StopFailure reports none, so after it the count is unknown. A
+    turn end that reports what the record of this process (its registration's startedAt, None when unknown)
+    already holds writes nothing: a write loads tempfile and syncs twice, 8~11 ms of every turn-end hook
+    (12-01 review 4). The record counts for the process as reported_tasks() reads it."""
+    name = 'tasks-' + session_key(session_id)
     tasks = payload.get('background_tasks')
-    state.save('tasks-' + session_key(session_id),
-               {'at': now, 'tasks': len(tasks) if isinstance(tasks, list) else None})
+    count = len(tasks) if isinstance(tasks, list) else None
+    record = state.load_record(name)
+    current = (type(record.get('at')) in (int, float) and type(started_at) is int
+               and record['at'] * 1000 >= started_at)
+    if current and record.get('tasks') == count:
+        return
+    state.save(name, {'at': now, 'tasks': count})
 
 
 def last_switch(state):

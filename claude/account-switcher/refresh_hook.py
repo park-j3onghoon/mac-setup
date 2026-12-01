@@ -97,9 +97,10 @@ def start_helpers(payload, state):
         start_watcher_if_due(state)
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+    registration = parent_registration(session_id)
     try:
         # Claude Code lists the session's background tasks only in this payload (12-01 S-070).
-        note_turn_end(state, session_id, payload, time.time())
+        note_turn_end(state, session_id, payload, time.time(), (registration or {}).get('startedAt'))
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
     managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
@@ -132,7 +133,6 @@ def start_helpers(payload, state):
         pending = restart.pending() if switching else {}
         if not (limited or interrupted or switching):
             return
-        registration = parent_registration(session_id)
         if registration:
             restart.last_session, restart.ancestors = registration, [registration['pid']]
         else:

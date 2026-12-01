@@ -1152,7 +1152,8 @@ class SelfRestartTests(unittest.TestCase):
                 fixture = SessionFixture(Path(self.tmp.name) / str(len(tasks)))
                 record_switch(fixture.state, SWITCHED_AT)
                 fixture.transcript(user_text('정리해 줘'))
-                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5)
+                note_turn_end(fixture.state, SESSION, {'background_tasks': tasks}, fixture.started_at() + 5,
+                              int(fixture.started_at() * 1000))
                 runner = Mock(wraps=FakeRunner(fixture))
 
                 outcome = fixture.restart(runner).run()
