@@ -14,7 +14,7 @@ from managed_session import (Handoff, claim_continuation, finish_receipt, main, 
                              run_session, resume_options, switch_target, wait_exit)
 from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS
 from switchcore.cmux import CmuxTerminal
-from storage import State
+from storage import State, read_json
 
 
 class ManagedSessionTests(unittest.TestCase):
@@ -349,6 +349,19 @@ class ManagedSessionTests(unittest.TestCase):
 
             reads = [call for call in load.call_args_list if call.args == ('session_refresh',)]
             self.assertEqual(len(reads), 4)  # at launch, first look, after the switch, at exit
+
+    def test_an_unchanged_registration_is_not_read_again(self):
+        """12-01 재시작 검토 5: 관리 실행기가 전환이 없어도 2초마다 세션 등록 파일을 열어 파싱했다. 파일이 그대로면 다시 읽지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            self.register(root, status='idle')
+            busy = lambda: self.register(root, status='busy', note='changed')
+            with patch('managed_session.read_json', wraps=read_json) as reads:
+                self.run_handoff(root, state, [Mock(), Mock(), busy, Mock(), Mock()])
+
+            registrations = [call for call in reads.call_args_list if Path(call.args[0]).name == '4242.json']
+            self.assertEqual(len(registrations), 3)  # first look, after the change, at exit
 
     def test_a_session_without_its_first_message_is_looked_up_again_only_when_its_registration_changes(self):
         """첫 메시지가 없어 인계 대상이 아닌 세션은 2초마다 대상을 다시 찾지 않고, 등록이 바뀌면 그때 다시 찾는다."""
