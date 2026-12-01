@@ -151,6 +151,7 @@ class Handoff(NamedTuple):
     since: float
     background: bool
     pid: int
+    started_at: int
     generation: int | None = None
 
 
@@ -179,7 +180,7 @@ def switch_target(pid, launched, since, config_home, session=None, *, advanced=F
     background = background_work(session, process_children(subprocess.run), projects,
                                  time.time(), check_completion=True)
     return Handoff(sid, directory, status != 'idle' or not completed(entry) or background,
-                   entry.get('uuid'), since, background, pid, generation)
+                   entry.get('uuid'), since, background, pid, session['startedAt'], generation)
 
 
 def run_session(binary, args, options, state, config_home, interval=2):
@@ -319,8 +320,9 @@ def run_session(binary, args, options, state, config_home, interval=2):
             try:
                 last = latest_message(projects, sid)
                 if last and last.get('uuid') and (exit_requested or last['uuid'] != restart.last_id):
-                    remaining = background_work({'pid': restart.pid, 'sessionId': sid},
-                                                process_children(subprocess.run), projects,
+                    # Agents cut off with an earlier process of this conversation are not work.
+                    session = {'pid': restart.pid, 'sessionId': sid, 'startedAt': restart.started_at}
+                    remaining = background_work(session, process_children(subprocess.run), projects,
                                                 time.time(), check_completion=True)
                     unfinished = not completed(last) or remaining
             except (OSError, KeyError, ValueError, SwitcherError, subprocess.SubprocessError):

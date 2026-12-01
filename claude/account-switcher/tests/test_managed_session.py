@@ -170,7 +170,7 @@ class ManagedSessionTests(unittest.TestCase):
                     return 0
                 raise subprocess.TimeoutExpired('fixture', timeout)
             child.wait.side_effect = wait
-            handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid)
+            handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid, 100_000)
             (root / 'sessions').mkdir()
             (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
             ui = Mock()
@@ -186,6 +186,45 @@ class ManagedSessionTests(unittest.TestCase):
                  patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
                 self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
             ui.type.assert_called_once_with('/exit')
+            self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
+
+    def test_an_agent_cut_off_with_an_earlier_process_does_not_make_the_handoff_continue(self):
+        """전환 뒤 /exit로 넘긴 대화는 이번 프로세스 전에 끊긴 하위 에이전트 기록이 남아도 끝난 대화로 보고 이어하기 지시 없이 다시 연다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            agents = root / 'projects' / 'project' / 'test-session' / 'subagents'
+            agents.mkdir(parents=True)
+            (agents / 'agent-old.jsonl').write_text('{}')
+            (agents / 'agent-old.meta.json').write_text(json.dumps({'finished': False}))
+            three_days_ago = time.time() - 3 * 86400
+            os.utime(agents / 'agent-old.jsonl', (three_days_ago, three_days_ago))
+            child, resumed = Mock(pid=4242), Mock(pid=4224)
+            child.poll.return_value = None
+            resumed.wait.return_value = 0
+            steps = iter(['switch', 'exit'])
+
+            def wait(timeout):
+                if next(steps) == 'exit':
+                    return 0
+                state.save('session_refresh', {'since': 120})
+                raise subprocess.TimeoutExpired('fixture', timeout)
+            child.wait.side_effect = wait
+            handoff = Handoff('test-session', root, False, 'previous', 120, False, child.pid, int(time.time() * 1000))
+            (root / 'sessions').mkdir()
+            (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
+            ui = Mock()
+            ui.ready.return_value = True
+            with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+                 patch('managed_session.subprocess.Popen', side_effect=[child, resumed]) as launch, \
+                 patch('managed_session.switch_target', return_value=handoff), \
+                 patch('managed_session.latest_message', return_value={'type': 'assistant', 'uuid': 'done',
+                       'message': {'stop_reason': 'end_turn'}}), \
+                 patch('managed_session.process_children', return_value={}), \
+                 patch('managed_session.SelfRestart', return_value=ui), \
+                 patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
+                self.assertEqual(run_session(sys.executable, [], [], state, root, .1), 0)
+
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
     def test_slow_explicit_shutdown_reports_the_owned_pid_and_does_not_start_a_second_child(self):
