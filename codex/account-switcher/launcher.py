@@ -17,7 +17,8 @@ from rpc import version_from_initialize
 from runtime import raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usage_history
+from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record, save,
+                   usage_history, wait_for_save)
 from unix_ws import UnixWebSocket
 
 
@@ -290,6 +291,7 @@ def report_runtime_update(started_at=0):
     installed = BINARY.resolve().parent.parent.name
     deadline = time.monotonic() + 35
     while True:
+        seen = file_identity(STATE_FILE)
         state = load()
         if (state.get("status") == "failed" and state.get("updated_at", 0) >= started_at
                 or state.get("upgrade_error") and state.get("upgrade_checked_at", 0) >= started_at
@@ -320,7 +322,7 @@ def report_runtime_update(started_at=0):
         if time.monotonic() >= deadline:
             print("[codex] Server update is unconfirmed. Check codex --account-status.", file=sys.stderr)
             return False
-        time.sleep(0.5)
+        wait_for_save(STATE_FILE, seen, 1)
 
 
 def update_clis():
@@ -416,6 +418,7 @@ def wait_for_fresh_usage(state):
         save({'requested_at': requested}, request_path)
     # A request can arrive during an existing poll. Budget for both polls.
     next_health_check = time.monotonic() + 1
+    seen = file_identity(STATE_FILE)
     while state.get('usage_request_at', 0) < requested:
         if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
             break
@@ -427,7 +430,8 @@ def wait_for_fresh_usage(state):
             if running(state):
                 raise UsageUnavailable('Timed out waiting for fresh profile usage')
             break
-        time.sleep(.2)
+        wait_for_save(STATE_FILE, seen, min(1, max(0, deadline - time.monotonic())))
+        seen = file_identity(STATE_FILE)
         state = load()
     return state, state.get('usage_request_at', 0) >= requested
 

@@ -16,7 +16,7 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, peer_process, prepare_home, process_start
-from state import RUNTIME, load, lock_before
+from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, wait_for_save
 
 
 LABEL = 'local.codex-account-switcher'
@@ -201,6 +201,7 @@ def ensure(settings):
     prepare_home(config=settings.server_config)
     install_service(deadline=deadline)
     while time.monotonic() < deadline:
+        seen = file_identity(STATE_FILE)
         state = load()
         if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
             try:
@@ -215,7 +216,7 @@ def ensure(settings):
                     raise
         if state.get("status") == "failed" and state.get("updated_at", 0) >= started_at:
             raise UsageUnavailable("Automatic account service could not start")
-        time.sleep(0.2)
+        wait_for_save(STATE_FILE, seen, 1)
     raise UsageUnavailable("Automatic account service is not ready; saved logins are unchanged")
 
 

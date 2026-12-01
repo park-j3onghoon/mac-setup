@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from policy import DEFAULT_POLICY, UsageUnavailable
 from rpc import RpcRejected
 from runtime import CONTINUE_PROMPT, Runtime, all_idle, prepare_home
-from state import load, poll_delay, record, save, snapshot
+from state import file_identity, load, poll_delay, record, save, snapshot, wait_for_save
 import supervisor
 from supervisor import monitor
 from switchcore.policy import StrictPriorityPolicy
@@ -74,6 +74,24 @@ class StateTest(unittest.TestCase):
             self.assertEqual(load(path), value)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("token", path.read_text())
+
+
+class StateFileWaitTest(unittest.TestCase):
+    def test_waiting_for_the_state_file_ends_when_it_is_saved(self):
+        """상태 파일을 기다리면 다음 확인 주기를 기다리지 않고 저장 직후 깬다."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            save({"status": "starting"}, path)
+            seen = file_identity(path)
+            timer = threading.Timer(.2, save, ({"status": "ready"}, path))
+            timer.start()
+            self.addCleanup(timer.join)
+
+            started = time.monotonic()
+            wait_for_save(path, seen, 10)
+
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(load(path)["status"], "ready")
 
 
 class HomeTest(unittest.TestCase):
