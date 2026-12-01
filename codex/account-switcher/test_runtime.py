@@ -98,6 +98,26 @@ class HomeTest(unittest.TestCase):
                 spawn.assert_not_called()
                 server.close()
 
+    def test_adopted_server_outside_the_saved_profiles_is_kept_for_the_monitor(self):
+        """감독이 다시 시작할 때 서버 계정이 등록 밖이어도 끝나지 않고, 실행 중과 같이 계정을 모르는 상태로 인계한다."""
+        profiles = {'company': Mock(account_id='company')}
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            server = Runtime(profiles, home=directory)
+            listener.bind(str(server.socket))
+            listener.listen(1)
+            with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
+                    patch('runtime.process_start', return_value='peer-start'), \
+                    patch('runtime.subprocess.Popen') as spawn:
+                rpc.return_value.closed = False
+                rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},
+                    'workspaceRouting': {'chatgptAccountId': 'other-workspace'}}
+
+                server.start()
+
+                self.assertEqual((server.pid, server.active, server.client), (os.getpid(), None, rpc.return_value))
+                spawn.assert_not_called()
+                server.close()
+
     def test_reused_native_pid_is_not_a_live_runtime(self):
         """공유 서버 PID가 다른 프로세스에 재사용되면 살아 있다고 보지 않는다."""
         server = Runtime({})

@@ -364,7 +364,13 @@ class Runtime:
             else:
                 self.pid, self.pid_start = peer_process(probe)
                 self.socket_connected = True
-                self.observe_account()
+                try:
+                    self.observe_account()
+                except UsageUnavailable:
+                    # 연결한 서버의 계정만 확인하지 못했으면 실행 중과 같이 계정을 모르는 보류 상태로
+                    # 인계하고, 감독의 첫 조회가 account_error로 남긴다. 연결조차 못 하면 시작 실패다.
+                    if self.client is None:
+                        raise
                 if restore_account and self.active is None:
                     self.try_restore_account(restore_account)
                 return
