@@ -102,6 +102,7 @@ def monitor(runtime, profiles, stop, state):
     next_release = 0
     next_upgrade = 0
     next_interrupt = 0
+    interrupt_delay = 15
     drain_deadline = None
     retry_switch_at = 0
     idle_retry_delay = 2
@@ -174,7 +175,8 @@ def monitor(runtime, profiles, stop, state):
             drain_deadline = None
         if state.get("upgrade_status") == "drain_timeout" and now >= next_interrupt:
             # 기다리는 동안 모든 터미널의 새 턴이 거절되므로 남은 턴을 끝내 서버를 교체한다.
-            next_interrupt = now + 15
+            # interrupt를 보낸 턴은 다시 보내지 않으므로 끝나기를 기다리는 확인 간격을 2분까지 늘린다.
+            next_interrupt, interrupt_delay = now + interrupt_delay, min(interrupt_delay * 2, 120)
             try:
                 interrupted = runtime.interrupt_running_turns()
             except Exception as error:

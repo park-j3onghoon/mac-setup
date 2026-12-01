@@ -123,6 +123,22 @@ class UpdateTest(unittest.TestCase):
                          [("turn/interrupt", {"threadId": "watch", "turnId": "w"}),
                           ("turn/interrupt", {"threadId": "ended", "turnId": "e"})])
 
+    def test_interrupted_turn_is_not_interrupted_again_and_only_its_thread_is_checked(self):
+        """drain이 늦어져 다시 확인할 때는 interrupt를 보낸 대화만 thread/read로 보고, 아직 끝나지 않은 같은 턴에 interrupt를 다시 보내지 않는다."""
+        self.threads.return_value = [("idle", {"status": {"type": "idle"}}), ("watch", {"status": {"type": "active"}})]
+        turns = [{"id": "w", "status": "inProgress"}] * 2 + [{"id": "w", "status": "completed"}]
+        self.runtime.client.request.side_effect = lambda method, params: (
+            {"thread": {"status": {"type": "active"}}} if method == "thread/read" else {})
+
+        with patch("runtime.newest_turn", side_effect=turns):
+            results = [self.runtime.interrupt_running_turns() for _ in range(3)]
+
+        self.assertEqual(results, [[["watch", "w"]], [], []])
+        self.assertEqual(self.threads.call_count, 1)
+        self.assertEqual([(call.args[0], call.args[1]["threadId"]) for call in self.runtime.client.request.call_args_list],
+                         [("turn/interrupt", "watch"), ("thread/read", "watch"), ("thread/read", "watch")])
+        self.assertEqual(self.runtime.interrupted_turns, {})
+
     def test_ending_a_drain_reconnects_a_closed_client_first(self):
         self.runtime.client.closed = True
 

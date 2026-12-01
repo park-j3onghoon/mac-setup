@@ -329,6 +329,7 @@ class Runtime:
         self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
+        self.interrupted_turns = {}
         self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
@@ -606,6 +607,7 @@ class Runtime:
         """drain 중인 서버는 새 턴 접수를 다시 열지 않고, 실행 중인 턴이 모두 끝나야 종료한다.
 
         app-server/src/lib.rs ShutdownState::update, turn_admission.rs begin_drain (0.170.0).
+        그래서 interrupt를 보낸 뒤에는 그 대화들만 다시 보고, 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다.
         """
         if self.client.closed:
             self.observe_account()
@@ -613,18 +615,33 @@ class Runtime:
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
         interrupted = []
         self.drain_errors = {}
-        for thread_id, thread in loaded_threads(self.client, errors=self.drain_errors):
+        if self.interrupted_turns:
+            threads = []
+            for thread_id in list(self.interrupted_turns):
+                try:
+                    threads.append((thread_id, self.client.request('thread/read', {
+                        'threadId': thread_id, 'includeTurns': False}).get('thread', {})))
+                except (UsageUnavailable, OSError) as error:
+                    self.drain_errors[thread_id] = type(error).__name__
+        else:
+            threads = loaded_threads(self.client, errors=self.drain_errors)
+        for thread_id, thread in threads:
             try:
                 if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
                     raise UsageUnavailable('Invalid thread status')
                 if quiet(thread):
+                    self.interrupted_turns.pop(thread_id, None)
                     continue
                 turn = newest_turn(self.client, thread_id)
                 if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
                     raise UsageUnavailable('Invalid turn status')
                 if not turn or turn["status"] != "inProgress":
+                    self.interrupted_turns.pop(thread_id, None)
+                    continue
+                if self.interrupted_turns.get(thread_id) == turn["id"]:
                     continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
+                self.interrupted_turns[thread_id] = turn["id"]
             except (UsageUnavailable, OSError) as error:
                 if not getattr(error, 'no_active_turn', False):
                     self.drain_errors[thread_id] = type(error).__name__
