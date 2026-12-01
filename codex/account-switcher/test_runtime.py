@@ -1230,6 +1230,68 @@ class SwitchingTest(unittest.TestCase):
         self.assertEqual(marked, [True])
         self.assertFalse(gate.exists())
 
+    def test_rollback_does_not_cut_a_terminal_turn_started_during_a_slow_check(self):
+        """로그인 뒤 확인이 전환 표시 시간(10초)을 넘기면 터미널 중계기는 붙잡은 턴을 보낸다. 그 뒤 확인이 실패해도
+        되돌리는 로그인은 표시를 다시 두고 유휴를 확인하며, 그사이 시작된 터미널 턴이 있으면 보내지 않는다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        logins, checked = [], []
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if checked else 'idle'}}}
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'},
+                        'workspaceRouting': {'chatgptAccountId': logins[-1][0] if logins else 'company'}}
+            if method == 'account/login/start':
+                logins.append((params['chatgptAccountId'], gate.exists()))
+                return {}
+            if method == 'account/rateLimits/read':
+                checked.append('answered after the hold ended; a terminal turn started meanwhile')
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 95}}}
+            return {}
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+
+        with self.assertRaisesRegex(UsageUnavailable, 'rejected the target workspace capacity'):
+            self.runtime.select('personal')
+
+        self.assertEqual(logins, [('personal', True)])
+        self.assertEqual(self.runtime.active, 'personal')
+        self.assertFalse(gate.exists())
+
+    def test_rollback_is_sent_while_terminals_hold_new_turns(self):
+        """확인이 실패하고 터미널이 모두 쉬면 원래 계정으로 되돌리는 로그인은 다시 둔 전환 표시 안에서 나간다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        logins = []
+        def request(method, params=None, **kwargs):
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'},
+                        'workspaceRouting': {'chatgptAccountId': logins[-1][0] if logins else 'company'}}
+            if method == 'account/login/start':
+                mark = json.loads(gate.read_text())
+                logins.append((params['chatgptAccountId'], 0 < mark['expires_at'] - time.time() <= 10))
+                return {}
+            if method == 'account/rateLimits/read':
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 95}}}
+            return {'data': []}
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+        held_at = []
+        hold = self.runtime.hold_new_turns
+        def recorded_hold():
+            held_at.append(len(logins))
+            return hold()
+        self.runtime.hold_new_turns = recorded_hold
+
+        with self.assertRaises(UsageUnavailable):
+            self.runtime.select('personal')
+
+        self.assertEqual(logins, [('personal', True), ('company', True)])
+        self.assertEqual(held_at, [0, 1])
+        self.assertEqual(self.runtime.active, 'company')
+        self.assertFalse(gate.exists())
+
     def test_manual_switch_reauthenticates_without_waiting_for_active_work(self):
         """수동 전환은 실행 중인 대화가 있어도 새 계정으로 로그인하고 검증한다."""
         def request(method, params=None):
@@ -1306,6 +1368,7 @@ class SwitchingTest(unittest.TestCase):
         account = lambda name: {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": name}}
         self.runtime.client.request.side_effect = [
             {"data": []}, account('company'), {"data": []}, {}, {"accountId": "unexpected"}, account('personal'),
+            {"data": []},  # 되돌리기 직전 유휴 재확인
             account('personal'), {}, account('company'),
         ]
         with self.assertRaises(UsageUnavailable):

@@ -943,24 +943,37 @@ class Runtime:
                     try:
                         self.observe_account()
                         if self.active == name:
-                            rollback_tokens = self.profiles[old].tokens()
-                            self.observe_account()
-                            if self.active == name:
-                                @contextmanager
-                                def rollback_guard():
-                                    with self.activity_lock:
-                                        if serial != self.activity_serial:
-                                            raise ActivityChanged('Activity started before rollback')
-                                        yield
-                                with self.activity_lock:
-                                    if serial != self.activity_serial:
-                                        raise ActivityChanged('Activity started before rollback')
-                                with guard_request('account/login/start', rollback_guard):
-                                    self.login(rollback_tokens)
-                                self.observe_account()
+                            self.roll_back(old, name, serial, force=force)
                     except (UsageUnavailable, OSError):
                         self.active = None
                 raise
+
+    def roll_back(self, old, name, serial, *, force):
+        """확인에 실패한 전환을 원래 계정으로 되돌린다.
+
+        로그인 뒤 확인이 전환 표시 시간(SWITCH_HOLD_SECONDS)을 넘기면 중계기는 붙잡은 턴을 이미 보냈다. 되돌리는
+        로그인도 계정을 바꾸므로 표시를 다시 두고, 그사이 터미널이 시작한 턴이 없을 때만 보낸다. 턴이 있으면 서버는
+        확인한 대로 그 계정에 남고 감독이 다음 반복에서 다시 고른다.
+        """
+        tokens = self.profiles[old].tokens()
+        with self.hold_new_turns():
+            if not force and not self.is_still_idle():
+                return
+            self.observe_account()
+            if self.active != name:
+                return
+            @contextmanager
+            def rollback_guard():
+                with self.activity_lock:
+                    if serial != self.activity_serial:
+                        raise ActivityChanged('Activity started before rollback')
+                    yield
+            with self.activity_lock:
+                if serial != self.activity_serial:
+                    raise ActivityChanged('Activity started before rollback')
+            with guard_request('account/login/start', rollback_guard):
+                self.login(tokens)
+            self.observe_account()
 
     @contextmanager
     def hold_new_turns(self):
