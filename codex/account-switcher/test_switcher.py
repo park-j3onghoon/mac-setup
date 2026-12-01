@@ -313,6 +313,22 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN", notice.getvalue())
         self.assertNotIn("hidden", notice.getvalue())
 
+    def test_codex_tool_commands_run_on_the_company_login_instead_of_the_shared_server(self):
+        """자동 경로는 TUI 명령만 받고, Codex의 다른 하위 명령은 --remote 없이 회사 로그인으로 실행한다."""
+        for arguments in (["execpolicy", "check", "rule"], ["git-credential", "get"],
+                          ["responses-api-proxy"], ["tcp-tunnel", "--port", "22"]):
+            with self.subTest(arguments=arguments), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher, "launch_automatic") as automatic, \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run, \
+                 redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    launcher.main(arguments)
+
+                automatic.assert_not_called()
+                self.assertEqual(run.call_args.args[1][1:], arguments)
+                self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(DEFAULT_SETTINGS.homes["company"]))
+
     def test_management_after_global_options_is_recognized(self):
         self.assertFalse(launcher.interactive(["-c", "model=chosen", "login", "status"]))
         self.assertFalse(launcher.interactive(["--cd=/project", "exec", "do work"]))

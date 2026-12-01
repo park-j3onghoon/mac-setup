@@ -21,12 +21,19 @@ from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usa
 from unix_ws import UnixWebSocket
 
 
-MANAGEMENT = {
-    "login", "logout", "mcp", "plugin", "remote-control",
-    "app", "completion", "update", "doctor", "sandbox", "debug", "features",
-    "apply", "a", "exec-server", "migrate-rollouts", "migrate-nfs-db", "help",
-    "queue", "archive", "delete", "unarchive",
+# Codex 0.172.0's top-level subcommands, from its Homebrew zsh completion (_codex). Codex reads any
+# other first word as the prompt of an interactive session.
+SUBCOMMANDS = {
+    "agents", "tcp-tunnel", "exec", "e", "review", "login", "git-credential", "logout", "mcp", "plugin",
+    "app-server", "remote-control", "app", "completion", "update", "doctor", "sandbox", "debug",
+    "execpolicy", "apply", "a", "resume", "queue", "archive", "delete", "migrate-rollouts",
+    "migrate-nfs-db", "unarchive", "fork", "cloud", "responses-api-proxy", "exec-server", "features", "help",
 }
+# Terminal subcommands that accept --remote, so they can use the shared server.
+TERMINAL = {"resume", "fork", "agents"}
+# Started on the account the usage rule selects; every other subcommand uses the company login.
+SELECTED = {"exec", "e", "review", "cloud", "app-server"}
+MANAGEMENT = SUBCOMMANDS - TERMINAL - SELECTED
 # Shell commands keep the interpreter, cloud account and cluster this terminal selected. The server's
 # TRACE log records each command's environment, so names marking secrets are never passed.
 CONTEXT_VARIABLES = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
@@ -152,9 +159,8 @@ def has_directory_option(arguments):
 
 
 def interactive(arguments):
-    # Known non-interactive subcommands keep the existing per-profile behavior.
-    noninteractive = MANAGEMENT | {"exec", "e", "review", "cloud", "app-server"}
-    return command_name(arguments) not in noninteractive
+    command = command_name(arguments)
+    return command not in SUBCOMMANDS or command in TERMINAL
 
 
 def server_version(socket_path):
