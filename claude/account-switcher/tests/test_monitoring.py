@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import measurement
 from measurement import Measurement, summarize
 from monitoring import DAY, review_if_due, start
 from storage import State, SwitcherError, write_text
@@ -86,6 +88,24 @@ class MonitoringTests(unittest.TestCase):
         meter.tokens = Mock()
         self.assertIsNone(meter.record({}, NOW + 16 * DAY))
         meter.tokens.sample.assert_not_called()
+
+    def test_daily_reviews_parse_each_whole_day_once(self):
+        """일일 보고서는 계획 시작부터 다시 세지만, 앞 보고서가 이미 센 하루 전체 파일은 다시 파싱하지 않는다."""
+        start(self.state, 14, NOW)
+        directory = self.state.root / 'measurements'
+        directory.mkdir()
+        for day in range(6):
+            at = NOW + day * DAY
+            with (directory / datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d.jsonl')).open('a') as stream:
+                stream.write(json.dumps({'captured_at': at, 'usage': {}, 'tokens': {}}) + '\n')
+
+        with patch('measurement.tally_rows', wraps=measurement.tally_rows) as parsed:
+            for day in range(1, 6):
+                review_if_due(self.state, NOW + day * DAY)
+
+        names = [call.args[0].name for call in parsed.call_args_list]
+        self.assertEqual(max(map(names.count, names)), 5)
+        self.assertLessEqual(len(names), 5 + 2 * 5)
 
     def test_reports_do_not_run_before_due_time(self):
         plan = start(self.state, 14, NOW)

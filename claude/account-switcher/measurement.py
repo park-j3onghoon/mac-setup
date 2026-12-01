@@ -26,6 +26,9 @@ MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
 SAMPLE_BYTES = 8 << 20
 SAMPLE_SECONDS = .25
 LATEST_ROW_BYTES = 1 << 16  # a row holds counters and readings only, a few KB
+SUMMED_GROUP_FIELDS = ('intervals', 'saturated_intervals', 'active_token_intervals', 'positive_active_intervals',
+                       'opus55_only_intervals', 'positive_opus55_intervals')
+DAY_TALLIES = {}  # (path, inode, size, mtime_ns) of a day file -> its tally
 
 
 class TokenTail:
@@ -618,10 +621,7 @@ def valid_sample(row):
 
 def summarize(state, since=None, until=None):
     """Observed maxima only; rounded quota snapshots do not prove a future safety bound."""
-    groups = {}
-    thresholds = set()
-    count, paired, first, last = 0, 0, None, None
-    failed, empty, token_read_errors, long_gaps, malformed = 0, 0, 0, 0, 0
+    total = new_tally()
     first_day = datetime.fromtimestamp(since, timezone.utc).date().isoformat() if since is not None else None
     last_day = datetime.fromtimestamp(until, timezone.utc).date().isoformat() if until is not None else None
     for path in sorted((state.root / 'measurements').glob('*.jsonl')):
@@ -633,70 +633,121 @@ def summarize(state, since=None, until=None):
             continue
         if path.is_symlink():
             continue
-        with path.open('rb') as stream:
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    malformed += 1
-                    continue
-                if not valid_sample(row):
-                    malformed += 1
-                    continue
-                at = row['captured_at']
-                if (since is not None and at < since) or (until is not None and at >= until):
-                    continue
-                if type(row.get('switch_threshold')) in (int, float) and 0 < row['switch_threshold'] <= 100:
-                    thresholds.add(row['switch_threshold'])
-                count += 1
-                failed += bool(row.get('errors'))
-                empty += not bool(row.get('usage'))
-                token_read_errors += row.get('tokens', {}).get('read_errors', 0)
-                long_gaps += (row.get('token_interval_seconds') or 0) > 180
-                first = row['captured_at'] if first is None else min(first, row['captured_at'])
-                last = max(last or 0, row['captured_at'])
-                for d in row.get('quota_deltas', []):
-                    if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
-                        continue
-                    checked_at = row.get('usage', {}).get(d['account'], {}).get('checked_at', at)
-                    if since is not None and checked_at - d['seconds'] < since:
-                        continue
-                    key = (d['account'], d['window'])
-                    group = groups.setdefault(key, {'account': key[0], 'window': key[1],
-                                                    'intervals': 0, 'saturated_intervals': 0,
-                                                    'active_token_intervals': 0,
-                                                    'positive_active_intervals': 0,
-                                                    'opus55_only_intervals': 0,
-                                                    'positive_opus55_intervals': 0,
-                                                    'max_delta_pp': None, 'max_interval': None})
-                    group['intervals'] += 1
-                    group['saturated_intervals'] += int(d['saturated'])
-                    if group['max_delta_pp'] is None or d['delta_pp'] > group['max_delta_pp']:
-                        group['max_delta_pp'] = d['delta_pp']
-                        group['max_interval'] = {'captured_at': row['captured_at'],
-                                                 'seconds': d['seconds'],
-                                                 'start_percent': d['start_percent'],
-                                                 'end_percent': d['end_percent'],
-                                                 'tokens': row['tokens']['by_model']
-                                                 if row['token_account_estimate'] == d['account'] else None}
-                    local = row['tokens']['by_model']
-                    active_tokens = (row['token_account_estimate'] == d['account']
-                                     and any(sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0
-                                             for v in local.values()))
-                    if active_tokens:
-                        paired += 1
-                        group['active_token_intervals'] += 1
-                        group['positive_active_intervals'] += int(d['delta_pp'] > 0 and not d['saturated'])
-                        opus_only = all(name.startswith('claude-opus-5-5') for name, v in local.items()
-                                        if sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0)
-                        group['opus55_only_intervals'] += int(opus_only)
-                        group['positive_opus55_intervals'] += int(opus_only and d['delta_pp'] > 0
-                                                                  and not d['saturated'])
-    return {'samples': count, 'switch_thresholds': sorted(thresholds), 'first_at': first, 'last_at': last,
-            'paired_account_window_intervals': paired, 'windows': list(groups.values()),
-            'quality': {'failed_samples': failed, 'empty_usage_samples': empty, 'malformed_rows': malformed,
-                        'token_read_errors': token_read_errors, 'gaps_over_180_seconds': long_gaps},
+        add_tally(total, day_tally(path, since, until))
+    return {'samples': total['count'], 'switch_thresholds': sorted(total['thresholds']),
+            'first_at': total['first'], 'last_at': total['last'],
+            'paired_account_window_intervals': total['paired'], 'windows': list(total['groups'].values()),
+            'quality': {'failed_samples': total['failed'], 'empty_usage_samples': total['empty'],
+                        'malformed_rows': total['malformed'], 'token_read_errors': total['token_read_errors'],
+                        'gaps_over_180_seconds': total['long_gaps']},
             'latest': latest_sample(state),
             'error': state.load('measurement_error'),
             'note': 'Observed quota deltas over the actual polling intervals; not an exact rolling 60s maximum. '
                     'Token counts are local log-counter increments, account attribution is approximate.'}
+
+
+def day_tally(path, since, until):
+    """The tally of one measurement file. A day wholly inside the period does not depend on it, so it is
+    parsed once per process: every daily review covers the plan from its start."""
+    try:
+        start = datetime.strptime(path.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return tally_rows(path, since, until)
+    # A delta reaches back up to MAX_MEASUREMENT_INTERVAL before its row.
+    if ((since is not None and start - 2 * MAX_MEASUREMENT_INTERVAL < since)
+            or (until is not None and start + 86400 > until)):
+        return tally_rows(path, since, until)
+    info = path.stat()
+    key = (path, info.st_ino, info.st_size, info.st_mtime_ns)
+    if key not in DAY_TALLIES:
+        DAY_TALLIES[key] = tally_rows(path, None, None)
+    return DAY_TALLIES[key]
+
+
+def new_tally():
+    return {'groups': {}, 'thresholds': set(), 'count': 0, 'paired': 0, 'first': None, 'last': None,
+            'failed': 0, 'empty': 0, 'token_read_errors': 0, 'long_gaps': 0, 'malformed': 0}
+
+
+def tally_rows(path, since, until):
+    tally = new_tally()
+    groups = tally['groups']
+    with path.open('rb') as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                tally['malformed'] += 1
+                continue
+            if not valid_sample(row):
+                tally['malformed'] += 1
+                continue
+            at = row['captured_at']
+            if (since is not None and at < since) or (until is not None and at >= until):
+                continue
+            if type(row.get('switch_threshold')) in (int, float) and 0 < row['switch_threshold'] <= 100:
+                tally['thresholds'].add(row['switch_threshold'])
+            tally['count'] += 1
+            tally['failed'] += bool(row.get('errors'))
+            tally['empty'] += not bool(row.get('usage'))
+            tally['token_read_errors'] += row.get('tokens', {}).get('read_errors', 0)
+            tally['long_gaps'] += (row.get('token_interval_seconds') or 0) > 180
+            tally['first'] = at if tally['first'] is None else min(tally['first'], at)
+            tally['last'] = max(tally['last'] or 0, at)
+            for d in row.get('quota_deltas', []):
+                if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
+                    continue
+                checked_at = row.get('usage', {}).get(d['account'], {}).get('checked_at', at)
+                if since is not None and checked_at - d['seconds'] < since:
+                    continue
+                key = (d['account'], d['window'])
+                group = groups.setdefault(key, {'account': key[0], 'window': key[1],
+                                                'intervals': 0, 'saturated_intervals': 0,
+                                                'active_token_intervals': 0,
+                                                'positive_active_intervals': 0,
+                                                'opus55_only_intervals': 0,
+                                                'positive_opus55_intervals': 0,
+                                                'max_delta_pp': None, 'max_interval': None})
+                group['intervals'] += 1
+                group['saturated_intervals'] += int(d['saturated'])
+                if group['max_delta_pp'] is None or d['delta_pp'] > group['max_delta_pp']:
+                    group['max_delta_pp'] = d['delta_pp']
+                    group['max_interval'] = {'captured_at': row['captured_at'],
+                                             'seconds': d['seconds'],
+                                             'start_percent': d['start_percent'],
+                                             'end_percent': d['end_percent'],
+                                             'tokens': row['tokens']['by_model']
+                                             if row['token_account_estimate'] == d['account'] else None}
+                local = row['tokens']['by_model']
+                active_tokens = (row['token_account_estimate'] == d['account']
+                                 and any(sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0
+                                         for v in local.values()))
+                if active_tokens:
+                    tally['paired'] += 1
+                    group['active_token_intervals'] += 1
+                    group['positive_active_intervals'] += int(d['delta_pp'] > 0 and not d['saturated'])
+                    opus_only = all(name.startswith('claude-opus-5-5') for name, v in local.items()
+                                    if sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0)
+                    group['opus55_only_intervals'] += int(opus_only)
+                    group['positive_opus55_intervals'] += int(opus_only and d['delta_pp'] > 0
+                                                              and not d['saturated'])
+    return tally
+
+
+def add_tally(total, part):
+    """Add a later file's tally; on equal maxima the earlier row stays, as in one pass over the files."""
+    for key, group in part['groups'].items():
+        mine = total['groups'].get(key)
+        if mine is None:
+            total['groups'][key] = dict(group)
+            continue
+        for field in SUMMED_GROUP_FIELDS:
+            mine[field] += group[field]
+        if group['max_delta_pp'] is not None and (mine['max_delta_pp'] is None
+                                                  or group['max_delta_pp'] > mine['max_delta_pp']):
+            mine['max_delta_pp'], mine['max_interval'] = group['max_delta_pp'], group['max_interval']
+    total['thresholds'] |= part['thresholds']
+    for field in ('count', 'paired', 'failed', 'empty', 'token_read_errors', 'long_gaps', 'malformed'):
+        total[field] += part[field]
+    total['first'] = min((t for t in (total['first'], part['first']) if t is not None), default=None)
+    total['last'] = max((t for t in (total['last'], part['last']) if t is not None), default=None)
