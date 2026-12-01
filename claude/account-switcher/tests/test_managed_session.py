@@ -475,6 +475,27 @@ class ManagedSessionTests(unittest.TestCase):
                 log.write_text('{"type":"system"}')
                 self.assertIsNone(switch_target(4242, 9, 11, home))
 
+    def test_a_turn_ended_before_an_idle_compaction_needs_no_recovery(self):
+        """12-01 재시작 검토 6: 쉬는 동안 자동 압축된 대화는 마지막 항목이 압축 요약(isMeta 없는 user)이라 인계 뒤 복구 지시를 받았다. 요약 앞의 끝난 턴으로 판단한다."""
+        sid = 'a828b6ac-3183-4bc2-a662-ab93319eb565'
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / 'sessions').mkdir()
+            project = home / 'projects' / 'project'
+            project.mkdir(parents=True)
+            (home / 'sessions/4242.json').write_text(json.dumps({'sessionId': sid, 'pid': 4242, 'startedAt': 10000,
+                                                                 'kind': 'interactive', 'status': 'idle', 'cwd': directory}))
+            end = {'type': 'assistant', 'uuid': 'a0', 'message': {'stop_reason': 'end_turn', 'content': []}}
+            boundary = {'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'}
+            summary = {'type': 'user', 'uuid': 'c0', 'isCompactSummary': True, 'isVisibleInTranscriptOnly': True,
+                       'message': {'role': 'user', 'content': 'This session is being continued from a previous conversation.'}}
+            (project / (sid + '.jsonl')).write_text(''.join(json.dumps(entry) + '\n' for entry in (end, boundary, summary)))
+
+            with patch('managed_session.process_children', return_value={}):
+                target = switch_target(4242, 9, 11, home)
+
+            self.assertFalse(target.unfinished)
+
     def test_only_unfinished_work_gets_the_recovery_prompt(self):
         cases = [('busy', None, False, True), ('idle', None, False, False), ('busy', 'end_turn', False, False),
                  ('idle', 'tool_use', False, True), ('busy', 'end_turn', True, True)]

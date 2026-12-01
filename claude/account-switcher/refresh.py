@@ -157,6 +157,10 @@ DECLINE_KEY = '\x1b'
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
 # The note Claude Code writes when the user stops a turn with Esc, also 「… for tool use]」.
 USER_STOP = '[Request interrupted by user'
+# Local commands (/model, /mcp, /login) and their output, which Claude Code records as user entries
+# without isMeta or a prompt source (2.1.272~2.1.333 transcripts); the model answers none of them. A slash
+# command that prompts the model starts with 「<command-message>」 and comes from the human.
+LOCAL_COMMAND_PREFIXES = ('<command-name>', '<local-command-')
 # Dimmed hints Claude Code 2.1.331 puts in an empty prompt after an API error (`Tlo`); read-screen
 # returns them as plain text (2026-11-24: 「❯ Resend your message to try again」 after
 # connection_failed, the hint for every error in INTERRUPTIONS).
@@ -301,7 +305,7 @@ def last_entry(path):
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_transcript_only(entry):
             continue
         if (entry.get('type') == 'assistant' or entry.get('type') == 'user' and not is_generated(entry)
                 or limit_notice(entry)):
@@ -312,14 +316,14 @@ def last_entry(path):
 def unfinished_entry(path):
     """The newest entry of a turn that ended without an answer: an interruption, a tool call or a
     request. A turn the user stopped ended on purpose. The summary compaction writes into an idle
-    session is no request, so the entry before it decides (2026-11-28~30: 8 of 9 continued sessions
-    had ended their turn before it)."""
+    session is no request, nor is a local command the user ran after a turn, so the entry before them
+    decides (2026-11-28~30: 8 of 9 continued sessions had ended their turn before a summary)."""
     for line in transcript_lines(path):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or entry.get('isCompactSummary') or entry.get('isVisibleInTranscriptOnly'):
+        if not isinstance(entry, dict) or is_transcript_only(entry) or is_local_command(entry):
             continue
         if entry.get('type') == 'user' and not is_generated(entry):
             return None if message_text(entry).startswith(USER_STOP) else entry
@@ -329,6 +333,18 @@ def unfinished_entry(path):
         if limit_notice(entry):
             return None
     return None
+
+
+def is_transcript_only(entry):
+    """The summary Claude Code writes when it compacts the conversation: shown in the transcript, it is no
+    message of the conversation."""
+    return bool(entry.get('isCompactSummary') or entry.get('isVisibleInTranscriptOnly'))
+
+
+def is_local_command(entry):
+    origin = entry.get('origin')
+    return (entry.get('type') == 'user' and not (isinstance(origin, dict) and origin.get('kind') == 'human')
+            and message_text(entry).lstrip().startswith(LOCAL_COMMAND_PREFIXES))
 
 
 def limit_notice(entry):

@@ -1359,6 +1359,18 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed[2], modes),
                          ('restarted_and_continued', KEEP_SHELL_DRAFT + shlex.join(command) + '\r', ['0o600']))
 
+    def test_local_command_output_after_a_finished_turn_gets_no_continue(self):
+        """12-01 재시작 검토 6: 끝난 턴 뒤에 사용자가 `/mcp` 같은 로컬 명령을 돌리면 Claude Code는 그 명령과 출력을 isMeta 없는 user 항목으로 남긴다. 모델이 답하지 않는 항목이라 끊긴 요청으로 보지 않고 `/restart`만 넣는다."""
+        fixture = self.fixture()
+        command = '<command-name>/mcp</command-name>\n<command-message>mcp</command-message>\n<command-args></command-args>'
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝났습니다.'), dict(user_text(command), uuid='m0'),
+                           dict(user_text('<local-command-stdout>Authentication successful</local-command-stdout>'), uuid='m1'))
+        runner = FakeRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
