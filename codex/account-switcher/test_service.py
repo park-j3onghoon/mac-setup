@@ -348,15 +348,13 @@ class ServiceTest(unittest.TestCase):
             watcher.assert_not_called()
 
     def test_changed_supervisor_registration_waits_for_the_running_supervisor_to_exit(self):
-        """등록 인자가 달라져도 실행 중인 감독을 bootout하지 않고 다음 정상 종료 뒤에 다시 등록한다."""
+        """등록한 감독 파일이 사라져 등록 인자가 달라져도 실행 중인 감독을 bootout하지 않고 다음 정상 종료 뒤에 다시 등록한다."""
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             installed = home / 'python3.10'
             installed.touch()
-            other = home / 'other-checkout/supervisor.py'
-            other.parent.mkdir()
-            other.touch()
-            destination, commands, launchctl = self.running_registration(home, [str(installed), str(other)])
+            removed = home / 'removed-checkout/supervisor.py'
+            destination, commands, launchctl = self.running_registration(home, [str(installed), str(removed)])
             with patch('service.Path.home', return_value=home), \
                     patch('service.subprocess.run', side_effect=launchctl), \
                     patch('service.subprocess.Popen') as watcher:
@@ -365,7 +363,29 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(commands, ['print'])
             self.assertTrue(destination.with_suffix('.reload-pending').exists())
             watcher.assert_called_once()
-            self.assertNotEqual(plistlib.loads(destination.read_bytes())['ProgramArguments'][1], str(other))
+            self.assertEqual(plistlib.loads(destination.read_bytes())['ProgramArguments'][1],
+                             str(Path(service.__file__).with_name('supervisor.py').resolve()))
+
+    def test_launcher_of_another_checkout_keeps_the_registered_supervisor(self):
+        """다른 체크아웃(작업 트리)의 실행기로 codex를 불러도 등록한 감독 파일이 있으면 그 등록을 바꾸지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            installed = home / 'python3.10'
+            installed.touch()
+            registered = home / 'main-checkout/supervisor.py'
+            registered.parent.mkdir()
+            registered.touch()
+            destination, commands, launchctl = self.running_registration(home, [str(installed), str(registered)])
+            before = destination.read_bytes()
+            with patch('service.Path.home', return_value=home), \
+                    patch('service.subprocess.run', side_effect=launchctl), \
+                    patch('service.subprocess.Popen') as watcher:
+                service.install_service()
+
+            self.assertEqual(commands, ['print'])
+            self.assertEqual(destination.read_bytes(), before)
+            self.assertFalse(destination.with_suffix('.reload-pending').exists())
+            watcher.assert_not_called()
 
     def test_reused_pid_and_stale_heartbeat_are_not_healthy(self):
         """PID가 살아 있어도 시작 시각과 최근 heartbeat가 모두 일치해야 준비 상태다."""

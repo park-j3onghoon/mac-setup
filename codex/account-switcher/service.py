@@ -164,18 +164,23 @@ def install_registration(destination, watch):
         saved = plistlib.loads(original or b'')
     except (ValueError, plistlib.InvalidFileException):
         saved = {}
-    # 처음 등록할 때 고른 인터프리터를 계속 쓴다. 가상환경이나 다른 PATH의 python으로 실행기를
-    # 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
+    # 처음 등록할 때 고른 인터프리터와 감독 파일을 그 파일이 있는 동안 계속 쓴다. 가상환경이나 다른 PATH의
+    # python, 다른 체크아웃(작업 트리)의 실행기로 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는
+    # Homebrew 업데이트로 사라질 수 있다.
     previous = saved.get('ProgramArguments')
-    python = Path(previous[0]) if isinstance(previous, list) and previous else None
+    previous = previous if isinstance(previous, list) and len(previous) == 2 else [None, None]
+    python = Path(previous[0]) if previous[0] else None
     if python is None or not python.is_file():
         python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
                       f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
     if not python.is_file():
         python = Path(sys.executable)
+    supervisor = Path(previous[1]) if previous[1] else None
+    if supervisor is None or not supervisor.is_file():
+        supervisor = Path(__file__).with_name('supervisor.py').resolve()
     configuration = {
         'Label': LABEL,
-        'ProgramArguments': [str(python), str(Path(__file__).with_name('supervisor.py').resolve())],
+        'ProgramArguments': [str(python), str(supervisor)],
         # 감독은 다시 띄워도 소용없는 설정 오류에서만 0으로 끝나고 그때는 다시 띄우지 않는다.
         'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
         'AbandonProcessGroup': True, 'ProcessType': 'Background',
