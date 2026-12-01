@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import launcher
+import service
 from policy import UsageUnavailable, choose, utilization
 from profiles import DEFAULT_SETTINGS
 from runtime import SOCKET
@@ -120,6 +121,20 @@ class LauncherTest(unittest.TestCase):
             launcher.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
+
+    def test_status_tells_when_the_supervisor_runs_older_code(self):
+        """실행 중인 감독이 시작할 때 기록한 코드 해시가 지금 저장소 코드와 다르면 상태 명령이 감독을 다시 띄우라고 알린다."""
+        for revision, shown in (('older', True), (None, False)):
+            with self.subTest(revision=revision):
+                output = StringIO()
+                files = ['state.py']
+                state = {"active": "company", "status": "ready", "source_files": files,
+                         "source_revision": revision or service.source_revision(files)}
+                with patch("service.running", return_value=True), \
+                        patch.object(launcher, "load", return_value=state), redirect_stdout(output):
+                    launcher.show_status()
+
+                self.assertEqual('launchctl kickstart -k' in output.getvalue(), shown)
 
     def test_status_names_the_login_to_sign_in_again(self):
         """감독이 다시 로그인해야 한다고 본 계정은 상태 명령에 로그인 명령과 함께 보인다."""

@@ -5,10 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import math
 import os
+from pathlib import Path
 import re
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 
@@ -23,6 +25,7 @@ from policy import UsageUnavailable, choose, is_available, percent_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
 from runtime import Runtime, process_start, server_package_cache
+from service import source_revision
 from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
                    preference, record, recover_state, save, snapshot, usage_history)
 
@@ -426,6 +429,13 @@ def monitor(runtime, profiles, stop, state):
         stop.wait(2)
 
 
+def loaded_sources():
+    """이 프로세스가 불러온 전환기 코드 파일(폴더 기준 상대 경로). switchcore는 심링크 경로 그대로다."""
+    root = Path(__file__).parent
+    paths = (Path(module.__file__) for module in list(sys.modules.values()) if getattr(module, '__file__', None))
+    return sorted(str(path.relative_to(root)) for path in paths if root in path.parents)
+
+
 def remove_orphan_temporaries(directory):
     """save()가 쓰다 남긴 임시 파일 중 쓰던 프로세스가 끝난 것을 지운다. pid가 없는 옛 이름은 하루 뒤에 지운다."""
     with os.scandir(directory) as entries:
@@ -517,8 +527,10 @@ def main():
             remove_orphan_temporaries(RUNTIME)
             if 'active' in state:
                 state.setdefault('last_observed_active', state['active'])
-            state.update(status="starting", active=None, pid=os.getpid(),
-                         pid_start=process_start(os.getpid()), updated_at=time.time())
+            # 저장소 코드가 바뀌어도 실행 중인 감독은 옛 코드로 돈다. 상태 명령이 비교할 수 있게 그 코드를 남긴다.
+            files = loaded_sources()
+            state.update(status="starting", active=None, pid=os.getpid(), pid_start=process_start(os.getpid()),
+                         source_files=files, source_revision=source_revision(files), updated_at=time.time())
             save(state)
             heartbeat_path.touch(mode=0o600)
             pulse.start()

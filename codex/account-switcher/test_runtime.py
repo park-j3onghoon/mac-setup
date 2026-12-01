@@ -18,6 +18,7 @@ from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
 from runtime import CONTINUE_PROMPT, Runtime, all_idle, prepare_home
 from state import accounts_to_read, load, poll_delay, record, save, snapshot
+import service
 import supervisor
 from supervisor import monitor
 from switchcore.policy import StrictPriorityPolicy
@@ -1622,6 +1623,22 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
                          ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
         self.assertEqual([call.args[0] for call in stop.wait.call_args_list if call.args[0] != 25], [0, 10, 30])
+
+    def test_supervisor_records_the_code_it_runs(self):
+        """감독은 시작할 때 자기가 불러온 전환기 코드 파일과 그 해시를 상태에 남겨, 저장소 코드가 바뀌었는지 비교할 수 있다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
+                    patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture stop')), \
+                    patch('supervisor.threading', Mock(Event=Mock(return_value=Mock()), Thread=threading.Thread)), \
+                    patch('supervisor.signal.signal'):
+                supervisor.main()
+            state = load(root / 'account-switcher.json')
+
+        self.assertLessEqual({'supervisor.py', 'runtime.py', 'state.py', 'switchcore/policy.py'}, set(state['source_files']))
+        self.assertEqual(state['source_revision'], service.source_revision(state['source_files']))
 
     def test_supervisor_log_is_trimmed_before_its_imports(self):
         """감독 코드가 import 단계에서 실패해 10초마다 다시 떠도 launchd가 덧붙이는 stderr 로그는 1MiB를 넘겨 쌓이지 않는다."""

@@ -30,7 +30,7 @@ MANAGEMENT = {
 
 
 def show_status(settings=DEFAULT_SETTINGS):
-    from service import running
+    from service import LABEL, running, source_revision
     state = load()
     is_running = running(state)
     if is_running:
@@ -89,6 +89,9 @@ def show_status(settings=DEFAULT_SETTINGS):
     if not is_running and status not in ('failed', 'not started'):
         status = 'stopped'
     print(f"selected: {selected}; service: {status}")
+    if is_running and state.get('source_revision') not in (None, source_revision(state.get('source_files', []))):
+        print('The supervisor runs code older than this checkout; the shared server keeps running if you restart it: '
+              f'launchctl kickstart -k gui/{os.getuid()}/{LABEL}')
     if is_running and state.get("runtime_version"):
         print(f"shared server: {state['runtime_version']}")
         if state.get("upgrade_target"):

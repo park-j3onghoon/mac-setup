@@ -3,6 +3,7 @@
 from contextlib import closing
 import errno
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,18 @@ def running(state):
                 or time.time() - updated > 300):
             return False
     return process_start(state.get('pid')) == state['pid_start']
+
+
+def source_revision(files):
+    """이 전환기 폴더 안 파일들(폴더 기준 상대 경로)의 내용 해시. 없어진 파일도 해시를 바꾼다."""
+    digest = hashlib.sha256()
+    for name in files:
+        try:
+            content = (Path(__file__).parent / name).read_bytes()
+        except FileNotFoundError:
+            content = b'missing'
+        digest.update(f'{name}\0{len(content)}\0'.encode() + content)
+    return digest.hexdigest()
 
 
 def service_plist():
