@@ -117,6 +117,13 @@ WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 # bash and sh have no such key, so only a session started from zsh is relaunched.
 RELAUNCH_SHELL = 'zsh'
 KEEP_SHELL_DRAFT = '\x1bq'
+# What cmux's claude wrapper exports before it execs Claude (cmux 0.64.22 Resources/bin/cmux-claude-wrapper):
+# the hooks it adds run "${CMUX_CLAUDE_HOOK_CMUX_BIN:-cmux}", cmux keeps how the agent was launched, and
+# CMUX_CLAUDE_PID is the wrapper's own pid, which exec makes Claude's.
+CMUX_WRAPPER_VARIABLES = ('CMUX_AGENT_LAUNCH_ARGV_B64', 'CMUX_AGENT_LAUNCH_CWD',
+                          'CMUX_AGENT_LAUNCH_EXECUTABLE', 'CMUX_AGENT_LAUNCH_KIND', 'CMUX_CLAUDE_HOOK_CMUX_BIN')
+# sh exports its own pid, then execs the command in its place.
+OWN_PID_AS_CMUX_CLAUDE_PID = ['/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"']
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 # Claude Code 2.1.333 marks every usage-limit stop with this apiError and `error` rate_limit (also the
 # StopFailure hook's `error`), also when its words are not 「You've hit your … limit」 (「You're out
@@ -754,6 +761,17 @@ def relaunches_due(state, registered, now, runner):
     return found
 
 
+def with_cmux_wrapper(command, environment):
+    """command run with what cmux's claude wrapper gave the session's process, which a command typed into
+    the shell would lose (12-01 review 9); CMUX_CLAUDE_PID becomes the new process's own pid, as the wrapper
+    sets it by exec."""
+    given = [f'{name}={environment[name]}' for name in CMUX_WRAPPER_VARIABLES if name in environment]
+    own_pid = OWN_PID_AS_CMUX_CLAUDE_PID if 'CMUX_CLAUDE_PID' in environment else []
+    if not (given or own_pid):
+        return command
+    return shlex.join(['/usr/bin/env', *given, *own_pid]) + ' ' + command
+
+
 def parent_shell(pid, runner):
     """The zsh a session runs from, else None."""
     result = runner(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True,
@@ -1219,15 +1237,20 @@ class SelfRestart:
         otherwise the helper declines it and the session stays. The command is recorded before `/exit`
         until the session runs again, so the next sweep starts it from its shell when this helper cannot
         (2026-11-29 22:06: cmux did not confirm a paste and the helper ended with an error)."""
-        from macos import process_arguments
+        from macos import process_arguments, process_environment
         pid = self.last_session['pid']
         try:
             command = relaunch_command(process_arguments(pid), self.session_id)
         except OSError:  # the process ended meanwhile
             return 'restart_refused:not_relaunchable'
+        try:
+            environment = process_environment(pid)
+        except OSError:  # the process ended meanwhile; the exit below finds out
+            environment = {}
         shell = self.retry(lambda: parent_shell(pid, self.runner))
         if not (command and shell):
             return 'restart_refused:not_relaunchable'
+        command = with_cmux_wrapper(command, environment)
         record = {'session_id': self.session_id, 'pane': self.pane, 'command': command, 'shell': shell,
                   'pid': pid, 'procStart': self.last_session['procStart'], 'startedAt': self.last_session['startedAt'],
                   'since': pending['since'], 'unfinished': pending.get('unfinished'), 'at': self.clock(), 'tries': 0}

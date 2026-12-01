@@ -1332,6 +1332,33 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed, runner.pressed), ('not_ready:background_work', ['/exit', '\x1b'], []))
 
+    def test_a_relaunched_session_keeps_what_the_cmux_wrapper_gave_its_process(self):
+        """12-01 재시작 검토 9: cmux의 claude 래퍼는 훅이 부르는 cmux 경로, 다시 띄울 실행 정보, 자기 pid(exec로 Claude의 pid)를 환경으로 넘긴다. 다시 띄우는 명령은 옛 프로세스의 이 값을 넘기고, CMUX_CLAUDE_PID는 새 프로세스의 pid가 되게 한다. 쓰던 기록은 0600 파일에만 남는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        wrapper = {'CMUX_CLAUDE_PID': '101', 'CMUX_CLAUDE_HOOK_CMUX_BIN': '/Applications/cmux.app/bin/cmux',
+                   'CMUX_AGENT_LAUNCH_KIND': 'claude', 'CMUX_AGENT_LAUNCH_EXECUTABLE': CLAUDE,
+                   'CMUX_AGENT_LAUNCH_ARGV_B64': 'LS1lZmZvcnQAbWF4AA==', 'CMUX_AGENT_LAUNCH_CWD': '/Users/me/repo',
+                   'CMUX_SURFACE_ID': SURFACE, 'TERM': 'xterm-ghostty'}
+        modes = []
+
+        def record_mode(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.input']:
+                modes.extend(oct(path.stat().st_mode & 0o777) for path in fixture.state.root.glob('relaunch-*.json'))
+            return runner(argv, **kwargs)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]), \
+                patch('macos.process_environment', return_value=wrapper):
+            outcome = fixture.restart(record_mode).run()
+
+        command = ['/usr/bin/env', 'CMUX_AGENT_LAUNCH_ARGV_B64=LS1lZmZvcnQAbWF4AA==', 'CMUX_AGENT_LAUNCH_CWD=/Users/me/repo',
+                   f'CMUX_AGENT_LAUNCH_EXECUTABLE={CLAUDE}', 'CMUX_AGENT_LAUNCH_KIND=claude',
+                   'CMUX_CLAUDE_HOOK_CMUX_BIN=/Applications/cmux.app/bin/cmux',
+                   '/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"', CLAUDE, '--resume', SESSION, *OPTIONS]
+        self.assertEqual((outcome, runner.typed[2], modes),
+                         ('restarted_and_continued', KEEP_SHELL_DRAFT + shlex.join(command) + '\r', ['0o600']))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
