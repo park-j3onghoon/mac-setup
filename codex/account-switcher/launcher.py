@@ -245,9 +245,10 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
         print(f"[codex] Shell commands run on the shared server without {', '.join(withheld)}. "
               "To use them: CODEX_ACCOUNT=company codex", file=sys.stderr)
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
-    # A remote terminal sends no directory unless told, and the thread then runs in the
-    # server's own directory (measured on 0.168.0, 2026-11-13).
-    directory = [] if has_directory_option(arguments) else ["-C", os.getcwd()]
+    # A remote terminal sends no directory unless told, and a new thread then runs in the server's own
+    # directory (measured on 0.168.0, 2026-11-13). A resumed or forked thread keeps its recorded one.
+    keeps_directory = has_directory_option(arguments) or command_name(arguments) in ("resume", "fork")
+    directory = [] if keeps_directory else ["-C", os.getcwd()]
     command = terminal_command(SOCKET)
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,

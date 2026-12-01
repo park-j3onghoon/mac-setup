@@ -271,9 +271,22 @@ class LauncherTest(unittest.TestCase):
              patch.object(launcher.os, "getcwd", return_value="/project"), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
-                launcher.launch_automatic(["resume", "--last"])
+                launcher.launch_automatic(["fix the bug"])
         self.assertEqual(run.call_args.args[1][1:],
-                         ["--remote", "unix://" + str(SOCKET), "-C", "/project", "resume", "--last"])
+                         ["--remote", "unix://" + str(SOCKET), "-C", "/project", "fix the bug"])
+
+    def test_resumed_or_forked_conversation_keeps_its_recorded_directory(self):
+        """resume과 fork에는 지금 폴더를 -C로 붙이지 않아 대화가 기록된 폴더(워크트리)를 쓴다."""
+        for arguments in (["resume", "019a-session-id"], ["resume", "--last"], ["fork", "--last"]):
+            with self.subTest(arguments=arguments), \
+                 patch("service.ensure", return_value={"active": "company"}), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher.os, "getcwd", return_value="/main-tree"), \
+                 patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
+                with self.assertRaises(SystemExit):
+                    launcher.launch_automatic(arguments)
+
+                self.assertEqual(run.call_args.args[1][1:], ["--remote", "unix://" + str(SOCKET), *arguments])
 
     def test_directory_given_by_the_user_is_kept(self):
         with patch("service.ensure", return_value={"active": "company"}), \
