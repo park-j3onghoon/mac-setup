@@ -596,6 +596,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
     from macos import process_environment
     config_home, now, found, registered = Path(config_home), time.time(), [], set()
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
+    switching = switch_pending(state, now) if switched_at is None else None
     for path in (config_home / 'sessions').glob('*.json'):
         try:
             entry = json.loads(path.read_text())
@@ -624,14 +625,14 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             # from inside it only inherits the variables.
             managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
                        or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
-            since = switch_pending(state, now) if managed and mode == '--resume' else None
+            since = switching if managed and mode == '--resume' else None
             if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
                 continue
             pane = terminal.pane_in(environment)
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
                 mode = mode if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
-            elif pane and switched_at is None and switch_pending(state, now) is None:
+            elif pane and switched_at is None and switching is None:
                 # Past the window a continue goes in once; after that only a new switch can help.
                 mode = None if stop_counts(cache, counted, session_id, transcript, 'continue')[1] else mode
         except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
