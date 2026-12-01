@@ -1524,6 +1524,18 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(reads, [(1000, both), (1120, ['company']), (1122, both)])
         self.assertEqual(switched, ['personal'])
 
+    def test_reading_from_before_a_passed_reset_is_read_again_before_it_decides(self):
+        """읽지 않은 개인의 마지막 값(95%)이 이미 지난 초기화 전 값이면, 회사가 기준에 닿았을 때 그 값으로 지금 계정을
+        유지하지 않고 개인을 바로 다시 읽어 넘긴다."""
+        state = {'preferred': 'company', 'accounts': {'company': usage(80, 9_999_999, 990),
+                                                      'personal': usage(95, 990, 900)}}
+
+        reads, switched = self.run_lookups(state, 'company', lambda name, _: 92 if name == 'company' else 0,
+                                           until=1010)
+
+        self.assertEqual(reads, [(1000, ['company']), (1002, ['company', 'personal'])])
+        self.assertEqual(switched, ['personal'])
+
     def test_preferred_account_blocked_until_its_reset_is_not_read_but_still_decides(self):
         """창 사용률로 막힌 회사는 알려진 초기화 전에는 다시 읽지 않고 마지막 값으로 판단한다(개인도 기준 이상이면 지금 계정 유지)."""
         for personal in (10, 95):

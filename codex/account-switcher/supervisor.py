@@ -24,13 +24,13 @@ if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).
 from base import DRAIN_REPORT
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
-from policy import UsageUnavailable, choose, is_available, percent_available
+from policy import UsageUnavailable, choose, is_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
 from runtime import Runtime, missing_link_targets, process_start, server_package_cache
 from service import source_revision
 from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
-                   preference, record, recover_state, save, snapshot, usage_history)
+                   preference, reading_waits, record, recover_state, save, snapshot, usage_history)
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
@@ -433,10 +433,10 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             unread = set(profiles) - lookup_names
-            # 읽지 않은 계정 중 마지막 값이 기준 이상인 계정은 그 창의 초기화나 지출 한도 해제 전에는 쓸 수
-            # 없으므로 그 값으로 판단한다. 기준 아래라 읽지 않은 계정은 판단에 필요해지면 바로 다시 읽는다.
+            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(막은 창의 초기화 전이거나 지출 한도를 다시 볼
+            # 때가 안 됨)만 그 값으로 판단한다. 그 밖에는 판단에 필요해지면 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
-                           if name in history and not percent_available(history[name]['used_percent'], policy, now)},
+                           if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
             if lookup_request > state.get('usage_request_at', 0):
                 state['usage_request_at'] = lookup_request
