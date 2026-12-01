@@ -10,6 +10,7 @@ continue prompt once the Mac is awake. Set ACCOUNT_SWITCHER_STATE_DIR to use ano
 directory (tests).
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ LOG = 'session-restarts.log'
 # Only a process started inside cmux may read or type into a surface ("Access denied - only
 # processes started inside cmux can connect", 2026-11-25), so sessions' own hooks start the sweep.
 SWEEP_SECONDS = 60
+HELPERS = []
 
 
 def state_dir():
@@ -129,9 +131,10 @@ def record_outcome(state, session_id, outcome):
 
 
 def launch(arguments, environment):
-    subprocess.Popen([sys.executable, __file__, *arguments],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
+    child = subprocess.Popen([sys.executable, __file__, *arguments],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
+    HELPERS.append(child)
 
 
 def helper_lock(mode, session_id, pane):
@@ -169,10 +172,63 @@ def dispatch_switch(state):
     state.save('session_scan', {'since': since})
 
 
+@contextmanager
+def reap_listener(directory):
+    """Only the watcher holding switch-watch.lock can bind or replace this private socket."""
+    import socket
+    path = directory / 'reap-helpers.sock'
+    try:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        yield None
+        return
+    with listener:
+        try:
+            if path.is_socket() and not path.is_symlink():
+                path.unlink()
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen(1)
+            listener.setblocking(False)
+        except OSError:
+            yield None
+            return
+        try:
+            yield listener
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def reap_helpers(listener=None):
+    """Only poll helpers we launched. Other subprocess callers keep their own exit status."""
+    client = None
+    if listener is not None:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            pass
+    running = []
+    reaped = []
+    for child in HELPERS:
+        if child.poll() is None:
+            running.append(child)
+        else:
+            reaped.append(child.pid)
+    HELPERS[:] = running
+    if client is not None:
+        with client:
+            try:
+                client.settimeout(0.5)
+                client.sendall(json.dumps(reaped).encode() + b'\n')
+            except OSError:
+                pass  # A caller that timed out can still check the process table.
+
+
 def watch_switches(state):
     # One helper inherits cmux access from its own terminal. launchd cannot drive cmux.
-    with state.lock('switch-watch'):
+    with state.lock('switch-watch'), reap_listener(state.root) as listener:
         while True:
+            reap_helpers(listener)
             dispatch_switch(state)
             time.sleep(3)
 

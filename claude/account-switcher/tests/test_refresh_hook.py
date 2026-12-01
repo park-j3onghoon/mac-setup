@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,45 @@ def restart_stub(limited=False, needed=False, interrupted=False):
 
 
 class HookTests(unittest.TestCase):
+    def test_private_cleanup_request_polls_helpers_without_stopping_the_watcher(self):
+        finished = Mock()
+        finished.pid = 123
+        finished.poll.return_value = 1
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, \
+                refresh_hook.reap_listener(Path(directory)) as listener, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, \
+                patch.object(refresh_hook, 'HELPERS', [finished]):
+            client.settimeout(2)
+            client.connect(str(Path(directory) / 'reap-helpers.sock'))
+            refresh_hook.reap_helpers(listener)
+
+            with client.makefile('rb') as stream:
+                self.assertEqual(json.loads(stream.readline()), [123])
+            self.assertEqual(refresh_hook.HELPERS, [])
+
+    def test_unavailable_cleanup_socket_still_allows_the_watcher_to_reap(self):
+        finished = Mock()
+        finished.poll.return_value = 0
+        listener = Mock()
+        listener.accept.side_effect = OSError('socket unavailable')
+        with patch.object(refresh_hook, 'HELPERS', [finished]):
+            refresh_hook.reap_helpers(listener)
+            self.assertEqual(refresh_hook.HELPERS, [])
+        with patch('socket.socket', side_effect=OSError('socket unavailable')), \
+                refresh_hook.reap_listener(Path('/unused')) as socket_or_none:
+            self.assertIsNone(socket_or_none)
+
+    def test_reaping_helpers_keeps_running_helpers_and_preserves_their_exit_status(self):
+        finished = Mock()
+        finished.poll.return_value = 7
+        running = Mock()
+        running.poll.return_value = None
+        with patch.object(refresh_hook, 'HELPERS', [finished, running]):
+            refresh_hook.reap_helpers()
+
+            self.assertEqual(refresh_hook.HELPERS, [running])
+            running.terminate.assert_not_called()
+
     def test_the_hook_loads_no_network_or_service_modules(self):
         """훅은 모든 세션의 매 턴 끝에 돌므로 HTTP·TLS 모듈과 서비스 코드를 불러오지 않는다."""
         script = ('import sys, refresh_hook; '
