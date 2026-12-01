@@ -1017,7 +1017,8 @@ class Proxy:
         thread_id = params.get("threadId")
         if not method and self.discard_cancelled('client', message.get('id')):
             return
-        if method == 'thread/closed' and thread_id in self.idle.sleeping and self.idle.threads[thread_id]['parent']:
+        if (method == 'thread/closed' and thread_id in self.idle.sleeping
+                and (self.idle.threads.get(thread_id) or {}).get('parent')):
             # 서버가 내린 잠든 하위 대화는 부모가 다시 실행할 때 서버가 이 연결을 다시 구독시킨다.
             if not (thread_id in self.wakeups or thread_id in self.wake_requests or thread_id in self.resuming
                     or self.deferred.get(thread_id)):
