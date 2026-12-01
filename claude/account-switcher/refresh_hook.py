@@ -145,6 +145,8 @@ def start_helpers(payload, state):
         # stopped.
         record_outcome(state, session_id, f'hook_unavailable:{unavailable}')
         return
+    # A resume helper always starts: the one running takes its ticket and looks again.
+    needed = needed and not helper_running(state, '--helper', session_id, pane)
     modes = [mode for mode, wanted in (('--resume', interrupted), ('--helper', needed))
              if wanted]
     if not modes:
@@ -210,6 +212,15 @@ def launch(arguments, environment):
 def helper_lock(mode, session_id, pane):
     return ('restart-resume-' if mode == '--resume' else 'restart-') + \
         receipt_name(session_id, pane).removeprefix('handoff-')
+
+
+def helper_running(state, mode, session_id, pane):
+    """True while a helper of this mode holds the session."""
+    try:
+        with state.lock(helper_lock(mode, session_id, pane)):
+            return False
+    except LockBusy:
+        return True
 
 
 def start_watcher_if_due(state):
@@ -346,10 +357,7 @@ def sweep(state, *, switched_at=None):
     state.prune_handoffs(Path.home() / '.claude/sessions')
     helpers = []
     for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
-        try:
-            with state.lock(helper_lock(mode, session_id, pane)):
-                pass  # free: no helper holds this session
-        except LockBusy:
+        if helper_running(state, mode, session_id, pane):
             continue
         if helpers:
             time.sleep(DISPATCH_GAP_SECONDS)

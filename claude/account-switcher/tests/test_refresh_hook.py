@@ -144,6 +144,16 @@ class HookTests(unittest.TestCase):
                 refresh_hook.hook()
                 self.assertEqual([call.args[0][-3:] for call in popen.call_args_list], modes)
 
+    def test_a_turn_end_starts_no_restart_helper_while_one_holds_the_session(self):
+        """도우미가 이미 이 세션을 맡고 있으면 턴 끝은 잠금에 막혀 끝날 재시작 도우미를 띄우지 않고, 이어하기 도우미는 띄운다."""
+        state = State(self.state_dir)
+        with state.lock(refresh_hook.helper_lock('--helper', 'abc-123', 'S-1')), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), turn_ended_with(SLEPT), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual([call.args[0][-3:] for call in popen.call_args_list], [['--resume', 'abc-123', 'S-1']])
+
     def test_a_failed_turn_is_judged_before_its_error_is_written(self):
         """실패 훅이 오류 항목보다 먼저 와도, 한도 문장이면 재시작 도우미를, 다른 실패면 이어하기 도우미를 띄운다."""
         limit = "You've hit your 5-hour limit · resets 7:30pm (Asia/Seoul)"
