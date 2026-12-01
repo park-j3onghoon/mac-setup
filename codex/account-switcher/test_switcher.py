@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import account_launch
+import base
 import launcher
 import service
 from policy import UsageUnavailable, choose, utilization
@@ -523,6 +524,27 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1][1:], [
             "-c", "model=chosen", "archive", "--remote", "unix://" + str(SOCKET), "my-session"])
         self.assertEqual(run.call_args.args[2]["CODEX_HOME"], str(account_launch.RUNTIME))
+
+    def test_session_store_command_waits_for_an_account_switch_to_finish(self):
+        """중계기를 거치지 않는 queue도 감독이 계정을 바꾸는 동안에는 공유 서버에 보내지 않고 전환이 끝난 뒤 보낸다."""
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / 'auto.sock'
+            gate = shared.with_name(base.SWITCH_GATE)
+            base.save({'pid': os.getpid(), 'expires_at': time.time() + 60}, gate)
+            marked_at_send = []
+            def send(*arguments):
+                marked_at_send.append(gate.exists())
+                raise SystemExit
+            with patch("service.ensure", return_value={"active": "company"}), \
+                 patch("runtime.SOCKET", shared), \
+                 patch.dict(launcher.os.environ, {}, clear=True), \
+                 patch.object(launcher.os, "execve", side_effect=send), \
+                 patch("account_launch.time.sleep", side_effect=lambda _: gate.unlink()), \
+                 redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    launcher.main(["queue", "--resume", "my-session", "next step"])
+
+        self.assertEqual(marked_at_send, [False])
 
     def test_session_store_command_for_a_chosen_account_uses_that_home(self):
         """계정을 고른 archive는 그 계정 홈의 기록을 다룬다."""

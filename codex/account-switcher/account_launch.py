@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from base import BINARY
+from base import BINARY, SWITCH_GATE, is_switching_accounts
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
 from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
@@ -285,6 +285,13 @@ def launch_session_store(arguments, settings):
     name = arguments[position]
     print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
           f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
+    # 이 명령은 터미널 중계기를 거치지 않고 공유 서버에 바로 가므로(queue는 턴을 시작한다), 감독이 계정을 바꾸는
+    # 동안에는 중계기처럼 여기서 기다린다. 표시의 만료와 감독 pid 확인이 기다림을 끝낸다.
+    gate = SOCKET.with_name(SWITCH_GATE)
+    if is_switching_accounts(gate):
+        print("[codex] Waiting for the account switch to finish", file=sys.stderr)
+        while is_switching_accounts(gate):
+            time.sleep(.05)
     command = terminal_command(SOCKET, state.get("runtime_version"))
     os.execve(command[0], [*command, *arguments[:position + 1], "--remote", "unix://" + str(SOCKET),
                            *arguments[position + 1:]], dict(os.environ, CODEX_HOME=str(RUNTIME)))

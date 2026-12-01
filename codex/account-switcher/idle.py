@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 
-from base import DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, peer_process, save
+from base import (DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
+                  peer_process, save)
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -1245,22 +1246,6 @@ class Proxy:
             if not self.owner_counts[owner]:
                 del self.owner_counts[owner]
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
-
-
-def is_switching_accounts(gate):
-    """새 모델 호출 요청마다 부르므로 표시가 없을 때는 파일을 한 번 여는 것으로 끝낸다."""
-    try:
-        mark = json.loads(gate.read_bytes())
-    except FileNotFoundError:
-        return False
-    if mark['expires_at'] <= time.time():
-        return False
-    try:
-        os.kill(mark['pid'], 0)
-    except (ProcessLookupError, PermissionError):
-        # 표시를 쓴 감독이 끝났다. 그 pid를 다른 사용자의 프로세스가 다시 쓰면 PermissionError다.
-        return False
-    return True
 
 
 def remove_stale_proxies(base):

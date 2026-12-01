@@ -1,4 +1,4 @@
-"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 고정 위치, 오류, 원자적 저장, 프로세스 확인.
+"""감독, 실행기, 유휴 중계기가 함께 쓰는 바닥: 고정 위치, 오류, 원자적 저장, 전환 표시, 프로세스 확인.
 
 중계기는 자동 터미널마다 새 Python으로 뜨고 실행기는 codex를 부를 때마다 뜨므로 이 모듈은 표준 라이브러리만
 import한다(12-01 점검 P-082, P-071).
@@ -58,6 +58,22 @@ def save(value, path=STATE_FILE, *, durable=False):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def is_switching_accounts(gate):
+    """새 모델 호출 요청마다 부르므로 표시가 없을 때는 파일을 한 번 여는 것으로 끝낸다."""
+    try:
+        mark = json.loads(gate.read_bytes())
+    except FileNotFoundError:
+        return False
+    if mark['expires_at'] <= time.time():
+        return False
+    try:
+        os.kill(mark['pid'], 0)
+    except (ProcessLookupError, PermissionError):
+        # 표시를 쓴 감독이 끝났다. 그 pid를 다른 사용자의 프로세스가 다시 쓰면 PermissionError다.
+        return False
+    return True
 
 
 def peer_process(connection):
