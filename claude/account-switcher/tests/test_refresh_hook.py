@@ -239,6 +239,17 @@ class HookTests(unittest.TestCase):
         self.assertEqual((environment['CLAUDE_SWITCHER_REGISTRY_PID'],
                           environment['ACCOUNT_SWITCHER_STATE_DIR']), ('4242', str(state.root)))
 
+    def test_the_sweep_starts_no_switch_helper_for_a_session_a_helper_holds(self):
+        """1분 점검이 남은 인계로 찾아 전환 도우미를 띄울 세션도, 턴 끝 도우미가 그 세션을 맡아 잠금을 쥐고 있으면 띄우지 않는다."""
+        state = State(self.state_dir)
+        stuck = [('fixture', 'S-9', 4242, '--switch-helper')]
+        held = refresh_hook.helper_lock('--helper', 'fixture', 'S-9')
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=stuck), \
+                patch('subprocess.Popen') as popen, state.lock(held):
+            refresh_hook.sweep(state)
+
+        popen.assert_not_called()
+
     def test_a_switch_starts_its_helpers_one_after_another(self):
         """전환 분배는 세션마다 도우미를 한꺼번에 띄우지 않고 DISPATCH_GAP_SECONDS 간격으로 차례로 띄운다."""
         stuck = [(f'session-{n}', f'S-{n}', 4240 + n, '--switch-helper') for n in range(3)]

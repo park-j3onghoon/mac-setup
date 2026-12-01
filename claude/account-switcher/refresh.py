@@ -590,8 +590,9 @@ def process_start(pid, runner):
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
     """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
     switch every interactive session started before it, else each one whose last turn stopped at a
-    limit or an interruption that a helper can still continue, or whose helper restarted it for the pending
-    switch and put off the continue of the turn the restart cut. A turn end starts that helper; this finds
+    limit or an interruption that a helper can still continue, or whose handoff for the pending switch its
+    helper left open: a restart it never recorded the end of (it failed or was killed), or a continue of the
+    turn the restart cut that it put off. A turn end starts that helper; this finds
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
     restart window passed in its sleep, and an idle session has no next turn)."""
     from macos import process_environment
@@ -624,14 +625,16 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
                 continue
             pane = terminal.pane_in(environment)
             receipt = state.load_record(receipt_name(session_id, pane)) if pane and not mode else {}
-            if waits_to_continue(receipt, switching):
-                mode = '--helper'
+            if waits_for_restart(receipt, switching) or waits_to_continue(receipt, switching):
+                # The handoff may be one the switch's dispatch took up: a switch helper waits through the
+                # window and types only into the foreground, as that helper did.
+                mode = '--switch-helper'
             # A session managed_session.py reopened hands itself over; a separate Claude started
             # from inside it only inherits the variables.
             managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
                        or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
             since = switching if managed and mode == '--resume' else None
-            if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
+            if managed and (mode != '--resume' or since and entry.get('startedAt', 0) < since * 1000):
                 continue
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
@@ -697,6 +700,12 @@ def stop_mode(state, session_id, last):
     if gave_up and gave_up['entry'] == last.get('uuid') and gave_up['since'] == last_switch(state):
         return None
     return mode
+
+
+def waits_for_restart(receipt, since):
+    """True for the receipt of a session whose helper took up its restart for the switch at since and has not
+    recorded how it ended."""
+    return receipt.get('phase') == 'waiting' and receipt.get('since') == since
 
 
 def waits_to_continue(receipt, since):
@@ -990,7 +999,7 @@ class SelfRestart:
         (2026-11-30 15:00)."""
         since = switch_pending(self.state, self.clock())
         receipt = self.state.load_record(self.receipt) if since is not None else {}
-        return receipt if receipt.get('phase') == 'waiting' and receipt.get('since') == since else {}
+        return receipt if waits_for_restart(receipt, since) else {}
 
     def needed(self):
         """True when the latest switch happened after this session's process started."""
