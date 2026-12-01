@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from policy import UsageUnavailable
-from profiles import DEFAULT_SETTINGS, Profile, load_settings, registered_accounts
+from profiles import ANSWER_GRACE, DEFAULT_SETTINGS, RESTART_DELAY, Profile, load_settings, registered_accounts
+from rpc import RpcRejected
 from runtime import Runtime
 from switchcore.policy import PriorityPolicy
 
@@ -184,7 +185,11 @@ class ProfileTest(unittest.TestCase):
     def test_proactive_failure_can_use_unexpired_login_but_forced_refresh_requires_rotation(self):
         credential = {'accessToken': 'fixture', 'chatgptAccountId': 'company',
                       'chatgptPlanType': 'fixture', 'expires': 120}
-        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), patch('profiles.time.time', return_value=100):
+        clock = [1000.0]
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.time', return_value=100), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('profiles.Rpc', return_value=Mock(closed=False)):
             profile = Profile('company', Path('/unused'))
             client = Mock(closed=False)
             client.request.side_effect = UsageUnavailable('temporary')
@@ -192,34 +197,106 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(profile.tokens()['accessToken'], 'fixture')
             self.assertEqual(profile.tokens()['accessToken'], 'fixture')
             client.request.assert_called_once()
-            profile.client = Mock(closed=False)
+            clock[0] += ANSWER_GRACE
             with self.assertRaisesRegex(UsageUnavailable, 'rejected credential'):
                 profile.tokens(force=True)
 
-    def test_failed_refresh_reconnects_on_next_usage_lookup(self):
-        """갱신 요청이 실패한 연결을 버리고 다음 조회에서는 새 연결로 사용량을 읽는다."""
-        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+    def test_unanswered_refresh_keeps_the_server_until_it_saves_the_rotated_login(self):
+        """갱신 요청이 시간 초과돼도 서버를 내리지 않고, 서버가 새 로그인을 저장하면 같은 서버로 이어서 조회한다."""
+        credential = {'accessToken': 'before', 'chatgptAccountId': 'company',
                       'chatgptPlanType': 'fixture', 'expires': 0}
-        broken = Mock(closed=False)
-        broken.request.side_effect = UsageUnavailable('synthetic failure')
-        healthy = Mock(closed=False)
-        def refreshed(method, *args, **kwargs):
-            if method == 'account/read':
-                credential['expires'] = 9_999_999_999
-                return {}
-            return {'accountId': 'company', 'rateLimits': {'primary': {'usedPercent': 10}}}
-        healthy.request.side_effect = refreshed
+        slow = Mock(closed=False)
+        slow.request.side_effect = UsageUnavailable('Codex account/read timed out')
+        clock = [1000.0]
         with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('profiles.Rpc') as spawn:
+            profile = Profile('company', Path('/unused'))
+            profile.client = slow
+            with self.assertRaises(UsageUnavailable):
+                profile.usage()
+            clock[0] += 30
+            with self.assertRaisesRegex(UsageUnavailable, 'not answered'):
+                profile.usage()
+
+            credential.update(accessToken='rotated', expires=9_999_999_999)
+            slow.request.side_effect = None
+            slow.request.return_value = {'accountId': 'company', 'rateLimits': {'primary': {'usedPercent': 10}}}
+            result = profile.usage()
+
+        self.assertEqual(result['used_percent'], 10)
+        self.assertEqual(slow.request.call_count, 2)
+        slow.close.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_server_without_an_answer_or_saved_login_is_replaced_after_the_grace_period(self):
+        """응답도 새 로그인 저장도 없이 유예가 지나야 그 서버를 내리고 새 서버로 조회한다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 9_999_999_999}
+        stuck = Mock(closed=False)
+        stuck.request.side_effect = UsageUnavailable('Codex account/rateLimits/read timed out')
+        healthy = Mock(closed=False)
+        healthy.request.return_value = {'accountId': 'company', 'rateLimits': {'primary': {'usedPercent': 10}}}
+        clock = [1000.0]
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
                 patch('profiles.Rpc', return_value=healthy):
             profile = Profile('company', Path('/unused'))
-            profile.client = broken
-
+            profile.client = stuck
             with self.assertRaises(UsageUnavailable):
+                profile.usage()
+            clock[0] += ANSWER_GRACE - 1
+            with self.assertRaises(UsageUnavailable):
+                profile.usage()
+            stuck.close.assert_not_called()
+
+            clock[0] += 1
+            result = profile.usage()
+
+        self.assertEqual(result['used_percent'], 10)
+        stuck.close.assert_called_once()
+
+    def test_rejected_lookup_keeps_the_server_connection(self):
+        """서버가 오류로 답하면 연결을 유지하고 다음 조회도 같은 서버에 묻는다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 9_999_999_999}
+        server = Mock(closed=False)
+        server.request.side_effect = [RpcRejected('Codex account/rateLimits/read failed'),
+                                      {'accountId': 'company', 'rateLimits': {'primary': {'usedPercent': 10}}}]
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.Rpc') as spawn:
+            profile = Profile('company', Path('/unused'))
+            profile.client = server
+            with self.assertRaises(RpcRejected):
                 profile.usage()
             result = profile.usage()
 
         self.assertEqual(result['used_percent'], 10)
-        broken.close.assert_called_once()
+        server.close.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_ended_server_is_started_again_only_after_a_pause(self):
+        """서버 프로세스가 끝나면 바로 다시 띄우지 않고 잠시 뒤 새 서버로 조회한다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 9_999_999_999}
+        ended = Mock(closed=True)
+        healthy = Mock(closed=False)
+        healthy.request.return_value = {'accountId': 'company', 'rateLimits': {'primary': {'usedPercent': 10}}}
+        clock = [1000.0]
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('profiles.Rpc', return_value=healthy) as spawn:
+            profile = Profile('company', Path('/unused'))
+            profile.client = ended
+            with self.assertRaises(UsageUnavailable):
+                profile.usage()
+            spawn.assert_not_called()
+
+            clock[0] += RESTART_DELAY
+            result = profile.usage()
+
+        self.assertEqual(result['used_percent'], 10)
+        spawn.assert_called_once()
 
 
 if __name__ == '__main__':

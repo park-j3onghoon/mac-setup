@@ -210,7 +210,8 @@ class Rpc:
                         if cancel is None or time.monotonic() >= deadline:
                             raise
             except queue.Empty as error:
-                if method.endswith(('/read', '/list', '/get')):
+                # stdio 서버는 회전된 refresh token을 저장하는 중일 수 있어 응답이 늦어도 여기서 내리지 않는다.
+                if self.websocket and method.endswith(('/read', '/list', '/get')):
                     with self.lock:
                         self.timeouts[method] = self.timeouts.get(method, 0) + 1
                         stalled = self.timeouts[method] >= 2

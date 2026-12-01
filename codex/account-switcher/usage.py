@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import time
 
 from policy import UsageUnavailable
-from profiles import credentials
+from profiles import ANSWER_GRACE, credentials, saved_token
 from state import snapshot
 
 
@@ -29,14 +30,15 @@ def read_usage(binary, profile, timeout=20):
 def read_snapshot(binary, profile, timeout=20):
     if not (Path(profile) / "auth.json").is_file():
         raise UsageUnavailable("Saved login is missing")
-    expected = credentials(profile)['chatgptAccountId']
+    saved = credentials(profile)
+    expected = saved['chatgptAccountId']
     environment = dict(os.environ, CODEX_HOME=str(profile))
     process = subprocess.Popen(
         [str(binary), "app-server"], env=environment,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
-        result = receive_usage(process, timeout)
+        result = receive_usage(process, timeout, lambda: saved_token(profile) != saved['accessToken'])
         if result.get('accountId') != expected or credentials(profile)['chatgptAccountId'] != expected:
             raise UsageUnavailable("Usage does not belong to the saved workspace")
         return snapshot(result)
@@ -51,16 +53,27 @@ def read_snapshot(binary, profile, timeout=20):
         process.stdout.close()
 
 
-def receive_usage(process, timeout):
+def receive_usage(process, timeout, login_saved):
     send(process, "initialize", 1, {
         "clientInfo": {"name": "codex-account-launcher", "version": "1.0.0"},
     })
     deadline = time.monotonic() + timeout
+    waiting = False
     buffer = b""
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
-        while time.monotonic() < deadline:
-            for key, _ in selector.select(timeout=min(1, max(0, deadline - time.monotonic()))):
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                if waiting:
+                    break
+                # 답이 없는 서버는 회전된 refresh token을 저장하기 전일 수 있어 바로 끝내지 않는다.
+                waiting, deadline = True, deadline + ANSWER_GRACE
+                print("[codex] Usage lookup is slow; waiting so a login refresh in progress can finish.",
+                      file=sys.stderr)
+            if waiting and login_saved():
+                break
+            for key, _ in selector.select(timeout=min(1, max(0, deadline - now))):
                 block = os.read(key.fd, 65536)
                 if not block:
                     raise UsageUnavailable("Usage query exited before returning a result")

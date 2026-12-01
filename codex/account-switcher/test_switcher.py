@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ import launcher
 from policy import UsageUnavailable, choose, utilization
 from profiles import DEFAULT_SETTINGS
 from runtime import SOCKET
+from test_profiles import login
 from usage import handle_message, read_usage
 
 
@@ -326,8 +328,49 @@ for line in sys.stdin:
         print('{"id":2,"result":{"accountId":"fixture","rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
 ''')
             fake.chmod(0o700)
-            with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture'}):
+            with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture', 'accessToken': 'fixture'}):
                 self.assertEqual(read_usage(fake, root, timeout=2), 42)
+
+    def fake_server(self, root, on_usage):
+        login(root, 'fixture')
+        fake = root / 'codex'
+        fake.write_text('#!' + sys.executable + '\n' + '''import json, os, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["method"] == "initialize":
+        print('{"id":1,"result":{}}', flush=True)
+    elif message["method"] == "account/rateLimits/read":
+''' + on_usage)
+        fake.chmod(0o700)
+        return fake
+
+    def test_slow_direct_lookup_uses_the_late_answer_instead_of_stopping_the_server(self):
+        """직접 조회가 시간을 넘겨도 서버를 바로 끝내지 않고, 갱신을 마친 서버의 늦은 답을 쓴다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        time.sleep(1)
+        print('{"id":2,"result":{"accountId":"fixture","rateLimits":{"primary":{"usedPercent":42}}}}', flush=True)
+''')
+            with patch('usage.ANSWER_GRACE', 10), redirect_stderr(StringIO()):
+                self.assertEqual(read_usage(fake, root, timeout=.2), 42)
+
+    def test_direct_lookup_stops_waiting_once_the_server_saves_a_refreshed_login(self):
+        """답을 기다리는 동안 서버가 새 로그인을 저장하면 더 기다리지 않고 정리한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = self.fake_server(root, '''        auth = Path(os.environ["CODEX_HOME"]) / "auth.json"
+        saved = json.loads(auth.read_text())
+        saved["tokens"]["access_token"] += "-rotated"
+        auth.write_text(json.dumps(saved))
+        time.sleep(30)
+''')
+            started = time.monotonic()
+            with patch('usage.ANSWER_GRACE', 20), redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(UsageUnavailable, 'timed out'):
+                read_usage(fake, root, timeout=.2)
+
+        self.assertLess(time.monotonic() - started, 10)
 
 
 if __name__ == "__main__":
