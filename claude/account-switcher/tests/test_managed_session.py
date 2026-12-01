@@ -488,8 +488,8 @@ class ManagedSessionTests(unittest.TestCase):
                 log.write_text('{"type":"system"}')
                 self.assertIsNone(switch_target(4242, 9, 11, home))
 
-    def test_a_turn_ended_before_an_idle_compaction_needs_no_recovery(self):
-        """12-01 재시작 검토 6: 쉬는 동안 자동 압축된 대화는 마지막 항목이 압축 요약(isMeta 없는 user)이라 인계 뒤 복구 지시를 받았다. 요약 앞의 끝난 턴으로 판단한다."""
+    def test_a_turn_ended_before_an_idle_compaction_or_a_local_command_needs_no_recovery(self):
+        """12-01 재시작 검토 6: 쉬는 동안 자동 압축된 대화는 마지막 항목이 압축 요약(isMeta 없는 user)이고, 끝난 턴 뒤에 `/mcp` 같은 로컬 명령을 돌린 대화는 그 명령과 출력이 마지막 user 항목이라 인계 뒤 복구 지시를 받았다. 그 앞의 끝난 턴으로 판단한다."""
         sid = 'a828b6ac-3183-4bc2-a662-ab93319eb565'
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -502,12 +502,18 @@ class ManagedSessionTests(unittest.TestCase):
             boundary = {'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'}
             summary = {'type': 'user', 'uuid': 'c0', 'isCompactSummary': True, 'isVisibleInTranscriptOnly': True,
                        'message': {'role': 'user', 'content': 'This session is being continued from a previous conversation.'}}
-            (project / (sid + '.jsonl')).write_text(''.join(json.dumps(entry) + '\n' for entry in (end, boundary, summary)))
+            command = {'type': 'user', 'uuid': 'm0', 'message': {
+                'role': 'user', 'content': '<command-name>/mcp</command-name>\n<command-message>mcp</command-message>'}}
+            output = {'type': 'user', 'uuid': 'm1', 'message': {
+                'role': 'user', 'content': '<local-command-stdout>Authentication successful</local-command-stdout>'}}
+            for after in ((boundary, summary), (command, output)):
+                with self.subTest(after=after[-1]['uuid']):
+                    (project / (sid + '.jsonl')).write_text(''.join(json.dumps(entry) + '\n' for entry in (end, *after)))
 
-            with patch('managed_session.process_children', return_value={}):
-                target = switch_target(4242, 9, 11, home)
+                    with patch('managed_session.process_children', return_value={}):
+                        target = switch_target(4242, 9, 11, home)
 
-            self.assertFalse(target.unfinished)
+                    self.assertFalse(target.unfinished)
 
     def test_only_unfinished_work_gets_the_recovery_prompt(self):
         cases = [('busy', None, False, True), ('idle', None, False, False), ('busy', 'end_turn', False, False),

@@ -315,12 +315,14 @@ def latest_message(projects_dir, session_id):
 
 
 def last_entry(path):
+    """The newest entry of the conversation. A compaction summary and a local command the user ran after the
+    turn (2026-11-19~21: /login and /rate-limit-options after a limit stop) say nothing of how it ended."""
     for line in transcript_lines(path):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or is_transcript_only(entry):
+        if not isinstance(entry, dict) or is_transcript_only(entry) or is_local_command(entry):
             continue
         if (entry.get('type') == 'assistant' or entry.get('type') == 'user' and not is_generated(entry)
                 or limit_notice(entry)):

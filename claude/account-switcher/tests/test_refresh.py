@@ -1409,6 +1409,22 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
 
+    def test_a_limit_stop_the_user_ran_local_commands_after_is_still_continued(self):
+        """12-01 재시작 검토 6: 한도에 멈춘 뒤 사용자가 `/login`, `/rate-limit-options` 같은 로컬 명령을 돌린 세션(2026-11-19~21 대화 기록 4개)도 한도 멈춤으로 보고, 재시작한 뒤 이어하기를 넣는다. 로컬 명령은 끊긴 요청도 아니고 한도 멈춤을 가리지도 않는다."""
+        for name, output in (('/login', 'Login successful'),
+                             ('/rate-limit-options', 'Claude Code will continue automatically at 3am.')):
+            with self.subTest(command=name):
+                fixture = SessionFixture(Path(self.tmp.name) / name.strip('/'))
+                record_switch(fixture.state, SWITCHED_AT)
+                command = f'<command-name>{name}</command-name>\n<command-message>{name[1:]}</command-message>'
+                fixture.transcript(user_text('작업해 줘'), limit_error(), dict(user_text(command), uuid='m0'),
+                                   dict(user_text(f'<local-command-stdout>{output}</local-command-stdout>'), uuid='m1'))
+                runner = FakeRunner(fixture)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
     def test_a_continue_put_off_after_the_restart_is_typed_once_by_the_helper_of_the_next_sweep(self):
         """12-01 점검 S-032: 재시작 뒤 2분 동안 입력창이 비지 않아(사용자가 초안을 쓰다 지움) 끊긴 도구 턴의 이어하기를 미룬 세션은 다시 시도하는 쪽이 없었다. 1분 점검이 그 세션을 찾아 도우미를 띄우고, 도우미는 세션이 쉬고 입력창이 비면 이어하기를 한 번 넣는다. 넣은 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
