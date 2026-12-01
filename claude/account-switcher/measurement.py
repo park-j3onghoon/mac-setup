@@ -305,7 +305,7 @@ def observe(app):
                     if (current and current.get('claudeAiOauth') == active['oauth']
                             and read_json(app.live.config).get('oauthAccount') == account):
                         app.backup_active(email, active)
-                reading = app.read_usage(candidate, bundle['oauth'], time.time())
+                reading = app.read_usage(candidate, bundle['oauth'], time.time)
                 readings[candidate] = asdict(reading)
             except ApiError as exc:
                 errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'

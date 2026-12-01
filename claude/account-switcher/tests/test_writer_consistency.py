@@ -93,7 +93,7 @@ class WriterConsistencyTests(unittest.TestCase):
         self.assertFalse(self.app.policy.available(reading, NOW))
 
     def test_strict_policy_cannot_commit_an_expired_reading(self):
-        reading = self.app.read_usage(self.standby, self.app.vault.read(self.standby)['oauth'], NOW)
+        reading = self.app.read_usage(self.standby, self.app.vault.read(self.standby)['oauth'], lambda: NOW)
         self.assertFalse(StrictPriorityPolicy(90, 60).available(reading, NOW + 1800))
 
     def test_early_unauthorized_standby_refreshes_once_and_active_unauthorized_fails_over(self):

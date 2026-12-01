@@ -27,6 +27,40 @@ class ServiceTests(unittest.TestCase):
             self.app.tick(apply=True)
         self.assertEqual(self.app.vault.active_writes, 0)
 
+    def test_sleep_during_a_poll_dates_readings_by_their_answer_and_polls_again(self):
+        """조회 중 잠들면 사용량은 응답을 받은 시각으로 남기고, 그 주기 판단은 버린 뒤 깨어나자마자 다시 조회한다."""
+        clock = [NOW]
+        usage = self.app.api.usage
+
+        def sleepy_usage(oauth, now):
+            if oauth['accessToken'] == 'token-personal':
+                clock[0] += 1000
+            return usage(oauth, now)
+
+        self.app.api.usage = sleepy_usage
+        with patch('service.time.time', side_effect=lambda: clock[0]):
+            report = self.app.tick(apply=True)
+            delay = self.app.next_delay(clock[0])
+
+        self.assertEqual((report['reason'], report['switched']), ('slept_during_poll', False))
+        self.assertEqual(self.app.state.load('runtime')['usage']['personal@example.com']['checked_at'], NOW + 1000)
+        self.assertEqual(delay, 2)
+
+    def test_rate_limit_deadline_counts_from_the_answer_after_a_sleep(self):
+        """잠든 사이 끝난 조회의 Retry-After 기한은 응답을 받은 시각부터 센다."""
+        from api import ApiError
+        clock = [NOW]
+
+        def limited_after_sleep(oauth, now):
+            clock[0] += 1000
+            raise ApiError('usage', 429, 30)
+
+        self.app.api.usage = limited_after_sleep
+        with patch('service.time.time', side_effect=lambda: clock[0]):
+            self.app.tick(apply=True)
+
+        self.assertEqual(self.app.state.load('api_backoff')['personal@example.com']['usage'], NOW + 1030)
+
     def test_commit_rechecks_capacity_after_waiting_for_claude_lock(self):
         """정상 사용량을 읽었어도 잠금 대기 중 오래되면 인증 쓰기 전에 재검사한다."""
         clock = [NOW]

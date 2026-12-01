@@ -74,7 +74,7 @@ class AuthStabilityTests(unittest.TestCase):
         self.app.api.profile = Mock(side_effect=ApiError('profile', 429, 800))
         with self.assertRaises(ApiError):
             self.app.verify_identity(self.app.vault.read(self.primary), NOW)
-        reading = self.app.read_usage(self.primary, self.app.vault.read(self.primary)['oauth'], NOW)
+        reading = self.app.read_usage(self.primary, self.app.vault.read(self.primary)['oauth'], lambda: NOW)
         self.assertTrue(PriorityPolicy(95, 60).verified(reading, NOW))
 
     def test_read_only_tick_does_not_set_writer_heartbeat(self):

@@ -1,7 +1,7 @@
 """Enrollment, polling, and a recoverable swap of only Claude's account fields."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
@@ -19,6 +19,9 @@ from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
 
 DEFAULT_POLICY_NAME = 'priority'
+# Wall-clock seconds a cycle may gain over time.monotonic before it counts as slept through: its
+# readings then span the sleep, so the cycle decides nothing and polls again after waking.
+SLEEP_GAP_SECONDS = 30
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 
 
@@ -121,12 +124,13 @@ class Switcher:
         deadline = limits.get(email, {}).get(operation, 0)
         if deadline > now:
             raise ApiError(operation, 429, deadline - now)
-        started = time.monotonic()
+        # Wall-clock time, unlike time.monotonic, also counts a sleep before the answer arrived.
+        started = time.time()
         try:
             return call(*args)
         except ApiError as exc:
             if exc.retry_after and exc.status != 401:
-                deadline = now + (time.monotonic() - started) + exc.retry_after
+                deadline = now + (time.time() - started) + exc.retry_after
                 with self.state.lock('api-backoff', blocking=True):
                     limits = self.state.load('api_backoff')
                     account_limits = limits.setdefault(email, {})
@@ -134,8 +138,11 @@ class Switcher:
                     self.state.save('api_backoff', limits)
             raise
 
-    def read_usage(self, email, oauth, now):
-        return self.request_metadata(email, 'usage', now, self.api.usage, oauth, now)
+    def read_usage(self, email, oauth, clock):
+        """A reading dated when its answer arrived, so a sleep during the request does not age it."""
+        started = clock()
+        reading = self.request_metadata(email, 'usage', started, self.api.usage, oauth, started)
+        return replace(reading, checked_at=clock())
 
     def ownership_record(self, bundle):
         account = bundle['account']
@@ -418,9 +425,9 @@ class Switcher:
         if self.account_key(target['account'].get('emailAddress')) != target_email:
             raise SwitcherError('Saved account identity is inconsistent')
         refresh_generation(target)
-        self.verify_identity(target, now)
+        self.verify_identity(target, clock())
         if reading is None:
-            reading = self.read_usage(target_email, target['oauth'], now)
+            reading = self.read_usage(target_email, target['oauth'], clock)
         elif fingerprint(target['oauth']) != token_id:
             raise RetryLater('Target credential changed after the quota reading; retry later')
         policy = self.pinned_policy if preference and self.account_key(preference.get('preferred')) == target_email else self.policy
@@ -503,7 +510,7 @@ class Switcher:
                     'reason': 'waiting_for_operation'}
 
     def _tick_locked(self, apply, clock):
-        now = clock()
+        now, started = clock(), time.monotonic()
         runtime = self.state.load('runtime')
         if now < runtime.get('retry_after', 0):
             if apply:
@@ -533,7 +540,7 @@ class Switcher:
         try:
             if not active['oauth'].get('accessToken'):
                 raise EmptyLogin('Claude Code emptied the active login; /login or a switch replaces it')
-            self.verify_identity(active, now)
+            self.verify_identity(active, clock())
         except (ApiError, EmptyLogin) as error:
             active_error = error
         if apply and active_error is None:
@@ -571,20 +578,20 @@ class Switcher:
                     if not apply or (now < settle_until and not immediate):
                         errors[candidate] = 'inactive_token_needs_refresh'
                         continue
-                    bundle = self.refresh_inactive(candidate, bundle, now)
+                    bundle = self.refresh_inactive(candidate, bundle, clock())
                     refreshed = True
                 try:
                     if candidate != email:
-                        self.verify_identity(bundle, now)
-                    readings[candidate] = self.read_usage(candidate, bundle['oauth'], now)
+                        self.verify_identity(bundle, clock())
+                    readings[candidate] = self.read_usage(candidate, bundle['oauth'], clock)
                 except ApiError as error:
                     if not (error.status == 401 and candidate != email and apply
                             and (now >= settle_until or immediate)
                             and not refreshed and bundle['oauth'].get('refreshToken')):
                         raise
-                    bundle = self.refresh_inactive(candidate, bundle, now)
-                    self.verify_identity(bundle, now)
-                    readings[candidate] = self.read_usage(candidate, bundle['oauth'], now)
+                    bundle = self.refresh_inactive(candidate, bundle, clock())
+                    self.verify_identity(bundle, clock())
+                    readings[candidate] = self.read_usage(candidate, bundle['oauth'], clock)
                 reading_tokens[candidate] = fingerprint(bundle['oauth'])
             except ApiError as exc:
                 if candidate == email and exc.status == 401:
@@ -604,6 +611,7 @@ class Switcher:
         preferred = self.account_key(preference.get('preferred'))
         first = preferred or self.config['primary']
         fallback = next(candidate for candidate in self.accounts if candidate != first)
+        slept = clock() - now - (time.monotonic() - started) > SLEEP_GAP_SECONDS
         now = clock()
         policy = self.pinned_policy if preferred else self.policy
         decision = policy.choose((first, fallback), email, readings, now)
@@ -616,6 +624,8 @@ class Switcher:
                 decision = Decision(other, 'active_reauthentication_required')
             else:
                 decision = Decision(None, 'active_authentication_unverified')
+        if slept:
+            decision = Decision(None, 'slept_during_poll')
         reauth = [name for name in self.accounts
                   if oauth_errors.get(name) in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')
                   or errors.get(name) == 'login_empty']
@@ -673,6 +683,8 @@ class Switcher:
         # account is, so 429 answers do not shrink the interval.
         active = saved_usage(runtime.get('usage', {}).get(runtime.get('active')))
         wake = now + poll_interval(self.policy, active)
+        if runtime.get('reason') == 'slept_during_poll':
+            wake = now
         if 'saved_credential_unavailable' in runtime.get('errors', {}).values():
             wake = min(wake, now + 60)
         if (runtime.get('target') and runtime['target'] != runtime.get('active')
