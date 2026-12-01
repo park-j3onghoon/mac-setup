@@ -194,6 +194,42 @@ class HookTests(unittest.TestCase):
             refresh_hook.dispatch_switch(state)
             scan.assert_called_once_with(state, switched_at=95)
 
+    def test_a_torn_or_odd_sweep_record_still_starts_the_watcher(self):
+        """sweep.json이 비거나 잘렸거나 at이 숫자가 아니거나 미래면 기한이 지난 것으로 보고 감시를 띄운 뒤 기록을 고쳐 쓴다."""
+        state = State(self.state_dir)
+        for raw in ('', '{"at": 17', '{"at": "x"}', json.dumps({'at': time.time() + 3600})):
+            with self.subTest(raw=raw), patch('subprocess.Popen') as popen:
+                (state.root / 'sweep.json').write_text(raw)
+
+                START_WATCHER_IF_DUE(state)
+
+                self.assertEqual(popen.call_args.args[0][2:], ['--sweep'])
+                self.assertLessEqual(state.load('sweep')['at'], time.time())
+
+    def test_a_watcher_start_failure_does_not_stop_the_helpers(self):
+        """감시를 띄우다 실패해도 그 턴 끝의 재시작 도우미는 띄우고, 실패는 기록에 남긴다."""
+        with patch.object(refresh_hook, 'start_watcher_if_due', side_effect=OSError('fork failed')), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), \
+                patch('subprocess.Popen') as popen:
+            refresh_hook.hook()
+
+        self.assertEqual(popen.call_args.args[0][-3:], ['--helper', 'abc-123', 'S-1'])
+        log = (self.state_dir / refresh_hook.LOG).read_text()
+        self.assertEqual(json.loads(log)['outcome'], 'hook_error:OSError')
+
+    def test_a_torn_scan_record_does_not_stop_dispatching_a_switch(self):
+        """session_scan.json이 비어도 새 전환을 분배하고, 분배한 전환을 기록해 다시 분배하지 않는다."""
+        state = State(self.state_dir)
+        state.save('session_refresh', {'since': 95, 'notify_sessions': True})
+        (state.root / 'session_scan.json').write_text('')
+        with patch.object(refresh_hook.time, 'time', return_value=100), \
+                patch.object(refresh_hook, 'sweep', return_value=[]) as scan:
+            refresh_hook.dispatch_switch(state)
+            refresh_hook.dispatch_switch(state)
+
+        scan.assert_called_once_with(state, switched_at=95)
+        self.assertEqual(state.load('session_scan'), {'since': 95})
+
     def test_failed_spawn_does_not_consume_sweep_interval(self):
         state = State(self.state_dir)
         with patch('subprocess.Popen', side_effect=[OSError('temporarily unavailable'), Mock()]) as spawn:

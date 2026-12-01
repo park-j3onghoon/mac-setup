@@ -73,7 +73,10 @@ def hook():
                 or os.environ.get('TMUX') or os.environ.get('STY')
                 or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
             return 0
-        start_watcher_if_due(state)
+        try:
+            start_watcher_if_due(state)
+        except (SwitcherError, OSError, ValueError) as error:
+            record_outcome(state, session_id, f'hook_error:{type(error).__name__}')
         managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
         managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
         if managed_pid.isdecimal():
@@ -165,7 +168,8 @@ def start_watcher_if_due(state):
     now = time.time()
     try:
         with state.lock('sweep-launch'):
-            if 0 <= now - state.load('sweep').get('at', -SWEEP_SECONDS) < SWEEP_SECONDS:
+            at = state.load_record('sweep').get('at')
+            if type(at) in (int, float) and 0 <= now - at < SWEEP_SECONDS:
                 return
             launch(['--sweep'], os.environ.copy())
             state.save('sweep', {'at': now})
@@ -274,7 +278,8 @@ def dispatch_switch(state):
     change = state.load('session_refresh')
     since = change.get('since')
     if (not change.get('notify_sessions') or type(since) not in (int, float)
-            or not 0 <= time.time() - since <= REFRESH_WINDOW_SECONDS or state.load('session_scan').get('since') == since):
+            or not 0 <= time.time() - since <= REFRESH_WINDOW_SECONDS
+            or state.load_record('session_scan').get('since') == since):
         return []
     helpers = sweep(state, switched_at=since)
     state.save('session_scan', {'since': since})
