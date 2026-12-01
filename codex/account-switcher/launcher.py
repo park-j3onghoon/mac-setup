@@ -5,7 +5,6 @@ from contextlib import closing
 from datetime import datetime
 import fcntl
 import json
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -17,7 +16,7 @@ from rpc import version_from_initialize
 from runtime import raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import RUNTIME, load, read_checkpoint, record, save, usage_history
+from state import RUNTIME, load, read_checkpoint, record, request_usage_check, save, usage_history
 from unix_ws import UnixWebSocket
 
 
@@ -181,6 +180,7 @@ def start_proxy(socket_path, delay):
 
 
 def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
+    from quota_dialogs import start_watcher
     from service import ensure
     from runtime import SOCKET
     state = ensure(settings)
@@ -195,6 +195,10 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     except ValueError as error:
         raise UsageUnavailable("CODEX_IDLE_SECONDS must be a number") from error
     command = terminal_command(SOCKET)
+    try:
+        start_watcher()
+    except OSError as error:
+        print(f'[codex] Could not start quota dialog recovery: {error}', file=sys.stderr)
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
                            *cmux_tab_overrides(), *arguments], environment)
@@ -349,12 +353,7 @@ def main(arguments):
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
-            request_path = RUNTIME / 'usage-request.json'
-            with (RUNTIME / 'usage-request.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                previous = max(state.get('usage_request_at', 0), load(request_path).get('requested_at', 0))
-                requested = max(time.time(), math.nextafter(previous, math.inf))
-                save({'requested_at': requested}, request_path)
+            requested = request_usage_check(RUNTIME, state.get('usage_request_at', 0))
             # A request can arrive during an existing poll. Budget for both polls.
             deadline = time.monotonic() + 150
             while state.get('usage_request_at', 0) < requested:
