@@ -1,6 +1,6 @@
 """Start the user-owned supervisor only when an automatic session is requested."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -110,10 +110,14 @@ def finish_pending_reload():
                     # Recheck the job after registering so a recycled PID cannot strand this watcher.
                     if job_pid(job_status(target).stdout) == pid:
                         watcher.control([], 1, None)
-                if job_pid(job_status(target).stdout) not in (None, pid):
+            with registration_lock(time.monotonic() + 60) as destination:
+                # 감독이 끝나기를 기다리는 동안 정지 명령(stop_service)이 대기 표시를 지웠으면 다시 등록하지 않는다.
+                if not pending.exists():
+                    return
+                if pid and job_pid(job_status(target).stdout) not in (None, pid):
                     # launchd가 끝난 감독을 옛 구성으로 곧바로 다시 띄웠다. 그 감독을 또 기다리지 않고 지금 다시 등록한다.
                     launchctl('bootout', target)
-            install_service(watch=False)
+                install_registration(destination, False)
         except (OSError, subprocess.TimeoutExpired, UsageUnavailable) as error:
             failures += 1
             if pending.exists():
@@ -125,12 +129,18 @@ def finish_pending_reload():
 
 
 def install_service(*, watch=True, deadline=None):
-    deadline = time.monotonic() + 60 if deadline is None else deadline
+    with registration_lock(time.monotonic() + 60 if deadline is None else deadline) as destination:
+        install_registration(destination, watch)
+
+
+@contextmanager
+def registration_lock(deadline):
+    """감독 등록(plist와 launchd 작업)을 바꾸는 쪽(실행기의 등록, 재등록 감시, 정지 명령)이 한 번에 하나만 돌게 한다."""
     destination = service_plist()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.with_suffix('.install-lock').open('a') as lock:
         lock_before(lock, deadline)
-        install_registration(destination, watch)
+        yield destination
 
 
 def publish_registration(destination, data):
@@ -154,18 +164,23 @@ def install_registration(destination, watch):
         saved = plistlib.loads(original or b'')
     except (ValueError, plistlib.InvalidFileException):
         saved = {}
-    # 처음 등록할 때 고른 인터프리터를 계속 쓴다. 가상환경이나 다른 PATH의 python으로 실행기를
-    # 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는 Homebrew 업데이트로 사라질 수 있다.
+    # 처음 등록할 때 고른 인터프리터와 감독 파일을 그 파일이 있는 동안 계속 쓴다. 가상환경이나 다른 PATH의
+    # python, 다른 체크아웃(작업 트리)의 실행기로 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는
+    # Homebrew 업데이트로 사라질 수 있다.
     previous = saved.get('ProgramArguments')
-    python = Path(previous[0]) if isinstance(previous, list) and previous else None
+    previous = previous if isinstance(previous, list) and len(previous) == 2 else [None, None]
+    python = Path(previous[0]) if previous[0] else None
     if python is None or not python.is_file():
         python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
                       f'/bin/python{sys.version_info.major}.{sys.version_info.minor}')
     if not python.is_file():
         python = Path(sys.executable)
+    supervisor = Path(previous[1]) if previous[1] else None
+    if supervisor is None or not supervisor.is_file():
+        supervisor = Path(__file__).with_name('supervisor.py').resolve()
     configuration = {
         'Label': LABEL,
-        'ProgramArguments': [str(python), str(Path(__file__).with_name('supervisor.py').resolve())],
+        'ProgramArguments': [str(python), str(supervisor)],
         # 감독은 다시 띄워도 소용없는 설정 오류에서만 0으로 끝나고 그때는 다시 띄우지 않는다.
         'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
         'AbandonProcessGroup': True, 'ProcessType': 'Background',
@@ -241,13 +256,13 @@ def refusal(result):
 def stop_service():
     """감독을 내리고 공유 서버를 drain하며 다음 로그인 때 다시 뜨지 않게 등록을 지운다."""
     target = f'gui/{os.getuid()}/{LABEL}'
-    registration = service_plist()
-    registration.with_suffix('.reload-pending').unlink(missing_ok=True)
-    if job_status(target).returncode == 0:
-        result = launchctl('bootout', target)
-        if result.returncode:
-            raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
-    registration.unlink(missing_ok=True)
+    with registration_lock(time.monotonic() + 60) as registration:
+        registration.with_suffix('.reload-pending').unlink(missing_ok=True)
+        if job_status(target).returncode == 0:
+            result = launchctl('bootout', target)
+            if result.returncode:
+                raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
+        registration.unlink(missing_ok=True)
     return drain_shared_server()
 
 
@@ -294,9 +309,10 @@ def serving(state):
 
 
 def unready_reason(state):
-    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 계정별 조회 실패를 한 줄로."""
+    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 전원 상태를 몰라 조회를 미루는 이유, 계정별 조회 실패를 한 줄로."""
     failure = (state.get('settings_error') or state.get('last_failure')) if state.get('status') == 'failed' else None
-    return '; '.join([f"status {state.get('status', 'not started')}", *([failure] if failure else []),
+    reasons = [failure, state.get('power_state_error')]
+    return '; '.join([f"status {state.get('status', 'not started')}", *(reason for reason in reasons if reason),
                       *(f'{name}: {error}' for name, error in state.get('errors', {}).items())])
 
 

@@ -137,8 +137,9 @@ def record(previous, current):
             window["previous_resets_at"] = before
     if history:
         current['window_history'] = history
+        # 응답에서 빠진 창은 알려진 초기화 전까지만 붙잡는다.
         for missing in history.values():
-            if missing.get('resets_at') is None or missing['resets_at'] > current['observed_at']:
+            if missing.get('resets_at') is not None and missing['resets_at'] > current['observed_at']:
                 current['used_percent'] = max(current['used_percent'], missing.get('used_percent', 0))
     return current
 

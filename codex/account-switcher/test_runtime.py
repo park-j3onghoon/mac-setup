@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import resource
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -412,9 +413,11 @@ finally:
             popen.return_value.poll.return_value = 1
             with self.assertRaises(UsageUnavailable):
                 runtime.start()
-        self.assertEqual(popen.call_args.args[0][:7], [
+        arguments = popen.call_args.args[0]
+        self.assertEqual(arguments[:3] + arguments[4:8], [
             sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")), str(Path(sys.executable).resolve()),
             "app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+        self.assertEqual(popen.call_args.kwargs['pass_fds'], (int(arguments[3]),))
 
 
 # launchd의 ProcessType Background처럼 프로세스 종류를 DAEMON_BACKGROUND로 주고 같은 PID로 exec한다.
@@ -431,10 +434,13 @@ raise OSError(error, os.strerror(error))
 '''
 # 감독 자리에서 공유 서버 자리의 셸을 띄워 「Popen PID, 셸 PID, 셸 PRI, 셸이 띄운 명령의 PRI」를 출력한다.
 SUPERVISOR_STAND_IN = '''
-import subprocess, sys
+import os, subprocess, sys
 command = 'echo $$; /bin/ps -o pri= -p $$; /bin/sh -c "/bin/ps -o pri= -p \\\\$\\\\$"'
-server = subprocess.Popen([sys.executable, '-I', sys.argv[1], '/bin/sh', '-c', command],
-                          stdout=subprocess.PIPE, text=True)
+report, reported = os.pipe()
+server = subprocess.Popen([sys.executable, '-I', sys.argv[1], str(reported), '/bin/sh', '-c', command],
+                          stdout=subprocess.PIPE, text=True, pass_fds=(reported,))
+os.close(reported)
+os.close(report)
 print(server.pid, *server.stdout.read().split())
 server.wait()
 '''
@@ -481,6 +487,23 @@ class ServerPriorityTest(unittest.TestCase):
                 self.assertEqual(popen_pid, server_pid)
                 self.assertEqual((server_priority, command_priority), ("31", "31"))
 
+    def test_server_gets_the_default_handling_of_signals_python_ignores(self):
+        """Popen이 그러듯 공유 서버는 Python이 시작할 때 무시로 둔 SIGPIPE와 SIGXFSZ를 기본 처리로 받는다. 무시를
+        물려받은 셸은 그 신호를 스스로 보내도 살아남는다."""
+        helper = str(Path(__file__).with_name("normal_priority.py"))
+        for name in ('SIGPIPE', 'SIGXFSZ'):
+            with self.subTest(signal=name):
+                report, reported = os.pipe()
+                with os.fdopen(report, 'rb') as stream:
+                    server = subprocess.Popen(
+                        [sys.executable, '-I', helper, str(reported), '/bin/sh', '-c', f'kill -{name[3:]} $$; echo survived'],
+                        stdout=subprocess.PIPE, pass_fds=(reported,))
+                    os.close(reported)
+                    failure = stream.read()
+                output = server.communicate(timeout=20)[0]
+
+                self.assertEqual((failure, output, server.returncode), (b'', b'', -getattr(signal, name)))
+
 
 class PackagedRuntimeTest(unittest.TestCase):
     def test_existing_cache_missing_host_is_rebuilt_before_server_start(self):
@@ -505,6 +528,19 @@ class PackagedRuntimeTest(unittest.TestCase):
         (release / 'bin' / host.name).write_bytes(b'')
         preserve_server_package(self.binary, self.home)
         self.assertEqual(host.read_bytes(), good)
+
+    def test_server_that_cannot_be_executed_names_the_reason(self):
+        """공유 서버를 일반 우선순위로 exec하지 못하면 감독의 시작 실패에 그 이유가 남는다."""
+        self.install("0.170.0")
+        unusable = self.root / "codex-not-executable"
+        unusable.write_text("#!/bin/sh\n")
+        unusable.chmod(0o600)
+        runtime = Runtime({}, home=self.home, binary=self.binary, server_config=self.config)
+        self.addCleanup(runtime.stop)
+
+        with patch("runtime.preserve_server_package", return_value=unusable), \
+                self.assertRaisesRegex(UsageUnavailable, "did not start: .*Permission denied"):
+            runtime.start()
 
     def test_supervisor_disconnect_keeps_owned_server_available(self):
         """감독의 상태 저장 오류나 종료가 공유 서버의 대화와 도구를 종료하지 않는다."""
@@ -1230,6 +1266,68 @@ class SwitchingTest(unittest.TestCase):
         self.assertEqual(marked, [True])
         self.assertFalse(gate.exists())
 
+    def test_rollback_does_not_cut_a_terminal_turn_started_during_a_slow_check(self):
+        """로그인 뒤 확인이 전환 표시 시간(10초)을 넘기면 터미널 중계기는 붙잡은 턴을 보낸다. 그 뒤 확인이 실패해도
+        되돌리는 로그인은 표시를 다시 두고 유휴를 확인하며, 그사이 시작된 터미널 턴이 있으면 보내지 않는다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        logins, checked = [], []
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if checked else 'idle'}}}
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'},
+                        'workspaceRouting': {'chatgptAccountId': logins[-1][0] if logins else 'company'}}
+            if method == 'account/login/start':
+                logins.append((params['chatgptAccountId'], gate.exists()))
+                return {}
+            if method == 'account/rateLimits/read':
+                checked.append('answered after the hold ended; a terminal turn started meanwhile')
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 95}}}
+            return {}
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+
+        with self.assertRaisesRegex(UsageUnavailable, 'rejected the target workspace capacity'):
+            self.runtime.select('personal')
+
+        self.assertEqual(logins, [('personal', True)])
+        self.assertEqual(self.runtime.active, 'personal')
+        self.assertFalse(gate.exists())
+
+    def test_rollback_is_sent_while_terminals_hold_new_turns(self):
+        """확인이 실패하고 터미널이 모두 쉬면 원래 계정으로 되돌리는 로그인은 다시 둔 전환 표시 안에서 나간다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        logins = []
+        def request(method, params=None, **kwargs):
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'},
+                        'workspaceRouting': {'chatgptAccountId': logins[-1][0] if logins else 'company'}}
+            if method == 'account/login/start':
+                mark = json.loads(gate.read_text())
+                logins.append((params['chatgptAccountId'], 0 < mark['expires_at'] - time.time() <= 10))
+                return {}
+            if method == 'account/rateLimits/read':
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 95}}}
+            return {'data': []}
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+        held_at = []
+        hold = self.runtime.hold_new_turns
+        def recorded_hold():
+            held_at.append(len(logins))
+            return hold()
+        self.runtime.hold_new_turns = recorded_hold
+
+        with self.assertRaises(UsageUnavailable):
+            self.runtime.select('personal')
+
+        self.assertEqual(logins, [('personal', True), ('company', True)])
+        self.assertEqual(held_at, [0, 1])
+        self.assertEqual(self.runtime.active, 'company')
+        self.assertFalse(gate.exists())
+
     def test_manual_switch_reauthenticates_without_waiting_for_active_work(self):
         """수동 전환은 실행 중인 대화가 있어도 새 계정으로 로그인하고 검증한다."""
         def request(method, params=None):
@@ -1306,6 +1404,7 @@ class SwitchingTest(unittest.TestCase):
         account = lambda name: {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": name}}
         self.runtime.client.request.side_effect = [
             {"data": []}, account('company'), {"data": []}, {}, {"accountId": "unexpected"}, account('personal'),
+            {"data": []},  # 되돌리기 직전 유휴 재확인
             account('personal'), {}, account('company'),
         ]
         with self.assertRaises(UsageUnavailable):
@@ -1461,6 +1560,18 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(reads, [(1000, both), (1120, ['company']), (1122, both)])
         self.assertEqual(switched, ['personal'])
 
+    def test_reading_from_before_a_passed_reset_is_read_again_before_it_decides(self):
+        """읽지 않은 개인의 마지막 값(95%)이 이미 지난 초기화 전 값이면, 회사가 기준에 닿았을 때 그 값으로 지금 계정을
+        유지하지 않고 개인을 바로 다시 읽어 넘긴다."""
+        state = {'preferred': 'company', 'accounts': {'company': usage(80, 9_999_999, 990),
+                                                      'personal': usage(95, 990, 900)}}
+
+        reads, switched = self.run_lookups(state, 'company', lambda name, _: 92 if name == 'company' else 0,
+                                           until=1010)
+
+        self.assertEqual(reads, [(1000, ['company']), (1002, ['company', 'personal'])])
+        self.assertEqual(switched, ['personal'])
+
     def test_preferred_account_blocked_until_its_reset_is_not_read_but_still_decides(self):
         """창 사용률로 막힌 회사는 알려진 초기화 전에는 다시 읽지 않고 마지막 값으로 판단한다(개인도 기준 이상이면 지금 계정 유지)."""
         for personal in (10, 95):
@@ -1573,7 +1684,7 @@ class MonitorTest(unittest.TestCase):
                 self.assertGreater(min(pauses[1:]), 2)
 
     def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
-        """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
+        """다크 웨이크(그래픽 없는 잠깐 깸)에는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
         clock, polled, switched = [1000], [], []
         stop = Mock()
         stop.is_set.side_effect = lambda: clock[0] > 1010
@@ -1594,7 +1705,87 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(polled, [1006])
         self.assertEqual(switched[0], (1006, 'personal'))
-        awake.assert_called_with(unknown=False)
+
+    def test_unknown_power_state_defers_work_for_a_minute_and_leaves_the_reason(self):
+        """pmset이 전원 상태를 계속 알려 주지 않으면 60초 동안은 다크 웨이크처럼 조회와 전환을 미루고, 그 뒤에는
+        깨어 있다고 보고 조회하고 전환하며 상태 파일에 그 이유를 남긴다."""
+        clock, polled, switched = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1070
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda name, **_: switched.append((clock[0], name)) or True
+        state = {}
+
+        def collect(*_):
+            polled.append(clock[0])
+            return {'company': usage(95, 9999, clock[0]), 'personal': usage(10, 9999, clock[0])}, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', return_value=None):
+            monitor(runtime, {}, stop, state)
+
+        self.assertEqual(polled[0], 1060)
+        self.assertEqual(switched[0], (1060, 'personal'))
+        self.assertIn('pmset', state['power_state_error'])
+
+    def test_unknown_power_state_is_counted_again_after_each_sleep(self):
+        """pmset이 계속 모르면 잠자기 뒤에는 깬 시간으로 60초를 다시 센다. 그 안에 끝나는 다크 웨이크(2~45초)에는
+        조회하지 않는다."""
+        wall, monotonic, polled = [1000], [50], []
+        stop, slept = Mock(), []
+        def wait(seconds):
+            wall[0] += seconds
+            monotonic[0] += seconds
+            if wall[0] >= 1100 and not slept:
+                slept.append(wall[0])
+                wall[0] += 3600
+        stop.wait.side_effect = wait
+        stop.is_set.side_effect = lambda: monotonic[0] > 50 + 100 + 45
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+
+        def collect(*_):
+            polled.append(monotonic[0])
+            return {'company': usage(10, 99999, wall[0]), 'personal': usage(10, 99999, wall[0])}, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: wall[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: monotonic[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), patch('supervisor.poll_delay', return_value=1), \
+             patch('supervisor.system_awake', return_value=None):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(min(polled), 50 + 60)
+        self.assertEqual([at for at in polled if at > 50 + 100], [])
+
+    def test_power_state_is_asked_again_only_after_a_sleep(self):
+        """전환을 기다리며 2초마다 깨는 동안 pmset은 처음 한 번만 묻고, 그사이 잠들었다 깨면(벽시계만 앞섬) 다시 묻는다."""
+        wall, monotonic = [1000], [50]
+        stop, slept = Mock(), []
+        def wait(seconds):
+            wall[0] += seconds
+            monotonic[0] += seconds
+            if wall[0] >= 1600 and not slept:
+                slept.append(wall[0])
+                wall[0] += 3600
+        stop.wait.side_effect = wait
+        stop.is_set.side_effect = lambda: monotonic[0] > 50 + 1200
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = False
+        fresh = {'company': usage(95, 99999, 1000), 'personal': usage(10, 99999, 1000)}
+
+        with patch('supervisor.time.time', side_effect=lambda: wall[0]), \
+             patch('supervisor.time.monotonic', side_effect=lambda: monotonic[0]), \
+             patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', return_value=True) as awake:
+            monitor(runtime, {}, stop, {})
+
+        self.assertGreater(runtime.select.call_count, 20)
+        self.assertEqual(awake.call_count, 2)
 
     def test_immediate_request_survives_failure_and_is_consumed_on_success(self):
         """즉시 전환은 일시 오류 뒤 재시도까지 유지하고 성공 뒤에는 자동 규칙으로 돌아온다."""
@@ -2034,6 +2225,23 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
         start.assert_not_called()
+
+    def test_fixed_settings_stop_showing_the_old_settings_error(self):
+        """설정을 고친 뒤 다른 이유로 실패하면 실행기는 지난 설정 오류가 아니라 지금 실패 이유를 보인다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save({'status': 'failed', 'settings_error': 'Invalid switcher setting: threshold'},
+                 root / 'account-switcher.json')
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
+                    patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture failure')), \
+                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'):
+                supervisor.main()
+            state = load(root / 'account-switcher.json')
+
+        self.assertNotIn('settings_error', state)
+        self.assertIn('UsageUnavailable: fixture failure', service.unready_reason(state))
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}

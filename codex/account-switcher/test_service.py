@@ -138,6 +138,15 @@ class ServiceTest(unittest.TestCase):
                 self.assertRaisesRegex(service.UsageUnavailable, r'\(status degraded; company: Timeout; personal: Timeout\)'):
             self.ensure(Path(directory), [waiting] * 3)
 
+    def test_service_waiting_for_an_unknown_power_state_says_so(self):
+        """전원 상태를 몰라 조회를 미루는 감독을 기다리다 끝나면 그 이유도 알린다."""
+        waiting = {'status': 'starting', 'active': None,
+                   'power_state_error': 'pmset -g systemstate did not report the power state'}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('service.time.monotonic', side_effect=[0, 0, 100]), \
+                self.assertRaisesRegex(service.UsageUnavailable, r'\(status starting; pmset -g systemstate did not'):
+            self.ensure(Path(directory), [waiting] * 3)
+
     def test_commands_that_do_not_register_the_service_skip_plistlib(self):
         """서비스를 등록하지 않는 exec, 상태 명령, 감독 시작은 plist 모듈을 불러오지 않는다."""
         code = "import sys, launcher, account_launch, service, supervisor; assert 'plistlib' not in sys.modules, 'plistlib'"
@@ -244,10 +253,58 @@ class ServiceTest(unittest.TestCase):
 
                 drained = service.stop_service()
 
-            remaining = list(registration.parent.iterdir())
+            remaining = sorted(path.name for path in registration.parent.iterdir())
         self.assertEqual(drained, 4321)
         self.assertEqual([call.args[0] for call in launchctl.call_args_list], ['print', 'bootout'])
-        self.assertEqual(remaining, [])
+        # 등록을 바꾸는 쪽이 함께 쓰는 잠금 파일만 남는다. 기다리는 쪽이 있을 수 있어 지우지 않는다.
+        self.assertEqual(remaining, ['local.codex-account-switcher.install-lock'])
+
+    def test_stop_is_not_undone_by_a_reload_watcher_waiting_for_the_supervisor(self):
+        """재등록 감시가 감독 종료를 기다리는 동안 정지 명령을 내리면, 감독이 끝나 깨어난 감시는 다시 등록하지
+        않는다. launchd가 작업을 지우기 전에 종료가 보이는 순서도 같다."""
+        for job_outlives_process in (False, True):
+            with self.subTest(job_outlives_process=job_outlives_process), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                registration = self.installed(home)
+                supervisor = subprocess.Popen(['/bin/sleep', '30'])
+                self.addCleanup(supervisor.wait)
+                self.addCleanup(supervisor.kill)
+                loaded, commands, waiting = [True], [], threading.Event()
+
+                def run(arguments, **kwargs):
+                    command = arguments[1]
+                    commands.append(command)
+                    if command == 'print':
+                        waiting.set() if commands.count('print') >= 2 else None
+                        alive = f'state = running\npid = {supervisor.pid}\n' if supervisor.poll() is None else 'state = not running\n'
+                        return Mock(returncode=0 if loaded[0] else 113, stdout=alive + registration if loaded[0] else '',
+                                    stderr='')
+                    if command == 'bootout':
+                        supervisor.terminate()
+                        supervisor.wait()
+                        if job_outlives_process:
+                            waiting.wait(1)
+                            threading.Event().wait(.2)
+                        loaded[0] = False
+                    if command == 'bootstrap':
+                        loaded[0] = True
+                    return Mock(returncode=0, stdout='', stderr='')
+
+                pending = home / 'Library/LaunchAgents/local.codex-account-switcher.reload-pending'
+                pending.touch()
+                with patch('service.Path.home', return_value=home), patch('service.subprocess.run', side_effect=run), \
+                        patch('service.drain_shared_server', return_value=None), patch('service.time.sleep'):
+                    watcher = threading.Thread(target=service.finish_pending_reload, daemon=True)
+                    watcher.start()
+                    self.assertTrue(waiting.wait(5))
+
+                    service.stop_service()
+                    watcher.join(5)
+
+                    self.assertFalse(watcher.is_alive())
+                self.assertEqual([command for command in commands if command != 'print'], ['bootout'])
+                self.assertFalse(loaded[0])
+                self.assertEqual(list((home / 'Library/LaunchAgents').glob('*.plist')), [])
 
     def running_registration(self, home, arguments):
         """arguments로 등록돼 실행 중인 감독(지금 구성의 plist와 그 등록을 보이는 launchctl print)을 만든다."""
@@ -291,15 +348,13 @@ class ServiceTest(unittest.TestCase):
             watcher.assert_not_called()
 
     def test_changed_supervisor_registration_waits_for_the_running_supervisor_to_exit(self):
-        """등록 인자가 달라져도 실행 중인 감독을 bootout하지 않고 다음 정상 종료 뒤에 다시 등록한다."""
+        """등록한 감독 파일이 사라져 등록 인자가 달라져도 실행 중인 감독을 bootout하지 않고 다음 정상 종료 뒤에 다시 등록한다."""
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             installed = home / 'python3.10'
             installed.touch()
-            other = home / 'other-checkout/supervisor.py'
-            other.parent.mkdir()
-            other.touch()
-            destination, commands, launchctl = self.running_registration(home, [str(installed), str(other)])
+            removed = home / 'removed-checkout/supervisor.py'
+            destination, commands, launchctl = self.running_registration(home, [str(installed), str(removed)])
             with patch('service.Path.home', return_value=home), \
                     patch('service.subprocess.run', side_effect=launchctl), \
                     patch('service.subprocess.Popen') as watcher:
@@ -308,7 +363,29 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(commands, ['print'])
             self.assertTrue(destination.with_suffix('.reload-pending').exists())
             watcher.assert_called_once()
-            self.assertNotEqual(plistlib.loads(destination.read_bytes())['ProgramArguments'][1], str(other))
+            self.assertEqual(plistlib.loads(destination.read_bytes())['ProgramArguments'][1],
+                             str(Path(service.__file__).with_name('supervisor.py').resolve()))
+
+    def test_launcher_of_another_checkout_keeps_the_registered_supervisor(self):
+        """다른 체크아웃(작업 트리)의 실행기로 codex를 불러도 등록한 감독 파일이 있으면 그 등록을 바꾸지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            installed = home / 'python3.10'
+            installed.touch()
+            registered = home / 'main-checkout/supervisor.py'
+            registered.parent.mkdir()
+            registered.touch()
+            destination, commands, launchctl = self.running_registration(home, [str(installed), str(registered)])
+            before = destination.read_bytes()
+            with patch('service.Path.home', return_value=home), \
+                    patch('service.subprocess.run', side_effect=launchctl), \
+                    patch('service.subprocess.Popen') as watcher:
+                service.install_service()
+
+            self.assertEqual(commands, ['print'])
+            self.assertEqual(destination.read_bytes(), before)
+            self.assertFalse(destination.with_suffix('.reload-pending').exists())
+            watcher.assert_not_called()
 
     def test_reused_pid_and_stale_heartbeat_are_not_healthy(self):
         """PID가 살아 있어도 시작 시각과 최근 heartbeat가 모두 일치해야 준비 상태다."""

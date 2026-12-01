@@ -24,13 +24,13 @@ if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).
 from base import DRAIN_REPORT
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
-from policy import UsageUnavailable, choose, is_available, percent_available
+from policy import UsageUnavailable, choose, is_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts)
 from runtime import Runtime, missing_link_targets, process_start, server_package_cache
 from service import source_revision
 from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_windows, poll_delay,
-                   preference, record, recover_state, save, snapshot, usage_history)
+                   preference, reading_waits, record, recover_state, save, snapshot, usage_history)
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
@@ -41,6 +41,10 @@ STATE_REFRESH_SECONDS = 240
 UPGRADE_RETRY_LIMIT = 1800
 # 할 일이 없을 때 감독 루프가 자는 가장 긴 시간. 한도 실패 알림과 공유 서버 종료를 이 안에 본다.
 QUIET_SECONDS = 15
+# 벽시계가 단조 시계(잠자는 동안 멈춘다)보다 이만큼 더 가면 그사이 잠들었다고 본다.
+SLEEP_GAP_SECONDS = 5
+# pmset이 전원 상태를 이만큼 계속 알려 주지 않으면 깨어 있다고 본다. 다크 웨이크는 2~45초였다(12-01 pmset 기록).
+POWER_UNKNOWN_SECONDS = 60
 # 감독이 같은 이유로 거듭 실패하면 launchd가 다시 띄우는 간격을 10초에서 이 간격까지 늘린다.
 RESTART_LIMIT_SECONDS = 600
 # 앞선 실패가 이 시간 안이면 같은 이유의 연속 실패로 센다.
@@ -87,6 +91,37 @@ class Wakeup:
         with self.condition:
             self.condition.wait_for(lambda: self.stopped, timeout)
             return self.stopped
+
+
+class Wakefulness:
+    """감독이 네트워크 일(사용량 조회와 그 안의 선제 토큰 갱신, 전환)을 해도 되는지.
+
+    다크 웨이크(뚜껑을 닫은 동안의 그래픽 없는 깨움)는 잠자기 뒤에만 오므로 pmset은 처음과 잠자기 뒤에만 묻고,
+    완전히 깬 것을 확인하면 다음 잠자기까지 다시 묻지 않는다. pmset이 실패하거나 모르는 문구를 내면 깬 뒤 그 상태가
+    POWER_UNKNOWN_SECONDS 이어질 때까지 다크 웨이크처럼 미루고 그 뒤에는 깨어 있다고 본다.
+    """
+
+    def __init__(self):
+        self.confirmed = False
+        self.unknown_since = None
+        self.wall, self.monotonic = time.time(), time.monotonic()
+
+    def fully_awake(self):
+        wall, monotonic = time.time(), time.monotonic()
+        if (wall - self.wall) - (monotonic - self.monotonic) > SLEEP_GAP_SECONDS:
+            # 모르는 상태도 깬 뒤부터 다시 센다. 그래야 pmset이 계속 모를 때도 다크 웨이크에는 일하지 않는다.
+            self.confirmed, self.unknown_since = False, None
+        self.wall, self.monotonic = wall, monotonic
+        if not self.confirmed:
+            awake = system_awake(unknown=None)
+            if awake is None:
+                if self.unknown_since is None:
+                    self.unknown_since = monotonic
+                awake = monotonic - self.unknown_since >= POWER_UNKNOWN_SECONDS
+            else:
+                self.unknown_since = None
+            self.confirmed = awake
+        return self.confirmed
 
 
 def watch_folder(folder, stop):
@@ -195,6 +230,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
         next_poll, first_usage = 0, None
 
     state.setdefault("preferred", "company")
+    power = Wakefulness()
     next_poll = 0 if first_usage is None else math.inf
     next_account_check = 0
     next_release = 0
@@ -218,7 +254,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     next_limit_check = 0
     while not stop.is_set():
         if not runtime.running():
-            if state.get("upgrade_status") in DRAIN_STATUSES or state.get('socket_recovery'):
+            # drain을 확인하는 중(verifying_drain)에 끝난 서버도 이전 감독이 보낸 drain을 마친 것이라 새 서버로 바꾼다.
+            if state.get("upgrade_status") in (*DRAIN_STATUSES, 'verifying_drain') or state.get('socket_recovery'):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()
@@ -251,7 +288,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 and isinstance(report.get('observed_at'), (float, int))
                 and (report.get('pid'), report.get('pid_start')) == (runtime.pid, runtime.pid_start)):
             # 감독 밖에서 보낸 SIGHUP도 Codex의 같은 drain이라 이 서버가 종료돼야 터미널이 새 턴을 보낼 수 있다.
-            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=report['observed_at'])
+            # 남은 턴을 끊기 전 120초는 이 감독이 보고를 본 때부터 센다. 정지 명령(--account-stop)의 drain은 감독이
+            # 없을 때 보고되므로 보고 시각부터 세면 다시 켠 감독이 첫 반복에 실행 중인 턴을 끊는다.
+            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=now)
         if state.get("runtime_version") and state.get("upgrade_status") not in DRAIN_STATUSES and now >= next_upgrade:
             try:
                 check_upgrade(runtime, state)
@@ -363,9 +402,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             next_limit_check = now + 15
             check_limited = True
         # 다크 웨이크에는 조회와 그 안의 선제 토큰 갱신, 전환을 미룬다. 응답 전에 다시 잠들면 갱신 결과를
-        # 잃을 수 있다. 전원 상태를 모르면 깨어 있다고 보지 않는다(Claude 재시작 도우미와 같은 판정).
+        # 잃을 수 있다.
         dark = (((lookup is None and now >= next_poll) or desired not in (None, runtime.active))
-                and not system_awake(unknown=False))
+                and not power.fully_awake())
+        if power.unknown_since is None:
+            state.pop('power_state_error', None)
+        else:
+            state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
+                                          f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
             lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
                                             runtime.active, state['preferred'], policy, now)
@@ -389,10 +433,10 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             unread = set(profiles) - lookup_names
-            # 읽지 않은 계정 중 마지막 값이 기준 이상인 계정은 그 창의 초기화나 지출 한도 해제 전에는 쓸 수
-            # 없으므로 그 값으로 판단한다. 기준 아래라 읽지 않은 계정은 판단에 필요해지면 바로 다시 읽는다.
+            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(막은 창의 초기화 전이거나 지출 한도를 다시 볼
+            # 때가 안 됨)만 그 값으로 판단한다. 그 밖에는 판단에 필요해지면 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
-                           if name in history and not percent_available(history[name]['used_percent'], policy, now)},
+                           if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
             if lookup_request > state.get('usage_request_at', 0):
                 state['usage_request_at'] = lookup_request
@@ -619,6 +663,7 @@ def main():
                          updated_at=time.time())
             save(state)
             return 0
+        state.pop('settings_error', None)
         stop = Wakeup()
         heartbeat_path = RUNTIME / 'supervisor-heartbeat'
         def heartbeat():

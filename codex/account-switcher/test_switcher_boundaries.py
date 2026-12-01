@@ -70,7 +70,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
 
         stop.wait.side_effect = tick
         with (
-            patch.object(supervisor, 'time', Mock(time=lambda: self.now)),
+            patch.object(supervisor, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now)),
             patch.object(supervisor, 'collect', return_value=(self.accounts, {})) as collect,
             patch.object(supervisor, 'RUNTIME', self.home),
             patch.object(supervisor, 'save'),

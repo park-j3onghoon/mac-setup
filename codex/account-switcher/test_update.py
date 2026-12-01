@@ -89,6 +89,21 @@ class UpdateTest(unittest.TestCase):
         self.stage.assert_called_once()
         self.signal.assert_called_once_with(321, signal.SIGHUP)
 
+    def test_terminal_turn_started_during_the_update_check_postpones_the_drain(self):
+        """업데이트 점검 동안 감독이 구독하지 않는 터미널 대화가 턴을 시작하면 SIGHUP 직전 재확인이 교체를 미룬다.
+        그 턴이 drain 120초 뒤 끊기지 않게 한다."""
+        scans = []
+        def loaded(client, deadline=None, **kwargs):
+            scans.append(deadline)
+            return [] if len(scans) == 1 else [("terminal", {"status": {"type": "active"}})]
+        self.threads.side_effect = loaded
+        self.runtime.client.request.return_value = {"data": [], "goal": None}
+
+        supervisor.check_upgrade(self.runtime, self.state)
+
+        self.assertEqual(self.state["upgrade_status"], "waiting_for_idle")
+        self.signal.assert_not_called()
+
     def test_update_waiting_on_a_busy_thread_checks_that_thread_first(self):
         """교체가 바쁜 대화 하나를 기다리는 동안 다음 점검은 그 대화부터 보고, 아직 바쁘면 다른 대화를 다시 읽지 않는다."""
         quiet = {"status": {"type": "idle"}}
@@ -107,7 +122,8 @@ class UpdateTest(unittest.TestCase):
         supervisor.check_upgrade(self.runtime, self.state)
 
         self.assertEqual(recheck, [("thread/read", "busy")])
-        self.assertEqual(self.threads.call_count, 2)
+        # 전체 점검 두 번과 SIGHUP 직전 재확인 한 번
+        self.assertEqual(self.threads.call_count, 3)
         self.assertEqual(self.state["upgrade_status"], "draining")
 
     def test_idle_thread_with_background_work_keeps_its_server(self):
@@ -230,6 +246,27 @@ class UpdateTest(unittest.TestCase):
             result = self.runtime.interrupt_running_turns()
         self.assertEqual(result, [['active', 'turn']])
         self.assertIn('lost', self.runtime.drain_errors)
+
+    def test_server_that_exits_while_its_drain_is_verified_is_replaced_not_failed(self):
+        """drain 신호를 보냈는지 남기지 않은 옛 감독의 상태(drain_signal_sent 없음)로 이어받은 서버가 drain을 마치고
+        끝나면 비정상 종료로 보지 않고 새 서버로 바꾼다."""
+        old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")
+        old.client.version, new.client.version = "0.169.0", "0.170.0"
+        old.running.return_value = False
+        old.recover_missing_socket.return_value = False
+        state = {"runtime_pid": 101, "runtime_pid_start": "old", "upgrade_status": "draining",
+                 "restore_account": "personal", "runtime_version": "0.169.0"}
+        started, watch = [], supervisor.monitor
+        def monitor(runtime, profiles, stop, state, first_usage):
+            started.append((runtime.pid, state.get("upgrade_status")))
+            return False if runtime is new else watch(runtime, profiles, stop, state, first_usage)
+
+        with patch("supervisor.Runtime", side_effect=[old, new]), patch("supervisor.save"), \
+                patch("supervisor.collect", return_value=({}, {})), patch.object(supervisor, "monitor", side_effect=monitor):
+            supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
+
+        self.assertEqual(started, [(101, "verifying_drain"), (202, None)])
+        new.start.assert_called_once_with(restore_account="personal")
 
     def test_replacement_gets_the_account_of_the_drained_server(self):
         old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")

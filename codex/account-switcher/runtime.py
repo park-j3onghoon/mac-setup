@@ -406,17 +406,28 @@ class Runtime:
         # accept the personal workspace. A terminal attached to it does not enforce the lock
         # (both measured on 0.168.0, 2026-11-13).
         # 감독의 Background 우선순위를 물려받지 않게 normal_priority.py가 같은 PID로 서버를 exec한다.
-        self.process = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")),
-             str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
-             "--listen", "unix://" + str(self.socket)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, CODEX_HOME=str(self.home)),
-            start_new_session=True,
-        )
+        report, reported = os.pipe()
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")), str(reported),
+                 str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
+                 "--listen", "unix://" + str(self.socket)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=dict(os.environ, CODEX_HOME=str(self.home)),
+                start_new_session=True, pass_fds=(reported,),
+            )
+        except BaseException:
+            os.close(report)
+            raise
+        finally:
+            os.close(reported)
         self.pid = self.process.pid
         self.pid_start = process_start(self.pid)
         try:
+            with os.fdopen(report, 'rb') as stream:
+                failure = stream.read().decode(errors='replace')
+            if failure:
+                raise UsageUnavailable(f"Automatic Codex runtime did not start: {failure}")
             deadline = time.monotonic() + 20
             while True:
                 if self.process.poll() is not None or time.monotonic() >= deadline:
@@ -632,6 +643,10 @@ class Runtime:
         self.profiles[self.active].tokens()
         if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
+        # 대화를 하나씩 읽는 점검은 오래 걸릴 수 있고 감독은 터미널 대화의 새 턴을 보지 못한다. SIGHUP 직전에 다시
+        # 읽어, 그사이 시작된 턴이 drain 120초 뒤 끊기지 않게 교체를 미룬다(로그인 직전 재확인과 같다).
+        if not self.is_still_idle():
+            return False
         # Codex의 SIGHUP은 유휴 확인 도중 시작한 턴도 끝까지 기다린다.
         with self.activity_lock:
             if serial != self.activity_serial:
@@ -943,24 +958,37 @@ class Runtime:
                     try:
                         self.observe_account()
                         if self.active == name:
-                            rollback_tokens = self.profiles[old].tokens()
-                            self.observe_account()
-                            if self.active == name:
-                                @contextmanager
-                                def rollback_guard():
-                                    with self.activity_lock:
-                                        if serial != self.activity_serial:
-                                            raise ActivityChanged('Activity started before rollback')
-                                        yield
-                                with self.activity_lock:
-                                    if serial != self.activity_serial:
-                                        raise ActivityChanged('Activity started before rollback')
-                                with guard_request('account/login/start', rollback_guard):
-                                    self.login(rollback_tokens)
-                                self.observe_account()
+                            self.roll_back(old, name, serial, force=force)
                     except (UsageUnavailable, OSError):
                         self.active = None
                 raise
+
+    def roll_back(self, old, name, serial, *, force):
+        """확인에 실패한 전환을 원래 계정으로 되돌린다.
+
+        로그인 뒤 확인이 전환 표시 시간(SWITCH_HOLD_SECONDS)을 넘기면 중계기는 붙잡은 턴을 이미 보냈다. 되돌리는
+        로그인도 계정을 바꾸므로 표시를 다시 두고, 그사이 터미널이 시작한 턴이 없을 때만 보낸다. 턴이 있으면 서버는
+        확인한 대로 그 계정에 남고 감독이 다음 반복에서 다시 고른다.
+        """
+        tokens = self.profiles[old].tokens()
+        with self.hold_new_turns():
+            if not force and not self.is_still_idle():
+                return
+            self.observe_account()
+            if self.active != name:
+                return
+            @contextmanager
+            def rollback_guard():
+                with self.activity_lock:
+                    if serial != self.activity_serial:
+                        raise ActivityChanged('Activity started before rollback')
+                    yield
+            with self.activity_lock:
+                if serial != self.activity_serial:
+                    raise ActivityChanged('Activity started before rollback')
+            with guard_request('account/login/start', rollback_guard):
+                self.login(tokens)
+            self.observe_account()
 
     @contextmanager
     def hold_new_turns(self):
