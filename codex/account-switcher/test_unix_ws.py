@@ -1,9 +1,11 @@
+import socket
 import struct
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
-from unix_ws import UnixWebSocket
+from unix_ws import UnixWebSocket, prepare_stream, write_all
 
 
 class Socket:
@@ -14,9 +16,6 @@ class Socket:
     def recv(self, count):
         result, self.incoming = self.incoming[:count], self.incoming[count:]
         return result
-
-    def getblocking(self):
-        return False
 
     def send(self, data):
         self.sent += data
@@ -32,6 +31,41 @@ def connection(incoming=b""):
 
 
 class WebSocketTest(unittest.TestCase):
+    def test_frames_are_sent_without_waiting_and_the_socket_stays_blocking(self):
+        """버퍼에 자리가 있으면 기다리지 않고 바로 보내고 수신 스레드가 recv 한 번으로 기다리도록 소켓을 블로킹으로 둔다."""
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        prepare_stream(left)
+        sender, receiver = connection(), connection()
+        sender.socket, receiver.socket = left, right
+
+        with patch('unix_ws.wait_ready', side_effect=AssertionError('waited before a writable send')):
+            for _ in range(3):
+                sender.send(b'{}')
+        received = receiver.messages()
+
+        self.assertEqual([next(received) for _ in range(3)], [b'{}'] * 3)
+        self.assertTrue(left.getblocking())
+
+    def test_large_messages_cross_in_megabyte_chunks(self):
+        """송신 버퍼를 1 MiB로 키워 큰 응답을 macOS 기본 8 KiB 조각으로 쪼개 받는 쪽을 수백 번 깨우지 않는다."""
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        prepare_stream(left)
+        size, reads = 4 << 20, 0
+        writer = threading.Thread(target=write_all, args=(left, (b'x' * size,), time.monotonic() + 10))
+        writer.start()
+
+        received = 0
+        while received < size:
+            received += len(right.recv(size))
+            reads += 1
+        writer.join(10)
+
+        self.assertLess(reads, 64)
+
     def test_empty_fragment_flood_is_rejected(self):
         """내용이 없는 fragment도 개수 상한을 넘으면 중단해 byte 상한 우회를 막는다."""
         client = connection(b'\x01\x00' + b'\x00\x00' * 4096 + b'\x80\x00')

@@ -15,7 +15,28 @@ import unittest
 from unittest.mock import Mock, patch
 
 from idle import ClientSocket, serve
-from unix_ws import UnixWebSocket
+from unix_ws import SEND_BUFFER_BYTES, UnixWebSocket
+
+
+class RelaySocketTest(unittest.TestCase):
+    def test_relay_connections_use_the_large_send_buffer(self):
+        """중계기가 받은 TUI 연결과 공유 서버 쪽 연결 모두 큰 송신 버퍼로 보낸다."""
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory) / 'server.sock'
+            listener.bind(str(path))
+            listener.listen(1)
+            accepted = []
+            acceptor = threading.Thread(target=lambda: accepted.append(ClientSocket(listener.accept()[0])))
+            acceptor.start()
+            client = UnixWebSocket(path)
+            self.addCleanup(client.close)
+            acceptor.join(5)
+            self.addCleanup(accepted[0].close)
+
+            sizes = [connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+                     for connection in (client, accepted[0])]
+
+        self.assertEqual(sizes, [SEND_BUFFER_BYTES] * 2)
 
 
 class ProxyConnectionTest(unittest.TestCase):

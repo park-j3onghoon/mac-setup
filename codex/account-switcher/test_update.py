@@ -168,12 +168,12 @@ class UpdateTest(unittest.TestCase):
                  "drain_signal_sent": True, "restore_account": "personal"}
         calls = []
 
-        def monitor(runtime, profiles, stop, state):
+        def monitor(runtime, profiles, stop, state, first_usage):
             calls.append((runtime.pid, state.get("upgrade_status"), state["runtime_version"]))
             return runtime is old
 
         with patch("supervisor.Runtime", side_effect=[old, new]), patch("supervisor.save"), \
-                patch("supervisor.monitor", side_effect=monitor):
+                patch("supervisor.collect", return_value=({}, {})), patch("supervisor.monitor", side_effect=monitor):
             supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
 
         self.assertEqual(calls, [(101, "draining", "0.169.0"), (202, None, "0.170.0")])

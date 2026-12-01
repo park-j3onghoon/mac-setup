@@ -64,12 +64,12 @@ class RecoveryContract(unittest.TestCase):
     def test_full_duplex_rpc_cancels_cooperative_handler(self):
         rpc, transport = connect()
         entered, ended = threading.Event(), threading.Event()
-        def handler(method, params, *, cancel):
+        def handler(params, *, cancel):
             entered.set()
             if cancel.wait(2):
                 ended.set()
             return {}
-        rpc.handler = handler
+        rpc.handlers = {'fixture': handler}
         transport.incoming.put(b'{"id":99,"method":"fixture","params":{}}')
         self.assertTrue(entered.wait(1))
         rpc.close()

@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
@@ -136,6 +136,42 @@ class LauncherTest(unittest.TestCase):
                 launcher.launch_automatic([])
 
         self.proxy.assert_not_called()
+
+    def test_account_stop_command_stops_the_service(self):
+        output = StringIO()
+        with patch('service.stop_service', return_value=4321) as stop, redirect_stdout(output):
+
+            code = launcher.main(['--account-stop'])
+
+        self.assertEqual(code, 0)
+        stop.assert_called_once_with()
+        self.assertIn('pid 4321', output.getvalue())
+
+    def test_status_names_experimental_methods_the_server_no_longer_has(self):
+        output = StringIO()
+        state = {"active": "company", "status": "ready", "missing_methods": ["thread/queue/list"]}
+        with patch("service.running", return_value=True), patch.object(launcher, "load", return_value=state), \
+                redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("thread/queue/list", output.getvalue())
+
+    def test_launch_and_status_warn_about_missing_shared_items(self):
+        """끊긴 공유 링크가 있으면 자동 실행과 상태 명령이 어떤 항목 없이 도는지 알린다."""
+        launch, status = StringIO(), StringIO()
+        with patch.object(launcher, 'missing_link_targets', return_value=['AGENTS.md', 'skills']), \
+                patch("service.ensure", return_value={"active": "company"}), \
+                patch.object(launcher.os, "execve", side_effect=SystemExit), redirect_stderr(launch):
+            with self.assertRaises(SystemExit):
+                launcher.launch_automatic([])
+        with patch.object(launcher, 'missing_link_targets', return_value=['AGENTS.md', 'skills']), \
+                patch("service.running", return_value=True), \
+                patch.object(launcher, "load", return_value={"active": "company", "status": "ready"}), \
+                redirect_stdout(status):
+            launcher.show_status()
+
+        self.assertIn('AGENTS.md, skills', launch.getvalue())
+        self.assertIn('AGENTS.md, skills', status.getvalue())
 
     def test_stopped_service_status_honors_saved_personal_preference(self):
         """서비스가 꺼져 있어도 다음 실행에서 선택할 개인 계정을 표시한다."""

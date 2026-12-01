@@ -98,6 +98,47 @@ class HomeTest(unittest.TestCase):
                 spawn.assert_not_called()
                 server.close()
 
+    def test_adopted_server_outside_the_saved_profiles_is_kept_for_the_monitor(self):
+        """감독이 다시 시작할 때 서버 계정이 등록 밖이어도 끝나지 않고 실행 중과 같이 계정을 모르는 상태로 인계한다."""
+        profiles = {'company': Mock(account_id='company')}
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            server = Runtime(profiles, home=directory)
+            listener.bind(str(server.socket))
+            listener.listen(1)
+            with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
+                    patch('runtime.process_start', return_value='peer-start'), \
+                    patch('runtime.subprocess.Popen') as spawn:
+                rpc.return_value.closed = False
+                rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},
+                    'workspaceRouting': {'chatgptAccountId': 'other-workspace'}}
+
+                server.start()
+
+                self.assertEqual((server.pid, server.active, server.client), (os.getpid(), None, rpc.return_value))
+                spawn.assert_not_called()
+                server.close()
+
+    def test_process_start_matches_saved_ps_values_without_running_ps(self):
+        """상태 파일에 남은 ps -o lstart 값과 같은 문자열을 ps 없이 만들고(다른 사용자의 프로세스 포함) 끝난 PID는 None이다."""
+        from runtime import process_start
+        finished = subprocess.Popen(['/usr/bin/true'])
+        finished.wait()
+        running = subprocess.Popen(['/bin/sleep', '30'])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        listing = subprocess.run(['/bin/ps', '-axo', 'pid=,uid='], capture_output=True, text=True, check=True).stdout
+        root = next(pid for pid, uid in map(str.split, listing.splitlines()) if uid == '0' and int(pid) > 1)
+        pids = (os.getpid(), running.pid, int(root))
+        saved = [subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
+                                env={'LC_ALL': 'C', 'TZ': 'UTC'}, check=True).stdout.strip() for pid in pids]
+
+        with patch('runtime.subprocess.run', side_effect=AssertionError('ran a subprocess')):
+            starts = [process_start(pid) for pid in pids]
+            gone = process_start(finished.pid)
+
+        self.assertEqual(starts, saved)
+        self.assertIsNone(gone)
+
     def test_reused_native_pid_is_not_a_live_runtime(self):
         """공유 서버 PID가 다른 프로세스에 재사용되면 살아 있다고 보지 않는다."""
         server = Runtime({})
@@ -122,6 +163,40 @@ class HomeTest(unittest.TestCase):
             self.assertIs(server.client, client)
             self.assertEqual(rpc.call_count, 2)
             spawn.return_value.terminate.assert_not_called()
+
+    def test_non_socket_at_the_socket_path_is_moved_aside_before_a_new_server_starts(self):
+        """공유 소켓 자리에 일반 파일이나 폴더가 있으면 이름을 바꿔 옮기고 새 서버를 띄운다."""
+        for make in (Path.touch, Path.mkdir):
+            with self.subTest(make.__name__), tempfile.TemporaryDirectory(dir='/tmp') as directory:
+                server = Runtime({}, home=directory, binary=Path(sys.executable))
+                make(server.socket)
+                listener = socket.socket(socket.AF_UNIX)
+                self.addCleanup(listener.close)
+                def launch(*args, **kwargs):
+                    listener.bind(str(server.socket))
+                    return Mock(pid=4321, **{'poll.return_value': None})
+                with patch('runtime.prepare_home'), patch('runtime.preserve_server_package', return_value='/fixture'), \
+                        patch('runtime.subprocess.Popen', side_effect=launch) as spawn, patch('runtime.Rpc'), \
+                        patch('runtime.process_start', return_value='new-start'):
+
+                    server.start()
+
+                displaced = Path(server.displaced_socket)
+                self.assertEqual((displaced.parent, displaced.is_dir()), (server.home, make is Path.mkdir))
+                spawn.assert_called_once()
+
+    def test_new_server_socket_is_checked_every_10ms(self):
+        """새 서버를 띄운 뒤 소켓이 생겼는지 10ms마다 확인해 서버를 시작할 때마다 평균 50ms를 그냥 기다리지 않는다."""
+        server = Runtime({}, home='/unused', binary=Path(sys.executable))
+        with patch('runtime.prepare_home'), patch('runtime.preserve_server_package', return_value='/fixture'), \
+                patch.object(Path, 'exists', side_effect=[False, False, False, True]), \
+                patch('runtime.subprocess.Popen') as spawn, patch('runtime.Rpc'), patch('runtime.time.sleep') as sleep, \
+                patch('runtime.process_start', return_value='new-start'):
+            spawn.return_value.poll.return_value = None
+
+            server.start()
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [.01, .01])
 
     def test_standalone_launcher_inherits_capacity_for_more_than_256_open_files(self):
         """CODEX_HOME을 지정한 --no-daemon도 exec 전에 파일 한도를 보완한다."""
@@ -191,18 +266,20 @@ finally:
     def test_existing_runtime_is_reattached_without_restarting_conversations(self):
         """감독 프로세스만 바뀌면 실행 중인 서버와 대화를 그대로 사용한다."""
         profiles = {name: Mock(account_id=name) for name in ("company", "personal")}
-        runtime = Runtime(profiles, home=Path("/auto"))
-        with patch("runtime.prepare_home"), patch.object(Path, "exists", return_value=True), \
-             patch("runtime.socket.socket"), patch("runtime.os.kill"), \
-             patch('runtime.peer_process', return_value=(4321, 'original')), \
-             patch('runtime.process_start', return_value='original'), \
-             patch("runtime.Rpc") as rpc, patch("runtime.subprocess.Popen") as popen:
-            rpc.return_value.request.return_value = {
-                "account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "company"}}
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory, socket.socket(socket.AF_UNIX) as listener:
+            runtime = Runtime(profiles, home=Path(directory))
+            listener.bind(str(runtime.socket))
+            listener.listen(1)
+            with patch("runtime.prepare_home"), patch("runtime.os.kill"), \
+                 patch('runtime.peer_process', return_value=(4321, 'original')), \
+                 patch('runtime.process_start', return_value='original'), \
+                 patch("runtime.Rpc") as rpc, patch("runtime.subprocess.Popen") as popen:
+                rpc.return_value.request.return_value = {
+                    "account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "company"}}
 
-            runtime.start()
-            running = runtime.running()
-            runtime.close()
+                runtime.start()
+                running = runtime.running()
+                runtime.close()
 
         self.assertTrue(running)
         self.assertEqual(runtime.pid, 4321)
@@ -274,6 +351,9 @@ class PackagedRuntimeTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.home = self.root / "auto"
         self.home.mkdir()
+        self.config = self.root / "company" / "config.toml"
+        self.config.parent.mkdir()
+        self.config.touch()
         self.binary = self.root / "codex"
         rpc = patch("runtime.Rpc")
         rpc.start()
@@ -282,7 +362,9 @@ class PackagedRuntimeTest(unittest.TestCase):
     def install(self, version):
         release = self.root / "Caskroom" / "codex" / version
         (release / "bin").mkdir(parents=True)
-        (release / "codex-package.json").write_text(json.dumps({"version": version}))
+        (release / "codex-package.json").write_text(json.dumps({
+            "layoutVersion": 1, "version": version, "entrypoint": "bin/codex",
+            "execServer": "bin/codex-exec-server"}))
         (release / "codex-resources").mkdir()
         (release / "codex-resources" / "version").write_text(version)
         cli = release / "bin" / "codex"
@@ -307,7 +389,7 @@ with socket.socket(socket.AF_UNIX) as server:
         return release
 
     def start_server(self):
-        runtime = Runtime({}, home=self.home, binary=self.binary)
+        runtime = Runtime({}, home=self.home, binary=self.binary, server_config=self.config)
         self.addCleanup(runtime.stop)
         runtime.start()
         return runtime
@@ -336,15 +418,15 @@ with socket.socket(socket.AF_UNIX) as server:
         restarted.finish_package_cleanup()
         self.assertEqual([p.name for p in (self.home / "app-server-packages").iterdir()], ["0.170.0"])
 
-    def test_missing_host_can_be_repaired_before_retrying_start(self):
-        """일부만 남은 Cask를 실행하거나 보관하면 같은 버전을 복구해도 도구가 계속 실패한다."""
+    def test_server_starts_without_an_undeclared_host_and_follows_the_repaired_cask(self):
+        """manifest가 선언하지 않은 host가 빠진 Cask로도 서버를 띄우고 Cask를 복구하면 같은 버전 보관본도 다시 만든다."""
         release = self.install("0.170.0")
         host = release / "bin" / "codex-code-mode-host"
-        host.rename(release / "saved-host")
-        with self.assertRaises(UsageUnavailable):
-            self.start_server()
+        host.rename(self.root / "saved-host")
+        self.start_server().stop()
 
-        (release / "saved-host").rename(host)
+        (self.root / "saved-host").rename(host)
+
         self.assertEqual(self.call_tool(self.start_server()), "0.170.0")
 
     def test_rollback_after_cleanup_interruption_uses_the_complete_package(self):
@@ -426,6 +508,69 @@ class IdleTest(unittest.TestCase):
         releases = [call.args[1]["threadId"] for call in runtime.client.request.call_args_list
                     if call.args[0] == "thread/unsubscribe"]
         self.assertEqual(releases, ["idle"])
+
+    def test_cleanup_does_not_retry_threads_the_server_no_longer_loads(self):
+        """언로드된 하위 대화는 놓을 구독이 없으므로 notLoaded 응답이나 그 대화의 거절 뒤 다시 묻지 않는다."""
+        unloaded = RpcRejected('Codex thread/backgroundTerminals/list failed')
+        cases = {
+            'read reports notLoaded': {'thread/read': {'thread': {'status': {'type': 'notLoaded'}}}},
+            'unloaded between read and check': {'thread/read': {'thread': {'status': {'type': 'idle'}}},
+                                                'thread/backgroundTerminals/list': unloaded},
+            'read rejected without rollout': {'thread/read': RpcRejected('Codex thread/read failed')},
+        }
+        for case, answers in cases.items():
+            with self.subTest(case):
+                runtime = Runtime({})
+                runtime.client = Mock(closed=False)
+                def answer(method, params=None, **kwargs):
+                    if method == 'thread/loaded/list':
+                        return {'data': []}
+                    result = answers[method]
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+                runtime.client.request.side_effect = answer
+                runtime.activity('thread/started', {'thread': {'id': 'child'}})
+
+                completed = [runtime.release_subscriptions() for _ in range(3)]
+
+                self.assertEqual(completed, [True] * 3)
+                self.assertEqual(runtime.release_retries, {})
+                self.assertEqual([call.args[0] for call in runtime.client.request.call_args_list
+                                  if call.args[0] != 'thread/loaded/list'], list(answers))
+
+    def test_periodic_cleanup_checks_only_its_own_subscriptions_it_could_not_release(self):
+        """전체 loaded 스캔은 연결마다 한 번만 한다. 10분 주기에는 바빠서 못 놓은 자기 구독만 다시 확인한다."""
+        clock = [1000]
+        busy = {'child': True}
+        runtime = Runtime({})
+        runtime.client = Mock(closed=False)
+        def answer(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal', 'child']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if busy.get(params['threadId']) else 'idle'}}}
+            if method == 'thread/goal/get':
+                return {'goal': None}
+            if method == 'thread/unsubscribe':
+                return {'status': 'unsubscribed'}
+            return {'data': []}
+        runtime.client.request.side_effect = answer
+        runtime.activity('thread/started', {'thread': {'id': 'child'}})
+        with patch('runtime.time.monotonic', side_effect=lambda: clock[0]):
+            while not runtime.release_subscriptions():
+                pass
+            first = [call.args for call in runtime.client.request.call_args_list]
+            runtime.client.request.reset_mock()
+            busy['child'] = False
+            clock[0] += 600
+            while not runtime.release_subscriptions():
+                pass
+            second = [call.args for call in runtime.client.request.call_args_list]
+
+        self.assertEqual([args[0] for args in first].count('thread/loaded/list'), 1)
+        self.assertEqual({args[1]['threadId'] for args in second}, {'child'})
+        self.assertEqual(second[-1], ('thread/unsubscribe', {'threadId': 'child'}))
 
     def test_all_pages_are_checked(self):
         client = Mock()
@@ -569,7 +714,7 @@ class ContinueTest(unittest.TestCase):
         self.assertEqual([params["threadId"] for params in self.started()], ["parent"])
 
     def test_failed_thread_does_not_starve_later_continuations(self):
-        """앞 대화의 재개가 거절돼도 뒤 대화는 계속하며 거절된 요청만 재시도한다."""
+        """앞 대화의 재개가 거절돼도 배치는 실패하지 않고 뒤 대화를 계속하며 거절된 대화는 같은 주기에 다시 보내지 않는다."""
         from rpc import RpcRejected
         self.answer({'bad': ('idle', LIMITED), 'good': ('idle', {
             'data': [dict(LIMITED['data'][0], id='turn-good')]})})
@@ -582,10 +727,10 @@ class ContinueTest(unittest.TestCase):
             return answer(method, params, **kwargs)
 
         self.runtime.client.request.side_effect = request
-        with self.assertRaises(UsageUnavailable):
-            self.runtime.continue_limited()
-        self.runtime.continue_limited()
-        self.assertEqual([value['threadId'] for value in self.started()], ['bad', 'good', 'bad'])
+        completed = [self.runtime.continue_batch(self.runtime.client) for _ in range(2)]
+
+        self.assertEqual(completed, [True, True])
+        self.assertEqual([value['threadId'] for value in self.started()], ['bad', 'good'])
 
     def test_continuation_batches_preserve_progress_at_the_time_budget(self):
         """예산 경계의 대화까지 다음 묶음에서 이어 처리해 어느 대화도 계속 누락되지 않는다."""
@@ -646,6 +791,17 @@ class ContinueTest(unittest.TestCase):
         self.runtime.continue_limited()
         self.assertEqual(len(self.started()), 2)
 
+    def test_unconfirmed_continuation_is_reported_without_failing_later_batches(self):
+        """응답을 잃은 이어하기는 확인 필요 건수로만 남고 그 대화가 loaded로 남아 있어도 다음 배치는 정상 완료한다."""
+        self.answer({'t1': ('idle', LIMITED)})
+        self.runtime.uncertain_continuations, self.runtime.continued = {'t1': 'turn-1'}, {'t1': 'turn-1'}
+
+        completed = [self.runtime.continue_batch(self.runtime.client) for _ in range(3)]
+
+        self.assertEqual(completed, [True] * 3)
+        self.assertEqual(self.started(), [])
+        self.assertEqual(self.runtime.uncertain_continuations, {'t1': 'turn-1'})
+
     def test_uncertain_turn_start_is_not_blindly_replayed(self):
         """응답을 잃은 재개는 이미 실행됐을 수 있으므로 같은 한도 오류로 중복 전송하지 않는다."""
         self.answer({'t1': ('idle', LIMITED)})
@@ -659,8 +815,7 @@ class ContinueTest(unittest.TestCase):
         self.runtime.client.request.side_effect = request
         with self.assertRaises(UsageUnavailable):
             self.runtime.continue_limited()
-        with self.assertRaises(UsageUnavailable):
-            self.runtime.continue_limited()
+        self.runtime.continue_batch(self.runtime.client)
         self.assertEqual(len(self.started()), 1)
         self.assertEqual(self.runtime.uncertain_continuations, {'t1': 'turn-1'})
         self.answer({'t1': ('idle', {'data': [{'id': 'new-turn', 'status': 'completed'}]})})
@@ -703,6 +858,31 @@ class SwitchingTest(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_switch_wait_reads_the_busy_thread_before_rereading_every_loaded_thread(self):
+        """전환을 기다리는 동안 직전에 바빴던 대화가 아직 바쁘면 그 대화만 읽고 쉬게 된 뒤에만 전체를 다시 읽는다."""
+        busy = {'work'}
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['quiet-1', 'quiet-2', 'work']}
+            return {'thread': {'status': {'type': 'active' if params['threadId'] in busy else 'idle'}}}
+        self.runtime.client.request.side_effect = request
+        tokens = self.profiles['personal'].tokens()
+        def scan():
+            self.runtime.client.request.reset_mock()
+            idle = self.runtime.idle_ready('personal', tokens)
+            if self.runtime.idle_job is not None:
+                self.runtime.idle_job['future'].result(timeout=1)
+                idle = self.runtime.idle_ready('personal', tokens)
+            return idle, [call.args[1].get('threadId') for call in self.runtime.client.request.call_args_list]
+
+        first, still_busy = scan(), scan()
+        busy.clear()
+        finished = scan()
+
+        self.assertEqual(first, (False, [None, 'quiet-1', 'quiet-2', 'work']))
+        self.assertEqual(still_busy, (False, ['work']))
+        self.assertEqual(finished, (True, ['work', None, 'quiet-1', 'quiet-2', 'work']))
+
     def test_token_preparation_finishes_before_the_idle_snapshot(self):
         """토큰 갱신 중 시작된 작업은 유휴 검사에서 발견하고 로그인을 바꾸지 않는다."""
         active = [False]
@@ -741,7 +921,7 @@ class SwitchingTest(unittest.TestCase):
 
     def test_idle_switch_is_verified(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"data": []}, {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
         ]
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
@@ -754,6 +934,32 @@ class SwitchingTest(unittest.TestCase):
         self.profiles['personal'].usage.side_effect = quota
         self.assertFalse(self.runtime.select('personal'))
         self.assertNotIn('account/login/start', [c.args[0] for c in self.runtime.client.request.call_args_list])
+
+    def test_terminal_turn_started_during_the_target_quota_check_postpones_login(self):
+        """감독이 구독하지 않는 터미널 대화에서 대상 계정 사용량 조회 중 턴이 시작되면 로그인 직전 재확인이 전환을 미룬다."""
+        started = []
+        def request(method, params=None, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': ['terminal']}
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'active' if started else 'idle'}}}
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+            if method == 'account/rateLimits/read':
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+            return {}
+        def quota():
+            started.append('turn/started reached only the terminal connection')
+            return usage(10, 9999, 1000)
+        self.runtime.client.request.side_effect = request
+        self.runtime.idle_ready = Mock(return_value=True)
+        self.profiles['personal'].usage.side_effect = quota
+
+        changed = self.runtime.select('personal')
+
+        self.assertFalse(changed)
+        self.assertEqual(self.runtime.active, 'company')
+        self.assertNotIn('account/login/start', [call.args[0] for call in self.runtime.client.request.call_args_list])
 
     def test_manual_switch_reauthenticates_without_waiting_for_active_work(self):
         """수동 전환은 실행 중인 대화가 있어도 새 계정으로 로그인하고 검증한다."""
@@ -830,8 +1036,8 @@ class SwitchingTest(unittest.TestCase):
     def test_wrong_identity_rolls_back(self):
         account = lambda name: {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": name}}
         self.runtime.client.request.side_effect = [
-            {"data": []}, account('company'), {}, {"accountId": "unexpected"}, account('personal'), account('personal'),
-            {}, account('company'),
+            {"data": []}, account('company'), {"data": []}, {}, {"accountId": "unexpected"}, account('personal'),
+            account('personal'), {}, account('company'),
         ]
         with self.assertRaises(UsageUnavailable):
             self.runtime.select("personal")
@@ -840,20 +1046,37 @@ class SwitchingTest(unittest.TestCase):
 
     def test_failed_rollback_does_not_claim_an_unverified_active_account(self):
         self.runtime.client.request.side_effect = [
-            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
+            {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {"data": []}, {}, {"accountId": "unexpected"}, UsageUnavailable("offline"),
         ]
         with self.assertRaises(UsageUnavailable):
             self.runtime.select("personal")
         self.assertIsNone(self.runtime.active)
 
+    def test_logout_announced_by_the_server_is_read_before_trusting_the_cached_account(self):
+        """다른 터미널의 /logout으로 서버 계정이 바뀌었다는 알림을 받으면 다음 선택에서 서버 계정을 다시 읽는다."""
+        def request(method, params=None, **kwargs):
+            if method == 'account/read':
+                return {'account': None}
+            if method == 'thread/loaded/list':
+                return {'data': ['work']}
+            return {'thread': {'status': {'type': 'active'}}}
+        self.runtime.client.request.side_effect = request
+        self.runtime.activity('account/updated', {'authMode': None})
+
+        changed = self.runtime.select('company')
+
+        self.assertFalse(changed)
+        self.assertIsNone(self.runtime.active)
+        self.assertIn('account/read', [call.args[0] for call in self.runtime.client.request.call_args_list])
+
     def test_token_refresh_cannot_select_an_unknown_workspace(self):
         with self.assertRaises(UsageUnavailable):
-            self.runtime.refresh("account/chatgptAuthTokens/refresh", {"previousAccountId": "other"})
+            self.runtime.refresh({"previousAccountId": "other"})
         for profile in self.profiles.values():
             profile.tokens.assert_not_called()
 
     def test_refresh_uses_original_profile_for_requested_identity(self):
-        self.runtime.refresh("account/chatgptAuthTokens/refresh", {"previousAccountId": "company"})
+        self.runtime.refresh({"previousAccountId": "company"})
         self.profiles["company"].tokens.assert_called_once_with(force=True)
         self.profiles["personal"].tokens.assert_not_called()
 
@@ -1146,11 +1369,11 @@ class MonitorTest(unittest.TestCase):
                 patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.load", return_value={}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
-                patch("supervisor.prepare_home") as prepare:
+                patch("supervisor.Runtime") as server:
             supervisor.main()
 
         self.assertEqual((saved[-1]["status"], saved[-1]["settings_error"]), ("failed", reason))
-        prepare.assert_not_called()
+        server.assert_not_called()
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}

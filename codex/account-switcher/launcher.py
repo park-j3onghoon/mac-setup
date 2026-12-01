@@ -14,7 +14,7 @@ import time
 
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
-from runtime import raise_file_limit, server_package_cache
+from runtime import missing_link_targets, raise_file_limit, server_package_cache
 from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
 from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usage_history
@@ -111,7 +111,18 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
+    if state.get('missing_methods'):
+        print("Server no longer has these experimental methods; idle checks use thread status only: "
+              + ", ".join(state['missing_methods']))
+    warn_missing_shared_items(sys.stdout)
     return int(all(name in state.get('errors', {}) for name in settings.homes))
+
+
+def warn_missing_shared_items(stream, prefix=''):
+    missing = missing_link_targets()
+    if missing:
+        print(f"{prefix}Links in {RUNTIME} point to missing files, so automatic sessions run without: "
+              + ", ".join(missing), file=stream)
 
 
 VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
@@ -208,6 +219,7 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     state = ensure(settings)
     print(f"[codex] {state['active']}; automatic switching enabled ({settings.threshold:g}%, idle turns)",
           file=sys.stderr)
+    warn_missing_shared_items(sys.stderr, '[codex] ')
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
     # A remote terminal sends no directory unless told, and the thread then runs in the
     # server's own directory (measured on 0.168.0, 2026-11-13).
@@ -351,6 +363,13 @@ def main(arguments):
             return update_clis()
     if arguments == ["--account-status"]:
         return show_status(load_settings())
+    if arguments == ["--account-stop"]:
+        from service import stop_service
+        pid = stop_service()
+        print("[codex] Automatic switching stopped; running `codex` starts it again. "
+              + (f"The shared server (pid {pid}) exits after its running turns finish." if pid else
+                 "No shared server was running."))
+        return 0
     if len(arguments) == 2 and arguments[0] == '--account-register':
         homes = load_settings().homes
         name = arguments[1]
