@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from pathlib import Path
 import resource
@@ -13,9 +14,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from policy import DEFAULT_POLICY, UsageUnavailable
+from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
 from runtime import CONTINUE_PROMPT, Runtime, all_idle, prepare_home
-from state import file_identity, load, poll_delay, record, save, snapshot, wait_for_save
+from state import accounts_to_read, file_identity, load, poll_delay, record, save, snapshot, wait_for_save
+import service
 import supervisor
 from supervisor import monitor
 from switchcore.policy import StrictPriorityPolicy
@@ -27,7 +30,42 @@ def usage(percent, resets, observed):
     }}}, observed_at=observed)
 
 
+class SynchronousExecutor:
+    """submit이 그 자리에서 실행해 끝난 Future를 돌려준다. 감독의 사용량 조회가 같은 반복에 반영된다."""
+
+    def submit(self, function, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(function(*args, **kwargs))
+        except Exception as error:
+            future.set_exception(error)
+        return future
+
+
+def isolate_supervisor(test):
+    """감독 루프 테스트가 이 Mac의 실제 전원 상태(pmset)와 작업 스레드 순서에 따라 달라지지 않게 한다."""
+    for patcher in (patch('supervisor.system_awake', return_value=True),
+                    patch('supervisor.USAGE_LOOKUPS', SynchronousExecutor())):
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class StateTest(unittest.TestCase):
+    def test_other_limits_are_kept_as_windows_with_their_resets(self):
+        """구성원 지출 한도와 codex 밖 한도 버킷도 창으로 남겨 상태 파일에 보이고 그 초기화 직후 다시 조회한다."""
+        result = {"rateLimitsByLimitId": {
+            "codex": {"primary": {"usedPercent": 6, "resetsAt": 5000, "windowDurationMins": 300},
+                      "individualLimit": {"remainingPercent": 40, "resetsAt": 9000}},
+            "model_alias": {"limitId": "model_alias", "primary": {"usedPercent": 30, "resetsAt": 7000}}}}
+
+        sample = snapshot(result, observed_at=1000)
+
+        self.assertEqual({name: (window["used_percent"], window["resets_at"])
+                          for name, window in sample["windows"].items()},
+                         {"primary": (6, 5000), "individual": (60, 9000), "model_alias.primary": (30, 7000)})
+        self.assertEqual(sample["used_percent"], 60)
+        self.assertEqual(poll_delay({"company": sample}, "company", now=6800), 201)
+
     def test_reset_time_and_observation_are_preserved(self):
         value = usage(91, 200, 100)
         self.assertEqual(value["observed_at"], 100)
@@ -74,6 +112,43 @@ class StateTest(unittest.TestCase):
         delay = poll_delay(accounts, active="company", now=100)
 
         self.assertEqual((accounts["company"]["used_percent"], delay), (100, 60))
+
+    def test_lookups_read_only_the_accounts_whose_reading_can_change_the_choice(self):
+        """지금 계정과 우선 계정은 늘 읽고, 기준 아래인 우선 계정을 쓰는 동안 다른 계정은 540초를 넘기기 전에만, 창 사용률로
+        막힌 계정은 알려진 초기화 뒤에만, 지출 한도로 막힌 계정은 30분마다 읽는다."""
+        now, later = 100_000, 900_000
+        spend_blocked = snapshot({"rateLimits": {"spendControlReached": True, "primary": {
+            "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
+        failed = {"company": "Timeout"}
+        cases = (
+            ("no server account", None, {"company": usage(85, later, now), "personal": usage(10, later, now - 100)}, {},
+             {"company", "personal"}),
+            ("preferred below the threshold", "company",
+             {"company": usage(85, later, now), "personal": usage(10, later, now - 100)}, {}, {"company"}),
+            ("other reading would age past 540 s", "company",
+             {"company": usage(85, later, now), "personal": usage(10, later, now - 450)}, {}, {"company", "personal"}),
+            ("preferred at the threshold", "company",
+             {"company": usage(95, later, now), "personal": usage(10, later, now - 100)}, {}, {"company", "personal"}),
+            ("preferred lookup failed", "company",
+             {"company": usage(85, later, now - 120), "personal": usage(10, later, now - 100)}, failed,
+             {"company", "personal"}),
+            ("preferred waits for its window reset", "personal",
+             {"company": usage(95, later, now - 100), "personal": usage(10, later, now)}, {}, {"personal"}),
+            ("preferred below the threshold is read", "personal",
+             {"company": usage(50, later, now - 100), "personal": usage(10, later, now)}, {}, {"company", "personal"}),
+            ("spending block rechecked after 30 minutes", "personal",
+             {"company": record(None, spend_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
+        )
+        for name, active, accounts, errors, expected in cases:
+            with self.subTest(name):
+                due = accounts_to_read(("company", "personal"), accounts, errors, active, "company",
+                                       DEFAULT_POLICY, now)
+
+                self.assertEqual(due, expected)
+        self.assertEqual(accounts_to_read(("company", "personal"), {"company": record(None, spend_blocked),
+                                                                     "personal": usage(10, later, now)},
+                                          {}, "personal", "company", DEFAULT_POLICY, now + 1800),
+                         {"company", "personal"})
 
     def test_only_metadata_is_written_with_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -329,13 +404,81 @@ finally:
             self.assertEqual((home / "config.toml").read_text(), "model = 'company'\n")
 
     def test_company_workspace_lock_is_lifted_only_on_the_shared_server(self):
+        """공유 서버만 회사 워크스페이스 잠금을 풀고, 감독의 백그라운드 우선순위를 벗어나 일반 우선순위로 뜬다."""
         runtime = Runtime({}, home=Path("/auto"), binary=Path(sys.executable))
         with patch("runtime.prepare_home"), patch("runtime.subprocess.Popen") as popen, \
              patch.object(Path, "exists", return_value=False):
             popen.return_value.poll.return_value = 1
             with self.assertRaises(UsageUnavailable):
                 runtime.start()
-        self.assertEqual(popen.call_args.args[0][1:4], ["app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+        self.assertEqual(popen.call_args.args[0][:7], [
+            sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")), str(Path(sys.executable).resolve()),
+            "app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+
+
+# launchd의 ProcessType Background처럼 프로세스 종류를 DAEMON_BACKGROUND로 주고 같은 PID로 exec한다.
+LAUNCHD_BACKGROUND = '''
+import ctypes, os, sys
+libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+attributes = ctypes.c_void_p()
+libc.posix_spawnattr_init(ctypes.byref(attributes))
+libc.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(0x0040))
+libc.posix_spawnattr_setprocesstype_np(ctypes.byref(attributes), 0x0500)
+argv = (ctypes.c_char_p * len(sys.argv))(*map(os.fsencode, sys.argv[1:]), None)
+error = libc.posix_spawn(None, os.fsencode(sys.argv[1]), None, ctypes.byref(attributes), argv, None)
+raise OSError(error, os.strerror(error))
+'''
+# 감독 자리에서 공유 서버 자리의 셸을 띄워 「Popen PID, 셸 PID, 셸 PRI, 셸이 띄운 명령의 PRI」를 출력한다.
+SUPERVISOR_STAND_IN = '''
+import subprocess, sys
+command = 'echo $$; /bin/ps -o pri= -p $$; /bin/sh -c "/bin/ps -o pri= -p \\\\$\\\\$"'
+server = subprocess.Popen([sys.executable, '-I', sys.argv[1], '/bin/sh', '-c', command],
+                          stdout=subprocess.PIPE, text=True)
+print(server.pid, *server.stdout.read().split())
+server.wait()
+'''
+
+
+class WakeupTest(unittest.TestCase):
+    def test_request_file_wakes_the_sleeping_supervisor(self):
+        """감독이 다음 할 일까지 자는 동안 상태 폴더에 요청 파일이 저장되면 기다리지 않고 바로 깬다."""
+        with tempfile.TemporaryDirectory() as directory:
+            folder, stop, written = Path(directory), supervisor.Wakeup(), threading.Event()
+            watcher = threading.Thread(target=supervisor.watch_folder, args=(folder, stop), daemon=True)
+            watcher.start()
+
+            def request():
+                while not written.wait(.1):
+                    save({'preferred': 'personal'}, folder / 'preference.json')
+
+            writer = threading.Thread(target=request, daemon=True)
+            writer.start()
+            began = time.monotonic()
+            stopped = stop.wait(10)
+            waited = time.monotonic() - began
+            written.set()
+            stop.set()
+            watcher.join(5)
+            writer.join(5)
+
+        self.assertEqual((stopped, waited < 2, watcher.is_alive()), (False, True, False))
+
+
+class ServerPriorityTest(unittest.TestCase):
+    def test_server_and_its_commands_leave_the_background_priority_of_the_supervisor(self):
+        """감독이 백그라운드 우선순위(PRI 4)여도 공유 서버는 같은 PID로 일반 우선순위(PRI 31)가 되고 그 서버가 띄운 명령도 따른다."""
+        helper = str(Path(__file__).with_name("normal_priority.py"))
+        parents = {"launchd Background": [sys.executable, "-I", "-c", LAUNCHD_BACKGROUND, sys.executable],
+                   "taskpolicy -b": ["/usr/sbin/taskpolicy", "-b", sys.executable]}
+        for name, parent in parents.items():
+            with self.subTest(parent=name):
+                result = subprocess.run([*parent, "-I", "-c", SUPERVISOR_STAND_IN, helper],
+                                        capture_output=True, text=True, timeout=20, check=True)
+
+                popen_pid, server_pid, server_priority, command_priority = result.stdout.split()
+
+                self.assertEqual(popen_pid, server_pid)
+                self.assertEqual((server_priority, command_priority), ("31", "31"))
 
 
 class PackagedRuntimeTest(unittest.TestCase):
@@ -697,6 +840,26 @@ class ContinueTest(unittest.TestCase):
         return [call.args[1] for call in self.runtime.client.request.call_args_list
                 if call.args[0] == "turn/start"]
 
+    def test_completed_thread_is_not_read_again_until_the_account_or_quota_period_changes(self):
+        """마지막 턴이 끝난 대화는 5분이 지나도 다시 읽지 않고, 지금 계정의 사용 주기가 바뀌면 다시 읽는다."""
+        clock = [1000]
+        self.runtime.active = 'company'
+        self.answer({'t1': ('idle', {'data': [{'id': 'turn-1', 'status': 'completed'}]})})
+        client = self.runtime.client
+
+        def reads():
+            return [call.args[0] for call in client.request.call_args_list].count('thread/read')
+
+        with patch('runtime.time.monotonic', side_effect=lambda: clock[0]):
+            self.runtime.continue_thread('t1', client)
+            clock[0] += 600
+            self.runtime.continue_thread('t1', client)
+            after_five_minutes = reads()
+            self.runtime.quota_periods['company'] = 5000
+            self.runtime.continue_thread('t1', client)
+
+        self.assertEqual((after_five_minutes, reads()), (1, 2))
+
     def test_turn_stopped_by_the_usage_limit_is_continued_once(self):
         self.answer({"t1": ("idle", LIMITED)})
         self.runtime.continue_limited()
@@ -964,6 +1127,23 @@ class SwitchingTest(unittest.TestCase):
         self.assertTrue(self.runtime.select("personal"))
         self.assertEqual(self.runtime.active, "personal")
 
+    def test_reading_from_the_same_cycle_is_not_read_again_before_login(self):
+        """감독이 방금 읽은 대상 계정 값이 있으면 로그인 전에 다시 조회하지 않고, 유휴를 기다리느라 늦어진 전환만 다시 읽는다."""
+        for age, lookups in ((1, 0), (60, 1)):
+            with self.subTest(age=age):
+                self.profiles['personal'].usage.reset_mock()
+                self.runtime.active, self.runtime.observed_account_id = 'company', None
+                self.runtime.client.request.side_effect = [
+                    {"data": []}, {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}},
+                    {"data": []},  # 로그인 직전 유휴 재확인(is_still_idle)
+                    {"type": "chatgptAuthTokens"}, {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}},
+                ]
+
+                with patch('runtime.time.time', return_value=2000):
+                    switched = self.runtime.select('personal', reading=usage(10, 9999, 2000 - age))
+
+                self.assertEqual((switched, self.profiles['personal'].usage.call_count), (True, lookups))
+
     def test_activity_during_the_final_quota_check_postpones_login(self):
         self.runtime.client.request.return_value = {'data': []}
         def quota():
@@ -1120,6 +1300,251 @@ class SwitchingTest(unittest.TestCase):
 
 
 class MonitorTest(unittest.TestCase):
+    def setUp(self):
+        isolate_supervisor(self)
+
+    def test_slow_lookup_does_not_hold_up_the_loop(self):
+        """한 계정 조회가 응답하지 않아도 감독 루프는 2초 주기 일을 계속하고, 조회 결과는 도착하면 반영한다."""
+        release, looped, applied = threading.Event(), threading.Event(), threading.Event()
+        clock = [1000]
+        stop = Mock()
+        stop.is_set.side_effect = lambda: applied.is_set() or clock[0] > 100000
+
+        def wait(_):
+            clock[0] += 2
+            if clock[0] >= 1010:
+                looped.set()
+            time.sleep(.001)
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda *_, **__: applied.set() or True
+        fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(*_):
+            release.wait(5)
+            return fresh, {}
+
+        with ThreadPoolExecutor(max_workers=3) as lookups, patch('supervisor.USAGE_LOOKUPS', lookups), \
+             patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}):
+            loop = threading.Thread(target=monitor, args=(runtime, {}, stop, {}))
+            loop.start()
+            try:
+                self.assertTrue(looped.wait(2))
+                self.assertFalse(applied.is_set())
+            finally:
+                release.set()
+                loop.join(5)
+
+        self.assertTrue(applied.is_set())
+
+    def test_request_during_a_lookup_is_answered_by_the_next_lookup(self):
+        """조회 중에 들어온 exec의 즉시 조회 요청에는 진행 중이던 조회가 아니라 끝난 뒤 새로 시작한 조회로 답한다."""
+        clock, started, acknowledged = [1000], [], []
+        lookups = []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1010
+
+        def wait(_):
+            clock[0] += 2
+            if clock[0] in (1006, 1010):
+                lookups[-1].set_result(({'company': usage(10, 9999, clock[0])}, {}))
+
+        def submit(function, *args):
+            started.append(clock[0])
+            lookups.append(Future())
+            return lookups[-1]
+
+        def save(state):
+            acknowledged.append((clock[0], state.get('usage_request_at', 0)))
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        request = Path('usage-request.json')
+        with patch('supervisor.USAGE_LOOKUPS', Mock(submit=submit)), \
+             patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.changed_file', side_effect=lambda path: (
+                 {'requested_at': 1003} if path.name == request.name and clock[0] >= 1003 else {})), \
+             patch('supervisor.save', side_effect=save), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(started, [1000, 1008])
+        self.assertEqual([at for at, request_at in acknowledged if request_at == 1003][0], 1010)
+
+    def run_lookups(self, state, active, percents, until):
+        """state로 시작해 until까지 감독을 돌리고 (조회 시각, 읽은 계정)과 전환 대상을 돌려준다."""
+        clock, reads, selected = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > until
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 2)
+        runtime = Mock(active=active, policy=DEFAULT_POLICY)
+
+        def select(name, **_):
+            if name != runtime.active:
+                selected.append(name)
+            runtime.active = name
+            return True
+
+        def collect(_profiles, _runtime, names):
+            reads.append((clock[0], sorted(names)))
+            return {name: usage(percents(name, clock[0]), 9_999_999, clock[0]) for name in names}, {}
+
+        runtime.select.side_effect = select
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.changed_file', return_value={}), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {'company': Mock(), 'personal': Mock()}, stop, state)
+        return reads, selected
+
+    def test_other_account_is_read_at_once_when_the_preferred_reaches_the_threshold(self):
+        """기준 아래인 회사를 쓰는 동안 개인은 540초를 넘기기 전에만 읽다가, 회사가 기준에 닿으면 바로 개인까지 읽어 넘긴다."""
+        both = ['company', 'personal']
+
+        reads, switched = self.run_lookups({'preferred': 'company'}, 'company',
+                                           lambda name, at: 10 if name == 'personal' else (85 if at < 1100 else 95),
+                                           until=1130)
+
+        self.assertEqual(reads, [(1000, both), (1120, ['company']), (1122, both)])
+        self.assertEqual(switched, ['personal'])
+
+    def test_preferred_account_blocked_until_its_reset_is_not_read_but_still_decides(self):
+        """창 사용률로 막힌 회사는 알려진 초기화 전에는 다시 읽지 않고 마지막 값으로 판단한다(개인도 기준 이상이면 지금 계정 유지)."""
+        for personal in (10, 95):
+            with self.subTest(personal=personal):
+                state = {'preferred': 'company', 'accounts': {'company': usage(95, 9_999_999, 900),
+                                                              'personal': usage(personal, 9_999_999, 900)}}
+
+                reads, switched = self.run_lookups(state, 'personal', lambda name, _: personal, until=1010)
+
+                self.assertEqual(reads, [(1000, ['personal'])])
+                self.assertEqual((switched, state['desired'], state['status']), ([], 'personal', 'ready'))
+
+    def test_failed_candidate_check_backs_off_for_that_version(self):
+        """새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 30분까지 간격을 늘려 다시 보고, 상태에 실패 이유를 남긴다."""
+        clock, checked = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1300
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 2)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY, upgrade_inspection=None, upgrade_staging=None)
+        runtime.select.return_value = True
+
+        def check_upgrade(*_):
+            checked.append(clock[0])
+            raise UsageUnavailable('The staged Codex server reported a different version')
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.check_upgrade', side_effect=check_upgrade), \
+             patch('supervisor.collect', return_value=({'company': usage(10, 9999, 1000)}, {})), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            state = {'runtime_version': '0.169.0', 'upgrade_target': '0.170.0'}
+            monitor(runtime, {}, stop, state)
+
+        self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
+        self.assertEqual(state['upgrade_error'], 'UsageUnavailable: The staged Codex server reported a different version')
+
+    def test_cleanup_error_stays_until_the_retried_thread_is_released(self):
+        """구독 정리 재시도를 기다리기만 한 호출은 실패 표시를 지우지 않고, 재시도가 성공해야 지운다."""
+        clock, shown = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1006
+
+        def wait(_):
+            shown.append((clock[0], state.get('release_error')))
+            clock[0] += 2
+
+        def release():
+            if clock[0] == 1000:
+                runtime.release_retries = {'thread': 5}
+                raise RpcRejected('Codex thread/unsubscribe failed')
+            if clock[0] == 1006:
+                runtime.release_retries = {}
+                return True
+            return False
+
+        stop.wait.side_effect = wait
+        runtime = Mock(active='company', policy=DEFAULT_POLICY, release_ids=[], release_cursor=None,
+                       release_retries={})
+        runtime.select.return_value = True
+        runtime.release_subscriptions.side_effect = release
+        state = {}
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', return_value=({'company': usage(10, 9999, 1000)}, {})), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, state)
+
+        failed = 'RpcRejected'
+        self.assertEqual(shown, [(1000, failed), (1002, failed), (1004, failed), (1006, None)])
+
+    def test_slow_drain_checks_running_turns_less_and_less_often(self):
+        """교체가 120초 안에 끝나지 않아 남은 턴을 끊는 동안에는 확인 간격을 15초에서 2분까지 늘린다."""
+        clock, checked = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1300
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 2)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        runtime.interrupt_running_turns.side_effect = lambda: checked.append(clock[0]) or []
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', return_value=({'company': usage(10, 9999, 1000)}, {})), \
+             patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {'upgrade_status': 'drain_timeout', 'runtime_version': '0.169.0'})
+
+        self.assertEqual(checked, [1000, 1016, 1046, 1106, 1226])
+
+    def test_quiet_loop_sleeps_until_its_next_task(self):
+        """할 일이 없으면 2초마다 깨지 않고 다음 할 일(조회, 구독 정리, 상태 저장) 시각까지, 길어도 15초까지 잔다.
+        두 계정이 모두 기준 이상이라 이어하기를 미룬 동안에도 마찬가지다."""
+        for percent in (10, 95):
+            with self.subTest(percent=percent):
+                clock, pauses = [1000], []
+                stop = Mock()
+                stop.is_set.side_effect = lambda: clock[0] > 1600
+
+                def wait(seconds):
+                    pauses.append(seconds)
+                    clock[0] += seconds
+
+                stop.wait.side_effect = wait
+                runtime = Mock(active='company', policy=DEFAULT_POLICY, idle_pending=False)
+                runtime.select.return_value = True
+                runtime.continue_limited.return_value = True
+                with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+                     patch('supervisor.collect', side_effect=lambda *_: ({name: usage(percent, 9999, clock[0])
+                                                                         for name in ('company', 'personal')}, {})), \
+                     patch('supervisor.save'), patch('supervisor.preference', return_value={}):
+                    monitor(runtime, {}, stop, {})
+
+                self.assertLessEqual(len(pauses), 60)
+                self.assertEqual(max(pauses), 15)
+                self.assertGreater(min(pauses[1:]), 2)
+
+    def test_dark_wake_defers_lookups_and_switches_until_the_mac_fully_wakes(self):
+        """다크 웨이크(그래픽 없는 잠깐 깸)나 전원 상태를 모를 때는 사용량 조회와 전환을 미루고 완전히 깨면 바로 한다."""
+        clock, polled, switched = [1000], [], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1010
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.side_effect = lambda name, **_: switched.append((clock[0], name)) or True
+        fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(*_):
+            polled.append(clock[0])
+            return fresh, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}), \
+             patch('supervisor.system_awake', side_effect=lambda **_: clock[0] >= 1006) as awake:
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(polled, [1006])
+        self.assertEqual(switched[0], (1006, 'personal'))
+        awake.assert_called_with(unknown=False)
+
     def test_immediate_request_survives_failure_and_is_consumed_on_success(self):
         """즉시 전환은 일시 오류 뒤 재시도까지 유지하고 성공 뒤에는 자동 규칙으로 돌아온다."""
         clock, forces = [1000], []
@@ -1128,7 +1553,7 @@ class MonitorTest(unittest.TestCase):
         stop.is_set.side_effect = lambda: clock[0] >= 1183
         stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
 
-        def select(name, *, force=False):
+        def select(name, *, force=False, reading=None):
             forces.append(force)
             if len(forces) == 1:
                 raise UsageUnavailable('transient fixture failure')
@@ -1184,7 +1609,7 @@ class MonitorTest(unittest.TestCase):
         runtime.observe_account.side_effect = lambda: observed_at.append(clock[0])
         fresh = {"company": usage(80, 9999, 1000), "personal": usage(0, 9999, 1000)}
 
-        def collect(_):
+        def collect(*_):
             polled_at.append(clock[0])
             return fresh, {}
 
@@ -1195,6 +1620,26 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(polled_at, [1000, 1120])
         self.assertEqual(observed_at, polled_at)
+
+    def test_continuation_check_runs_only_after_a_switch_a_reset_or_a_limit_failure(self):
+        """평상시 조회마다 loaded 대화 전체를 다시 읽지 않고, 시작 직후, 전환, 초기화 확인, 한도 실패 감지 때만 이어하기를 점검한다."""
+        clock, checked = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1183
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 61)
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        runtime.continue_limited.side_effect = lambda: checked.append(clock[0]) or True
+        runtime.take_limit_failure.side_effect = lambda: clock[0] == 1183
+        batches = [({'company': usage(10, resets, observed)}, {})
+                   for resets, observed in ((1100, 1000), (1100, 1061), (2000, 1122), (2000, 1183))]
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.poll_delay', return_value=60), \
+             patch('supervisor.collect', side_effect=batches), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(checked, [1000, 1122, 1183])
 
     def test_dashboard_preference_changes_the_running_monitor(self):
         """대시보드의 개인 계정 선택은 사용량을 다시 확인하고 기존 전환 경로를 쓴다."""
@@ -1214,7 +1659,7 @@ class MonitorTest(unittest.TestCase):
                     requested={"preferred": "personal", "requested_at": 999, "immediate": True})
 
                 self.assertEqual(selected, [target])
-                self.runtime.select.assert_called_once_with(target, force=force)
+                self.runtime.select.assert_called_once_with(target, force=force, reading=state['accounts'][target])
                 self.assertEqual(state["active"], target)
 
     def observe_external_login(self, response, fresh, errors):
@@ -1313,11 +1758,13 @@ class MonitorTest(unittest.TestCase):
         self.runtime.select.assert_not_called()
 
     def test_unchanged_status_writes_heartbeat_but_preference_is_saved_immediately(self):
-        """변화가 없으면 30초마다 저장하고 수동 선택은 다음 2초 주기에 바로 기록한다."""
+        """변화가 없으면 240초마다 저장하고(실행기는 300초까지 믿는다) 수동 선택은 그 파일이 저장돼 감독이 깨면 바로 기록한다."""
         clock = [1000]
         stop = Mock()
-        stop.is_set.side_effect = lambda: clock[0] > 1060
-        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        stop.is_set.side_effect = lambda: clock[0] > 1260
+        # 1010에 preference.json이 저장되면 watch_folder가 자던 루프를 깨운다.
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(
+            0, min(clock[0] + seconds, 1010) if clock[0] < 1010 else clock[0] + seconds)
         runtime = Mock(active='company', policy=DEFAULT_POLICY)
         runtime.select.return_value = True
         fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
@@ -1331,7 +1778,29 @@ class MonitorTest(unittest.TestCase):
 
             monitor(runtime, {}, stop, {})
 
-        self.assertEqual(written, [1000, 1010, 1040])
+        self.assertEqual(written, [1000, 1010, 1250])
+
+    def test_state_is_saved_before_slow_work_when_the_mac_wakes_from_a_long_sleep(self):
+        """5분 넘게 잠들었다 깨면 느린 조회보다 먼저 상태를 저장해 실행기가 감독을 멈춘 것으로 보지 않는다."""
+        clock, events = [1000], []
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > 1610
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + (600 if clock[0] == 1000 else 2))
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        fresh = {'company': usage(10, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+
+        def collect(*_):
+            events.append(('collect', clock[0]))
+            return fresh, {}
+
+        with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
+             patch('supervisor.collect', side_effect=collect), patch('supervisor.changed_file', return_value={}), \
+             patch('supervisor.save', side_effect=lambda state: events.append(('save', state['updated_at']))), \
+             patch('supervisor.preference', return_value={}):
+            monitor(runtime, {}, stop, {})
+
+        self.assertEqual(events[:4], [('collect', 1000), ('save', 1000), ('save', 1600), ('collect', 1600)])
 
     def run_monitor(self, batches, preferred="company", requested=None, policy=DEFAULT_POLICY):
         clock = [1000]
@@ -1342,7 +1811,7 @@ class MonitorTest(unittest.TestCase):
         runtime.process.poll.return_value = None
         selected = []
 
-        def select(name, *, force=False):
+        def select(name, *, force=False, reading=None):
             selected.append(name)
             runtime.active = name
             return True
@@ -1399,19 +1868,121 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual((default, configured), (["personal"], ["company"]))
 
+    def test_start_removes_every_save_temporary_of_an_ended_writer(self):
+        """감독은 시작할 때 save()가 쓰다 남긴 임시 파일을 대상 이름과 관계없이 쓰던 프로세스가 끝났으면 지운다.
+        pid가 없는 옛 이름은 하루가 지나야 지우고, 임시 파일 모양이 아닌 파일과 링크는 두지 않고 건드리지 않는다."""
+        ended, alive = 99_999_999, os.getpid()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = {f'.profile-bindings.json-{ended}-ab12cd34': False,
+                     f'.direct-usage-company.json-{ended}-x_1y2z3w': False,
+                     f'.account-switcher.json-{alive}-ab12cd34': True,
+                     '.usage-old12345': False, '.usage-new12345': True,
+                     'account-switcher.json': True, '.hook-trust': True, f'.lock-{ended}-backup': True}
+            for name in names:
+                (root / name).write_text('{}')
+            day_old = time.time() - 2 * 86400
+            os.utime(root / '.usage-old12345', (day_old, day_old))
+            (root / f'.continuation-receipts.json-{ended}-linked00').symlink_to(root / 'account-switcher.json')
+            names[f'.continuation-receipts.json-{ended}-linked00'] = True
+
+            supervisor.remove_orphan_temporaries(root)
+
+            self.assertEqual({name: os.path.lexists(root / name) for name in names}, names)
+
+    def test_unreadable_state_is_kept_aside_before_the_supervisor_starts_over(self):
+        """상태 파일을 읽을 수 없으면 덮어쓰기 전에 .corrupt로 남기고 빈 상태로 시작한다."""
+        broken = '{"registration_requests": {"company": 1'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'account-switcher.json').write_text(broken)
+            saved = []
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda state, *_, **__: saved.append(dict(state))), \
+                    patch('supervisor.load_settings', side_effect=UsageUnavailable('fixture settings error')):
+                supervisor.main()
+
+            self.assertEqual((root / 'account-switcher.json.corrupt').read_text(), broken)
+        self.assertNotIn('registration_requests', saved[-1])
+
+    def test_old_immediate_request_after_state_loss_waits_for_idle_work(self):
+        """상태를 잃어 적용 기록이 없어도 오래된 대시보드 즉시 전환 요청은 실행 중인 턴을 끊지 않고 유휴를 기다린다."""
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        runtime.select.return_value = False
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        fresh = {'company': usage(20, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+        with patch('supervisor.time.time', return_value=1000), \
+             patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+             patch('supervisor.preference', return_value={'preferred': 'personal', 'requested_at': 1000 - 3600,
+                                                         'immediate': True}):
+            monitor(runtime, {}, stop, {})
+
+        runtime.select.assert_called_once_with('personal', force=False, reading=fresh['personal'])
+
+    def test_repeated_start_failure_is_recorded_and_restarted_less_and_less_often(self):
+        """시작 단계 실패는 이유를 상태에 남기고 1로 끝나 launchd가 다시 띄우게 하며, 같은 이유가 거듭되면 다시 띄우는 간격을 10초에서 늘린다."""
+        failure = UsageUnavailable('Cannot read checkpoint profile-bindings.json')
+        stop = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
+                    patch('supervisor.registered_accounts', side_effect=failure), \
+                    patch('supervisor.Wakeup', return_value=stop), patch('supervisor.signal.signal'):
+                codes = [supervisor.main() for _ in range(3)]
+            state = load(root / 'account-switcher.json')
+
+        self.assertEqual(codes, [1, 1, 1])
+        self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
+                         ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
+        self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
+
+    def test_supervisor_records_the_code_it_runs(self):
+        """감독은 시작할 때 자기가 불러온 전환기 코드 파일과 그 해시를 상태에 남겨, 저장소 코드가 바뀌었는지 비교할 수 있다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
+                    patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
+                    patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
+                    patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture stop')), \
+                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'):
+                supervisor.main()
+            state = load(root / 'account-switcher.json')
+
+        self.assertLessEqual({'supervisor.py', 'runtime.py', 'state.py', 'switchcore/policy.py'}, set(state['source_files']))
+        self.assertEqual(state['source_revision'], service.source_revision(state['source_files']))
+
+    def test_supervisor_log_is_trimmed_before_its_imports(self):
+        """감독 코드가 import 단계에서 실패해 10초마다 다시 떠도 launchd가 덧붙이는 stderr 로그는 1MiB를 넘겨 쌓이지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy(Path(__file__).with_name('supervisor.py'), root / 'supervisor.py')
+            log = root / 'supervisor.log'
+            log.write_bytes(b'x' * (2 << 20))
+
+            with log.open('ab') as stderr:
+                result = subprocess.run([sys.executable, '-I', str(root / 'supervisor.py')],
+                                        stdin=subprocess.DEVNULL, stderr=stderr, timeout=20)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertLess(log.stat().st_size, 1 << 20)
+            self.assertIn(b'ModuleNotFoundError', log.read_bytes())
+
     def test_invalid_settings_stop_the_supervisor_with_the_reason_in_its_status(self):
         """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다."""
         reason = "Invalid switcher setting: threshold (a number from 1 to 100)"
         saved = []
         with tempfile.TemporaryDirectory() as directory, \
-                patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.load", return_value={}), \
+                patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.recover_state", return_value={}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
-                patch("supervisor.Runtime") as server:
-            supervisor.main()
+                patch("supervisor.run_runtimes") as start:
+            code = supervisor.main()
 
-        self.assertEqual((saved[-1]["status"], saved[-1]["settings_error"]), ("failed", reason))
-        server.assert_not_called()
+        self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
+        start.assert_not_called()
 
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}
@@ -1420,6 +1991,44 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(state["active"], "company")
         self.assertEqual(state["status"], "degraded")
         self.assertEqual(state["accounts"]["company"]["windows"]["primary"]["resets_at"], 9999)
+        self.assertNotIn("reauthentication_required", state)
+
+    def test_stale_direct_sample_does_not_confirm_the_last_reset_again(self):
+        """감독이 멈춘 동안 exec가 남긴 오래된 직접 조회가 있어도 이미 확인한 초기화를 조회마다 다시 확인한 것으로 찍지 않는다."""
+        week, reset = 7 * 86400, 1_000_000
+
+        def sample(percent, resets, observed):
+            return snapshot({"accountId": "company", "rateLimits": {"primary": {
+                "usedPercent": percent, "resetsAt": resets, "windowDurationMins": 10080}}}, observed_at=observed)
+
+        clock = [reset + 3600]
+        stop = Mock()
+        stop.is_set.side_effect = lambda: clock[0] > reset + 3780
+        stop.wait.side_effect = lambda _: clock.__setitem__(0, clock[0] + 60)
+        runtime = Mock(active="company", policy=DEFAULT_POLICY)
+        runtime.select.return_value = True
+        state = {"accounts": {"company": record(sample(50, reset - 1, reset - 60), sample(1, reset + week, reset + 5))}}
+        with tempfile.TemporaryDirectory() as directory:
+            save(sample(50, reset - 1, reset - week), Path(directory) / "direct-usage-company.json")
+            with patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.time.time", side_effect=lambda: clock[0]), \
+                 patch("supervisor.collect", side_effect=lambda *_: ({"company": sample(10, reset + week, clock[0])}, {})), \
+                 patch("supervisor.poll_delay", return_value=60), patch("supervisor.save"), \
+                 patch("supervisor.preference", return_value={}):
+                monitor(runtime, {}, stop, state)
+
+        self.assertEqual(state["accounts"]["company"]["observed_at"], reset + 3780)
+        self.assertEqual(state["accounts"]["company"]["windows"]["primary"]["last_reset_confirmed_at"], reset + 5)
+
+    def test_unusable_preferred_login_moves_to_the_other_account_and_asks_for_sign_in(self):
+        """우선 계정의 저장 로그인을 쓸 수 없으면(파일 없음, 갱신 뒤에도 만료, 갱신 거부) 다른 계정으로 넘기고 다시 로그인하라고 남긴다."""
+        for error in ("LoginUnreadable", "LoginExpired"):
+            with self.subTest(error=error):
+                fresh = {"personal": usage(10, 9999, 1000)}
+
+                selected, state = self.run_monitor([(fresh, {"company": error})])
+
+                self.assertEqual(selected, ["personal"])
+                self.assertEqual(state["reauthentication_required"], ["company"])
 
 
 if __name__ == "__main__":

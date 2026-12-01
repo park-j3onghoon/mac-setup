@@ -3,9 +3,9 @@
 from contextlib import closing
 import errno
 import fcntl
+import hashlib
 import os
 from pathlib import Path
-import plistlib
 import re
 import select
 import socket
@@ -16,10 +16,14 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
-from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, wait_for_save
+from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, request_usage, wait_for_save
 
 
 LABEL = 'local.codex-account-switcher'
+# 다시 등록이 계속 거부되면 간격을 2초에서 30분까지 늘려 이만큼 시도하고 감시를 끝낸다. 대기 표시는 남아
+# 다음 codex 실행이 다시 시도한다.
+RELOAD_ATTEMPTS = 12
+RELOAD_RETRY_LIMIT = 1800
 
 
 def running(state):
@@ -36,6 +40,18 @@ def running(state):
                 or time.time() - updated > 300):
             return False
     return process_start(state.get('pid')) == state['pid_start']
+
+
+def source_revision(files):
+    """이 전환기 폴더 안 파일들(폴더 기준 상대 경로)의 내용 해시. 없어진 파일도 해시를 바꾼다."""
+    digest = hashlib.sha256()
+    for name in files:
+        try:
+            content = (Path(__file__).parent / name).read_bytes()
+        except FileNotFoundError:
+            content = b'missing'
+        digest.update(f'{name}\0{len(content)}\0'.encode() + content)
+    return digest.hexdigest()
 
 
 def service_plist():
@@ -82,6 +98,7 @@ def start_reload_watcher(pending):
 def finish_pending_reload():
     target = f'gui/{os.getuid()}/{LABEL}'
     pending = service_plist().with_suffix('.reload-pending')
+    failures = 0
     while pending.exists():
         try:
             registered = job_status(target)
@@ -93,11 +110,18 @@ def finish_pending_reload():
                     # Recheck the job after registering so a recycled PID cannot strand this watcher.
                     if job_pid(job_status(target).stdout) == pid:
                         watcher.control([], 1, None)
+                if job_pid(job_status(target).stdout) not in (None, pid):
+                    # launchd가 끝난 감독을 옛 구성으로 곧바로 다시 띄웠다. 그 감독을 또 기다리지 않고 지금 다시 등록한다.
+                    launchctl('bootout', target)
             install_service(watch=False)
-        except (OSError, subprocess.TimeoutExpired, UsageUnavailable):
-            pass
+        except (OSError, subprocess.TimeoutExpired, UsageUnavailable) as error:
+            failures += 1
+            if pending.exists():
+                pending.write_text(f'{type(error).__name__}: {error}\n')
+            if failures >= RELOAD_ATTEMPTS:
+                return
         if pending.exists():
-            time.sleep(2)
+            time.sleep(min(2 * 2 ** max(failures - 1, 0), RELOAD_RETRY_LIMIT))
 
 
 def install_service(*, watch=True, deadline=None):
@@ -122,6 +146,7 @@ def publish_registration(destination, data):
 
 
 def install_registration(destination, watch):
+    import plistlib  # 등록할 때만 불러 exec, 상태 명령, 감독 시작이 그 비용을 내지 않는다.
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
     original = destination.read_bytes() if destination.exists() else None
@@ -141,10 +166,11 @@ def install_registration(destination, watch):
     configuration = {
         'Label': LABEL,
         'ProgramArguments': [str(python), str(Path(__file__).with_name('supervisor.py').resolve())],
-        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10,
+        # 감독은 다시 띄워도 소용없는 설정 오류에서만 0으로 끝나고 그때는 다시 띄우지 않는다.
+        'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10,
         'AbandonProcessGroup': True, 'ProcessType': 'Background',
         'EnvironmentVariables': {'PATH': '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'},
-        'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null',
+        'StandardOutPath': '/dev/null', 'StandardErrorPath': str(RUNTIME / 'supervisor.log'),
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
@@ -156,11 +182,18 @@ def install_registration(destination, watch):
         already_loaded = arguments == configuration['ProgramArguments'] and all(
             Path(path).is_file() for path in arguments)
         properties = re.search(r'^\s*properties = (.+)$', output, re.M)
-        stale = (saved != configuration or pending.exists() or properties is not None
-                 and 'keepalive' not in properties[1].lower().split(' | '))
-        if already_loaded and not stale:
-            return
+        # launchctl print는 KeepAlive {SuccessfulExit: false}를 properties가 아니라 semaphores의
+        # 「successful exit => 0」으로 보인다(macOS 26.5).
+        restarts = re.search(r'^\s*successful exit => 0\s*$', output, re.M)
+        stale = saved != configuration or pending.exists() or properties is not None and not restarts
         inactive = re.search(r'^\s*state = (?:not running|exited|waiting|spawn scheduled)\s*$', output, re.M)
+        if already_loaded and not stale:
+            if inactive and not job_pid(output):
+                # 설정 오류로 스스로 멈춘 감독은 launchd가 다시 띄우지 않으므로 이 실행이 띄운다.
+                result = launchctl('kickstart', target)
+                if result.returncode:
+                    raise UsageUnavailable(f'Could not start the stopped supervisor: {refusal(result)}')
+            return
         if not inactive or job_pid(output):
             # Reload only once launchd reports that the existing supervisor has exited.
             if not pending.exists():
@@ -179,11 +212,11 @@ def install_registration(destination, watch):
         if replace_loaded:
             result = launchctl('bootout', target)
             if result.returncode:
-                raise UsageUnavailable("Could not replace the obsolete supervisor registration")
+                raise UsageUnavailable(f"Could not replace the obsolete supervisor registration: {refusal(result)}")
             removed = True
         result = launchctl('bootstrap', domain, str(destination))
         if result.returncode and job_status(target).returncode:
-            raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+            raise UsageUnavailable(f'Automatic supervisor registration failed: {refusal(result)}')
     except (OSError, subprocess.SubprocessError, UsageUnavailable):
         if original is not None:
             publish_registration(destination, original)
@@ -193,6 +226,16 @@ def install_registration(destination, watch):
                     raise UsageUnavailable('Previous service file restored; supervisor bootstrap failed')
         raise
     pending.unlink(missing_ok=True)
+
+
+def refusal(result):
+    """launchctl이 거부한 이유: 종료 코드와 그 오류 출력, launchd가 이 작업을 꺼 뒀으면 켜는 곳."""
+    error = result.stderr.strip() if isinstance(result.stderr, str) else ''
+    reason = f'status={result.returncode} {error}'.rstrip()
+    disabled = launchctl('print-disabled', f'gui/{os.getuid()}').stdout
+    if isinstance(disabled, str) and re.search(rf'^\s*"{re.escape(LABEL)}" => (?:disabled|true)\s*$', disabled, re.M):
+        reason += '; launchd has it disabled: allow it in System Settings > General > Login Items'
+    return reason
 
 
 def stop_service():
@@ -209,28 +252,52 @@ def stop_service():
 
 
 def ensure(settings):
+    """감독이 로그인한 공유 서버를 쓸 수 있을 때의 상태. 이미 준비돼 있고 저장소와 같은 코드로 돌면 launchctl과
+    공유 홈 준비 없이 돌려준다. 코드가 바뀌었으면 등록(plist)도 바뀌었을 수 있어 등록을 확인한다."""
+    state = load()
+    if serving(state) and state.get('source_revision') == source_revision(state.get('source_files', [])):
+        return state
     started_at = time.time()
     deadline = time.monotonic() + 60
     prepare_home(config=settings.server_config)
     install_service(deadline=deadline)
+    requested = False
     while time.monotonic() < deadline:
         seen = file_identity(STATE_FILE)
         state = load()
-        if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
-            try:
-                with socket.socket(socket.AF_UNIX) as probe:
-                    probe.settimeout(.3)
-                    probe.connect(str(SOCKET))
-                    if matches_runtime(probe, state):
-                        return state
-            except OSError as error:
-                if not isinstance(error, TimeoutError) and error.errno not in (
-                        errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK):
-                    raise
+        if serving(state):
+            return state
         if state.get("status") == "failed" and state.get("updated_at", 0) >= started_at:
-            raise UsageUnavailable("Automatic account service could not start")
+            raise UsageUnavailable(f"Automatic account service could not start ({unready_reason(state)})")
+        if not requested and not state.get('active') and running(state):
+            # 첫 조회가 실패해 로그인 전인 서버는 다음 정기 조회(최대 60초)를 기다리지 않고 바로 다시 조회하게 한다.
+            request_usage(RUNTIME, state, deadline)
+            requested = True
         wait_for_save(STATE_FILE, seen, 1)
-    raise UsageUnavailable("Automatic account service is not ready; saved logins are unchanged")
+    raise UsageUnavailable(f"Automatic account service is not ready ({unready_reason(state)}); saved logins are unchanged")
+
+
+def serving(state):
+    """감독이 공유 서버를 로그인한 채 돌리고 소켓의 상대가 그 서버인지."""
+    if not (state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain")
+            and SOCKET.exists() and running(state)):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(.3)
+            probe.connect(str(SOCKET))
+            return matches_runtime(probe, state)
+    except OSError as error:
+        if not isinstance(error, TimeoutError) and error.errno not in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK):
+            raise
+        return False
+
+
+def unready_reason(state):
+    """준비되지 않은 감독의 상태, 실패했으면 그 이유, 계정별 조회 실패를 한 줄로."""
+    failure = (state.get('settings_error') or state.get('last_failure')) if state.get('status') == 'failed' else None
+    return '; '.join([f"status {state.get('status', 'not started')}", *([failure] if failure else []),
+                      *(f'{name}: {error}' for name, error in state.get('errors', {}).items())])
 
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--finish-reload':

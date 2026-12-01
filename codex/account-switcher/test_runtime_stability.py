@@ -22,10 +22,12 @@ import supervisor
 from unix_ws import wait_ready, write_all
 from policy import UsageUnavailable
 from test_rpc import connect
+from test_runtime import isolate_supervisor
 
 
 class RuntimeStabilityTest(unittest.TestCase):
     def setUp(self):
+        isolate_supervisor(self)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
@@ -587,7 +589,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         self.rt.release_subscriptions = Mock(return_value=True)
         self.rt.observe_account = Mock()
         self.rt.continue_limited = Mock(return_value=True)
-        def choose(name, *, force):
+        def choose(name, *, force, reading):
             self.rt.active = name
             return True
         self.rt.select = Mock(side_effect=choose)
@@ -632,6 +634,19 @@ class RuntimeStabilityTest(unittest.TestCase):
 
         self.assertEqual(overlapped, [True])
         self.assertEqual(polls, [(None, ({'company': 'fixture usage'}, {}))])
+
+    def test_supervisor_started_in_a_dark_wake_does_not_start_the_first_poll_early(self):
+        """다크 웨이크에 뜬 감독은 첫 조회(그 안의 선제 토큰 갱신)를 공유 서버 기동과 함께 시작하지 않고 완전히 깬 뒤 조회한다."""
+        server = Mock(pid=1, pid_start='start', restore_error=None, displaced_socket=None, active=None)
+        handed = []
+        with patch.object(supervisor, 'system_awake', return_value=False), \
+                patch.object(supervisor, 'Runtime', return_value=server), patch.object(supervisor, 'save'), \
+                patch.object(supervisor, 'collect') as collect, \
+                patch.object(supervisor, 'monitor', side_effect=lambda *arguments: handed.append(arguments[4])):
+            supervisor.run_runtimes({}, Mock(**{'is_set.return_value': False}), {}, profiles.DEFAULT_SETTINGS)
+
+        self.assertEqual(handed, [None])
+        collect.assert_not_called()
 
     def test_first_poll_uses_the_early_usage_unless_a_fresh_poll_was_requested(self):
         """감독의 첫 조회는 미리 받은 사용량을 쓰고 그사이 들어온 직접 조회 요청은 새로 조회해 답한다."""

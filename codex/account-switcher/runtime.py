@@ -40,6 +40,10 @@ SYSCTL.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
 KERN_PROC_PID = (1, 14, 1)
 # 자동 세션이 개인 홈(~/.codex)과 함께 쓰는 지침, 스킬, 훅, 실행 규칙이다.
 SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages", "hooks.json", ".hook-trust")
+# 감독이 이만큼 안에 읽은 대상 계정 값은 로그인 직전에 다시 조회하지 않는다.
+RECENT_READING_SECONDS = 10
+# 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
+UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
 
 class CleanupBudgetReached(Exception):
@@ -362,6 +366,7 @@ class Runtime:
         self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
+        self.interrupted_turns = {}
         self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
@@ -378,7 +383,9 @@ class Runtime:
         self.continuing_thread = None
         self.continuation_changed = False
         self.prepared_upgrade = None
+        self.upgrade_staging = None
         self.upgrade_inspection = None
+        self.upgrade_busy = None
         self.continuation_path = None
         self.next_subscription_scan = 0
         self.scanned_client = None
@@ -429,8 +436,10 @@ class Runtime:
         # The company config locks logins to the company workspace; the shared server must also
         # accept the personal workspace. A terminal attached to it does not enforce the lock
         # (both measured on 0.168.0, 2026-11-13).
+        # 감독의 Background 우선순위를 물려받지 않게 normal_priority.py가 같은 PID로 서버를 exec한다.
         self.process = subprocess.Popen(
-            [str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
+            [sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")),
+             str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
              "--listen", "unix://" + str(self.socket)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=dict(os.environ, CODEX_HOME=str(self.home)),
@@ -559,15 +568,13 @@ class Runtime:
 
     def drain_for_upgrade(self, installed):
         if self.prepared_upgrade != installed:
-            candidate = preserve_server_package(installed, self.home)
-            with tempfile.TemporaryDirectory(dir=self.home) as probe:
-                config = self.home / "config.toml"
-                if config.exists():
-                    (Path(probe) / "config.toml").symlink_to(config)
-                verify_staged_login(candidate, probe)
-                with closing(Rpc(candidate, probe)) as client:
-                    if client.version != installed.parent.parent.name:
-                        raise UsageUnavailable("The staged Codex server reported a different version")
+            if self.upgrade_staging is None or self.upgrade_staging[0] != installed:
+                self.upgrade_staging = installed, UPGRADE_STAGING.submit(self.stage_upgrade, installed)
+            if not self.upgrade_staging[1].done():
+                return False
+            staging = self.upgrade_staging[1]
+            self.upgrade_staging = None
+            candidate = staging.result()
             self.prepared_upgrade = installed
             self.upgrade_inspection = None
             if isinstance(self.client.version, str):
@@ -612,15 +619,42 @@ class Runtime:
         self.upgrade_inspection = None
         return self.finish_upgrade(serial)
 
+    def stage_upgrade(self, installed):
+        """보존한 새 버전 패키지를 임시 홈에서 띄워 그 버전인지 확인하고 그 서버 경로를 돌려준다."""
+        candidate = preserve_server_package(installed, self.home)
+        with tempfile.TemporaryDirectory(dir=self.home) as probe:
+            config = self.home / "config.toml"
+            if config.exists():
+                (Path(probe) / "config.toml").symlink_to(config)
+            verify_staged_login(candidate, probe)
+            with closing(Rpc(candidate, probe)) as client:
+                if client.version != installed.parent.parent.name:
+                    raise UsageUnavailable("The staged Codex server reported a different version")
+        return candidate
+
     def upgrade_checks(self, client):
+        if self.upgrade_busy is not None:
+            # 직전 점검에서 바빴던 대화를 먼저 본다. 아직 바쁘면 다른 대화를 처음부터 다시 읽지 않는다.
+            try:
+                thread = client.request('thread/read', {'threadId': self.upgrade_busy, 'includeTurns': False})
+            except (UsageUnavailable, OSError):
+                thread = None
+            if thread is not None:
+                yield from self.thread_upgrade_checks(client, self.upgrade_busy, thread.get('thread', {}))
+            self.upgrade_busy = None
         for thread_id, thread in loaded_threads(client):
-            if not quiet(thread) or thread.get("ephemeral"):
-                yield False
-            params = {"threadId": thread_id}
-            yield not self.experimental_list(client.request, "thread/backgroundTerminals/list", params)
-            yield not self.experimental_list(client.request, "thread/queue/list", params)
-            goal = client.request("thread/goal/get", params)["goal"]
-            yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
+            yield from self.thread_upgrade_checks(client, thread_id, thread)
+
+    def thread_upgrade_checks(self, client, thread_id, thread):
+        """대화 하나가 서버 교체를 막지 않는지 단계마다 알린다. 모두 통과할 때까지 그 대화를 바쁜 대화로 둔다."""
+        self.upgrade_busy = thread_id
+        yield quiet(thread) and not thread.get("ephemeral")
+        params = {"threadId": thread_id}
+        yield not self.experimental_list(client.request, "thread/backgroundTerminals/list", params)
+        yield not self.experimental_list(client.request, "thread/queue/list", params)
+        goal = client.request("thread/goal/get", params)["goal"]
+        yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
+        self.upgrade_busy = None
 
     def finish_upgrade(self, serial):
         self.observe_account()
@@ -642,6 +676,7 @@ class Runtime:
         """drain 중인 서버는 새 턴 접수를 다시 열지 않고, 실행 중인 턴이 모두 끝나야 종료한다.
 
         app-server/src/lib.rs ShutdownState::update, turn_admission.rs begin_drain (0.170.0).
+        그래서 interrupt를 보낸 뒤에는 그 대화들만 다시 보고, 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다.
         """
         if self.client.closed:
             self.observe_account()
@@ -649,18 +684,33 @@ class Runtime:
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
         interrupted = []
         self.drain_errors = {}
-        for thread_id, thread in loaded_threads(self.client, errors=self.drain_errors):
+        if self.interrupted_turns:
+            threads = []
+            for thread_id in list(self.interrupted_turns):
+                try:
+                    threads.append((thread_id, self.client.request('thread/read', {
+                        'threadId': thread_id, 'includeTurns': False}).get('thread', {})))
+                except (UsageUnavailable, OSError) as error:
+                    self.drain_errors[thread_id] = type(error).__name__
+        else:
+            threads = loaded_threads(self.client, errors=self.drain_errors)
+        for thread_id, thread in threads:
             try:
                 if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
                     raise UsageUnavailable('Invalid thread status')
                 if quiet(thread):
+                    self.interrupted_turns.pop(thread_id, None)
                     continue
                 turn = newest_turn(self.client, thread_id)
                 if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
                     raise UsageUnavailable('Invalid turn status')
                 if not turn or turn["status"] != "inProgress":
+                    self.interrupted_turns.pop(thread_id, None)
+                    continue
+                if self.interrupted_turns.get(thread_id) == turn["id"]:
                     continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
+                self.interrupted_turns[thread_id] = turn["id"]
             except (UsageUnavailable, OSError) as error:
                 if not getattr(error, 'no_active_turn', False):
                     self.drain_errors[thread_id] = type(error).__name__
@@ -685,7 +735,7 @@ class Runtime:
         try:
             self.restore_account(name)
         except (UsageUnavailable, OSError) as error:
-            self.restore_error = type(error).__name__
+            self.restore_error = f'{type(error).__name__}: {error}'
 
     def refresh(self, params, *, cancel=None):
         previous = params.get("previousAccountId")
@@ -853,7 +903,7 @@ class Runtime:
             self.idle_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-maintenance')
         return self.idle_pool
 
-    def select(self, name, *, force=False):
+    def select(self, name, *, force=False, reading=None):
         if self.client.closed or self.must_observe_account:
             self.observe_account()
         if name == self.active:
@@ -869,7 +919,8 @@ class Runtime:
         if not force and not self.idle_ready(name, tokens):
             return False
         now = time.time()
-        used = profile.usage()['used_percent']
+        recent = reading is not None and 0 <= now - reading['observed_at'] <= RECENT_READING_SECONDS
+        used = reading['used_percent'] if recent else profile.usage()['used_percent']
         initial_capacity = self.active is None and self.initial_threshold_account == name and used < 100
         if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')
@@ -1047,7 +1098,7 @@ class Runtime:
                 return
         with self.activity_lock:
             cached = self.settled_threads.get(thread_id)
-            if cached and cached[0] is client and time.monotonic() < cached[1]:
+            if cached and cached[0] is client and cached[1] == self.continuation_period():
                 return
             self.continuing_thread, self.continuation_changed = thread_id, False
         try:
@@ -1064,8 +1115,7 @@ class Runtime:
         if thread.get('parentThreadId') or not quiet(thread):
             return
         turn = newest_turn(client, thread_id)
-        workspace = getattr(self.profiles.get(self.active), 'account_id', None)
-        period = [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
+        period = self.continuation_period()
         prior = self.followups.get(thread_id)
         if prior and turn:
             if prior == [turn['id'], *period] and turn['status'] == 'failed':
@@ -1142,6 +1192,12 @@ class Runtime:
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
 
+    def continuation_period(self):
+        """지금 계정의 워크스페이스와 그 사용 주기. 이어하기 기록과, 끝난 대화를 다시 읽지 않는 캐시의 키다.
+        계정이나 사용 주기가 바뀌기 전에는 끝난 대화를 이어 갈 일이 없다."""
+        workspace = getattr(self.profiles.get(self.active), 'account_id', None)
+        return [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
+
     def experimental_list(self, request, method, params):
         """0.169.0과 0.172.0의 실험 API 목록을 읽는다.
 
@@ -1157,10 +1213,11 @@ class Runtime:
             return []
 
     def settle(self, thread_id, client):
-        """이어할 일이 없다고 확인한 대화는 그 대화의 활동이 관측되기 전까지 300초 동안 다시 읽지 않는다."""
+        """이어할 일이 없다고 확인한 대화는 그 대화의 활동이 관측되거나 지금 계정이나 사용 주기가 바뀌기 전까지
+        다시 읽지 않는다."""
         with self.activity_lock:
             if not self.continuation_changed:
-                self.settled_threads[thread_id] = (client, time.monotonic() + 300)
+                self.settled_threads[thread_id] = (client, self.continuation_period())
 
     def profile_name(self, account):
         """이어하기 기록의 계정(workspace ID나 그것이 없을 때의 프로필 이름)을 가진 프로필."""

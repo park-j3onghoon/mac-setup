@@ -10,13 +10,16 @@ import select
 import tempfile
 import time
 
-from policy import DEFAULT_POLICY, UsageUnavailable, account_usage, utilization
+from policy import (DEFAULT_POLICY, UsageUnavailable, account_usage, limit_buckets, limit_windows,
+                    percent_available, utilization)
 from switchcore.policy import LONGEST_POLL_SECONDS, poll_interval
 
 
 RUNTIME = Path.home() / ".codex-auto"
 STATE_FILE = RUNTIME / "account-switcher.json"
 DRAIN_REPORT = RUNTIME / "runtime-draining.json"
+# 관리자가 지출 한도 차단을 풀었는지는 이 간격으로만 다시 본다.
+SPENDING_BLOCK_RECHECK_SECONDS = 1800
 _cache = {}
 
 
@@ -68,6 +71,17 @@ def changed_file(path):
     return _cache[path][1]
 
 
+def request_usage(directory, state, deadline):
+    """감독에 즉시 사용량 조회를 요청하고 요청 시각을 돌려준다. 앞선 요청과 확인 시각보다 늘 늦은 시각을 쓴다."""
+    path = Path(directory) / 'usage-request.json'
+    with (Path(directory) / 'usage-request.lock').open('a') as lock:
+        lock_before(lock, deadline)
+        previous = max(state.get('usage_request_at', 0), load(path).get('requested_at', 0))
+        requested = max(time.time(), math.nextafter(previous, math.inf))
+        save({'requested_at': requested}, path)
+    return requested
+
+
 def preference():
     value = changed_file(RUNTIME / "preference.json")
     return value if isinstance(value, dict) and value.get("preferred") in ("company", "personal") else {}
@@ -76,20 +90,18 @@ def preference():
 def snapshot(result, observed_at=None):
     observed_at = time.time() if observed_at is None else observed_at
     used = utilization(result)
-    limits = (result.get("rateLimitsByLimitId") or {}).get("codex")
-    limits = limits or result.get("rateLimits") or {}
+    buckets = limit_buckets(result)
     windows = {}
-    for name in ("primary", "secondary"):
-        window = limits.get(name)
-        if not window:
-            continue
-        resets = window.get("resetsAt")
-        if isinstance(resets, bool) or not isinstance(resets, (int, float)) or not math.isfinite(resets):
-            resets = None
-        windows[name] = {
-            "used_percent": window["usedPercent"], "resets_at": resets,
-            "window_minutes": window.get("windowDurationMins"),
-        }
+    for limit_id, bucket in buckets:
+        for name, window in limit_windows(bucket).items():
+            resets = window.get("resetsAt")
+            if isinstance(resets, bool) or not isinstance(resets, (int, float)) or not math.isfinite(resets):
+                resets = None
+            windows[name if limit_id == "codex" else f"{limit_id}.{name}"] = {
+                "used_percent": window["usedPercent"], "resets_at": resets,
+                "window_minutes": window.get("windowDurationMins"),
+            }
+    limits = buckets[0][1]
     return {"observed_at": observed_at, "used_percent": used, "account_id": result.get('accountId'),
             "ordinary_usage_allowed": result.get("ordinaryUsageAllowed"),
             "spend_control_reached": limits.get("spendControlReached"),
@@ -149,6 +161,10 @@ def usage_history(account_id, supervisor_sample, direct_sample):
     if not saved:
         return direct_sample
     before, after = sorted((saved, direct_sample), key=lambda s: s.get('observed_at', 0))
+    if before is direct_sample:
+        # 감독 표본의 창이 더 새것이다. 지난 창을 든 직접 조회와 다시 비교하면 이미 확인한 초기화를
+        # 조회마다 새로 확인한 것으로 찍으므로, 오래된 직접 조회에서는 명시적 허용 값만 잇는다.
+        before = dict(before, windows={}, window_history={})
     after = dict(after, windows={k: dict(v) for k, v in after.get('windows', {}).items()})
     for field, blocked in (('ordinary_usage_allowed', False), ('spend_control_reached', True)):
         key = field + '_observed_at'
@@ -172,11 +188,59 @@ def poll_delay(accounts, active=None, now=None, *, history=None, policy=DEFAULT_
     return max(1, min([interval, *future]))
 
 
+def accounts_to_read(names, accounts, errors, active, preferred, policy, now):
+    """The accounts a usage lookup reads: all of them without a known server account, otherwise the
+    server's account and each other account whose reading can still change the choice.
+
+    An account blocked by a window waits for that window's known reset (poll_delay looks again just
+    after it) and one under a spending block is read every SPENDING_BLOCK_RECHECK_SECONDS. While the
+    preferred account serves below the threshold the policy never needs the other one, which is read
+    only before its reading would age past LONGEST_POLL_SECONDS (the workspace dashboard trusts a
+    reading for 10 minutes); once the preferred one reaches the threshold the next lookup reads both.
+    """
+    if active not in names:
+        return set(names)
+    current = accounts.get(active)
+    preferred_serves = (active == preferred and current is not None and active not in errors
+                        and percent_available(current['used_percent'], policy, now))
+    return {name for name in names if name == active or not reading_waits(
+        accounts.get(name), current if preferred_serves else None, policy, now)}
+
+
+def reading_waits(account, serving, policy, now):
+    """Whether an inactive account's last reading decides as well as a new one would; serving is the
+    preferred account's reading while it serves below the threshold, else None."""
+    if account is None:
+        return False
+    age = now - account['observed_at']
+    if account.get('spend_control_reached') is True or account.get('ordinary_usage_allowed') is False:
+        return age < SPENDING_BLOCK_RECHECK_SECONDS
+    if blocked_by_window(account, policy, now):
+        return True
+    return serving is not None and age + poll_interval(policy, account_usage(serving)) <= LONGEST_POLL_SECONDS
+
+
+def blocked_by_window(account, policy, now):
+    """Whether windows at the threshold keep the account unavailable until their known future resets."""
+    blocking = [window for window in known_windows(account)
+                if not percent_available(window['used_percent'], policy, now)]
+    return bool(blocking) and all(window.get('resets_at') and window['resets_at'] > now for window in blocking)
+
+
 def load(path=STATE_FILE):
     try:
         value = json.loads(Path(path).read_text())
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
+        return {}
+
+
+def recover_state(path):
+    """감독이 시작할 때 이어받는 상태. 읽을 수 없는 파일은 덮어쓰기 전에 <이름>.corrupt로 옮겨 두고 빈 상태로 시작한다."""
+    try:
+        return read_checkpoint(path)
+    except UsageUnavailable:
+        os.replace(path, Path(path).with_name(Path(path).name + '.corrupt'))
         return {}
 
 

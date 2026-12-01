@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +17,7 @@ from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
 import supervisor
 from runtime import Runtime
+from test_runtime import SynchronousExecutor
 
 
 class UpdateTest(unittest.TestCase):
@@ -36,7 +40,34 @@ class UpdateTest(unittest.TestCase):
         self.signal = stack.enter_context(patch("runtime.os.kill"))
         stack.enter_context(patch('runtime.verify_staged_login'))
         self.stage = stack.enter_context(patch("runtime.preserve_server_package"))
+        stack.enter_context(patch("runtime.UPGRADE_STAGING", SynchronousExecutor()))
+        # 감독 재시작(run_runtimes)이 첫 조회 전에 보는 전원 상태가 이 Mac의 pmset에 따라 달라지지 않게 한다.
+        stack.enter_context(patch("supervisor.system_awake", return_value=True))
         self.state = {"runtime_version": "0.169.0"}
+
+    def test_candidate_server_is_verified_outside_the_supervisor_loop(self):
+        """새 버전 후보 서버를 띄워 확인하는 동안(initialize 최대 30초) 감독 루프는 기다리지 않고, 확인이 끝나면 교체를 이어 간다."""
+        started, release = threading.Event(), threading.Event()
+        probe = Mock(version="0.170.0")
+
+        def start_probe(*_):
+            started.set()
+            release.wait(5)
+            return probe
+
+        with ThreadPoolExecutor(max_workers=1) as staging, patch("runtime.UPGRADE_STAGING", staging), \
+                patch("runtime.Rpc", side_effect=start_probe):
+            began = time.monotonic()
+            first = self.runtime.drain_for_upgrade(self.installed)
+            waited = time.monotonic() - began
+            self.assertTrue(started.wait(5))
+            release.set()
+            self.runtime.upgrade_staging[1].result(timeout=5)
+            second = self.runtime.drain_for_upgrade(self.installed)
+
+        self.assertEqual((first, second), (False, True))
+        self.assertLess(waited, .5)
+        self.signal.assert_called_once_with(321, signal.SIGHUP)
 
     def test_current_release_needs_no_thread_queries_or_signals(self):
         self.state["runtime_version"] = "0.170.0"
@@ -51,10 +82,32 @@ class UpdateTest(unittest.TestCase):
         self.signal.assert_not_called()
 
         self.threads.return_value = []
+        self.runtime.client.request.return_value = {"thread": {"status": {"type": "notLoaded"}}, "data": [], "goal": None}
         supervisor.check_upgrade(self.runtime, self.state)
         self.assertEqual(self.state["upgrade_status"], "draining")
         self.stage.assert_called_once()
         self.signal.assert_called_once_with(321, signal.SIGHUP)
+
+    def test_update_waiting_on_a_busy_thread_checks_that_thread_first(self):
+        """교체가 바쁜 대화 하나를 기다리는 동안 다음 점검은 그 대화부터 보고, 아직 바쁘면 다른 대화를 다시 읽지 않는다."""
+        quiet = {"status": {"type": "idle"}}
+        self.threads.return_value = [("first", quiet), ("second", quiet), ("busy", {"status": {"type": "active"}})]
+        busy = [True]
+        self.runtime.client.request.side_effect = lambda method, params: {
+            "thread/read": {"thread": {"status": {"type": "active" if busy[0] else "idle"}}},
+            "thread/goal/get": {"goal": None}}.get(method, {"data": []})
+
+        supervisor.check_upgrade(self.runtime, self.state)
+        self.runtime.client.request.reset_mock()
+        supervisor.check_upgrade(self.runtime, self.state)
+        recheck = [(call.args[0], call.args[1]["threadId"]) for call in self.runtime.client.request.call_args_list]
+        busy[0] = False
+        self.threads.return_value = [("first", quiet), ("second", quiet), ("busy", quiet)]
+        supervisor.check_upgrade(self.runtime, self.state)
+
+        self.assertEqual(recheck, [("thread/read", "busy")])
+        self.assertEqual(self.threads.call_count, 2)
+        self.assertEqual(self.state["upgrade_status"], "draining")
 
     def test_idle_thread_with_background_work_keeps_its_server(self):
         self.threads.return_value = [("t", {"status": {"type": "idle"}, "ephemeral": False})]
@@ -93,6 +146,22 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual([call.args for call in self.runtime.client.request.call_args_list],
                          [("turn/interrupt", {"threadId": "watch", "turnId": "w"}),
                           ("turn/interrupt", {"threadId": "ended", "turnId": "e"})])
+
+    def test_interrupted_turn_is_not_interrupted_again_and_only_its_thread_is_checked(self):
+        """drain이 늦어져 다시 확인할 때는 interrupt를 보낸 대화만 thread/read로 보고, 아직 끝나지 않은 같은 턴에 interrupt를 다시 보내지 않는다."""
+        self.threads.return_value = [("idle", {"status": {"type": "idle"}}), ("watch", {"status": {"type": "active"}})]
+        turns = [{"id": "w", "status": "inProgress"}] * 2 + [{"id": "w", "status": "completed"}]
+        self.runtime.client.request.side_effect = lambda method, params: (
+            {"thread": {"status": {"type": "active"}}} if method == "thread/read" else {})
+
+        with patch("runtime.newest_turn", side_effect=turns):
+            results = [self.runtime.interrupt_running_turns() for _ in range(3)]
+
+        self.assertEqual(results, [[["watch", "w"]], [], []])
+        self.assertEqual(self.threads.call_count, 1)
+        self.assertEqual([(call.args[0], call.args[1]["threadId"]) for call in self.runtime.client.request.call_args_list],
+                         [("turn/interrupt", "watch"), ("thread/read", "watch"), ("thread/read", "watch")])
+        self.assertEqual(self.runtime.interrupted_turns, {})
 
     def test_ending_a_drain_reconnects_a_closed_client_first(self):
         self.runtime.client.closed = True
@@ -179,6 +248,29 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(calls, [(101, "draining", "0.169.0"), (202, None, "0.170.0")])
         new.start.assert_called_once_with(restore_account="personal")
         old.close.assert_called_once_with()
+
+    def test_server_restarted_after_a_crash_logs_back_into_the_last_observed_account(self):
+        """공유 서버가 비정상 종료돼 새 서버를 띄우면 직전에 쓰던 계정으로 먼저 로그인한다. 그래야 두 계정이 모두 기준 이상인 주간 막바지에도 전환 규칙이 그 계정을 유지한다."""
+        replacement = Mock(pid=202, pid_start="new")
+        replacement.client.version = "0.170.0"
+        state = {"active": None, "last_observed_active": "personal",
+                 "runtime_pid": 101, "runtime_pid_start": "crashed"}
+
+        with patch("supervisor.Runtime", return_value=replacement), patch("supervisor.save"), \
+                patch("supervisor.monitor", return_value=False):
+            supervisor.run_runtimes({}, Mock(**{"is_set.return_value": False}), state, DEFAULT_SETTINGS)
+
+        replacement.start.assert_called_once_with(restore_account="personal")
+
+    def test_failed_recovery_of_the_previous_login_keeps_the_reason(self):
+        """새 서버에 직전 계정을 되살리지 못하면 상태 명령에 보일 이유를 예외 이름과 함께 남긴다."""
+        runtime = Runtime({"company": Mock()})
+        runtime.restore_account = Mock(side_effect=UsageUnavailable("Updated runtime account did not match the previous account"))
+
+        runtime.try_restore_account("company")
+
+        self.assertEqual(runtime.restore_error,
+                         "UsageUnavailable: Updated runtime account did not match the previous account")
 
     def test_replacement_restores_the_previous_login_without_a_new_account_selection(self):
         runtime = Runtime({"personal": Mock(account_id="same")})

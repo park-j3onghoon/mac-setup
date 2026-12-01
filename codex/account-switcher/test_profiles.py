@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from policy import UsageUnavailable
-from profiles import ANSWER_GRACE, DEFAULT_SETTINGS, RESTART_DELAY, Profile, load_settings, registered_accounts
+from profiles import (ANSWER_GRACE, DEFAULT_SETTINGS, RESTART_DELAY, LoginExpired, Profile, load_settings,
+                      registered_accounts)
 from rpc import RpcRejected
 from runtime import Runtime
 from switchcore.policy import PriorityPolicy
@@ -137,9 +138,36 @@ class ProfileTest(unittest.TestCase):
         profiles = {name: Mock(account_id='same') for name in ('company', 'personal')}
         for profile in profiles.values():
             profile.usage.return_value = {'used_percent': 10}
-        snapshots, errors = collect(profiles)
+        snapshots, errors = collect(profiles, Mock(active=None), profiles)
         self.assertEqual(snapshots, {})
         self.assertEqual(set(errors.values()), {'DuplicateWorkspace'})
+
+    def test_server_account_is_read_through_the_shared_server_without_its_own_app_server(self):
+        """공유 서버가 로그인한 계정은 그 서버에서 사용량을 읽고 그 계정의 프로필 서버는 갱신할 때만 띄운다. 다른 계정만 프로필 서버로 읽는다."""
+        from supervisor import collect
+        runtime = Mock(active='company')
+        runtime.client.request.return_value = {'accountId': 'company-id', 'rateLimits': {'primary': {'usedPercent': 7}}}
+        company, personal = Mock(account_id='company-id'), Mock(account_id='personal-id')
+        personal.usage.return_value = {'used_percent': 3, 'account_id': 'personal-id'}
+
+        snapshots, errors = collect({'company': company, 'personal': personal}, runtime, ('company', 'personal'))
+
+        self.assertEqual((snapshots['company']['used_percent'], snapshots['personal']['used_percent'], errors),
+                         (7, 3, {}))
+        runtime.client.request.assert_called_once_with('account/rateLimits/read', timeout=20)
+        company.tokens.assert_called_once_with()
+        company.close.assert_called_once_with()
+        company.usage.assert_not_called()
+
+    def test_shared_server_usage_of_another_workspace_is_not_the_server_account_usage(self):
+        """공유 서버의 사용량이 그 계정의 워크스페이스가 아니면 그 계정의 조회 실패로 본다."""
+        from supervisor import collect
+        runtime = Mock(active='company')
+        runtime.client.request.return_value = {'accountId': 'other', 'rateLimits': {'primary': {'usedPercent': 7}}}
+
+        snapshots, errors = collect({'company': Mock(account_id='company-id')}, runtime, ('company',))
+
+        self.assertEqual((snapshots, errors), ({}, {'company': 'RegistrationMismatch'}))
 
     def test_missing_fallback_preserves_current_account_and_can_recover(self):
         """보조 로그인 파일 오류는 정상 서버 관찰을 막지 않고 파일 복구 후 다시 조회한다."""
@@ -213,6 +241,19 @@ class ProfileTest(unittest.TestCase):
             clock[0] += ANSWER_GRACE
             with self.assertRaisesRegex(UsageUnavailable, 'rejected credential'):
                 profile.tokens(force=True)
+
+    def test_refused_refresh_of_an_expired_login_needs_a_new_sign_in(self):
+        """만료된 로그인의 갱신을 서버가 거부하면 일시 오류가 아니라 다시 로그인해야 하는 로그인으로 알린다."""
+        credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 0}
+        client = Mock(closed=False)
+        client.request.side_effect = RpcRejected('Codex account/read failed')
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)):
+            profile = Profile('company', Path('/unused'))
+            profile.client = client
+
+            with self.assertRaises(LoginExpired):
+                profile.usage()
 
     def test_unanswered_refresh_keeps_the_server_until_it_saves_the_rotated_login(self):
         """갱신 요청이 시간 초과돼도 서버를 내리지 않고, 서버가 새 로그인을 저장하면 같은 서버로 이어서 조회한다."""

@@ -25,6 +25,7 @@ import runtime
 import service
 import state
 import supervisor
+from test_runtime import isolate_supervisor
 
 
 def fixture_reload_process():
@@ -46,6 +47,7 @@ def fixture_reload_process():
 
 class SwitcherBoundaryTest(unittest.TestCase):
     def setUp(self):
+        isolate_supervisor(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
@@ -234,7 +236,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
         def sleep(dt):
             self.now += dt
 
-        def direct(_state, _settings, *, observed_ids):
+        def direct(_state, _settings, *, observed_ids, unusable):
             observed_ids['company'] = 'company'
             return {'company': 5}
 
@@ -270,6 +272,13 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(self.exec_case(states), (0, 'company'))
         self.assertGreater(self.now, 1030)
         self.assertLess(self.now, 1150)
+
+    def test_exec_passes_over_a_login_the_supervisor_found_unusable(self):
+        """감독이 다시 로그인해야 한다고 본 회사 계정은 건너뛰고 개인 계정으로 실행한다."""
+        fresh = {'status': 'ready', 'fresh': True, 'accounts': {'personal': self.accounts['personal']},
+                 'errors': {'company': 'LoginExpired'}, 'reauthentication_required': ['company']}
+
+        self.assertEqual(self.exec_case([{'status': 'ready'}, fresh]), (0, 'personal'))
 
     def test_clock_rollback_requires_new_acknowledgement(self):
         self.assertEqual(

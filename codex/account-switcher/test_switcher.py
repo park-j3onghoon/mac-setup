@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import launcher
+import service
 from policy import UsageUnavailable, choose, utilization
 from profiles import DEFAULT_SETTINGS
 from runtime import SOCKET
@@ -52,6 +53,19 @@ class PolicyTest(unittest.TestCase):
                 utilization({"rateLimits": {"primary": {"usedPercent": value}}})
         with self.assertRaises(UsageUnavailable):
             utilization({})
+
+    def test_member_spending_limit_and_other_limit_buckets_count_toward_the_threshold(self):
+        """구성원 지출 한도(100 − 남은 비율)와 codex 밖 한도 버킷도 사용률에 넣어 기준에 닿기 전에 넘긴다."""
+        codex = {"primary": {"usedPercent": 6}}
+        other = {"limitId": "model_alias", "normalModelSlug": "fixture-model"}
+        cases = (
+            ({"codex": dict(codex, individualLimit={"remainingPercent": 5})}, 95),
+            ({"codex": codex, "model_alias": dict(other, primary={"usedPercent": 92})}, 92),
+            ({"codex": codex, "model_alias": dict(other, rateLimitReachedType="workspace")}, 100),
+        )
+        for buckets, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(utilization({"rateLimitsByLimitId": buckets}), expected)
 
     def test_workspace_spend_control_blocks_usage(self):
         self.assertEqual(utilization({"rateLimits": {"spendControlReached": True}}), 100)
@@ -110,6 +124,31 @@ class LauncherTest(unittest.TestCase):
             launcher.show_status()
 
         self.assertIn("selected: unknown", output.getvalue())
+
+    def test_status_tells_when_the_supervisor_runs_older_code(self):
+        """실행 중인 감독이 시작할 때 기록한 코드 해시가 지금 저장소 코드와 다르면 상태 명령이 감독을 다시 띄우라고 알린다."""
+        for revision, shown in (('older', True), (None, False)):
+            with self.subTest(revision=revision):
+                output = StringIO()
+                files = ['state.py']
+                state = {"active": "company", "status": "ready", "source_files": files,
+                         "source_revision": revision or service.source_revision(files)}
+                with patch("service.running", return_value=True), \
+                        patch.object(launcher, "load", return_value=state), redirect_stdout(output):
+                    launcher.show_status()
+
+                self.assertEqual('launchctl kickstart -k' in output.getvalue(), shown)
+
+    def test_status_names_the_login_to_sign_in_again(self):
+        """감독이 다시 로그인해야 한다고 본 계정은 상태 명령에 로그인 명령과 함께 보인다."""
+        output = StringIO()
+        state = {"active": "personal", "status": "ready", "errors": {"company": "LoginExpired"},
+                 "reauthentication_required": ["company"]}
+        with patch("service.running", return_value=True), \
+             patch.object(launcher, "load", return_value=state), redirect_stdout(output):
+            launcher.show_status()
+
+        self.assertIn("company: sign in again with CODEX_ACCOUNT=company codex login", output.getvalue())
 
     def setUp(self):
         proxy_patch = patch.object(launcher, "start_proxy", return_value=SOCKET)
@@ -255,7 +294,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_codex_inside_an_automatic_session_chooses_a_saved_login(self):
         """자동 세션의 셸이 물려받은 공유 서버 홈(로그인 없음)은 명시한 홈으로 보지 않고 계정을 고른다."""
-        def sample(_state, _settings, *, observed_ids):
+        def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 5, 'personal': 5}
         with patch.dict(launcher.os.environ, {"CODEX_HOME": str(launcher.RUNTIME)}, clear=True), \
@@ -299,7 +338,7 @@ class LauncherTest(unittest.TestCase):
         run.assert_called_once_with(["resume", "--last"], DEFAULT_SETTINGS)
 
     def test_full_company_falls_back_without_rewriting_credentials(self):
-        def sample(_state, _settings, *, observed_ids):
+        def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 90, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
@@ -316,7 +355,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_plugin_app_server_starts_on_the_account_the_usage_rule_selects(self):
         """Claude 플러그인이 띄우는 app-server도 회사가 기준 이상이면 개인 계정으로 시작한다."""
-        def sample(_state, _settings, *, observed_ids):
+        def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 100, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
@@ -488,7 +527,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_options_the_shared_server_rejects_start_a_session_on_the_selected_account(self):
         """--add-dir나 writable_roots 덮어쓰기는 공유 서버가 거부하므로 고른 계정의 일반 세션으로 연다."""
-        def sample(_state, _settings, *, observed_ids):
+        def sample(_state, _settings, *, observed_ids, unusable):
             observed_ids.update(company='company', personal='personal')
             return {'company': 5, 'personal': 5}
         for arguments in (["--add-dir", "/other"], ["--add-dir=/other"],
