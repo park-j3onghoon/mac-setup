@@ -1,4 +1,5 @@
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 import json
@@ -104,12 +105,16 @@ class LauncherTest(unittest.TestCase):
             stored.update(status='ready', pid=101, runtime_pid=202, active='company')
             return {'used_percent': 10, 'observed_at': 1000, 'windows': {}}
 
-        with patch('service.running', return_value=False), \
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('service.running', return_value=False), \
                 patch.object(account_launch, 'load', side_effect=lambda: copy.deepcopy(stored)), \
                 patch.object(account_launch, 'read_snapshot', side_effect=query), \
                 patch.object(account_launch, 'save', side_effect=stored.update, create=True), \
                 redirect_stdout(StringIO()):
-            account_launch.show_status()
+            homes = {name: Path(directory) / name for name in ('company', 'personal')}
+            for name, home in homes.items():
+                login(home, name)
+            account_launch.show_status(replace(DEFAULT_SETTINGS, homes=homes))
 
         self.assertEqual(stored['pid'], 101)
         self.assertEqual(stored['runtime_pid'], 202)
