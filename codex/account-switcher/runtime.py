@@ -285,10 +285,6 @@ def all_idle(client, deadline=None, progress=None):
     return True
 
 
-def goal_allows_upgrade(goal):
-    return not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
-
-
 def newest_turn(client, thread_id):
     try:
         turns = client.request("thread/turns/list", {
@@ -596,17 +592,15 @@ class Runtime:
             yield from self.thread_upgrade_checks(client, thread_id, thread)
 
     def thread_upgrade_checks(self, client, thread_id, thread):
-        """대화 하나가 서버 교체를 막지 않는지 단계마다 알린다. 막는 단계에서 그 대화를 기억한다."""
+        """대화 하나가 서버 교체를 막지 않는지 단계마다 알린다. 모두 통과할 때까지 그 대화를 바쁜 대화로 둔다."""
+        self.upgrade_busy = thread_id
+        yield quiet(thread) and not thread.get("ephemeral")
         params = {"threadId": thread_id}
-        steps = (lambda: quiet(thread) and not thread.get("ephemeral"),
-                 lambda: not client.request("thread/backgroundTerminals/list", params)["data"],
-                 lambda: not client.request("thread/queue/list", params)["data"],
-                 lambda: goal_allows_upgrade(client.request("thread/goal/get", params)["goal"]))
-        for step in steps:
-            safe = step()
-            if not safe:
-                self.upgrade_busy = thread_id
-            yield safe
+        yield not client.request("thread/backgroundTerminals/list", params)["data"]
+        yield not client.request("thread/queue/list", params)["data"]
+        goal = client.request("thread/goal/get", params)["goal"]
+        yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
+        self.upgrade_busy = None
 
     def finish_upgrade(self, serial):
         self.observe_account()
