@@ -378,7 +378,7 @@ def observe(app):
                     current = app.vault.read_active_for_measurement()
                     if current and current.get('claudeAiOauth') == active['oauth'] and not login.changed():
                         app.backup_active(email, active)
-                reading = app.read_usage(candidate, bundle['oauth'], time.time())
+                reading = app.read_usage(candidate, bundle['oauth'], time.time)
                 readings[candidate] = asdict(reading)
             except ApiError as exc:
                 errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'

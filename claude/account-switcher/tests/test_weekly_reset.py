@@ -77,6 +77,41 @@ class WeeklyResetTests(unittest.TestCase):
         self.assertTrue(self.app.tick(apply=True, now=NOW + 2)['switched'])
         self.assertEqual(self.app.state.load('runtime')['active'], self.personal)
 
+    def test_failed_inactive_reading_keeps_its_weekly_reset_for_ordering(self):
+        """쉬는 계정 조회가 429로 실패해도 마지막 조회의 주간 초기화 시각으로 순서를 정해, 지금 계정에 대한 판단을 버리지 않는다."""
+        from api import ApiError
+        self.readings['token-personal'] = [Window('five_hour', 2, NOW + 5000), Window('seven_day', 39, NOW + 3000)]
+        self.app.tick(apply=True, now=NOW)
+        usage = self.app.api.usage
+
+        def limited(oauth, now):
+            if oauth['accessToken'] == 'token-work':
+                raise ApiError('usage', 429, 30)
+            return usage(oauth, now)
+
+        self.app.api.usage = limited
+
+        report = self.app.tick(apply=True, now=NOW + 541)
+
+        self.assertEqual((report['target'], report['reason']), (self.personal, 'primary_available'))
+        self.assertEqual(report['errors'], {self.work: 'http_429'})
+
+    def test_fallback_login_problem_keeps_recording_the_active_account(self):
+        """회사 계정 저장 로그인의 소유자가 달라져도 주기를 예외로 끝내지 않고, 그 오류와 활성 계정 사용량을 계속 기록한다."""
+        self.readings['token-personal'] = [Window('five_hour', 2, NOW + 5000), Window('seven_day', 39, NOW + 3000)]
+        self.app.tick(apply=True, now=NOW)
+        self.app.api.profile_overrides['token-work'] = {'email': 'other@example.com', 'uuid': 'uuid-other'}
+        restarted = type(self.app)(self.app.config, self.app.state, self.app.live, self.app.vault, self.app.api)
+        restarted.writer_daemon = True
+
+        report = restarted.tick(apply=True, now=NOW + 541)
+
+        runtime = self.app.state.load('runtime')
+        self.assertEqual((report['target'], runtime['observed_at'], runtime['sampled_at']),
+                         (self.personal, NOW + 541, NOW + 541))
+        self.assertEqual(runtime['errors'], {self.work: 'authentication_needs_attention'})
+        self.assertEqual(runtime['usage'][self.personal]['checked_at'], NOW + 541)
+
     def test_a_pinned_account_authentication_error_does_not_select_the_other_account(self):
         from api import ApiError
         from unittest.mock import patch

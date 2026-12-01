@@ -169,6 +169,16 @@ class ServiceLoopTests(unittest.TestCase):
 
                 self.assertEqual(ticks, expected)
 
+    def test_rejected_preference_wakes_polling_to_report_it(self):
+        """설정에 없는 주소로 온 계정 고정 요청도 대기를 깨워, 다음 주기가 바로 preference_error를 남기게 한다(12-01 점검 S-073)."""
+        self.ticks.clear()
+        self.mac = Mac()
+
+        ticks = self.run_service(2, [(1002, self.write('preference', {'preferred': 'other@example.com',
+                                                                       'requested_at': 1002}))], delay=60)
+
+        self.assertEqual(ticks, [0, 2])
+
     def test_usage_request_reads_once_soon_but_preserves_retry_after(self):
         """대시보드의 지금 확인 요청은 대기를 깨워 한도를 바로 읽되, 서버가 정한 재시도 시각을 지키고 같은 요청으로 두 번 읽지 않는다."""
         for retry_after, expected in ((0, [0, 2, 62]), (1010, [0, 10, 70])):

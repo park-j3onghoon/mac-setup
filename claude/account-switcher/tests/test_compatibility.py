@@ -5,8 +5,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from compatibility import MARKERS, check
+from unittest.mock import patch
+
+from compatibility import CONTRACT, MARKERS, check
+from helpers import make_app
 from macos import KeychainError, NativeKeychain
+from service import Switcher
 from storage import SwitcherError
 
 
@@ -26,7 +30,7 @@ class CompatibilityTests(unittest.TestCase):
     def test_patch_upgrade_is_accepted_when_native_login_and_storage_contract_match(self):
         report = check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
         self.assertEqual(report['version'], '2.1.324')
-        self.assertEqual(report['credential_contract'], 'verified')
+        self.assertEqual(report['credential_contract'], CONTRACT)
 
     def test_actual_storage_contract_change_stops_before_auth_access(self):
         self.binary.write_bytes(b'unrecognized implementation')
@@ -51,9 +55,79 @@ class CompatibilityTests(unittest.TestCase):
         # then
         self.assertEqual((again, runner.call_count), (report, 0))
 
+    def test_binary_without_the_storage_write_lock_stops_before_auth_access(self):
+        """저장소 쓰기 잠금(.storage-write) 이름이 없는 Claude Code는 교체와 같은 순간의 쓰기를 막는 방식이 달라 멈춘다."""
+        self.binary.write_bytes(b'\0'.join(m for m in MARKERS if m != b'.storage-write'))
+
+        with self.assertRaises(SwitcherError):
+            check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
+
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_pass_checked_against_other_markers_is_checked_again(self):
+        """다른 표식 목록으로 통과한 결과(예: 이전 버전의 compatibility.json)는 같은 실행 파일이어도 다시 검사한다."""
+        report = check(str(self.binary), self.home, ('personal@example.com',), runner=self.runner)
+        runner = Mock(side_effect=[Mock(stdout='2.1.324 (Claude Code)\n'), Mock(stdout=json.dumps(
+            {'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'personal@example.com'}))])
+
+        check(str(self.binary), self.home, ('personal@example.com',), dict(report, credential_contract='verified'),
+              runner=runner)
+
+        self.assertEqual(runner.call_count, 2)
+
+    def test_missing_executable_names_its_path_and_does_not_halt(self):
+        """init이 기록한 실행 파일이 사라지면 원인 모를 호환성 실패(halt) 대신 그 경로와 고칠 명령을 알린다."""
+        from switcher import halts_keychain_work
+        missing = Path(self.tmp.name) / 'gone' / 'claude'
+
+        with self.assertRaises(SwitcherError) as raised:
+            check(str(missing), self.home, ('personal@example.com',), runner=self.runner)
+
+        self.assertIn(str(missing), str(raised.exception))
+        self.assertIn('init --refresh-executable', str(raised.exception))
+        self.assertFalse(halts_keychain_work(raised.exception, awake=lambda: True))
+        self.runner.assert_not_called()
+
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):
             check(str(self.binary), self.home, ('work@example.com',), runner=self.runner)
+
+
+class CompatibilityReuseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = make_app(tmp.name)
+        binary = Path(tmp.name) / 'claude'
+        binary.write_bytes(b'\0'.join(MARKERS))
+        self.parts = (dict(app.config, claude_executable=str(binary)), app.state, app.live, app.vault, app.api)
+
+    def test_failed_check_runs_again_only_after_the_binary_or_login_changes(self):
+        """같은 실행 파일과 로그인에서 실패한 호환성 검사는 다시 Claude CLI를 띄우지 않고, 로그인이 바뀌면 다시 검사한다."""
+        app = Switcher(*self.parts)
+        failure = SwitcherError('Installed Claude CLI cannot read the configured subscription login')
+        with patch('service.check_compatibility', side_effect=failure) as check:
+            for _ in range(3):
+                with self.assertRaises(SwitcherError):
+                    app.check_version()
+            calls = check.call_count
+            app.live.write_account(app.vault.read('work@example.com')['account'])
+            with self.assertRaises(SwitcherError):
+                app.check_version()
+
+        self.assertEqual((calls, check.call_count), (1, 2))
+
+    def test_passed_check_is_reused_by_a_new_process(self):
+        """통과한 검사 결과를 상태 파일에 남겨, 다시 뜬 서비스나 수동 명령은 같은 실행 파일이면 Claude CLI를 띄우지 않는다."""
+        runner = Mock(side_effect=[
+            Mock(stdout='2.1.333 (Claude Code)\n'),
+            Mock(stdout=json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'personal@example.com'}))])
+        with patch('compatibility.subprocess.run', runner):
+            Switcher(*self.parts).check_version()
+            restarted = Switcher(*self.parts)
+            restarted.check_version()
+
+        self.assertEqual((runner.call_count, restarted.compatibility['version']), (2, '2.1.333'))
 
 
 def hex_of(value):

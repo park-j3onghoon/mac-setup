@@ -78,9 +78,48 @@ class MetadataApi:
         return updated
 
 
+class FakeResponse:
+    def __init__(self, status=200, body=b'{}', headers=None, *, will_close=False, error=None):
+        self.status, self.body, self.headers = status, body, headers or {}
+        self.will_close, self.error = will_close, error
+
+    def read(self, size):
+        if self.error:
+            raise self.error
+        return self.body[:size]
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
+
+
+class FakeConnection:
+    """http.client.HTTPSConnection answering the given responses in order and recording each request."""
+
+    def __init__(self, *responses, connect_error=None):
+        self.responses, self.requests, self.connect_error = list(responses), [], connect_error
+        self.sock, self.closed = None, False
+
+    def connect(self):
+        if self.connect_error:
+            raise self.connect_error
+        self.sock = object()
+
+    def request(self, method, path, body=None, headers=None):
+        self.requests.append((method, path, body, headers))
+
+    def getresponse(self):
+        return self.responses.pop(0)
+
+    def close(self):
+        self.sock, self.closed = None, True
+
+
 class TestSwitcher(Switcher):
     def check_version(self, *, recovery_email=None):
         pass
+
+    def awake(self):
+        return True
 
 
 class FaultyLive(LiveClaude):

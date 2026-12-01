@@ -114,7 +114,8 @@ class BoundaryTests(unittest.TestCase):
         with patch('switcher.subprocess.run', side_effect=login), redirect_stdout(io.StringIO()):
             enroll(self.app, 'fallback')
 
-        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.fallback)
+        self.assertEqual(self.app.vault.read(self.fallback)['account']['emailAddress'], self.fallback)
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], self.primary)
 
     def test_restart_validates_native_layout_before_restoring_a_third_account(self):
         """브라우저의 제3 계정 상태에서 프로세스를 다시 시작해도 호환성 확인 뒤 A를 복원한다."""
@@ -258,9 +259,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_private_item_failure_outside_candidate_read_remains_retryable(self):
         """전환 트랜잭션을 읽을 때의 전용 보관소 장애도 네이티브 인증 잠금으로 기록하지 않는다."""
-        vault = Vault.__new__(Vault)
-        vault.namespace = 'fixture'
-        vault.keychain = Mock()
+        vault = Vault(Mock(), 'fixture')
         vault.keychain.read.side_effect = KeychainError('temporary saved item error')
         with self.assertRaises(SavedCredentialError) as failure:
             vault.read('__transaction__')

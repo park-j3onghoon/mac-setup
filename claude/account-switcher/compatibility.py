@@ -1,5 +1,6 @@
 """Validate the installed credential contract instead of pinning a patch version."""
 
+import hashlib
 import json
 import mmap
 from pathlib import Path
@@ -9,9 +10,11 @@ import subprocess
 from storage import SwitcherError, email_key
 
 
-MARKERS = (b'.oauth_refresh.lock', b'claudeAiOauth', b'mcpOAuth',
+MARKERS = (b'.oauth_refresh.lock', b'.storage-write', b'claudeAiOauth', b'mcpOAuth',
            b'find-generic-password', b'add-generic-password', b'api/oauth/usage',
            b'/v1/oauth/token')
+# A pass stands only for the markers it was checked against, also when a process reuses it.
+CONTRACT = hashlib.sha256(b'\0'.join(MARKERS)).hexdigest()[:16]
 # Running the check reads the login through Claude Code, so a failure may mean a prompt.
 FAILURE = 'Installed Claude credential compatibility check failed'
 
@@ -20,15 +23,26 @@ class IncompatibleLayout(SwitcherError):
     """The installed binary or configuration has a different credential contract."""
 
 
+def binary_identity(executable):
+    """The installed binary's path, device, inode, size and modification time; a reinstall changes it."""
+    path = Path(executable).resolve(strict=True)
+    info = path.stat()
+    return [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
 def check(executable, config_home, accounts, previous=None, runner=None):
     runner = subprocess.run if runner is None else runner
     if (Path(config_home) / '.config.json').exists():
         raise IncompatibleLayout('Legacy Claude config layout needs a separate compatibility check')
     try:
-        path = Path(executable).resolve(strict=True)
-        info = path.stat()
-        identity = [str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
-        if previous and previous.get('binary_identity') == identity:
+        identity = binary_identity(executable)
+    except FileNotFoundError:
+        raise SwitcherError(f'Claude Code executable not found: {executable}. Point the configuration at '
+                            'the installed one: switcher.py init --refresh-executable') from None
+    try:
+        path = Path(identity[0])
+        if (previous and previous.get('binary_identity') == identity
+                and previous.get('credential_contract') == CONTRACT):
             # The same binary reads the login the same way, and every tick still reads it through
             # /usr/bin/security (macos.NativeKeychain.read), which halts when it fails. Running
             # the CLI cost 0.17 s of CPU and 145 MB on every tick (2026-11-16).
@@ -46,7 +60,7 @@ def check(executable, config_home, accounts, previous=None, runner=None):
         if (status.get('loggedIn') is not True or status.get('authMethod') != 'claude.ai'
                 or email_key(status.get('email')) not in {email_key(email) for email in accounts}):
             raise SwitcherError('Installed Claude CLI cannot read the configured subscription login')
-        return {'version': version, 'binary_identity': identity, 'credential_contract': 'verified',
+        return {'version': version, 'binary_identity': identity, 'credential_contract': CONTRACT,
                 'native_login_read': 'ok', 'active': status['email']}
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SwitcherError(FAILURE) from None

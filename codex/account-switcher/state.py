@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from policy import DEFAULT_POLICY, UsageUnavailable, account_usage, utilization
-from switchcore.policy import poll_interval
+from switchcore.policy import LONGEST_POLL_SECONDS, poll_interval
 
 
 RUNTIME = Path.home() / ".codex-auto"
@@ -141,7 +141,11 @@ def poll_delay(accounts, active=None, now=None, *, history=None, policy=DEFAULT_
               for account in (accounts if history is None else history).values()
               for window in known_windows(account)
               if window.get("resets_at") and window["resets_at"] > now]
-    interval = poll_interval(policy, account_usage(accounts.get(active)))
+    known = {**(history or {}), **accounts}
+    readings = {name: account_usage(account) for name, account in known.items()
+                if 'used_percent' in account and 'observed_at' in account}
+    settled = active in accounts and policy.settled(list(known), active, readings, now)
+    interval = LONGEST_POLL_SECONDS if settled else poll_interval(policy, account_usage(accounts.get(active)))
     return max(1, min([interval, *future]))
 
 

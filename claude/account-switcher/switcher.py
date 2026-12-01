@@ -49,12 +49,16 @@ def parser():
     root.add_argument('--state-dir', type=Path, default=DEFAULT_STATE)
     commands = root.add_subparsers(dest='command', required=True)
     init = commands.add_parser('init', help='create non-secret local settings')
-    init.add_argument('--primary', required=True)
-    init.add_argument('--fallback', required=True)
+    init.add_argument('--primary')
+    init.add_argument('--fallback')
     init.add_argument('--threshold', type=float, default=90)
+    init.add_argument('--refresh-executable', action='store_true',
+                      help='find the Claude Code executable again and keep the rest of the settings')
     for name in ('status', 'doctor', 'authorize', 'service-install', 'service-uninstall',
                  'measure-once', 'measure-status', 'monitor-status', 'resume', 'restore-enrollment'):
         commands.add_parser(name)
+    commands.add_parser('migrate-vault-security',
+                        help='move the saved logins to /usr/bin/security items any Python can read')
     migration = commands.add_parser('migrate-vault')
     migration.add_argument('--from-state-dir', type=Path, required=True)
     monitor = commands.add_parser('monitor-start')
@@ -81,6 +85,16 @@ def initialize(args, state):
     executable = str(native) if native.is_file() else shutil.which('claude')
     if not executable:
         raise SwitcherError('Claude Code executable was not found')
+    if args.refresh_executable:
+        with state.lock(blocking=True):
+            config = state.load('config')
+            if not config:
+                raise SwitcherError('Run init with --primary and --fallback first')
+            state.save('config', dict(config, claude_executable=str(Path(executable).absolute())))
+        print('Updated the Claude Code executable. Restart the background service to use it.')
+        return
+    if not args.primary or not args.fallback:
+        raise SwitcherError('init needs --primary and --fallback')
     config = {'schema': 1, 'primary': email_key(args.primary), 'fallback': email_key(args.fallback),
               'threshold': args.threshold, 'poll_seconds': 60, 'settle_seconds': 45,
               'supported_version': AUDITED_VERSION,
@@ -120,7 +134,7 @@ def vault_namespace(state, previous_root=None):
             names = set(state.load('roster')) | {'__transaction__'}
             names.update(config[key] for key in ('primary', 'fallback') if key in config)
             def populated(namespace):
-                vault = Vault(keychain, namespace)
+                vault = Vault(keychain, namespace, security_store=security_store(state))
                 return any(vault.read(name) is not None for name in names)
             if saved and namespace != candidate and populated(namespace):
                 raise SwitcherError('Destination vault already contains enrolled credentials')
@@ -130,13 +144,50 @@ def vault_namespace(state, previous_root=None):
         return candidate
 
 
+def security_store(state):
+    """Whether migrate-vault-security moved the saved logins to /usr/bin/security items."""
+    return state.load('vault_store').get('store') == 'security'
+
+
+def migrate_vault_security(state):
+    """Copy every saved login to an item /usr/bin/security owns (Vault.SECURITY_SERVICE), then delete the
+    item the old Python owned. macOS may ask once per item here, with the operator present."""
+    with state.lock('daemon'), state.lock():
+        if security_store(state):
+            print('Saved logins already use /usr/bin/security items.')
+            return
+        config = state.load('config')
+        if not config:
+            raise SwitcherError('Run init first')
+        keychain = Keychain(True)
+        namespace = vault_namespace(state)
+        legacy = Vault(keychain, namespace)
+        moved = Vault(keychain, namespace, security_store=True)
+        copied = []
+        for name in dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'),
+                                   '__transaction__')):
+            value = legacy.read(name)
+            if value is not None:
+                moved.write(name, value)
+                copied.append(name)
+        state.save('vault_store', {'store': 'security', 'migrated_at': time.time()})
+        kept = []
+        for name in copied:
+            try:
+                legacy.delete(name)
+            except SavedCredentialError:
+                kept.append(name)
+    print(f'Moved {len(copied)} saved logins to /usr/bin/security items; the service reads only those now.'
+          + (f' Could not delete {len(kept)} old items; they are no longer read.' if kept else ''))
+
+
 def build(state, allow_interaction=False):
     # Imported here: status, resume and the other state commands need no HTTP or TLS modules.
     from api import Anthropic
     from service import Switcher
     config = state.load('config')
     namespace = vault_namespace(state)
-    vault = Vault(Keychain(allow_interaction), namespace)
+    vault = Vault(Keychain(allow_interaction), namespace, security_store=security_store(state))
     live = LiveClaude(config['config_home'], config['config_path'], vault)
     return Switcher(config, state, live, vault, Anthropic())
 
@@ -144,7 +195,6 @@ def build(state, allow_interaction=False):
 def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
-                      'last_report': state.load('last_report'),
                       'last_observation': state.load('last_observation'),
                       'halt': state.load('halt'),
                       'service_settings': state.load('service_settings'),
@@ -275,7 +325,10 @@ def set_aside(state, error):
 def save_running_health(app, name, report, log):
     """Only halted and blocked polls need a fresh observed_at (the dashboard compares it with its requests);
     a running record is written when it changes, and hourly for the monitoring review's period check."""
-    record = {'state': 'running', 'reason': report['reason'], 'threshold': app.config['threshold'],
+    # A response shape this code cannot read needs a code change, so it shows like a blocked service.
+    changed = 'schema_changed' in report['errors'].values()
+    record = {'state': 'blocked' if changed else 'running', 'reason': report['reason'],
+              'threshold': app.config['threshold'],
               'error_stages': report.get('error_stages', {}),
               'reauthentication_required': report.get('reauthentication_required', []),
               'compatibility': getattr(app, 'compatibility', {})}
@@ -445,8 +498,10 @@ def reading_requested(app, since):
 
 
 def requested_preference(app):
+    """The dashboard's preference with the request the service rejected, so a changed rejection also starts
+    the next poll."""
     try:
-        return app.preference()
+        return app.preference(), app.rejected_preference
     except SwitcherError:
         return None
 
@@ -536,6 +591,7 @@ def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, ha
 def run(app, apply):
     from concurrent.futures import ThreadPoolExecutor
     from measurement import Measurement
+    from service import config_warnings
     stopping = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopping.set())
@@ -555,11 +611,14 @@ def run(app, apply):
                 stream.truncate()
                 json.dump({'state_dir': str(app.state.root.resolve()), 'pid': os.getpid()}, stream)
         next_lock_cleanup = 0
+        warnings = config_warnings(app.config)
+        if warnings:
+            print(json.dumps({'config_warnings': warnings}), flush=True)
         app.state.save('service_settings' if apply else 'observer_settings', {
             'loaded_at': time.time(), 'threshold': app.config['threshold'],
             'mode': 'apply' if apply else 'observe',
             'poll_seconds': app.config['poll_seconds'],
-            'supported_version': app.config['supported_version']})
+            'supported_version': app.config['supported_version'], 'config_warnings': warnings})
         power = Wakefulness(system_awake)
         log, delay, requested, ticked_at = PollLog(), 0, requested_preference(app), time.time()
         while not stopping.is_set():
@@ -764,6 +823,8 @@ def run_state_command(args, state):
     elif args.command == 'migrate-vault':
         with state.lock('daemon'), state.lock():
             vault_namespace(state, args.from_state_dir)
+    elif args.command == 'migrate-vault-security':
+        migrate_vault_security(state)
     elif args.command == 'resume':
         # Clear a Keychain halt only after confirming `security find-generic-password` works.
         try:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,6 +9,16 @@ from unittest.mock import Mock, patch
 from helpers import NOW, make_app
 from storage import SwitcherError, read_json
 from switchcore.policy import StrictPriorityPolicy
+
+
+def rate_limited(usage, tokens, seconds):
+    """The fake usage call, answering HTTP 429 with this Retry-After for the given tokens."""
+    def call(oauth, now):
+        if oauth['accessToken'] in tokens:
+            from api import ApiError
+            raise ApiError('usage', 429, seconds)
+        return usage(oauth, now)
+    return call
 
 
 class ServiceTests(unittest.TestCase):
@@ -27,21 +38,52 @@ class ServiceTests(unittest.TestCase):
             self.app.tick(apply=True)
         self.assertEqual(self.app.vault.active_writes, 0)
 
+    def test_sleep_during_a_poll_dates_readings_by_their_answer_and_polls_again(self):
+        """조회 중 잠들면 사용량은 응답을 받은 시각으로 남기고, 그 주기 판단은 버린 뒤 깨어나자마자 다시 조회한다."""
+        clock = [NOW]
+        usage = self.app.api.usage
+
+        def sleepy_usage(oauth, now):
+            if oauth['accessToken'] == 'token-personal':
+                clock[0] += 1000
+            return usage(oauth, now)
+
+        self.app.api.usage = sleepy_usage
+        with patch('service.time.time', side_effect=lambda: clock[0]):
+            report = self.app.tick(apply=True)
+            delay = self.app.next_delay(clock[0])
+
+        self.assertEqual((report['reason'], report['switched']), ('slept_during_poll', False))
+        self.assertEqual(self.app.state.load('runtime')['usage']['personal@example.com']['checked_at'], NOW + 1000)
+        self.assertEqual(delay, 2)
+
+    def test_rate_limit_deadline_counts_from_the_answer_after_a_sleep(self):
+        """잠든 사이 끝난 조회의 Retry-After 기한은 응답을 받은 시각부터 센다."""
+        from api import ApiError
+        clock = [NOW]
+
+        def limited_after_sleep(oauth, now):
+            clock[0] += 1000
+            raise ApiError('usage', 429, 30)
+
+        self.app.api.usage = limited_after_sleep
+        with patch('service.time.time', side_effect=lambda: clock[0]):
+            self.app.tick(apply=True)
+
+        self.assertEqual(self.app.state.load('api_backoff')['personal@example.com']['usage'], NOW + 1030)
+
     def test_commit_rechecks_capacity_after_waiting_for_claude_lock(self):
         """정상 사용량을 읽었어도 잠금 대기 중 오래되면 인증 쓰기 전에 재검사한다."""
         clock = [NOW]
-        locked = self.app.live.locked
-        calls = [0]
+        locked = self.app.live.locked_for_write
 
         @contextmanager
         def delayed_lock():
-            calls[0] += 1
-            if calls[0] == 3:
-                clock[0] += 120
+            clock[0] += 120
             with locked():
                 yield
 
-        with patch.object(self.app.live, 'locked', delayed_lock), \
+        with patch.object(self.app.live, 'locked_for_write', delayed_lock), \
                 patch('service.time.time', side_effect=lambda: clock[0]):
             with self.assertRaisesRegex(SwitcherError, 'capacity'):
                 self.app.tick(apply=True)
@@ -150,6 +192,29 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(report['switched'])
         self.assertEqual(app.state.load('runtime')['active'], 'work@example.com')
 
+    def test_preferred_address_matches_regardless_of_letter_case(self):
+        """대시보드가 대소문자를 달리 적은 주소로 계정을 고정해도 설정의 같은 계정으로 알아본다."""
+        app = self.app
+        app.state.save('preference', {'preferred': 'Work@Example.com', 'requested_at': NOW, 'immediate': True})
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['switched']), ('work@example.com', True))
+        self.assertEqual(app.state.load('runtime')['preference_at'], NOW)
+
+    def test_unrecognized_preferred_account_is_reported_in_runtime(self):
+        """설정에 없는 주소로 계정 고정을 요청하면 이전 선택을 계속 쓰되 그 요청을 runtime.json의 preference_error로 알린다."""
+        app = self.app
+        app.state.save('preference', {'preferred': 'other@example.com', 'requested_at': NOW, 'immediate': True})
+
+        app.tick(apply=True, now=NOW)
+        error = app.state.load('runtime')['preference_error']
+        app.state.save('preference', {'preferred': None, 'requested_at': NOW + 1, 'immediate': True})
+        app.tick(apply=True, now=NOW + 1)
+
+        self.assertEqual(error, {'preferred': 'other@example.com', 'requested_at': NOW})
+        self.assertIsNone(app.state.load('runtime')['preference_error'])
+
     def test_dashboard_pin_holds_the_selected_account_at_its_limit(self):
         """개인 ID 고정은 한도에 닿아도 다른 계정을 선택하지 않는다."""
         app = self.app
@@ -170,6 +235,235 @@ class ServiceTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.app = make_app(self.directory.name)
+
+    def test_emptied_login_is_replaced_by_the_other_saved_account(self):
+        """Claude Code가 갱신을 거절당해 기본 로그인의 접근 토큰을 비우면, 다른 계정이 이번 주기에 여유가 확인될 때 그 저장 로그인을 넣는다."""
+        app = self.app
+        saved = app.vault.read('personal@example.com')
+        app.vault.active['claudeAiOauth'] = dict(saved['oauth'], accessToken='')
+        app.api.percent['token-personal'] = 10
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'active_reauthentication_required', True))
+        self.assertEqual(app.vault.active['claudeAiOauth'], app.vault.read('work@example.com')['oauth'])
+        self.assertEqual(app.vault.active['mcpOAuth'], {'keep': 'independent-connector-secret'})
+        self.assertEqual(app.vault.read('personal@example.com'), saved)
+
+    def test_emptied_login_without_another_account_is_reported(self):
+        """비운 로그인을 대신할 계정이 없으면(고정이나 한도) 주기를 실패로 끝내지 않고 그 상태를 남긴다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        app.api.percent['token-work'] = 99
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['switched']), (None, False))
+        self.assertEqual(report['errors']['personal@example.com'], 'login_empty')
+        self.assertEqual(app.state.load('runtime')['reauthentication_required'], ['personal@example.com'])
+        self.assertEqual(app.vault.active_writes, 0)
+
+    def test_expired_other_login_is_renewed_while_the_active_login_is_empty(self):
+        """비운 기본 로그인에는 다른 계정과 겹칠 토큰이 없으니, 만료된 다른 계정 저장 로그인을 갱신해 그 계정으로 넘긴다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((app.api.refreshes, report['switched']), (1, True))
+        self.assertEqual(app.vault.active['claudeAiOauth']['refreshToken'], 'rotated-refresh-token')
+
+    def test_interrupted_replacement_of_an_emptied_login_is_recovered(self):
+        """비운 로그인을 바꾸다 프로세스가 죽어도 다음 실행이 교체를 마무리한다."""
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='')
+        app.vault.crash_after_write = True
+        with self.assertRaises(KeyboardInterrupt):
+            app.tick(apply=True, now=NOW)
+
+        app.recover()
+
+        self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
+        self.assertIsNone(app.vault.read('__transaction__'))
+
+    def test_transient_refresh_conflict_is_not_reported_as_a_login_problem(self):
+        """Claude Code가 활성 토큰을 갱신해 둔 채 확인을 못 하면 비활성 계정 갱신은 다음 주기로 미룰 뿐, 재로그인이 필요한 오류로 남기지 않는다."""
+        from api import ApiError
+        app = self.app
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], accessToken='token-native')
+        profile = app.api.profile
+
+        def offline_for_the_native_token(oauth):
+            if oauth['accessToken'] == 'token-native':
+                raise ApiError('profile')
+            return profile(oauth)
+
+        app.api.profile = offline_for_the_native_token
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['errors'], {'personal@example.com': 'metadata_unavailable',
+                                            'work@example.com': 'inactive_token_needs_refresh'})
+        self.assertEqual(app.api.refreshes, 0)
+
+    def test_limits_this_code_does_not_know_are_named_in_runtime(self):
+        """사용량 응답에 처음 보는 한도가 있으면 계정별로 그 이름을 runtime.json에 남긴다."""
+        from switchcore.quota import Usage, Window
+        app = self.app
+        usage = app.api.usage
+
+        def with_new_limit(oauth, now):
+            reading = usage(oauth, now)
+            if oauth['accessToken'] == 'token-work':
+                return Usage(reading.checked_at, (*reading.windows, Window('monthly_scoped:{}', 10, None)))
+            return reading
+
+        app.api.usage = with_new_limit
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.state.load('runtime')['unrecognized_quota_windows'],
+                         {'work@example.com': ['monthly_scoped:{}']})
+
+    def test_swap_holds_claude_storage_write_lock_from_read_to_write(self):
+        """계정 교체는 Claude Code 2.1.333의 저장소 쓰기 잠금(.storage-write.lock)을 로그인을 읽을 때부터 쓸 때까지 잡아, 같은 순간의 MCP 인증 저장과 덮어쓰지 않는다."""
+        app = self.app
+        lock = Path(app.live.home) / '.storage-write.lock'
+        held = []
+        write_active = app.vault.write_active
+
+        def record(value):
+            held.append(lock.is_dir())
+            write_active(value)
+
+        app.vault.write_active = record
+
+        self.assertTrue(app.tick(apply=True, now=NOW)['switched'])
+        self.assertEqual(held, [True])
+        self.assertFalse(lock.exists())
+
+    def test_swap_waits_for_claude_storage_write(self):
+        """Claude Code가 저장소 쓰기 잠금을 쥐고 있으면 교체하지 않고 다음 주기에 다시 시도한다."""
+        from storage import RetryLater
+        app = self.app
+        (Path(app.live.home) / '.storage-write.lock').mkdir()
+
+        with patch('storage.time.sleep'), patch('storage.time.monotonic', side_effect=range(100)):
+            with self.assertRaisesRegex(RetryLater, 'storage-write'):
+                app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.vault.active_writes, 0)
+
+    def test_blocked_active_account_switches_to_the_other_one_past_the_threshold(self):
+        """두 계정이 모두 기준 이상이어도 지금 계정이 100%로 막혔고 다른 계정은 막히지 않았으면 실제로 그 계정으로 바꾼다."""
+        app = self.app
+        app.api.percent.update({'token-personal': 100, 'token-work': 96})
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'active_blocked', True))
+        self.assertEqual(app.live.read()[1]['emailAddress'], 'work@example.com')
+
+    def test_login_nearing_its_absolute_expiry_is_announced(self):
+        """저장 로그인의 refresh token 절대 만료(refreshTokenExpiresAt)가 사흘 안이면 runtime.json에 미리 알리고, 값이 없으면 알리지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['refreshTokenExpiresAt'] = (NOW + 86400) * 1000
+        app.vault.write('work@example.com', saved)
+
+        app.tick(apply=True, now=NOW)
+        first = app.state.load('runtime')['login_expires_soon']
+        app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(first, {'work@example.com': NOW + 86400})
+        self.assertEqual(app.state.load('runtime')['login_expires_soon'], {'work@example.com': NOW + 86400})
+
+    def test_verified_login_is_read_once_per_poll(self):
+        """지금 로그인의 신원이 이미 확인돼 있으면 주기마다 로그인을 한 번만 읽고 그 잠금 안에서 저장본까지 맞춘다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], expiresAt=(NOW + 9 * 3600) * 1000)
+        read = app.live.read
+        app.live.read = Mock(side_effect=read)
+
+        app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(app.live.read.call_count, 1)
+        self.assertEqual(app.vault.read('personal@example.com')['oauth']['expiresAt'], (NOW + 9 * 3600) * 1000)
+
+    def test_unchanged_claude_config_is_not_parsed_again(self):
+        """~/.claude.json 바이트가 지난 읽기와 같으면 다시 파싱하지 않는다(291KB, 잠금 안에서 읽는다)."""
+        app = self.app
+        app.live.read()
+
+        with patch('storage.json.loads', side_effect=AssertionError('parsed again')):
+            _, account = app.live.read()
+
+        self.assertEqual(account['emailAddress'], 'personal@example.com')
+
+    def test_runtime_records_each_decision_without_a_second_report_file(self):
+        """주기의 결정 이유와 교체 여부는 runtime.json에만 남기고, 같은 내용을 담던 last_report.json은 쓰지 않는다."""
+        app = self.app
+        first = app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
+
+        second = app.tick(apply=True, now=NOW + 1)
+
+        runtime = app.state.load('runtime')
+        self.assertEqual((first['reason'], first['switched']), ('fallback_available', True))
+        self.assertEqual((runtime['reason'], runtime['switched']), (second['reason'], False))
+        self.assertEqual(second['reason'], 'waiting_for_credential_cache')
+        self.assertFalse((app.state.root / 'last_report.json').exists())
+
+    def test_switching_tick_marks_runtime_as_switched(self):
+        """계정을 바꾼 주기는 runtime.json에 바꿨다고 남긴다."""
+        report = self.app.tick(apply=True, now=NOW)
+
+        runtime = self.app.state.load('runtime')
+        self.assertEqual((runtime['reason'], runtime['switched'], runtime['active']),
+                         (report['reason'], True, 'work@example.com'))
+
+    def test_dark_wake_defers_the_inactive_token_refresh(self):
+        """다크 웨이크에서는 갱신 요청이 응답 전에 끊겨 재로그인이 필요해질 수 있어, 만료된 비활성 계정 토큰을 완전히 깬 뒤에 갱신한다."""
+        app = self.app
+        app.api.percent['token-personal'] = 10
+        saved = app.vault.read('work@example.com')
+        saved['oauth']['expiresAt'] = (NOW - 1) * 1000
+        app.vault.write('work@example.com', saved)
+        app.awake = lambda: False
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.api.refreshes, 0)
+        self.assertEqual(report['errors']['work@example.com'], 'inactive_token_needs_refresh')
+        self.assertNotIn('rotation_pending', app.vault.read('work@example.com'))
+        app.awake = lambda: True
+        app.tick(apply=True, now=NOW + 60)
+        self.assertEqual(app.api.refreshes, 1)
+
+    def test_dark_wake_defers_the_switch_until_a_full_wake(self):
+        """다크 웨이크에서는 넘길 계정이 있어도 바꾸지 않고, 완전히 깬 뒤 다음 주기에 바꾼다."""
+        app = self.app
+        app.awake = lambda: False
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['target'], report['reason'], report['switched']),
+                         ('work@example.com', 'waiting_for_full_wake', False))
+        self.assertEqual(app.vault.active_writes, 0)
+        app.awake = lambda: True
+        self.assertTrue(app.tick(apply=True, now=NOW + 60)['switched'])
 
     def test_profile_backoff_survives_the_next_tick(self):
         from api import ApiError
@@ -387,9 +681,11 @@ class ServiceTests(unittest.TestCase):
         app = self.app
         app.api.profile_overrides['token-work'] = {
             'email': 'other@example.com', 'uuid': 'other'}
-        # when & then
-        with self.assertRaises(SwitcherError):
-            app.tick(apply=True, now=NOW)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual((report['switched'], report['errors']['work@example.com']),
+                         (False, 'authentication_needs_attention'))
         self.assertEqual(app.vault.active_writes, 0)
 
     def test_native_refresh_during_preflight_prevents_overwrite(self):
@@ -450,7 +746,7 @@ class ServiceTests(unittest.TestCase):
         app.tick(apply=True, now=NOW)
         app.api.percent['token-personal'] = 0
         # when
-        report = app.tick(apply=True, now=NOW + 46)
+        report = app.tick(apply=True, now=NOW + 601)
         # then
         self.assertTrue(report['switched'])
         self.assertEqual(read_json(app.live.config)['oauthAccount']['emailAddress'],
@@ -462,6 +758,7 @@ class ServiceTests(unittest.TestCase):
         app = self.app
         app.tick(apply=True, now=NOW)
         app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
         # when
         report = app.tick(apply=True, now=NOW + 1)
         # then
@@ -479,6 +776,24 @@ class ServiceTests(unittest.TestCase):
         # then
         self.assertEqual(delay, 12)
 
+    def test_unreadable_account_past_its_reset_is_retried_soon_only_once(self):
+        """읽지 못하는 계정의 마지막 사용량에 지난 초기화가 있으면, 그 초기화 뒤 한 번 읽어 본 다음에는 정상 간격으로 돌아간다."""
+        app = self.app
+        later = NOW + 86400
+        for sampled_at, expected in ((NOW - 100, 60), (NOW, 540)):
+            with self.subTest(sampled_at=sampled_at):
+                app.state.save('runtime', {
+                    'active': 'work@example.com', 'sampled_at': sampled_at,
+                    'errors': {'personal@example.com': 'http_400'},
+                    'usage': {'work@example.com': {'checked_at': sampled_at,
+                                                   'windows': [{'percent': 20, 'resets_at': later}]},
+                              'personal@example.com': {'checked_at': NOW - 7 * 3600, 'stale': True,
+                                                       'windows': [{'percent': 90, 'resets_at': NOW - 10}]}}})
+
+                delay = app.next_delay(NOW)
+
+                self.assertEqual(delay, expected)
+
     def test_poll_interval_uses_the_active_account_usage(self):
         """다음 조회 시각은 지금 쓰는 계정의 사용률로 정한다. 쓰지 않는 계정이 기준에 가까워도 앞당기지 않는다."""
         # given
@@ -491,6 +806,161 @@ class ServiceTests(unittest.TestCase):
         delay = app.next_delay(NOW)
         # then
         self.assertEqual(delay, 540)
+
+    def test_inactive_account_is_read_only_when_due(self):
+        """쉬는 계정은 결정에 필요하지 않으면 마지막 조회를 쓰고, 그 조회가 540초 넘었거나 초기화가 지났거나 대시보드가 지금 확인을 요청했을 때 다시 읽는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.api.usage = Mock(wraps=app.api.usage)
+        app.tick(apply=True, now=NOW)
+
+        def read_tokens(at):
+            app.api.usage.reset_mock()
+            app.tick(apply=True, now=at)
+            return sorted(call.args[0]['accessToken'] for call in app.api.usage.call_args_list)
+
+        self.assertEqual(read_tokens(NOW + 60), ['token-personal'])
+        self.assertEqual(app.state.load('runtime')['usage']['work@example.com']['checked_at'], NOW)
+        self.assertEqual(read_tokens(NOW + 541), ['token-personal', 'token-work'])
+        app.state.save('usage_request', {'requested_at': NOW + 600})
+        self.assertEqual(read_tokens(NOW + 601), ['token-personal', 'token-work'])
+
+    def test_failed_fresh_read_never_switches_on_the_last_reading(self):
+        """넘어갈 수 있어 새로 읽은 쉬는 계정 조회가 실패하면, 90초 안의 지난 조회가 있어도 그 값으로 바꾸지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 95
+        app.api.usage = rate_limited(app.api.usage, {'token-work'}, 30)
+
+        report = app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched'], report['errors']),
+                         (None, False, {'work@example.com': 'http_429'}))
+
+    def test_inactive_account_is_read_again_once_its_window_resets(self):
+        """쉬는 계정의 마지막 조회에 있던 창이 초기화되면 540초 전이라도 다시 읽는다."""
+        from switchcore.quota import Usage, Window
+        app = self.app
+        app.api.usage = Mock(side_effect=lambda oauth, now: Usage(now, (Window('five_hour', 20, now + 100),
+                                                                        Window('seven_day', 10, now + 86400))))
+        app.tick(apply=True, now=NOW)
+        app.api.usage.reset_mock()
+
+        app.tick(apply=True, now=NOW + 101)
+
+        self.assertEqual(app.api.usage.call_count, 2)
+
+    def test_inactive_account_is_read_when_the_rule_may_move_to_it(self):
+        """지금 계정이 기준에 닿아 쉬는 계정으로 넘어갈 수 있으면 그 주기에 쉬는 계정을 새로 읽어 바로 넘긴다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 95
+
+        report = app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched']), ('work@example.com', True))
+        self.assertEqual(app.state.load('runtime')['usage']['work@example.com']['checked_at'], NOW + 60)
+
+    def test_polls_wait_the_longest_interval_while_no_switch_can_happen(self):
+        """계정 고정 중이거나, 다른 계정이 막혔거나 재로그인이 필요해 넘길 곳이 없으면 가장 긴 간격으로 조회한다."""
+        def pinned(app):
+            app.state.save('preference', {'preferred': 'personal@example.com', 'requested_at': NOW})
+
+        def other_blocked(app):
+            app.api.percent['token-work'] = 100
+
+        def other_needs_login(app):
+            saved = app.vault.read('work@example.com')
+            saved['rotation_pending'] = hashlib.sha256(saved['oauth']['refreshToken'].encode()).hexdigest()
+            app.vault.write('work@example.com', saved)
+
+        for case in (pinned, other_blocked, other_needs_login):
+            with self.subTest(case=case.__name__), tempfile.TemporaryDirectory() as folder:
+                app = make_app(folder)
+                app.api.percent['token-personal'] = 97
+                case(app)
+
+                app.tick(apply=True, now=NOW)
+
+                self.assertEqual(app.next_delay(NOW), 540)
+
+    def test_accounts_past_the_threshold_keep_short_polls_while_one_could_take_over(self):
+        """두 계정이 기준 이상이어도 다른 계정이 막히지 않았으면 지금 계정이 막히는 때를 잡도록 짧은 간격을 유지한다."""
+        app = self.app
+        app.api.percent.update({'token-personal': 97, 'token-work': 96})
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.next_delay(NOW), 60)
+
+    def test_error_codes_tell_a_self_imposed_wait_and_a_changed_response_apart(self):
+        """스스로 기다린 조회는 backoff_wait, 읽을 수 없는 응답 형식은 schema_changed로 남겨 서버 429와 연결 실패와 구분한다."""
+        from api import SchemaChanged
+        app = self.app
+        app.state.save('api_backoff', {'work@example.com': {'usage': NOW + 30}})
+        usage = app.api.usage
+
+        def changed_shape(oauth, now):
+            if oauth['accessToken'] == 'token-personal':
+                raise SchemaChanged('usage schema')
+            return usage(oauth, now)
+
+        app.api.usage = changed_shape
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['errors'], {'personal@example.com': 'schema_changed',
+                                            'work@example.com': 'backoff_wait'})
+
+    def test_clock_set_back_does_not_stretch_a_rate_limit_wait(self):
+        """시계를 되돌려도 저장한 조회 제한 기한은 받은 Retry-After보다 길게 기다리지 않는다."""
+        app = self.app
+        usage = app.api.usage
+        app.api.usage = rate_limited(usage, {'token-personal', 'token-work'}, 30)
+        app.tick(apply=True, now=NOW)
+        app.api.usage = usage
+
+        report = app.tick(apply=True, now=NOW - 7200)
+
+        self.assertEqual(report['errors'], {})
+        self.assertLessEqual(app.next_delay(NOW - 7200), 540)
+
+    def test_clock_set_back_does_not_stretch_the_credential_cache_wait(self):
+        """시계를 되돌려도 교체 뒤 인증 캐시 대기(settle)는 설정한 45초보다 길게 이어지지 않는다."""
+        app = self.app
+        app.tick(apply=True, now=NOW)
+        app.api.percent['token-personal'] = 0
+        app.state.save('usage_request', {'requested_at': NOW + 1})
+
+        report = app.tick(apply=True, now=NOW - 3600)
+
+        self.assertEqual((report['target'], report['switched']), ('personal@example.com', True))
+
+    def test_one_rate_limited_account_does_not_pull_the_next_poll_forward(self):
+        """한 계정만 조회 제한(Retry-After)을 받아도 백그라운드 조회는 정상 간격보다 앞당기지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.api.usage = rate_limited(app.api.usage, {'token-work'}, 30)
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.next_delay(NOW), 540)
+
+    def test_dashboard_request_is_retried_right_after_the_rate_limit(self):
+        """처리하지 못한 대시보드 즉시 요청은 정상 간격이 아니라 조회 제한 기한 직후 다시 시도한다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.state.save('preference', {'preferred': 'work@example.com', 'requested_at': NOW, 'immediate': True})
+        app.api.usage = rate_limited(app.api.usage, {'token-personal', 'token-work'}, 30)
+
+        # The spacing after repeated 429s (P-001) is tested on its own; here only Retry-After sets the wait.
+        with patch.object(type(app), 'rate_limit_spacing', return_value=0):
+            report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['reason'], 'pinned_account_unverified')
+        self.assertAlmostEqual(app.next_delay(NOW), 30, delta=1)
 
     def test_metadata_rate_limit_is_backed_off(self):
         """조회 서버의 제한 응답은 계정 한도 소진으로 오해하지 않는다."""

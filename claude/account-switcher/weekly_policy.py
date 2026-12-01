@@ -22,13 +22,14 @@ class EarliestResetPolicy(PriorityPolicy):
     reserve_points = 8
 
     def choose(self, order, active, readings, now):
+        # The order may come from an account's earlier reading: its weekly reset moves once a week, and
+        # PriorityPolicy.choose below still needs a verified reading of the account it picks.
         weekly = {}
         for account in order:
             usage = readings.get(account)
-            if usage is None or not self.verified(usage, now):
-                return Decision(None, 'weekly_unverified')
-            window = next((w for w in usage.windows if w.name == 'seven_day'), None)
-            if window is None or window.resets_at is None or window.resets_at <= now:
+            window = next((w for w in usage.windows if w.name == 'seven_day'), None) if usage else None
+            if (window is None or window.percent is None or window.resets_at is None
+                    or window.resets_at <= now):
                 return Decision(None, 'weekly_unverified')
             weekly[account] = window
 

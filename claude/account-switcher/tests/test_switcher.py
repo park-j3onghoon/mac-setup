@@ -1,17 +1,18 @@
 import contextlib
 import io
 import subprocess
+from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from compatibility import FAILURE
-from helpers import NOW, make_app
-from macos import KeychainError, NativeKeychain, system_awake
+from helpers import NOW, MemoryVault, make_app
+from macos import KeychainError, NativeKeychain, SavedCredentialDenied, system_awake
 from storage import SwitcherError
 from refresh import switch_pending
-from switcher import HALT_POLL_SECONDS, halts_keychain_work, run_state_command, tick_once
+from switcher import HALT_POLL_SECONDS, halts_keychain_work, run_state_command, security_store, tick_once
 
 
 class KeychainHaltRuleTests(unittest.TestCase):
@@ -144,6 +145,56 @@ class KeychainHaltServiceTests(unittest.TestCase):
         run_state_command(SimpleNamespace(command='resume'), self.app.state)
         # then
         self.assertEqual(self.app.state.load('halt'), {})
+
+    def test_changed_usage_response_shape_shows_the_service_as_blocked(self):
+        """사용량 응답 형식이 바뀌면 주기 결과는 기록하되, 코드를 고쳐야 하는 문제라 서비스 상태를 blocked로 알린다."""
+        self.app.tick = Mock(return_value={'active': 'personal@example.com', 'target': None, 'switched': False,
+                                           'reason': 'primary_unverified', 'observed_at': NOW,
+                                           'errors': {'personal@example.com': 'schema_changed'}})
+        self.app.next_delay = Mock(return_value=60)
+
+        tick_once(self.app, True, None)
+
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'blocked')
+
+    def test_denied_saved_logins_block_without_halting(self):
+        """Python이 바뀌어 보관본을 거부당하면 승인창 위험이 없어 halt하지 않고, 재승인이 필요한 오류로 따로 남긴 채 다시 시도한다."""
+        self.app.tick = Mock(side_effect=SavedCredentialDenied('run switcher.py migrate-vault-security'))
+
+        _, delay, _ = tick_once(self.app, True, None)
+
+        health = self.app.state.load('switcher_health')
+        self.assertEqual((health['state'], health['error_type'], delay), ('blocked', 'SavedCredentialDenied', 60))
+        self.assertFalse(self.app.state.load('halt'))
+
+    def test_commands_that_need_the_service_stopped_say_so(self):
+        """서비스가 도는 동안 measure-once, migrate-vault, migrate-vault-security는 서비스를 먼저 멈추라고 알린다."""
+        from storage import LockBusy
+        from switcher import run_app_command
+        commands = ((run_app_command, SimpleNamespace(command='measure-once')),
+                    (run_state_command, SimpleNamespace(command='migrate-vault', from_state_dir=Path('/old'))),
+                    (run_state_command, SimpleNamespace(command='migrate-vault-security')))
+        with self.app.state.lock('daemon'):
+            for run_command, args in commands:
+                with self.subTest(command=args.command), self.assertRaises(LockBusy) as raised:
+                    run_command(args, self.app.state, *(() if run_command is run_state_command else (self.app,)))
+
+                self.assertIn('stop the background service first', str(raised.exception))
+
+    def test_vault_migration_moves_saved_logins_to_security_items(self):
+        """migrate-vault-security는 보관본을 /usr/bin/security 항목으로 옮기고 옛 항목을 지우며, 그 뒤로는 새 항목만 쓴다."""
+        state = self.app.state
+        state.save('config', self.app.config)
+        legacy, moved = MemoryVault(), MemoryVault()
+        legacy.values = {email: self.app.vault.read(email) for email in self.app.accounts}
+        expected, moved.values = dict(legacy.values), {}
+
+        with patch('switcher.Keychain'), patch('switcher.Vault', side_effect=lambda keychain, namespace,
+                                                    security_store=False: moved if security_store else legacy):
+            run_state_command(SimpleNamespace(command='migrate-vault-security'), state)
+
+        self.assertEqual((moved.values, legacy.values), (expected, {}))
+        self.assertTrue(security_store(state))
 
 
 class RecordSwitchTests(unittest.TestCase):

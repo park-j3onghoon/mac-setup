@@ -75,7 +75,7 @@ class AuthStabilityTests(unittest.TestCase):
         self.app.api.profile = Mock(side_effect=ApiError('profile', 429, 800))
         with self.assertRaises(ApiError):
             self.app.verify_identity(self.app.vault.read(self.primary), NOW)
-        reading = self.app.read_usage(self.primary, self.app.vault.read(self.primary)['oauth'], NOW)
+        reading = self.app.read_usage(self.primary, self.app.vault.read(self.primary)['oauth'], lambda: NOW)
         self.assertTrue(PriorityPolicy(95, 60).verified(reading, NOW))
 
     def test_read_only_tick_does_not_set_writer_heartbeat(self):
@@ -103,9 +103,53 @@ class AuthStabilityTests(unittest.TestCase):
         self.assertNotIn('policy', self.app.config)
         validate_config(self.app.config)
         validate_config(dict(self.app.config, policy='strict-priority', terminal='cmux'))
-        for key, name in (('policy', 'rules.py:Mine'), ('terminal', 'tmux')):
-            with self.subTest(key=key), self.assertRaises(SwitcherError):
-                validate_config(dict(self.app.config, **{key: name}))
+        with self.assertRaises(SwitcherError):
+            validate_config(dict(self.app.config, policy='rules.py:Mine'))
+
+    def test_hook_only_terminal_setting_warns_without_stopping_the_service(self):
+        """서비스가 쓰지 않는 terminal 값이 틀리면 서비스는 그대로 시작하고, 시작 기록에 경고를 남긴다(훅은 config_error를 남긴다)."""
+        config = dict(self.app.config, terminal='tmux')
+        app = type(self.app)(config, self.state, self.app.live, self.app.vault, self.app.api)
+        stop = Mock()
+        stop.is_set.return_value = True
+
+        with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            switcher.run(app, True)
+
+        self.assertEqual(self.state.load('service_settings')['config_warnings'],
+                         ['Invalid switcher setting: terminal=tmux (choose from: cmux)'])
+        self.assertIn('config_warnings', output.getvalue())
+
+    def test_init_can_refresh_only_the_claude_executable(self):
+        """init --refresh-executable은 기존 설정에서 Claude 실행 파일 경로만 다시 찾아 고친다."""
+        self.state.save('config', dict(self.app.config, claude_executable='/gone/claude'))
+        (self.root / '.local/bin').mkdir(parents=True)
+        (self.root / '.local/bin/claude').write_text('')
+        args = switcher.parser().parse_args(['init', '--refresh-executable'])
+
+        with patch('switcher.Path.home', return_value=self.root), contextlib.redirect_stdout(io.StringIO()):
+            switcher.initialize(args, self.state)
+
+        self.assertEqual(self.state.load('config'),
+                         dict(self.app.config, claude_executable=str(self.root / '.local/bin/claude')))
+
+    def test_configured_address_with_capitals_matches_the_login(self):
+        """init에 대문자가 섞인 주소를 넣어도 설정에는 소문자로 남고, 같은 계정의 로그인을 설정 밖으로 보지 않는다."""
+        args = switcher.parser().parse_args(['init', '--primary', 'Personal@Example.com',
+                                             '--fallback', 'work@example.com', '--threshold', '95'])
+        state = State(self.root / 'fresh-state')
+        with patch('switcher.Path.home', return_value=self.root), \
+                patch('switcher.shutil.which', return_value=str(self.root / 'claude')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            switcher.initialize(args, state)
+        mixed = type(self.app)(dict(self.app.config, primary='Personal@example.com'), self.state, self.app.live,
+                               self.app.vault, self.app.api)
+
+        report = mixed.tick(apply=False, now=NOW)
+
+        self.assertEqual(state.load('config')['primary'], 'personal@example.com')
+        self.assertEqual(report['active'], 'Personal@example.com')
 
     def test_mixed_case_domain_uses_existing_saved_account_keys(self):
         actual = self.app.live.read()[1]
@@ -364,6 +408,41 @@ class AuthStabilityTests(unittest.TestCase):
         self.state.save('runtime', {'active': self.primary, 'usage': {self.primary: {
             'checked_at': NOW - 1, 'windows': [{'percent': 10, 'resets_at': NOW}]}}})
         self.assertLessEqual(self.app.next_delay(NOW), 60)
+
+    def test_inactive_refresh_request_is_sent_outside_claude_locks(self):
+        """비활성 계정 갱신 요청은 Claude 잠금 밖에서 보내 그동안 Claude 세션의 갱신과 설정 저장을 막지 않고, 보내기 전에 rotation_pending을 남긴다."""
+        refresh = self.app.api.refresh
+        seen = []
+
+        def observe(oauth, now):
+            seen.append(((self.app.live.home / '.oauth_refresh.lock').exists(),
+                         'rotation_pending' in self.app.vault.read(self.fallback)))
+            return refresh(oauth, now)
+
+        self.app.api.refresh = observe
+
+        renewed = self.app.refresh_inactive(self.fallback, self.app.vault.read(self.fallback), NOW)
+
+        self.assertEqual(seen, [(False, True)])
+        self.assertEqual(self.app.vault.read(self.fallback), renewed)
+
+    def test_busy_later_claude_lock_lets_the_earlier_ones_go_while_waiting(self):
+        """뒤 잠금이 잠깐 바쁘면 앞 잠금을 놓고 몇 ms 간격부터 늘려 가며 다시 잡아, 그동안 Claude가 앞 잠금을 기다리지 않게 한다."""
+        busy = Path(str(self.app.live.config) + '.lock')
+        busy.mkdir()
+        first = self.app.live.home / '.oauth_refresh.lock'
+        pauses, held = [], []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            held.append(first.exists())
+            if len(pauses) == 3:
+                busy.rmdir()
+
+        with patch('storage.time.sleep', side_effect=sleep), self.app.live.locked():
+            inside = first.is_dir()
+
+        self.assertEqual((pauses, held, inside), ([0.005, 0.01, 0.02], [False] * 3, True))
 
     def test_released_native_lock_acquired_in_same_call(self):
         path = self.root / '.native.lock'

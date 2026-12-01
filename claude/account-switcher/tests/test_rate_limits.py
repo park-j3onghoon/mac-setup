@@ -47,9 +47,10 @@ class UsageRateLimitTests(unittest.TestCase):
         spaced = self.waits(NOW + 120)
         self.app.tick(apply=True, now=NOW + 600)
 
+        # Only the account in use is read every poll (12-01 P-004); the quiet one keeps its record until read.
+        read = self.app.state.load('runtime')['active']
         self.assertEqual(set(spaced.values()), {120})
-        self.assertEqual(self.app.state.load('api_backoff')[self.app.config['primary']],
-                         {'usage': NOW + 240})
+        self.assertEqual(self.app.state.load('api_backoff')[read], {'usage': NOW + 240, 'usage_since': NOW + 120})
 
     def test_longer_retry_after_still_wins(self):
         """서버가 정한 Retry-After가 늘린 대기보다 길면 그 시각까지 기다린다."""
