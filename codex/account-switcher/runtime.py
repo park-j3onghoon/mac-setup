@@ -14,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -377,8 +378,10 @@ class Runtime:
         # The company config locks logins to the company workspace; the shared server must also
         # accept the personal workspace. A terminal attached to it does not enforce the lock
         # (both measured on 0.168.0, 2026-11-13).
+        # 감독의 Background 우선순위를 물려받지 않게 normal_priority.py가 같은 PID로 서버를 exec한다.
         self.process = subprocess.Popen(
-            [str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
+            [sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")),
+             str(server_binary), "app-server", "-c", 'forced_chatgpt_workspace_id=""',
              "--listen", "unix://" + str(self.socket)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=dict(os.environ, CODEX_HOME=str(self.home)),

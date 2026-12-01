@@ -232,13 +232,56 @@ finally:
             self.assertEqual((home / "config.toml").read_text(), "model = 'company'\n")
 
     def test_company_workspace_lock_is_lifted_only_on_the_shared_server(self):
+        """공유 서버만 회사 워크스페이스 잠금을 풀고, 감독의 백그라운드 우선순위를 벗어나 일반 우선순위로 뜬다."""
         runtime = Runtime({}, home=Path("/auto"), binary=Path(sys.executable))
         with patch("runtime.prepare_home"), patch("runtime.subprocess.Popen") as popen, \
              patch.object(Path, "exists", return_value=False):
             popen.return_value.poll.return_value = 1
             with self.assertRaises(UsageUnavailable):
                 runtime.start()
-        self.assertEqual(popen.call_args.args[0][1:4], ["app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+        self.assertEqual(popen.call_args.args[0][:7], [
+            sys.executable, "-I", str(Path(__file__).with_name("normal_priority.py")), str(Path(sys.executable).resolve()),
+            "app-server", "-c", 'forced_chatgpt_workspace_id=""'])
+
+
+# launchd의 ProcessType Background처럼 프로세스 종류를 DAEMON_BACKGROUND로 주고 같은 PID로 exec한다.
+LAUNCHD_BACKGROUND = '''
+import ctypes, os, sys
+libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+attributes = ctypes.c_void_p()
+libc.posix_spawnattr_init(ctypes.byref(attributes))
+libc.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(0x0040))
+libc.posix_spawnattr_setprocesstype_np(ctypes.byref(attributes), 0x0500)
+argv = (ctypes.c_char_p * len(sys.argv))(*map(os.fsencode, sys.argv[1:]), None)
+error = libc.posix_spawn(None, os.fsencode(sys.argv[1]), None, ctypes.byref(attributes), argv, None)
+raise OSError(error, os.strerror(error))
+'''
+# 감독 자리에서 공유 서버 자리의 셸을 띄워 「Popen PID, 셸 PID, 셸 PRI, 셸이 띄운 명령의 PRI」를 출력한다.
+SUPERVISOR_STAND_IN = '''
+import subprocess, sys
+command = 'echo $$; /bin/ps -o pri= -p $$; /bin/sh -c "/bin/ps -o pri= -p \\\\$\\\\$"'
+server = subprocess.Popen([sys.executable, '-I', sys.argv[1], '/bin/sh', '-c', command],
+                          stdout=subprocess.PIPE, text=True)
+print(server.pid, *server.stdout.read().split())
+server.wait()
+'''
+
+
+class ServerPriorityTest(unittest.TestCase):
+    def test_server_and_its_commands_leave_the_background_priority_of_the_supervisor(self):
+        """감독이 백그라운드 우선순위(PRI 4)여도 공유 서버는 같은 PID로 일반 우선순위(PRI 31)가 되고 그 서버가 띄운 명령도 따른다."""
+        helper = str(Path(__file__).with_name("normal_priority.py"))
+        parents = {"launchd Background": [sys.executable, "-I", "-c", LAUNCHD_BACKGROUND, sys.executable],
+                   "taskpolicy -b": ["/usr/sbin/taskpolicy", "-b", sys.executable]}
+        for name, parent in parents.items():
+            with self.subTest(parent=name):
+                result = subprocess.run([*parent, "-I", "-c", SUPERVISOR_STAND_IN, helper],
+                                        capture_output=True, text=True, timeout=20, check=True)
+
+                popen_pid, server_pid, server_priority, command_priority = result.stdout.split()
+
+                self.assertEqual(popen_pid, server_pid)
+                self.assertEqual((server_priority, command_priority), ("31", "31"))
 
 
 class PackagedRuntimeTest(unittest.TestCase):
