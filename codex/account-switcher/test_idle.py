@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import base
 from idle import ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
+from runtime import Runtime
 
 
 # 계정 전환과 무관한 시험의 중계기가 보는 전환 표시. 이 경로에는 파일이 생기지 않는다.
@@ -966,6 +967,23 @@ class SwitchGateTest(unittest.TestCase):
         with patch('idle.time.monotonic', return_value=time.monotonic() + base.SWITCH_HOLD_SECONDS):
             self.proxy.release_held()
 
+        self.assertEqual(self.forwarded(), [start])
+
+    def test_a_switch_waiting_on_slow_server_requests_holds_new_turns_until_it_ends(self):
+        """감독의 전환이 로그인, 사용량 확인, 계정 확인에서 각각 30초 제한까지 기다려도 터미널 중계기는 그동안 새
+        turn/start를 붙잡고 있다가 전환이 끝나면 보낸다."""
+        supervisor = Runtime({}, home=self.gate.parent)
+        start = {'id': 1, 'method': 'turn/start', 'params': {'threadId': 'thread', 'input': []}}
+
+        with supervisor.hold_new_turns():
+            self.admit(start)
+            with patch('idle.time.time', return_value=time.time() + 90), \
+                    patch('idle.time.monotonic', return_value=time.monotonic() + 90):
+                self.proxy.release_held()
+            during_switch = self.forwarded()
+        self.proxy.release_held()
+
+        self.assertEqual(during_switch, [])
         self.assertEqual(self.forwarded(), [start])
 
     def test_without_a_mark_a_new_turn_goes_to_the_server_at_once(self):

@@ -21,8 +21,11 @@ DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 # 감독이 공유 서버의 계정을 바꾸는 동안 그 서버의 중계기가 터미널의 새 모델 호출을 붙잡게 하는 표시 파일.
 # 공유 소켓과 같은 폴더에 두고 {"pid": 쓴 감독, "expires_at": 만료 시각(epoch 초)}을 담는다.
 SWITCH_GATE = "switch-gate.json"
-# 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초).
-SWITCH_HOLD_SECONDS = 10
+# 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초). 전환은 보통 1초 안에 끝나고 감독이 표시를 지우면
+# 바로 풀린다. 이 값은 감독이 답 없는 서버를 기다리는 전환 전체를 덮는다: 유휴 재확인 2초, 로그인과 사용량·계정 확인
+# 각 30초, 실패하면 되돌리기의 계정 읽기 세 번과 로그인 각 30초, 이전 계정 토큰(다른 조회가 쥔 잠금 최대 40초와
+# 갱신 8초)까지 약 262초다(12-01 계산).
+SWITCH_HOLD_SECONDS = 300
 # macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
 # p_starttime(struct timeval)이다.
 KERN_PROC_PID = (1, 14, 1)
