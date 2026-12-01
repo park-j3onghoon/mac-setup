@@ -7,6 +7,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -91,6 +92,37 @@ class DoctorTests(unittest.TestCase):
 
                 self.assertEqual(code, 1)
                 self.assertEqual(report['interpreters'], {missing: 'missing', kept: 'ok'})
+
+    def test_profile_that_cannot_answer_now_is_not_reported_as_unregistered(self):
+        """조회 제한(429), 연결 실패, 만료된 보관 토큰(401)은 등록 실패가 아니라 확인 불가로 보이고 다른 종료 코드(75)를 쓴다."""
+        token = self.app.vault.read(self.app.config['fallback'])['oauth']['accessToken']
+        profile = self.app.api.profile
+        for error in (ApiError('profile', 429, 300), ApiError('profile'), ApiError('profile', 401, 0)):
+            with self.subTest(status=error.status):
+                self.app._verified_identities = {}
+                self.app.state.save('api_backoff', {})
+                self.app.api.profile = lambda oauth: (_ for _ in ()).throw(error) if oauth['accessToken'] == token \
+                    else profile(oauth)
+
+                code, report = self.doctor()
+
+                self.assertEqual(code, 75)
+                self.assertEqual(report['registered'], {self.app.config['primary']: True,
+                                                        self.app.config['fallback']: None})
+                self.assertIn(f'http_{error.status}' if error.status else 'metadata_unavailable',
+                              report['unverified'][self.app.config['fallback']])
+
+    def test_saved_backoff_is_reported_without_asking_the_server(self):
+        """서비스가 남긴 profile 조회 제한 기한이 남아 있으면 서버에 묻지 않고 남은 시간과 함께 확인 불가로 보인다."""
+        fallback = self.app.config['fallback']
+        self.app.state.save('api_backoff', {fallback: {'profile': time.time() + 600}})
+        self.app.api.profile = Mock(wraps=self.app.api.profile)
+
+        code, report = self.doctor()
+
+        self.assertEqual(code, 75)
+        self.assertEqual(self.app.api.profile.call_count, 1)
+        self.assertRegex(report['unverified'][fallback], r'^http_429, retry in (59\d|600) s$')
 
     def test_python_installed_on_request_passes(self):
         """직접 설치로 표시된 Python을 쓰면 doctor가 통과한다."""

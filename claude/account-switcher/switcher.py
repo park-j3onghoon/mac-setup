@@ -44,6 +44,7 @@ HALT_POLL_SECONDS = 300
 DEFAULT_STATE = Path(__file__).resolve().parents[2] / 'private/claude/account-switcher'
 ENROLL_SECONDS = 300
 OPERATION_WAIT_SECONDS = 30
+EX_TEMPFAIL = 75  # sysexits.h: a temporary failure; retrying later may succeed
 LOG_BYTES = 1024 * 1024
 RATE_LIMIT_JITTER = .1
 HEALTH_REFRESH_SECONDS = 3600
@@ -807,13 +808,16 @@ def capture_new_login(app, expected):
 
 
 def doctor(app):
+    """Exit 0 when everything is verified, 1 when something is broken and EX_TEMPFAIL (75) when only
+    the profile server could not answer now (429, network, a saved token that expired meanwhile)."""
     app.check_version()
     blob, account = app.live.read()
+    unverified = {}
     try:
         if app.account_key(account['emailAddress']) not in app.accounts:
             raise SwitcherError('Active account is outside the roster')
-        app.verify_identity({'oauth': blob['claudeAiOauth'], 'account': account})
-        live_verified = True
+        live_verified = owner_verified(app, {'oauth': blob['claudeAiOauth'], 'account': account},
+                                       account['emailAddress'], unverified)
     except (SwitcherError, KeychainError, ValueError):
         live_verified = False
     registered = {}
@@ -827,17 +831,30 @@ def doctor(app):
             if (app.account_key(bundle['account'].get('emailAddress')) != email
                     or not bundle['account'].get('accountUuid') or not refresh_generation(bundle)):
                 raise SwitcherError('Incomplete saved credential')
-            app.verify_identity(bundle)
+            registered[email] = owner_verified(app, bundle, email, unverified)
         except (SwitcherError, KeychainError, ValueError):
             registered[email] = False
-        else:
-            registered[email] = True
     interpreters = {path: interpreter_status(path) for path in service_interpreters(app)}
     print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
                       'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered,
-                      'interpreters': interpreters}, indent=2))
-    healthy = live_verified and all(registered.values()) and set(interpreters.values()) <= {'ok'}
-    return 0 if healthy else 1
+                      'unverified': unverified, 'interpreters': interpreters}, indent=2))
+    checks = [live_verified, *registered.values()]
+    if False in checks or set(interpreters.values()) - {'ok'}:
+        return 1
+    return EX_TEMPFAIL if None in checks else 0
+
+
+def owner_verified(app, bundle, email, unverified):
+    """True when the profile server confirms the token's owner; None, with the reason in `unverified`,
+    when it cannot answer now. A broken or foreign token still raises."""
+    try:
+        app.verify_identity(bundle)
+    except ApiError as error:
+        unverified[email] = f'http_{error.status}' if error.status else 'metadata_unavailable'
+        if error.retry_after:
+            unverified[email] += f', retry in {math.ceil(error.retry_after)} s'
+        return None
+    return True
 
 
 def service_interpreters(app):
