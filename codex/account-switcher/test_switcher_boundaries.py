@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import account_launch
 import launcher
 from policy import UsageUnavailable
 import profiles
@@ -88,10 +89,10 @@ class SwitcherBoundaryTest(unittest.TestCase):
 
     def register(self, *names):
         with (
-            patch.object(launcher, 'RUNTIME', self.home),
+            patch.object(account_launch, 'RUNTIME', self.home),
             patch.object(launcher, 'raise_file_limit'),
-            patch.object(launcher, 'load_settings', return_value=profiles.DEFAULT_SETTINGS),
-            patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'requested'}),
+            patch.object(account_launch, 'load_settings', return_value=profiles.DEFAULT_SETTINGS),
+            patch.object(account_launch, 'credentials', return_value={'chatgptAccountId': 'requested'}),
         ):
             for name in names:
                 self.assertEqual(launcher.main(['--account-register', name]), 0)
@@ -242,16 +243,16 @@ class SwitcherBoundaryTest(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(launcher, 'credentials', side_effect=lambda home: {'chatgptAccountId': home.name}),
-            patch.object(launcher, 'load_settings', return_value=replace(profiles.DEFAULT_SETTINGS, homes=homes)),
-            patch.object(launcher, 'RUNTIME', self.home),
+            patch.object(account_launch, 'credentials', side_effect=lambda home: {'chatgptAccountId': home.name}),
+            patch.object(account_launch, 'load_settings', return_value=replace(profiles.DEFAULT_SETTINGS, homes=homes)),
+            patch.object(account_launch, 'RUNTIME', self.home),
             patch.object(launcher, 'raise_file_limit'),
-            patch.object(launcher, 'load', side_effect=read),
-            patch.object(launcher, 'direct_usages', side_effect=direct) as fallback,
+            patch.object(account_launch, 'load', side_effect=read),
+            patch.object(account_launch, 'direct_usages', side_effect=direct) as fallback,
             patch.object(
-                launcher, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
+                account_launch, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
             ),
-            patch.object(launcher, 'wait_for_save', side_effect=lambda *_: sleep(.2)),
+            patch.object(account_launch, 'wait_for_save', side_effect=lambda *_: sleep(.2)),
             patch.object(service, 'running', side_effect=lambda s: s.get('status') == 'ready'),
             patch.object(launcher.os, 'execve') as exe,
             redirect_stderr(StringIO()),
@@ -299,12 +300,12 @@ class SwitcherBoundaryTest(unittest.TestCase):
     def test_stopped_status_does_not_report_ready_or_waiting(self):
         buf = StringIO()
         with (
-            patch.object(launcher, 'load', return_value={'status': 'ready', 'desired': 'company'}),
+            patch.object(account_launch, 'load', return_value={'status': 'ready', 'desired': 'company'}),
             patch.object(service, 'running', return_value=False),
-            patch.object(launcher, 'read_snapshot', return_value=self.accounts['company']),
+            patch.object(account_launch, 'read_snapshot', return_value=self.accounts['company']),
             redirect_stdout(buf),
         ):
-            launcher.show_status()
+            account_launch.show_status()
         self.assertIn('service: stopped', buf.getvalue())
         self.assertNotIn('waiting for active work', buf.getvalue())
 
@@ -314,14 +315,14 @@ class SwitcherBoundaryTest(unittest.TestCase):
         cached.touch()
         cached.chmod(0o700)
         with (
-            patch.object(launcher, 'RUNTIME', self.home),
-            patch.object(launcher, 'BINARY', self.home / 'gone'),
-            patch.object(launcher, 'server_version', return_value='1.2'),
+            patch.object(account_launch, 'RUNTIME', self.home),
+            patch.object(account_launch, 'BINARY', self.home / 'gone'),
+            patch.object(account_launch, 'server_version', return_value='1.2'),
         ):
-            self.assertEqual(launcher.terminal_command(self.home / 'auto.sock')[0], str(cached))
+            self.assertEqual(account_launch.terminal_command(self.home / 'auto.sock')[0], str(cached))
 
     def test_direct_launcher_import_avoids_proxy_and_mask_tables(self):
-        code = "import launcher,sys,unix_ws; assert 'idle' not in sys.modules; assert unix_ws.xor_table.cache_info().currsize==0"
+        code = "import launcher,account_launch,sys,unix_ws; assert 'idle' not in sys.modules; assert unix_ws.xor_table.cache_info().currsize==0"
         subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent, check=True)
 
     def test_unmodified_cache_avoids_hash_and_same_size_edit_is_repaired(self):

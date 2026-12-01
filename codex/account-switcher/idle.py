@@ -21,8 +21,7 @@ import threading
 import time
 import uuid
 
-from policy import UsageUnavailable
-from state import DRAIN_REPORT, save
+from base import DRAIN_REPORT, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, peer_process, save
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -36,11 +35,17 @@ READ_METHODS = {"thread/read", "thread/turns/list", "thread/items/list", "thread
 # Cold resume restores the model and reasoning settings from the thread's persisted history.
 MODEL_OVERRIDES = {"model", "model_provider", "model_reasoning_effort"}
 GLOBAL_TRANSITIONS = {"account/login/start", "account/logout"}
+# 0.172.0 ClientRequest 가운데 모델 호출을 새로 시작하는 요청(응답이나 알림으로 새 턴이나 모델 출력이 온다).
+# 감독이 계정을 바꾸는 동안 서버에 닿으면 그 호출이 바뀐 인증에 끊길 수 있다.
+MODEL_REQUESTS = {"turn/start", "review/start", "thread/queue/start", "thread/compact/start", "thread/sample",
+                  "thread/prediction/request", "thread/guardianReview", "thread/realtime/start"}
+# 감독의 전환 표시가 사라졌는지 붙잡은 메시지가 있는 동안 다시 보는 간격(초).
+SWITCH_CHECK_SECONDS = .05
 WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
 STATUS_TOUCH_SECONDS = 6 * 3600
 SOURCE_REVISION = hashlib.sha256(b''.join(
-    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py')
+    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py', 'base.py')
 )).hexdigest()
 DIFF_HEADER = re.compile(br'^\s*\{\s*"method"\s*:\s*"turn/diff/updated"\s*,\s*"params"\s*:\s*\{'
                          br'\s*"threadId"\s*:\s*"([\w.-]{1,128})"\s*,'
@@ -504,8 +509,11 @@ class Proxy:
     request_limit = 4096
     request_byte_limit = 256 << 20
 
-    def __init__(self, client, upstream, delay):
+    def __init__(self, client, upstream, delay, gate):
         self.client, self.upstream = client, upstream
+        self.gate = gate
+        self.held = deque()
+        self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
         self.events = ForwardQueue()
         self.pending = {}
@@ -694,12 +702,16 @@ class Proxy:
                     if owner_exited():
                         break
                     next_owner_check = time.monotonic() + 1
+                if self.held:
+                    self.release_held()
                 wake_at = min(next_check, self.next_wake_check or next_check)
+                timeout = max(0, wake_at - time.monotonic())
                 try:
-                    event = self.events.get(timeout=max(0, wake_at - time.monotonic()))
+                    event = self.events.get(timeout=min(timeout, SWITCH_CHECK_SECONDS) if self.held else timeout)
                 except queue.Empty:
-                    self.inspect_idle()
-                    next_check = time.monotonic() + 1
+                    if time.monotonic() >= wake_at:
+                        self.inspect_idle()
+                        next_check = time.monotonic() + 1
                     continue
                 side, payload = event[:2]
                 if side == 'maintenance':
@@ -715,7 +727,7 @@ class Proxy:
                     break
                 message = event[2]
                 if side == "client":
-                    self.forward_client(message, payload)
+                    self.admit_client(message, payload)
                 else:
                     self.forward_server(message, payload)
                 if self.wakeups or time.monotonic() >= next_check:
@@ -953,7 +965,7 @@ class Proxy:
                     'code': -32600, 'message': 'Could not resume the idle thread. Retry submission.',
                 }}).encode())
             else:
-                self.forward_client(message, payload)
+                self.admit_client(message, payload)
 
     def close(self):
         self.stopped.set()
@@ -969,6 +981,23 @@ class Proxy:
                     or owner in self.uncertain_unsubscribes.values()
                     or any(method == 'thread/unsubscribe' and params.get('threadId') == owner
                            for method, params in self.client_requests.values()))
+
+    def admit_client(self, message, payload):
+        """감독이 계정을 바꾸는 동안 온 모델 호출 요청과 그 뒤의 터미널 메시지는 받은 순서대로 붙잡는다."""
+        if self.held:
+            self.held.append((message, payload))
+        elif message.get('method') in MODEL_REQUESTS and is_switching_accounts(self.gate):
+            self.held_since = time.monotonic()
+            self.held.append((message, payload))
+        else:
+            self.forward_client(message, payload)
+
+    def release_held(self):
+        if time.monotonic() - self.held_since < SWITCH_HOLD_SECONDS and is_switching_accounts(self.gate):
+            return
+        held, self.held = self.held, deque()
+        for message, payload in held:
+            self.forward_client(message, payload)
 
     def forward_client(self, message, payload):
         method, params = message.get("method"), message.get("params") or {}
@@ -1218,10 +1247,20 @@ class Proxy:
         self.request_bytes -= self.request_sizes.pop((side, request_id), 0)
 
 
-def peer_process(connection):
-    # runtime brings profiles, rpc and concurrent.futures into every proxy; only a drain report needs it.
-    from runtime import peer_process as verified_peer
-    return verified_peer(connection)
+def is_switching_accounts(gate):
+    """새 모델 호출 요청마다 부르므로 표시가 없을 때는 파일을 한 번 여는 것으로 끝낸다."""
+    try:
+        mark = json.loads(gate.read_bytes())
+    except FileNotFoundError:
+        return False
+    if mark['expires_at'] <= time.time():
+        return False
+    try:
+        os.kill(mark['pid'], 0)
+    except (ProcessLookupError, PermissionError):
+        # 표시를 쓴 감독이 끝났다. 그 pid를 다른 사용자의 프로세스가 다시 쓰면 PermissionError다.
+        return False
+    return True
 
 
 def remove_stale_proxies(base):
@@ -1344,7 +1383,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                               connected_at=time.time())
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
-                Proxy(client, server, delay).run(owner_exited)
+                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE)).run(owner_exited)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass

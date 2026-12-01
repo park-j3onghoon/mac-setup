@@ -12,6 +12,7 @@ from profiles import Profile
 from rpc import RpcNotSent
 from runtime import Runtime
 from state import load, poll_delay, record
+from test_idle import NO_SWITCH
 from test_rpc import connect
 
 
@@ -90,7 +91,7 @@ class RecoveryContract(unittest.TestCase):
     def test_large_diff_routes_without_decoding_or_modifying_the_payload(self):
         payload = json.dumps({'method': 'turn/diff/updated',
                               'params': {'threadId': 'one', 'diff': 'x"y\\z' * 20000}}).encode()
-        proxy = Proxy(Mock(), Mock(), 60)
+        proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
         with patch('idle.json.loads', side_effect=AssertionError('decoded large diff')):
             proxy.receive('server', payload)
         side, forwarded, tag = proxy.events.get_nowait()
@@ -114,7 +115,7 @@ class RecoveryContract(unittest.TestCase):
 
     def test_long_conversation_resume_reply_is_routed_from_its_first_fields(self):
         """긴 대화의 resume 응답은 본문을 해석하지 않고 라우팅해 원문 그대로 전달하고, 그 대화는 보존한다."""
-        proxy = Proxy(Mock(), Mock(), 60)
+        proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
         request = {'id': 7, 'method': 'thread/resume', 'params': {'threadId': 'long'}}
         proxy.forward_client(routing(request, 'client'), json.dumps(request).encode())
         turns = [{'id': f'turn-{n}', 'items': [{'type': 'agentMessage', 'text': 'x' * 2000}]} for n in range(200)]
@@ -132,7 +133,7 @@ class RecoveryContract(unittest.TestCase):
 
     def test_large_command_output_event_is_routed_from_its_first_fields(self):
         """큰 명령 출력이 든 item/completed도 앞부분의 method와 threadId만 읽어 라우팅한다."""
-        proxy = Proxy(Mock(), Mock(), 60)
+        proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
         payload = json.dumps({'method': 'item/completed', 'params': {'threadId': 'one', 'turnId': 't', 'item': {
             'type': 'commandExecution', 'aggregatedOutput': 'line\n' * 50000}}}, separators=(',', ':')).encode()
 
@@ -144,7 +145,7 @@ class RecoveryContract(unittest.TestCase):
         self.assertIs(forwarded, payload)
 
     def test_explicit_empty_environment_and_late_resume(self):
-        proxy = Proxy(Mock(), Mock(), 60)
+        proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
         def send(side, message):
             getattr(proxy, 'forward_' + side)(routing(message, side), json.dumps(message).encode())
         result = {'thread': {'id': 'one', 'ephemeral': False}}

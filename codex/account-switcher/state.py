@@ -7,17 +7,13 @@ import math
 import os
 from pathlib import Path
 import select
-import tempfile
 import time
 
-from policy import (DEFAULT_POLICY, UsageUnavailable, account_usage, limit_buckets, limit_windows,
-                    percent_available, utilization)
+from base import RUNTIME, STATE_FILE, UsageUnavailable, save
+from policy import DEFAULT_POLICY, account_usage, limit_buckets, limit_windows, percent_available, utilization
 from switchcore.policy import LONGEST_POLL_SECONDS, poll_interval
 
 
-RUNTIME = Path.home() / ".codex-auto"
-STATE_FILE = RUNTIME / "account-switcher.json"
-DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 # 관리자가 지출 한도 차단을 풀었는지는 이 간격으로만 다시 본다.
 SPENDING_BLOCK_RECHECK_SECONDS = 1800
 _cache = {}
@@ -255,28 +251,3 @@ def read_checkpoint(path):
     if not isinstance(value, dict):
         raise UsageUnavailable(f"Invalid checkpoint {Path(path).name}")
     return value
-
-
-def save(value, path=STATE_FILE, *, durable=False):
-    path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-{os.getpid()}-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-            if durable and hasattr(fcntl, 'F_FULLFSYNC'):
-                fcntl.fcntl(stream.fileno(), fcntl.F_FULLFSYNC)
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-            if durable and hasattr(fcntl, 'F_FULLFSYNC'):
-                fcntl.fcntl(directory, fcntl.F_FULLFSYNC)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)

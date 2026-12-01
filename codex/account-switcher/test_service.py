@@ -140,7 +140,7 @@ class ServiceTest(unittest.TestCase):
 
     def test_commands_that_do_not_register_the_service_skip_plistlib(self):
         """서비스를 등록하지 않는 exec, 상태 명령, 감독 시작은 plist 모듈을 불러오지 않는다."""
-        code = "import sys, launcher, service, supervisor; assert 'plistlib' not in sys.modules, 'plistlib'"
+        code = "import sys, launcher, account_launch, service, supervisor; assert 'plistlib' not in sys.modules, 'plistlib'"
         subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent, check=True)
 
     def installed(self, home):

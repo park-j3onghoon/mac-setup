@@ -3,6 +3,7 @@
 import math
 import time
 
+from base import UsageUnavailable
 from switchcore.policy import POLICIES
 from switchcore.quota import Usage, Window
 
@@ -11,10 +12,6 @@ DEFAULT_THRESHOLD = 90
 SHORTEST_POLL = 60
 DEFAULT_POLICY_NAME = "strict-priority"
 DEFAULT_POLICY = POLICIES[DEFAULT_POLICY_NAME](DEFAULT_THRESHOLD, SHORTEST_POLL)
-
-
-class UsageUnavailable(ValueError):
-    pass
 
 
 def limit_buckets(result):

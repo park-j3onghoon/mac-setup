@@ -1,13 +1,21 @@
 import json
+import os
+from pathlib import Path
 import queue
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+import base
 from idle import ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
-import state
+
+
+# 계정 전환과 무관한 시험의 중계기가 보는 전환 표시. 이 경로에는 파일이 생기지 않는다.
+NO_SWITCH = Path('/nonexistent') / base.SWITCH_GATE
 
 
 class Transport:
@@ -317,7 +325,7 @@ class ProxyTest(unittest.TestCase):
 
     def setUp(self):
         self.client, self.server = Mock(), Mock()
-        self.proxy = Proxy(self.client, self.server, delay=10)
+        self.proxy = Proxy(self.client, self.server, 10, NO_SWITCH)
         self.proxy.idle.track({"thread": {"id": "thread", "ephemeral": False}}, {}, now=0)
 
     def send_client(self, message):
@@ -376,13 +384,13 @@ class ProxyTest(unittest.TestCase):
                 self.send_client({"id": request_id, "method": "turn/start", "params": {"threadId": "thread"}})
                 self.send_server(dict(rejection, id=request_id))
 
-        save.assert_called_once_with({"pid": 20, "pid_start": "fixture", "observed_at": 1000}, state.DRAIN_REPORT)
+        save.assert_called_once_with({"pid": 20, "pid_start": "fixture", "observed_at": 1000}, base.DRAIN_REPORT)
         self.assertEqual(json.loads(self.client.send.call_args.args[0]), dict(rejection, id=8))
 
     def test_user_request_is_forwarded_while_idle_query_has_no_reply(self):
         """idle RPC가 응답하지 않아도 사용자 요청은 즉시 전달한다."""
         client, server = Transport(), Transport()
-        proxy = Proxy(client, server, 0)
+        proxy = Proxy(client, server, 0, NO_SWITCH)
         proxy.initialized = True
         proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 0)
         worker = threading.Thread(target=proxy.run, daemon=True)
@@ -404,7 +412,7 @@ class ProxyTest(unittest.TestCase):
     def test_forwarding_parses_each_payload_only_once(self):
         """원문 bytes를 보존하며 전달용 메시지를 한 번만 파싱한다."""
         client, server = Transport(), Transport()
-        proxy = Proxy(client, server, 900)
+        proxy = Proxy(client, server, 900, NO_SWITCH)
         payload = b'{"method":"fixture","params":{"data":"unchanged"}}'
         with patch('idle.json.loads', wraps=json.loads) as decode:
             worker = threading.Thread(target=proxy.run, daemon=True)
@@ -502,7 +510,7 @@ class ProxyTest(unittest.TestCase):
     def test_only_disabled_goals_are_treated_as_empty(self):
         for detail, expected in [('goals feature is disabled', True), ('storage error', False)]:
             with self.subTest(detail=detail):
-                proxy = Proxy(Mock(), Mock(), 1)
+                proxy = Proxy(Mock(), Mock(), 1, NO_SWITCH)
                 proxy.initialized = True
                 proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 0)
                 server = Server()
@@ -631,7 +639,7 @@ class ProxyTest(unittest.TestCase):
     def test_quiet_terminal_retries_a_scheduled_resume_without_waiting_for_the_next_tick(self):
         """다른 트래픽이 없어도 예약한 resume 재시도를 1초 점검까지 미루지 않는다."""
         client, server = Transport(), Transport()
-        proxy = Proxy(client, server, 900)
+        proxy = Proxy(client, server, 900, NO_SWITCH)
         proxy.initialized = True
         proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 0)
         proxy.idle.preserve('thread')
@@ -834,7 +842,7 @@ class ProxyTest(unittest.TestCase):
     def test_known_child_wake_keeps_the_live_forwarder_responsive(self):
         """자식 resume 응답이 없어도 실제 전달 루프는 다른 대화의 입력을 전달한다."""
         client, server = Transport(), Transport()
-        proxy = Proxy(client, server, 900)
+        proxy = Proxy(client, server, 900, NO_SWITCH)
         proxy.initialized = True
         proxy.idle.track({'thread': {'id': 'child', 'ephemeral': False,
                                     'parentThreadId': 'parent'}}, {}, 0)
@@ -893,6 +901,88 @@ class ProxyTest(unittest.TestCase):
 
         self.assertEqual(self.proxy.events.get_nowait(), ("server", None))
         self.assertTrue(self.proxy.events.empty())
+
+
+class SwitchGateTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.gate = Path(folder.name) / base.SWITCH_GATE
+        self.client, self.server = Mock(), Mock()
+        self.proxy = Proxy(self.client, self.server, 10, self.gate)
+
+    def mark_switch(self, pid, expires_at):
+        base.save({'pid': pid, 'expires_at': expires_at}, self.gate)
+
+    def admit(self, message):
+        self.proxy.admit_client(message, json.dumps(message).encode())
+
+    def forwarded(self):
+        return [json.loads(call.args[0]) for call in self.server.send.call_args_list]
+
+    def test_new_turn_and_later_messages_wait_for_the_switch_and_keep_their_order(self):
+        """감독이 계정을 바꾸는 동안 온 turn/start와 그 뒤 터미널 메시지는 서버로 보내지 않다가 표시가 사라지면 받은 순서대로
+        보낸다. 그동안 서버 메시지는 터미널로 간다."""
+        self.mark_switch(os.getpid(), time.time() + 10)
+        start = {'id': 1, 'method': 'turn/start', 'params': {'threadId': 'thread', 'input': []}}
+        read = {'id': 2, 'method': 'thread/read', 'params': {'threadId': 'other'}}
+        notice = {'method': 'thread/status/changed', 'params': {'threadId': 'other', 'status': {'type': 'idle'}}}
+
+        self.admit(start)
+        self.admit(read)
+        self.proxy.forward_server(notice, json.dumps(notice).encode())
+        self.proxy.release_held()
+        during_switch = self.forwarded()
+        self.gate.unlink()
+        self.proxy.release_held()
+
+        self.assertEqual(during_switch, [])
+        self.assertEqual(json.loads(self.client.send.call_args.args[0]), notice)
+        self.assertEqual(self.forwarded(), [start, read])
+
+    def test_an_expired_mark_or_a_gone_supervisor_sends_held_messages(self):
+        """표시가 만료됐거나 표시를 쓴 감독 프로세스가 없으면 붙잡은 turn/start를 보낸다."""
+        finished = subprocess.Popen(['/usr/bin/true'])
+        finished.wait()
+        for request_id, (pid, expires_at) in enumerate(((os.getpid(), time.time() - 1),
+                                                        (finished.pid, time.time() + 10))):
+            with self.subTest(pid=pid):
+                self.server.reset_mock()
+                self.mark_switch(os.getpid(), time.time() + 10)
+                start = {'id': request_id, 'method': 'turn/start', 'params': {'threadId': 'thread', 'input': []}}
+                self.admit(start)
+                self.mark_switch(pid, expires_at)
+
+                self.proxy.release_held()
+
+                self.assertEqual(self.forwarded(), [start])
+
+    def test_held_messages_go_after_the_longest_hold_even_with_a_live_mark(self):
+        """표시가 남아 있고 감독이 살아 있어도 붙잡은 지 SWITCH_HOLD_SECONDS가 지나면 보낸다."""
+        self.mark_switch(os.getpid(), time.time() + 60)
+        start = {'id': 1, 'method': 'turn/start', 'params': {'threadId': 'thread', 'input': []}}
+        self.admit(start)
+
+        with patch('idle.time.monotonic', return_value=time.monotonic() + base.SWITCH_HOLD_SECONDS):
+            self.proxy.release_held()
+
+        self.assertEqual(self.forwarded(), [start])
+
+    def test_without_a_mark_a_new_turn_goes_to_the_server_at_once(self):
+        start = {'id': 1, 'method': 'turn/start', 'params': {'threadId': 'thread', 'input': []}}
+
+        self.admit(start)
+
+        self.assertEqual(self.forwarded(), [start])
+
+    def test_requests_that_start_no_model_work_pass_during_a_switch(self):
+        """전환 중이어도 붙잡은 메시지가 없으면 모델 호출을 시작하지 않는 요청은 바로 보낸다."""
+        self.mark_switch(os.getpid(), time.time() + 10)
+        read = {'id': 2, 'method': 'thread/read', 'params': {'threadId': 'thread'}}
+
+        self.admit(read)
+
+        self.assertEqual(self.forwarded(), [read])
 
 
 if __name__ == "__main__":

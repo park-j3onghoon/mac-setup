@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 
+from base import BINARY
 from policy import DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable
 from rpc import Rpc, RpcRejected
 from state import RUNTIME, load, lock_before, read_checkpoint, save, snapshot
@@ -19,7 +20,6 @@ from switchcore.choices import pick
 from switchcore.policy import POLICIES, SwitchPolicy
 
 
-BINARY = Path("/opt/homebrew/bin/codex")
 DEFAULT_HOMES = {"company": Path.home() / ".codex-work",
                  "personal": Path.home() / ".codex"}
 # A computer's own values live outside git; the launcher runs through a ~/.local/bin link.

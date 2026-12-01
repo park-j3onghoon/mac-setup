@@ -16,7 +16,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from idle import ClientSocket, serve, start_proxy
-from unix_ws import SEND_BUFFER_BYTES, UnixWebSocket
+from runtime import Runtime
+from unix_ws import SEND_BUFFER_BYTES, UnixWebSocket, wait_ready
 
 
 class RelaySocketTest(unittest.TestCase):
@@ -193,6 +194,21 @@ class ProxyConnectionTest(unittest.TestCase):
         self.exchange(client, server, {"id": 3, "method": "turn/start", "params": {
             "threadId": "saved-thread", "input": [{"type": "text", "text": "new input"}],
         }}, {"turn": {"id": "new-turn"}})
+
+    def test_a_turn_sent_while_the_supervisor_switches_accounts_reaches_the_server_after_the_switch(self):
+        """공유 서버 폴더의 감독이 계정을 바꾸는 동안 터미널이 보낸 turn/start는 서버에 가지 않다가 전환이 끝나면 간다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        submitted = {"id": 2, "method": "turn/start", "params": {"threadId": "saved-thread", "input": []}}
+        supervisor = Runtime({}, home=self.upstream.parent)
+
+        with supervisor.hold_new_turns():
+            client.send(json.dumps(submitted).encode())
+            during_switch = wait_ready([server.socket], timeout=.5)
+        after_switch = json.loads(next(server.messages()))
+
+        self.assertEqual(during_switch, [])
+        self.assertEqual(after_switch, submitted)
 
     def test_client_reconnects_repeatedly_and_owner_exit_removes_endpoint(self):
         """터미널의 반복 재접속을 받되 터미널 종료 후에는 중계 주소를 회수한다."""

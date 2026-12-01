@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from base import SWITCH_GATE
 from policy import DEFAULT_POLICY, UsageUnavailable
 from profiles import DEFAULT_SETTINGS
 from rpc import RpcRejected
@@ -187,7 +188,7 @@ class HomeTest(unittest.TestCase):
             listener.bind(str(server.socket))
             listener.listen(1)
             with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
-                    patch('runtime.process_start', return_value='peer-start', create=True), \
+                    patch('base.process_start', return_value='peer-start'), \
                     patch('runtime.subprocess.Popen') as spawn:
                 rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},
                     'workspaceRouting': {'chatgptAccountId': 'company'}}
@@ -208,7 +209,7 @@ class HomeTest(unittest.TestCase):
             listener.bind(str(server.socket))
             listener.listen(1)
             with patch('runtime.prepare_home'), patch('runtime.Rpc') as rpc, \
-                    patch('runtime.process_start', return_value='peer-start'), \
+                    patch('base.process_start', return_value='peer-start'), \
                     patch('runtime.subprocess.Popen') as spawn:
                 rpc.return_value.closed = False
                 rpc.return_value.request.return_value = {'account': {'type': 'chatgpt'},
@@ -1019,7 +1020,13 @@ class SwitchingTest(unittest.TestCase):
         for name, profile in self.profiles.items():
             profile.tokens.return_value = {"accessToken": "dummy", "chatgptAccountId": name}
             profile.usage.return_value = usage(10, 9999, 1000)
-        self.runtime = Runtime(self.profiles)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        settle = patch('runtime.SWITCH_SETTLE_SECONDS', 0)
+        settle.start()
+        self.addCleanup(settle.stop)
+        self.runtime = Runtime(self.profiles, home=self.home)
         self.runtime.active = "company"
         self.runtime.client = Mock(closed=False)
         self.addCleanup(self.runtime.close)
@@ -1179,6 +1186,50 @@ class SwitchingTest(unittest.TestCase):
         self.assertEqual(self.runtime.active, 'company')
         self.assertNotIn('account/login/start', [call.args[0] for call in self.runtime.client.request.call_args_list])
 
+    def test_terminals_hold_new_turns_from_the_final_idle_check_through_the_login(self):
+        """감독은 마지막 유휴 확인부터 로그인과 그 확인까지 공유 소켓 옆에 전환 표시(자기 pid, 10초 안의 만료)를 두고
+        끝나면 지운다. 터미널 중계기는 그동안 새 턴을 붙잡는다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        seen = []
+        def request(method, params=None, **kwargs):
+            mark = json.loads(gate.read_text()) if gate.exists() else None
+            seen.append((method, mark and (mark['pid'], 0 < mark['expires_at'] - time.time() <= 10)))
+            if method == 'thread/loaded/list':
+                return {'data': []}
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+            if method == 'account/rateLimits/read':
+                return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+            return {}
+        self.runtime.client.request.side_effect = request
+
+        changed = self.runtime.select('personal')
+
+        held = (os.getpid(), True)
+        self.assertTrue(changed)
+        self.assertEqual(seen, [('thread/loaded/list', None), ('account/read', None), ('thread/loaded/list', held),
+                                ('account/login/start', held), ('account/rateLimits/read', held)])
+        self.assertFalse(gate.exists())
+
+    def test_a_failed_login_removes_the_switch_mark(self):
+        """로그인 요청이 실패해도 감독은 전환 표시를 지워 터미널 중계기가 붙잡은 턴을 바로 보내게 한다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        marked = []
+        def request(method, params=None, **kwargs):
+            if method == 'account/login/start':
+                marked.append(gate.exists())
+                raise RpcRejected('Codex account/login/start failed')
+            if method == 'account/read':
+                return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
+            return {'data': []}
+        self.runtime.client.request.side_effect = request
+
+        with self.assertRaises(RpcRejected):
+            self.runtime.select('personal')
+
+        self.assertEqual(marked, [True])
+        self.assertFalse(gate.exists())
+
     def test_manual_switch_reauthenticates_without_waiting_for_active_work(self):
         """수동 전환은 실행 중인 대화가 있어도 새 계정으로 로그인하고 검증한다."""
         def request(method, params=None):
@@ -1211,7 +1262,7 @@ class SwitchingTest(unittest.TestCase):
                 return {"accountId": "personal", "rateLimits": {"primary": {"usedPercent": 10}}}
             return {"data": []}
         self.profiles["personal"].usage.return_value = usage(92, 9999, 1000)
-        configured = Runtime(self.profiles, policy=StrictPriorityPolicy(95, 60))
+        configured = Runtime(self.profiles, home=self.home, policy=StrictPriorityPolicy(95, 60))
         self.addCleanup(configured.close)
         configured.active, configured.client = "company", Mock(closed=False)
         configured.client.request.side_effect = request
