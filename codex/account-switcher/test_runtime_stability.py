@@ -16,6 +16,7 @@ import rpc
 import runtime
 import state
 import supervisor
+from unix_ws import wait_ready, write_all
 from policy import UsageUnavailable
 from test_rpc import connect
 
@@ -61,15 +62,15 @@ class RuntimeStabilityTest(unittest.TestCase):
                              {'company': 'registered'})
 
     def test_rejected_login_does_not_restart_previous_account(self):
-        self.rt.client.request.side_effect = rpc.RpcRejected('login refused')
+        self.rt.client.request.side_effect = [{'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, rpc.RpcRejected('login refused')]
         with self.assertRaises(rpc.RpcRejected):
             self.rt.select('personal', force=True)
         self.assertEqual(self.rt.active, 'company')
-        self.assertEqual(self.rt.client.request.call_count, 1)
+        self.assertEqual(self.rt.client.request.call_count, 2)
 
     def test_external_account_survives_verification_failure_and_later_retry(self):
         external = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'external'}}
-        self.rt.client.request.side_effect = [{}, {'accountId': 'external'}, external, external]
+        self.rt.client.request.side_effect = [{'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}, {}, {'accountId': 'external'}, external, external]
         for _ in range(2):
             with self.assertRaises(UsageUnavailable):
                 self.rt.select('personal', force=True)
@@ -89,9 +90,47 @@ class RuntimeStabilityTest(unittest.TestCase):
 
     def test_new_activity_at_transport_write_cancels_login(self):
         self.rt.idle_ready = Mock(return_value=True)
+        self.rt.client.request.return_value = {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': 'company'}}
         self.rt.login = lambda _: self.send_after_activity('account/login/start')
         self.assertFalse(self.rt.select('personal'))
         self.assertEqual(self.rt.active, 'company')
+
+    def test_explicit_server_denial_after_login_is_not_reported_as_ready(self):
+        observed = lambda name: {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': name}}
+        self.rt.client.request.side_effect = [observed('company'), {}, {'accountId': 'personal',
+            'ordinaryUsageAllowed': False}, observed('personal'), observed('personal'), {}, observed('company')]
+        with self.assertRaises(UsageUnavailable):
+            self.rt.select('personal', force=True)
+        self.assertEqual(self.rt.active, 'company')
+
+    def test_new_activity_during_failed_login_suppresses_rollback(self):
+        observed = lambda name: {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': name}}
+        def reply(method, params=None):
+            if method == 'account/read':
+                return observed('personal' if self.rt.client.request.call_count > 1 else 'company')
+            if method == 'account/rateLimits/read':
+                self.rt.activity('turn/started', {'threadId': 'work'})
+                return {'accountId': 'personal', 'ordinaryUsageAllowed': False}
+            return {}
+        self.rt.client.request.side_effect = reply
+        with self.assertRaises(UsageUnavailable):
+            self.rt.select('personal', force=True)
+        self.assertEqual([c.args[0] for c in self.rt.client.request.call_args_list].count('account/login/start'), 1)
+
+    def test_cleanup_failure_preserves_new_server_and_last_known_package(self):
+        self.rt.server_binary = self.home / 'server'
+        with patch('runtime.prune_server_packages', side_effect=PermissionError), patch.object(self.rt, 'stop') as stop:
+            self.rt.finish_package_cleanup()
+            stop.assert_not_called()
+        self.assertEqual(self.rt.package_cleanup_error, 'PermissionError')
+        self.assertIsNotNone(self.rt.server_binary)
+
+    def test_missing_owned_socket_requests_only_one_graceful_drain(self):
+        self.rt.pid, self.rt.pid_start, self.rt.socket_connected = 12345, 'fixture', True
+        with patch('runtime.process_start', return_value='fixture'), patch('runtime.os.kill') as signal:
+            self.assertTrue(self.rt.recover_missing_socket())
+            self.assertTrue(self.rt.recover_missing_socket())
+        signal.assert_called_once()
 
     def test_unloaded_and_deleted_threads_have_distinct_rpc_results(self):
         client, wire = connect()
@@ -247,6 +286,31 @@ class RuntimeStabilityTest(unittest.TestCase):
         runtime.preserve_server_package(release / 'bin/codex', self.home)
         self.assertEqual((cached / 'voice').read_bytes(), b'voice')
 
+    def test_quiet_discovery_and_slow_subscription_checks_resume_at_next_phase(self):
+        clock = [1000.]
+        methods = []
+        def answer(method, *args, **kwargs):
+            methods.append(method)
+            clock[0] += .65
+            return {'thread': {'status': {'type': 'idle'}}, 'goal': None, 'data': []}
+        self.rt.client.request.side_effect = answer
+        self.rt.next_subscription_scan = 2000
+        self.rt.activity('thread/status/changed', {'threadId': 'work', 'status': {'type': 'idle'}})
+        with patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertFalse(self.rt.release_subscriptions())
+            self.assertTrue(self.rt.release_subscriptions())
+        self.assertEqual(methods.count('thread/read'), 1)
+        self.assertEqual(methods.count('thread/unsubscribe'), 1)
+
+    def test_bad_entry_survives_other_threads_receipt_writes(self):
+        state.save({'broken': 12, 'good': 'earlier'}, self.rt.continuation_path)
+        self.rt.load_continuations()
+        self.rt.continue_thread('broken', self.rt.client)
+        self.rt.client.request.assert_not_called()
+        self.assertEqual(self.rt.uncertain_continuations, {'good': 'earlier'})
+        self.rt.store_continuations()
+        self.assertEqual(state.load(self.rt.continuation_path)['broken'], 12)
+
     def test_unsubscribe_retry_precedes_next_periodic_scan(self):
         client = self.rt.client
         client.request.side_effect = [{'data': ['work']}, {'thread': {'status': {'type': 'idle'}}},
@@ -288,6 +352,12 @@ class RuntimeStabilityTest(unittest.TestCase):
             source = client.stdio_lines()
             stack.callback(source.close)
             self.assertEqual(next(source), b'fixture')
+            os.write(writer, b'x')
+            self.assertEqual(wait_ready([high], timeout=.5), [high])
+            os.read(high, 1)
+            os.dup2(writer, high)
+            write_all(high, [b'y'], runtime.time.monotonic() + 1)
+            self.assertEqual(os.read(reader, 1), b'y')
 
     def test_bad_thread_metadata_does_not_strand_other_threads(self):
         client = Mock()
@@ -296,6 +366,26 @@ class RuntimeStabilityTest(unittest.TestCase):
         with self.assertRaises(UsageUnavailable):
             self.rt.continue_batch(client)
         self.assertEqual([c.args[0] for c in self.rt.continue_thread.call_args_list], ['bad', 'good'])
+
+    def test_changing_config_directory_relinks_managed_profiles(self):
+        home = self.home / 'runtime'
+        for name in ('one', 'two'):
+            source = self.home / name
+            source.mkdir()
+            (source / 'config.toml').touch()
+            (source / 'daily.config.toml').write_text(name)
+            runtime.prepare_home(home, self.home, config=source / 'config.toml')
+            self.assertEqual((home / 'daily.config.toml').read_text(), name)
+
+    def test_only_explicitly_retired_workspace_can_be_handed_off(self):
+        self.rt.workspace_handoffs = {'company': {'previous': 'former', 'registered': self.profiles['company'].account_id}}
+        def account(value):
+            return {'account': {'type': 'chatgpt'}, 'workspaceRouting': {'chatgptAccountId': value}}
+        self.rt.client.request.side_effect = [account('former'), account('unrelated')]
+        self.rt.observe_account()
+        self.assertIsNone(self.rt.active)
+        with self.assertRaises(UsageUnavailable):
+            self.rt.observe_account()
 
     def test_migrate_regular_config_preserves_original_contents(self):
         fixed, shared = self.home / 'company.toml', self.home / 'runtime'
@@ -321,6 +411,7 @@ class RuntimeStabilityTest(unittest.TestCase):
         samples = [({n: {'used_percent': pct, 'windows': {}, 'observed_at': 1000}
                      for n, pct in batch.items()}, {}) for batch in batches]
         with (patch.object(supervisor.time, 'time', side_effect=lambda: clock[0]),
+              patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]),
               patch.object(supervisor, 'changed_file', side_effect=lambda path: (files or {}).get(path, {})),
               patch.object(supervisor, 'poll_delay', return_value=60),
               patch.object(supervisor, 'preference', return_value=request or {}),
@@ -375,6 +466,8 @@ class RuntimeStabilityTest(unittest.TestCase):
             supervisor.check_upgrade(self.rt, saved)
         self.assertEqual(observed[0]['restore_account'], 'company')
         self.assertEqual(observed[0]['upgrade_status'], 'draining')
+        self.assertIs(observed[0]['drain_signal_sent'], False)
+        self.assertIs(state.read_checkpoint(self.home / state.STATE_FILE.name)['drain_signal_sent'], True)
 
     def test_restoration_error_permits_healthy_profile(self):
         self.rt.active = None

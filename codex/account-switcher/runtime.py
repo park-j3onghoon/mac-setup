@@ -2,6 +2,7 @@
 
 import os
 import hashlib
+import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from policy import DEFAULT_POLICY, UsageUnavailable, to_usage
+from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS
 from rpc import Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
@@ -29,6 +30,10 @@ CONTINUE_PROMPT = "이어서 해줘"
 # from blocking every later switch.
 QUIET = ("idle", "notLoaded", "systemError")
 SCAN_COMPLETE = object()
+
+
+class CleanupBudgetReached(Exception):
+    pass
 
 
 class ActivityChanged(RpcNotSent):
@@ -74,6 +79,7 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
     # Company comes first, so the shared server opens with the company setup (MCP servers,
     # model); earlier versions linked the personal config here.
     target = home / "config.toml"
+    previous_config = target.readlink() if target.is_symlink() else None
     if (target.is_file() and not target.is_symlink()
             or target.is_symlink() and target.readlink() != config):
         with tempfile.TemporaryDirectory(dir=home) as directory:
@@ -87,8 +93,20 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
         raise UsageUnavailable(f'Cannot link shared configuration over {target}')
     else:
         link_missing(target, config)
-    for profile_config in Path(config).parent.glob('*.config.toml'):
-        link_missing(home / profile_config.name, profile_config)
+    sources = {path.name: path for path in Path(config).parent.glob('*.config.toml')}
+    for link in home.glob('*.config.toml'):
+        if not link.is_symlink():
+            continue
+        source = sources.get(link.name)
+        if source and source != link.readlink():
+            with tempfile.TemporaryDirectory(dir=home) as directory:
+                replacement = Path(directory) / link.name
+                replacement.symlink_to(source)
+                os.replace(replacement, link)
+        elif not source and previous_config and link.readlink() == previous_config.parent / link.name:
+            link.unlink()
+    for name, source in sources.items():
+        link_missing(home / name, source)
     for name in ("AGENTS.md", "skills", "agents", "rules",
                  "plugins", "packages", "hooks.json", ".hook-trust"):
         target = home / name
@@ -191,6 +209,21 @@ def prune_server_packages(server_binary, home, keep=()):
                 previous.rename(staging / previous.name)
 
 
+def verify_staged_login(binary, home):
+    output = Path(home) / 'schema'
+    subprocess.run([str(binary), 'app-server', 'generate-json-schema', '--experimental', '--out', str(output)],
+                   env=dict(os.environ, CODEX_HOME=str(home)), stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=True)
+    schema = json.loads((output / 'v2/LoginAccountParams.json').read_text())
+    for variant in schema.get('oneOf', []):
+        properties = variant.get('properties', {})
+        if ('chatgptAuthTokens' in properties.get('type', {}).get('enum', ())
+                and {'type', 'accessToken', 'chatgptAccountId'} <= properties.keys()
+                and set(variant.get('required', ())) <= {'type', 'accessToken', 'chatgptAccountId', 'chatgptPlanType'}):
+            return
+    raise UsageUnavailable('Staged server does not support the registered workspace login interface')
+
+
 def scan_request(client, method, params, deadline=None):
     if deadline is None:
         return client.request(method, params)
@@ -213,12 +246,19 @@ def loaded_thread_ids(client, deadline=None):
             return
 
 
-def loaded_threads(client, deadline=None):
+def loaded_threads(client, deadline=None, *, errors=None):
     """Yield (thread id, thread without turns) for every thread loaded in the runtime."""
     for thread_id in loaded_thread_ids(client, deadline):
-        yield thread_id, scan_request(client, 'thread/read', {
-            'threadId': thread_id, 'includeTurns': False,
-        }, deadline).get('thread', {})
+        try:
+            thread = scan_request(client, 'thread/read', {
+                'threadId': thread_id, 'includeTurns': False,
+            }, deadline).get('thread', {})
+        except (OSError, UsageUnavailable) as exc:
+            if errors is None:
+                raise
+            errors[thread_id] = type(exc).__name__
+            continue
+        yield thread_id, thread
 
 
 def quiet(thread):
@@ -232,6 +272,7 @@ def all_idle(client, deadline=None, progress=None):
     if 'threads' not in progress:
         progress['threads'] = loaded_threads(client)
     for _, thread in progress['threads']:
+        progress['observed_at'] = time.monotonic()
         if not quiet(thread):
             return False
         if time.monotonic() >= deadline:
@@ -263,8 +304,12 @@ class Runtime:
         self.exit_watch = None
         self.active = None
         self.must_observe_account = False
+        self.observed_account_id = None
+        self.workspace_handoffs = {}
         self.continued = {}
         self.followups = {}
+        self.invalid_receipts = {}
+        self.invalid_followups = set()
         self.quota_periods = {}
         self.limit_failure = False
         self.continuation_seen = set()
@@ -273,7 +318,13 @@ class Runtime:
         self.uncertain_periods = {}
         self.continuation_error = None
         self.restore_error = None
+        self.package_cleanup_error = None
+        self.server_binary = None
+        self.socket_connected = False
+        self.recovering_socket = False
         self.before_drain = None
+        self.drain_errors = {}
+        self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
         self.continuation_cursor = None
@@ -293,6 +344,7 @@ class Runtime:
         self.next_subscription_scan = 0
         self.new_subscriptions = set()
         self.release_retries = {}
+        self.release_progress = {}
         self.settled_threads = {}
 
     def start(self, *, restore_account=None):
@@ -311,6 +363,7 @@ class Runtime:
                 self.socket.unlink(missing_ok=True)
             else:
                 self.pid, self.pid_start = peer_process(probe)
+                self.socket_connected = True
                 self.observe_account()
                 if restore_account and self.active is None:
                     self.try_restore_account(restore_account)
@@ -346,12 +399,34 @@ class Runtime:
                     except (ConnectionRefusedError, FileNotFoundError):
                         pass
                 time.sleep(0.1)
+            self.socket_connected = True
+            self.server_binary = server_binary
             if restore_account:
                 self.try_restore_account(restore_account)
-            prune_server_packages(server_binary, self.home)
+                if self.active == restore_account and not self.restore_error:
+                    self.finish_package_cleanup()
         except BaseException:
             self.stop()
             raise
+
+    def finish_package_cleanup(self):
+        if self.server_binary is not None:
+            try:
+                prune_server_packages(self.server_binary, self.home)
+            except OSError as error:
+                self.package_cleanup_error = type(error).__name__
+            else:
+                self.package_cleanup_error = None
+                self.server_binary = None
+
+    def recover_missing_socket(self):
+        if not self.socket_connected or self.socket.exists() or self.recovering_socket:
+            return self.recovering_socket
+        if not self.pid_start or process_start(self.pid) != self.pid_start:
+            raise UsageUnavailable('Missing socket belongs to an unverified runtime')
+        os.kill(self.pid, signal.SIGHUP)
+        self.recovering_socket = True
+        return True
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.
@@ -366,12 +441,20 @@ class Runtime:
             self.client = Rpc(self.binary, self.home, self.socket, self.refresh,
                               notification=self.activity)
         response = self.client.request("account/read", {"refreshToken": False})
-        if response.get("account") is None:
+        self.observed_account_id = None
+        if 'account' not in response:
+            raise UsageUnavailable('Runtime did not report its current login')
+        if response['account'] is None:
             return
         account = (response.get("workspaceRouting") or {}).get("chatgptAccountId")
+        self.observed_account_id = account
         self.active = next((name for name, profile in self.profiles.items()
                             if account and profile.account_id == account), None)
         if self.active is None:
+            for name, handoff in self.workspace_handoffs.items():
+                if (name in self.profiles and account and handoff.get('previous') == account
+                        and handoff.get('registered') == self.profiles[name].account_id):
+                    return
             raise UsageUnavailable("Existing runtime account is outside the saved profiles")
 
     def running(self):
@@ -426,13 +509,17 @@ class Runtime:
                 config = self.home / "config.toml"
                 if config.exists():
                     (Path(probe) / "config.toml").symlink_to(config)
+                verify_staged_login(candidate, probe)
                 with closing(Rpc(candidate, probe)) as client:
                     if client.version != installed.parent.parent.name:
                         raise UsageUnavailable("The staged Codex server reported a different version")
             self.prepared_upgrade = installed
             self.upgrade_inspection = None
             if isinstance(self.client.version, str):
-                prune_server_packages(candidate, self.home, keep=(self.client.version,))
+                try:
+                    prune_server_packages(candidate, self.home, keep=(self.client.version,))
+                except OSError as error:
+                    self.package_cleanup_error = type(error).__name__
         if self.client.closed:
             self.observe_account()
         if self.idle_pending or (self.continuation_future and not self.continuation_future.done()):
@@ -506,16 +593,22 @@ class Runtime:
         if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
             raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
         interrupted = []
-        for thread_id, thread in loaded_threads(self.client):
-            if quiet(thread):
-                continue
-            turn = newest_turn(self.client, thread_id)
-            if not turn or turn["status"] != "inProgress":
-                continue
+        self.drain_errors = {}
+        for thread_id, thread in loaded_threads(self.client, errors=self.drain_errors):
             try:
+                if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
+                    raise UsageUnavailable('Invalid thread status')
+                if quiet(thread):
+                    continue
+                turn = newest_turn(self.client, thread_id)
+                if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
+                    raise UsageUnavailable('Invalid turn status')
+                if not turn or turn["status"] != "inProgress":
+                    continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
-            except RpcRejected:
-                # 목록을 읽은 뒤 끝난 턴은 서버가 "no active turn to interrupt"로 거절한다.
+            except (UsageUnavailable, OSError) as error:
+                if not getattr(error, 'no_active_turn', False):
+                    self.drain_errors[thread_id] = type(error).__name__
                 continue
             interrupted.append([thread_id, turn["id"]])
         return interrupted
@@ -556,6 +649,7 @@ class Runtime:
             return False
         if self.client.closed:
             self.release_ids.clear()
+            self.release_progress.clear()
             self.release_cursor = None
             return True
         deadline = time.monotonic() + 2
@@ -563,12 +657,12 @@ class Runtime:
         def request(method, params):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise UsageUnavailable('Subscription cleanup budget exhausted')
+                raise CleanupBudgetReached
             return self.client.request(method, params, timeout=remaining)
 
         if not self.release_ids:
             if self.release_cursor or time.monotonic() >= self.next_subscription_scan:
-                page = request('thread/loaded/list', {'cursor': self.release_cursor})
+                page = self.client.request('thread/loaded/list', {'cursor': self.release_cursor}, timeout=2)
                 self.release_ids.extend(page.get('data', []))
                 self.release_cursor = page.get('nextCursor')
                 if not self.release_cursor:
@@ -582,24 +676,48 @@ class Runtime:
         if self.release_ids:
             thread_id = self.release_ids[0]
             params = {'threadId': thread_id}
+            stamp = (thread_id, self.client, self.activity_serial)
+            progress = self.release_progress.get(thread_id)
+            if progress is None or progress[0] != stamp:
+                self.release_progress[thread_id] = progress = stamp, {}
+            completed = progress[1]
+
+            def inspect(method, arguments):
+                if method not in completed:
+                    completed[method] = request(method, arguments)
+                return completed[method]
+
             try:
-                thread = request('thread/read', {**params, 'includeTurns': False}).get('thread', {})
-                if quiet(thread) and not request('thread/backgroundTerminals/list', params)['data']:
-                    goal = request('thread/goal/get', params)['goal']
-                    if (not goal or goal.get('status') == 'complete') and not request('thread/queue/list', params)['data']:
-                        request('thread/unsubscribe', params)
+                thread = inspect('thread/read', {**params, 'includeTurns': False}).get('thread', {})
+                if quiet(thread) and not inspect('thread/backgroundTerminals/list', params)['data']:
+                    goal = inspect('thread/goal/get', params)['goal']
+                    if (not goal or goal.get('status') == 'complete') and not inspect('thread/queue/list', params)['data']:
+                        @contextmanager
+                        def unchanged():
+                            with self.activity_lock:
+                                if self.activity_serial != stamp[2]:
+                                    raise ActivityChanged('Activity during subscription cleanup')
+                                yield
+                        if self.activity_serial == stamp[2]:
+                            with guard_request('thread/unsubscribe', unchanged):
+                                request('thread/unsubscribe', params)
+            except CleanupBudgetReached:
+                return False
             except RpcRejected as error:
                 if not error.thread_missing:
+                    self.release_ids.popleft()
+                    self.release_progress.pop(thread_id, None)
                     self.release_retries[thread_id] = time.monotonic() + 5
                     raise
-                self.release_retries.pop(thread_id, None)
             except (UsageUnavailable, OSError):
+                self.release_ids.popleft()
+                if time.monotonic() < deadline:
+                    self.release_progress.pop(thread_id, None)
                 self.release_retries[thread_id] = time.monotonic() + 5
                 raise
-            else:
-                self.release_retries.pop(thread_id, None)
-            finally:
-                self.release_ids.popleft()
+            self.release_retries.pop(thread_id, None)
+            self.release_ids.popleft()
+            self.release_progress.pop(thread_id, None)
         return not self.release_ids and not self.release_cursor and not self.release_retries
 
     def take_limit_failure(self):
@@ -614,6 +732,9 @@ class Runtime:
             if method == 'turn/completed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
                 self.limit_failure = True
             if owner:
+                if method in ('thread/started', 'turn/completed') or (method == 'thread/status/changed'
+                        and params.get('status', {}).get('type') in QUIET):
+                    self.new_subscriptions.add(owner)
                 self.settled_threads.pop(owner, None)
             else:
                 self.settled_threads.clear()
@@ -622,8 +743,6 @@ class Runtime:
                 and params.get('status', {}).get('type') not in QUIET):
             with self.activity_lock:
                 self.activity_serial += 1
-                if owner and method == 'thread/started':
-                    self.new_subscriptions.add(owner)
                 if self.continuing_thread and owner in (None, self.continuing_thread):
                     self.continuation_changed = True
 
@@ -634,10 +753,9 @@ class Runtime:
     def idle_ready(self, name, tokens):
         if self.idle_job is None:
             with self.activity_lock:
-                deadline = time.monotonic() + 300
-                progress = {}
+                progress = {'observed_at': time.monotonic()}
                 self.idle_job = {'name': name, 'tokens': tokens, 'client': self.client,
-                                 'serial': self.activity_serial, 'deadline': deadline, 'progress': progress,
+                                 'serial': self.activity_serial, 'progress': progress,
                                  'future': self.worker_pool().submit(all_idle, self.client,
                                      deadline=time.monotonic() + 30, progress=progress)}
         job = self.idle_job
@@ -650,7 +768,8 @@ class Runtime:
             raise
         self.idle_job = None
         with self.activity_lock:
-            valid = (time.monotonic() < job['deadline'] and job['name'] == name and job['tokens'] == tokens
+            valid = (time.monotonic() - job['progress']['observed_at'] < 300
+                     and job['name'] == name and job['tokens'] == tokens
                      and job['client'] is self.client and job['serial'] == self.activity_serial)
             if valid and idle is None:
                 job['future'] = self.worker_pool().submit(all_idle, self.client,
@@ -680,9 +799,18 @@ class Runtime:
         if not force and not self.idle_ready(name, tokens):
             return False
         now = time.time()
-        if not self.policy.available(to_usage(profile.usage()['used_percent'], now), now):
+        used = profile.usage()['used_percent']
+        initial_capacity = self.active is None and self.initial_threshold_account == name and used < 100
+        if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')
         tokens = profile.tokens()
+        old, old_id = self.active, self.observed_account_id
+        with self.activity_lock:
+            if not force and serial != self.activity_serial:
+                return False
+        self.observe_account()
+        if self.active != old or old_id is not None and self.observed_account_id != old_id:
+            return False
         with self.activity_lock:
             if not force and serial != self.activity_serial:
                 return False
@@ -697,7 +825,6 @@ class Runtime:
                 if not force and serial != self.activity_serial:
                     raise ActivityChanged('New activity before account switch')
                 yield
-        old = self.active
         login_sent = False
         try:
             with guard_request('account/login/start', idle_at_send):
@@ -706,7 +833,10 @@ class Runtime:
             verified = self.client.request("account/rateLimits/read")
             if verified.get("accountId") != profile.account_id:
                 raise UsageUnavailable("Runtime account verification did not match")
-            self.active = name
+            if utilization(verified) >= (100 if initial_capacity else self.policy.threshold):
+                raise UsageUnavailable('Runtime rejected the target workspace capacity')
+            self.active, self.observed_account_id = name, profile.account_id
+            self.finish_package_cleanup()
             return True
         except Exception as error:
             if isinstance(error, ActivityChanged):
@@ -722,7 +852,17 @@ class Runtime:
                         rollback_tokens = self.profiles[old].tokens()
                         self.observe_account()
                         if self.active == name:
-                            self.login(rollback_tokens)
+                            @contextmanager
+                            def rollback_guard():
+                                with self.activity_lock:
+                                    if serial != self.activity_serial:
+                                        raise ActivityChanged('Activity started before rollback')
+                                    yield
+                            with self.activity_lock:
+                                if serial != self.activity_serial:
+                                    raise ActivityChanged('Activity started before rollback')
+                            with guard_request('account/login/start', rollback_guard):
+                                self.login(rollback_tokens)
                             self.observe_account()
                 except (UsageUnavailable, OSError):
                     self.active = None
@@ -774,14 +914,14 @@ class Runtime:
                                 latest = newest_turn(client, gone)
                                 if latest and (latest['id'] != self.followups[gone][0] or latest['status'] == 'completed'):
                                     self.followups.pop(gone)
-                                    self.store_followups()
+                                    self.store_followups(gone)
                         except RpcRejected as error:
                             if error.thread_missing:
                                 self.uncertain_continuations.pop(gone, None)
                                 self.continued.pop(gone, None)
                                 self.store_continuations()
                                 if self.followups.pop(gone, None):
-                                    self.store_followups()
+                                    self.store_followups(gone)
                         except UsageUnavailable:
                             pass
                         continue
@@ -810,6 +950,10 @@ class Runtime:
         return False
 
     def continue_thread(self, thread_id, client):
+        if thread_id in self.invalid_receipts or self.followup_key(thread_id) in self.invalid_followups:
+            self.load_continuations()
+            if thread_id in self.invalid_receipts or self.followup_key(thread_id) in self.invalid_followups:
+                return
         with self.activity_lock:
             cached = self.settled_threads.get(thread_id)
             if cached and cached[0] is client and time.monotonic() < cached[1]:
@@ -837,13 +981,13 @@ class Runtime:
                 return
             if prior[0] != turn['id'] or turn['status'] == 'completed':
                 self.followups.pop(thread_id)
-                self.store_followups()
+                self.store_followups(thread_id)
         uncertain = self.uncertain_continuations.get(thread_id)
         if uncertain and turn and turn['id'] != uncertain:
             submitted_period = self.uncertain_periods.get(thread_id)
             if turn['status'] == 'failed' and (submitted_period is None or submitted_period == period):
                 self.followups[thread_id] = [turn['id'], *period]
-                self.store_followups()
+                self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
             if self.followups.get(thread_id) == [turn['id'], *period]:
@@ -899,26 +1043,36 @@ class Runtime:
             if not isinstance(started, str) or not started:
                 raise UsageUnavailable('Continuation acknowledgement did not identify the new turn')
             self.followups[thread_id] = [started, *period]
-            self.store_followups()
+            self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
 
-    def store_followups(self):
+    @staticmethod
+    def followup_key(thread_id):
+        return hashlib.sha256(thread_id.encode()).hexdigest()
+
+    def store_followups(self, thread_id):
         if self.continuation_path:
-            save(self.followups, self.home / 'continuation-followups.json', durable=True)
+            path = self.home / 'continuation-followups' / (self.followup_key(thread_id) + '.json')
+            save({'thread_id': thread_id, 'value': self.followups.get(thread_id)}, path, durable=True)
 
     def store_continuations(self):
         self.uncertain_periods = {key: value for key, value in self.uncertain_periods.items()
                                   if key in self.uncertain_continuations}
         if self.continuation_path:
-            save({key: {'turn_id': turn, 'period': self.uncertain_periods[key]}
-                  if key in self.uncertain_periods else turn
-                  for key, turn in self.uncertain_continuations.items()}, self.continuation_path, durable=True)
+            receipts = {}
+            if self.invalid_receipts:
+                latest = read_checkpoint(self.continuation_path)
+                receipts.update({key: latest[key] for key in self.invalid_receipts if key in latest})
+            receipts.update({key: {'turn_id': turn, 'period': self.uncertain_periods[key]}
+                             if key in self.uncertain_periods else turn
+                             for key, turn in self.uncertain_continuations.items()})
+            save(receipts, self.continuation_path, durable=True)
 
     def load_continuations(self):
         receipts = read_checkpoint(self.continuation_path)
         followups = read_checkpoint(self.home / 'continuation-followups.json')
-        turns, periods = {}, {}
+        turns, periods, invalid_receipts, invalid_followups = {}, {}, {}, set()
         for key, value in receipts.items():
             if isinstance(value, str) and value:
                 turns[key] = value
@@ -926,10 +1080,37 @@ class Runtime:
                   and isinstance(value.get('period'), list) and len(value['period']) == 2):
                 turns[key], periods[key] = value['turn_id'], value['period']
             else:
-                raise UsageUnavailable('Invalid continuation receipt')
-        if any(not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str)
-               for value in followups.values()):
-            raise UsageUnavailable('Invalid continuation followup')
+                invalid_receipts[key] = value
+        directory = self.home / 'continuation-followups'
+        if directory.is_symlink():
+            raise UsageUnavailable('Invalid continuation checkpoint directory')
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            paths = []
+        except OSError as error:
+            raise UsageUnavailable('Cannot read continuation checkpoint directory') from error
+        for path in paths:
+            if path.suffix != '.json':
+                continue
+            try:
+                if path.is_symlink():
+                    raise ValueError
+                checkpoint = read_checkpoint(path)
+                key = checkpoint.get('thread_id')
+                if not isinstance(key, str) or self.followup_key(key) != path.stem or 'value' not in checkpoint:
+                    raise ValueError
+                if checkpoint['value'] is None:
+                    followups.pop(key, None)
+                else:
+                    followups[key] = checkpoint['value']
+            except (UsageUnavailable, ValueError):
+                invalid_followups.add(path.stem)
+        for key, value in list(followups.items()):
+            if not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str):
+                invalid_followups.add(self.followup_key(key))
+                del followups[key]
+        self.invalid_receipts, self.invalid_followups = invalid_receipts, invalid_followups
         self.uncertain_continuations, self.uncertain_periods, self.followups = turns, periods, followups
         self.continued.update(turns)
 

@@ -15,9 +15,9 @@ import time
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
 from runtime import raise_file_limit, server_package_cache
-from profiles import BINARY, DEFAULT_SETTINGS, credentials, load_settings, registered_accounts
+from profiles import BINARY, DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
 from usage import read_snapshot
-from state import RUNTIME, load, read_checkpoint, record, save, usage_history
+from state import RUNTIME, load, lock_before, read_checkpoint, record, save, usage_history
 from unix_ws import UnixWebSocket
 
 
@@ -38,10 +38,22 @@ def show_status(settings=DEFAULT_SETTINGS):
     else:
         state["active"] = None
         state['errors'] = {}
+        try:
+            bindings, identities = profile_identities(settings.homes, state, persist=False)
+        except (UsageUnavailable, OSError) as error:
+            bindings, identities = {}, {}
+            state['errors'] = dict.fromkeys(settings.homes, type(error).__name__)
         for name, home in settings.homes.items():
             try:
+                if name in state['errors']:
+                    continue
                 current = read_snapshot(BINARY, home)
+                if (not identities.get(name) or current.get('account_id') != identities[name]
+                        or bindings.get(name) != identities[name]):
+                    raise RegistrationMismatch('Saved login needs registration')
             except (UsageUnavailable, OSError) as error:
+                if isinstance(error, RegistrationMismatch):
+                    state.get('accounts', {}).pop(name, None)
                 state['errors'][name] = type(error).__name__
                 print(f'{name}: usage unavailable')
                 continue
@@ -85,6 +97,10 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"waiting for active work to finish: {state['desired']}")
     if state.get("errors") or state.get("runtime_error") or state.get("account_error"):
         print("Some checks failed; recorded usage may be stale.")
+    for name, reason in state.get('errors', {}).items():
+        print(f"{name}: {reason}")
+    if state.get('invalid_continuation_count'):
+        print(f"Continuations with unreadable checkpoints: {state['invalid_continuation_count']}")
     if state.get('uncertain_continuation_count'):
         print(f"Continuations awaiting confirmation: {state['uncertain_continuation_count']}")
     if state.get('continuation_error'):
@@ -95,7 +111,7 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
-    return 0
+    return int(all(name in state.get('errors', {}) for name in settings.homes))
 
 
 VALUE_OPTIONS = {"-c", "--config", "-m", "--model", "-p", "--profile",
@@ -183,6 +199,12 @@ def start_proxy(socket_path, delay):
 def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     from service import ensure
     from runtime import SOCKET
+    try:
+        idle_seconds = float(os.environ.get("CODEX_IDLE_SECONDS", "900"))
+    except ValueError as error:
+        raise UsageUnavailable("CODEX_IDLE_SECONDS must be a finite nonnegative number") from error
+    if not math.isfinite(idle_seconds) or idle_seconds < 0:
+        raise UsageUnavailable("CODEX_IDLE_SECONDS must be a finite nonnegative number")
     state = ensure(settings)
     print(f"[codex] {state['active']}; automatic switching enabled ({settings.threshold:g}%, idle turns)",
           file=sys.stderr)
@@ -190,10 +212,6 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     # A remote terminal sends no directory unless told, and the thread then runs in the
     # server's own directory (measured on 0.168.0, 2026-11-13).
     directory = [] if has_directory_option(arguments) else ["-C", os.getcwd()]
-    try:
-        idle_seconds = float(os.environ.get("CODEX_IDLE_SECONDS", "900"))
-    except ValueError as error:
-        raise UsageUnavailable("CODEX_IDLE_SECONDS must be a number") from error
     command = terminal_command(SOCKET)
     endpoint = start_proxy(SOCKET, idle_seconds) if idle_seconds > 0 else SOCKET
     os.execve(command[0], [*command, "--remote", "unix://" + str(endpoint), *directory,
@@ -240,6 +258,9 @@ def report_runtime_update(started_at=0):
         if state.get("runtime_version") == installed and state.get("active"):
             print(f"[codex] Shared server is using {installed}.")
             return True
+        if state.get("upgrade_target") == installed and state.get("upgrade_status") in ('draining', 'verifying_drain'):
+            print(f"[codex] Update to {installed} is in progress ({state['upgrade_status']}).")
+            return True
         if state.get("upgrade_target") == installed and state.get("upgrade_status") == "waiting_for_idle":
             print(f"[codex] Installed {installed}; the switcher will replace {state['runtime_version']} "
                   "when active work finishes. Check codex --account-status.")
@@ -267,9 +288,12 @@ def update_clis():
     return int(failed or not confirmed)
 
 
-def direct_usages(state, settings):
-    homes = settings.homes
-    bindings = registered_accounts(homes, RUNTIME, state)
+class DuplicateWorkspace(UsageUnavailable):
+    pass
+
+
+def profile_identities(homes, state, *, deadline=None, persist=True):
+    bindings = registered_accounts(homes, RUNTIME, state, deadline=deadline, persist=persist)
     current = {}
     for name, home in homes.items():
         try:
@@ -277,7 +301,14 @@ def direct_usages(state, settings):
         except UsageUnavailable:
             continue
     if len(set(current.values())) != len(current):
-        raise UsageUnavailable('Saved workspaces are duplicated')
+        raise DuplicateWorkspace('Saved workspaces are duplicated')
+    return bindings, current
+
+
+def direct_usages(state, settings, *, observed_ids=None):
+    homes = settings.homes
+    deadline = time.monotonic() + 40
+    bindings, current = profile_identities(homes, state, deadline=deadline)
     usages = {}
     for name in ('company', 'personal'):
         if name not in current:
@@ -286,14 +317,19 @@ def direct_usages(state, settings):
             raise UsageUnavailable(f'The saved {name} workspace needs registration')
         path = RUNTIME / f'direct-usage-{name}.json'
         with path.with_suffix('.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_before(lock, deadline)
             saved = usage_history(current[name], state.get('accounts', {}).get(name), read_checkpoint(path))
-            sample = read_snapshot(BINARY, homes[name])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UsageUnavailable('Direct quota lookup timed out')
+            sample = read_snapshot(BINARY, homes[name], timeout=min(20, remaining))
             if credentials(homes[name])['chatgptAccountId'] != current[name]:
                 raise UsageUnavailable('Workspace changed during direct quota lookup')
             fresh = record(saved, sample)
             save(dict(fresh, account_id=current[name]), path)
         usages[name] = fresh['used_percent']
+        if observed_ids is not None:
+            observed_ids[name] = current[name]
         try:
             choose(usages, policy=settings.policy)
         except UsageUnavailable:
@@ -316,7 +352,6 @@ def main(arguments):
     if arguments == ["--account-status"]:
         return show_status(load_settings())
     if len(arguments) == 2 and arguments[0] == '--account-register':
-        from profiles import credentials
         homes = load_settings().homes
         name = arguments[1]
         if name not in homes:
@@ -331,8 +366,10 @@ def main(arguments):
     if os.environ.get("CODEX_HOME"):
         os.execv(str(BINARY), [str(BINARY), *arguments])
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
-    if any(arg in ("--help", "-h", "--version", "-V", "--remote")
-           or arg.startswith("--remote=") for arg in options):
+    local_provider = any(arg in ('--oss', '--local-provider') or arg.startswith('--local-provider=') for arg in options)
+    if (local_provider and os.environ.get('CODEX_ACCOUNT', 'auto') == 'auto'
+            or any(arg in ("--help", "-h", "--version", "-V", "--remote") or arg.startswith("--remote=")
+                   for arg in options)):
         os.execv(str(BINARY), [str(BINARY), *arguments])
     settings = load_settings()
     explicit = os.environ.get("CODEX_ACCOUNT", "auto")
@@ -345,21 +382,26 @@ def main(arguments):
     if explicit != "auto":
         selected = explicit
     else:
-        usages = {}
+        usages, observed_ids = {}, {}
         from service import running
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
+            deadline = time.monotonic() + 150
             request_path = RUNTIME / 'usage-request.json'
             with (RUNTIME / 'usage-request.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                lock_before(lock, deadline)
                 previous = max(state.get('usage_request_at', 0), load(request_path).get('requested_at', 0))
                 requested = max(time.time(), math.nextafter(previous, math.inf))
                 save({'requested_at': requested}, request_path)
             # A request can arrive during an existing poll. Budget for both polls.
-            deadline = time.monotonic() + 150
+            next_health_check = time.monotonic() + 1
             while state.get('usage_request_at', 0) < requested:
                 if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
                     break
+                if time.monotonic() >= next_health_check:
+                    if not running(state):
+                        break
+                    next_health_check = time.monotonic() + 1
                 if time.monotonic() >= deadline:
                     if running(state):
                         raise UsageUnavailable('Timed out waiting for fresh profile usage')
@@ -368,17 +410,20 @@ def main(arguments):
                 state = load()
             if state.get('usage_request_at', 0) >= requested:
                 for name, info in state.get('accounts', {}).items():
-                    if name not in state.get('errors', {}):
+                    if name not in state.get('errors', {}) and info.get('account_id'):
                         usages[name] = info['used_percent']
-                if not usages:
+                        observed_ids[name] = info['account_id']
+                if not usages and state.get('errors'):
                     raise UsageUnavailable('Fresh profile usage is unavailable')
         if not usages:
-            usages = direct_usages(state, settings)
+            usages = direct_usages(state, settings, observed_ids=observed_ids)
         summary = ", ".join(f"{name} {used:g}% used" for name, used in usages.items())
         selected = choose(usages, policy=settings.policy)
+        if observed_ids.get(selected) != credentials(settings.homes[selected])['chatgptAccountId']:
+            raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
-    if command_name(arguments) not in ('doctor', 'login', 'help', 'completion') and not (home / "auth.json").is_file():
+    if not local_provider and command_name(arguments) not in MANAGEMENT and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")
     environment = dict(os.environ, CODEX_HOME=str(home))
     os.execve(str(BINARY), [str(BINARY), *arguments], environment)

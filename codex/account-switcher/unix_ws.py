@@ -2,9 +2,10 @@
 
 import base64
 import hashlib
+from contextlib import nullcontext
 from functools import lru_cache
 import os
-import select
+import selectors
 import socket
 import struct
 import threading
@@ -19,7 +20,15 @@ def xor_table(key):
     return bytes(value ^ key for value in range(256))
 
 
-def write_all(connection, parts, deadline, cancel=None):
+def wait_ready(objects, *, writing=False, timeout=None):
+    event = selectors.EVENT_WRITE if writing else selectors.EVENT_READ
+    with selectors.DefaultSelector() as selector:
+        for item in objects:
+            selector.register(item, event)
+        return [key.fileobj for key, _ in selector.select(timeout)]
+
+
+def write_all(connection, parts, deadline, cancel=None, guard=None):
     written = 0
     try:
         if not isinstance(connection, int) and connection.getblocking():
@@ -30,12 +39,13 @@ def write_all(connection, parts, deadline, cancel=None):
                 timeout = deadline - time.monotonic()
                 if timeout <= 0 or cancel is not None and cancel.is_set():
                     raise TimeoutError('Codex transport write timed out')
-                if not select.select([], [connection], [], min(.05, timeout) if cancel is not None else timeout)[1]:
+                if not wait_ready([connection], writing=True, timeout=min(.05, timeout) if cancel is not None else timeout):
                     if cancel is not None:
                         continue
                     raise TimeoutError('Codex transport write timed out')
                 try:
-                    count = os.write(connection, remaining) if isinstance(connection, int) else connection.send(remaining)
+                    with guard() if guard is not None else nullcontext():
+                        count = os.write(connection, remaining) if isinstance(connection, int) else connection.send(remaining)
                 except BlockingIOError:
                     continue
                 if not count:
@@ -65,7 +75,7 @@ def read_handshake(connection, deadline=None, owner_watch=None):
         if remaining <= 0:
             raise TimeoutError("WebSocket handshake timed out")
         if owner_watch is not None:
-            ready, _, _ = select.select([connection, owner_watch], [], [], remaining)
+            ready = wait_ready([connection, owner_watch], timeout=remaining)
             if owner_watch in ready:
                 raise EOFError("Terminal exited during WebSocket handshake")
             if not ready:
@@ -122,7 +132,7 @@ class UnixWebSocket:
                 raise TimeoutError("Codex socket deadline expired")
             self.socket.settimeout(remaining)
 
-    def send_frame(self, opcode, data, deadline=None):
+    def send_frame(self, opcode, data, deadline=None, **options):
         if deadline is not None and time.monotonic() >= deadline:
             error = TimeoutError('Codex transport write deadline expired')
             error.bytes_written = 0
@@ -136,23 +146,27 @@ class UnixWebSocket:
             header = bytes([0x80 | opcode, 0xFF]) + struct.pack("!Q", length)
         mask = os.urandom(4)
         masked = mask_payload(data, mask)
-        self.write((header + mask, masked), deadline)
+        self.write((header + mask, masked), deadline, **options)
 
-    def write(self, parts, deadline=None):
+    def write(self, parts, deadline=None, *, cancel=None, guard=None):
         deadline = time.monotonic() + WRITE_TIMEOUT if deadline is None else deadline
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
-        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
-            error = TimeoutError('Codex transport write lock timed out')
-            error.bytes_written = 0
-            raise error
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or cancel is not None and cancel.is_set():
+                error = TimeoutError('Codex transport write lock timed out')
+                error.bytes_written = 0
+                raise error
+            if self.lock.acquire(timeout=min(.05, remaining) if cancel is not None else remaining):
+                break
         try:
-            write_all(self.socket, parts, deadline)
+            write_all(self.socket, parts, deadline, cancel, guard)
         finally:
             self.lock.release()
 
-    def send(self, data, deadline=None):
-        self.send_frame(1, data, deadline)
+    def send(self, data, deadline=None, **options):
+        self.send_frame(1, data, deadline, **options)
 
     def _read(self, count):
         offset = getattr(self, 'buffer_offset', 0)
@@ -167,7 +181,9 @@ class UnixWebSocket:
                 self._apply_deadline()
                 data = self.socket.recv(max(4096, min(65536, remaining)))
             except BlockingIOError:
-                select.select([self.socket], [], [])
+                # Closing a descriptor in another thread can remove its kqueue registration.
+                timeout = min(1, max(0, self.deadline - time.monotonic())) if self.deadline else 1
+                wait_ready([self.socket], timeout=timeout)
                 continue
             if not data:
                 raise EOFError("Codex socket closed")

@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 from policy import UsageUnavailable
 from unix_ws import UnixWebSocket, WRITE_TIMEOUT, write_all
@@ -61,6 +61,7 @@ class RpcRejected(UsageUnavailable):
     """The server explicitly rejected the request; a transport failure is uncertain."""
 
     no_history = False
+    no_active_turn = False
     thread_missing = False
 
 
@@ -99,7 +100,7 @@ class Rpc:
         self.reader_wakeup = None
         self.workers = set()
         self.cleanup_lock = threading.Lock()
-        self.timeouts = 0
+        self.timeouts = {}
         if socket_path:
             self.websocket = UnixWebSocket(socket_path)
         else:
@@ -150,12 +151,26 @@ class Rpc:
             try:
                 payload = json.dumps(message).encode()
                 fenced = getattr(_sending, 'guard', None)
-                with fenced[1]() if fenced and fenced[0] == message.get('method') else nullcontext():
+                guard = fenced[1] if fenced and fenced[0] == message.get('method') else None
+                options = {}
+                if guard is not None:
+                    with guard():
+                        pass
+                    options['guard'] = guard
+                if cancel is not None:
+                    options['cancel'] = cancel
+                if self.websocket:
+                    self.websocket.send(payload, deadline=deadline, **options)
+                else:
+                    write_all(self.process.stdin.fileno(), (payload + b'\n',), deadline, **options)
+            except RpcNotSent as error:
+                if getattr(error, 'bytes_written', 0):
+                    self.closed = True
+                    self.wake_reader()
                     if self.websocket:
-                        self.websocket.send(payload, deadline=deadline)
-                    else:
-                        write_all(self.process.stdin.fileno(), (payload + b'\n',), deadline, cancel)
-            except RpcNotSent:
+                        self.websocket.close()
+                    elif self.process:
+                        self.process.terminate()
                 raise
             except (ValueError, OSError) as error:
                 self.closed = True
@@ -197,19 +212,21 @@ class Rpc:
             except queue.Empty as error:
                 if method.endswith(('/read', '/list', '/get')):
                     with self.lock:
-                        self.timeouts += 1
-                        stalled = self.timeouts >= 2
+                        self.timeouts[method] = self.timeouts.get(method, 0) + 1
+                        stalled = self.timeouts[method] >= 2
                     if stalled:
                         self.close()
                 raise UsageUnavailable(f"Codex {method} timed out") from error
             if message.get('_connection_closed'):
                 raise UsageUnavailable('Codex connection ended')
             with self.lock:
-                self.timeouts = 0
+                self.timeouts.pop(method, None)
             if "error" in message:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
                 rejected = RpcRejected(f"Codex {method} failed")
+                if method == 'turn/interrupt':
+                    rejected.no_active_turn = message['error'].get('message') == 'no active turn to interrupt'
                 if method == 'thread/read':
                     thread_id = (params or {}).get('threadId')
                     detail = message['error'].get('message')
@@ -305,11 +322,12 @@ class Rpc:
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     return
+                search = len(buffered)
                 buffered.extend(chunk)
                 start = 0
-                while (end := buffered.find(b'\n', start)) != -1:
+                while (end := buffered.find(b'\n', search)) != -1:
                     yield buffered[start:end]
-                    start = end + 1
+                    start = search = end + 1
                 del buffered[:start]
 
     @staticmethod

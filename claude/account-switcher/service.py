@@ -1,5 +1,6 @@
 """Enrollment, polling, and a recoverable swap of only Claude's account fields."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import json
@@ -8,7 +9,7 @@ import time
 
 from api import ApiError
 from compatibility import check as check_compatibility
-from macos import KeychainError
+from macos import KeychainError, SavedCredentialError
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
@@ -132,22 +133,36 @@ class Switcher:
     def read_usage(self, email, oauth, now):
         return self.request_metadata(email, 'usage', now, self.api.usage, oauth, now)
 
+    def ownership_record(self, bundle):
+        account = bundle['account']
+        role = self.accounts.index(self.account_key(account['emailAddress']))
+        identity = [account.get(k) for k in ('emailAddress', 'accountUuid', 'organizationUuid')]
+        generation = [bundle['oauth'].get(k) for k in ('accessToken', 'refreshToken')]
+        return 'verified-owner-' + str(role), oauth_generation([identity, generation])
+
     def verify_identity(self, bundle, now=None):
         account = bundle['account']
         cache = getattr(self, '_verified_identities', {})
-        identity = (fingerprint(bundle['oauth']), account.get('emailAddress'),
-                    account.get('accountUuid'), account.get('organizationUuid'))
+        record, identity = self.ownership_record(bundle)
         if cache.get(account.get('emailAddress')) == identity:
             return
         actual = self.request_metadata(self.account_key(account.get('emailAddress')),
                                        'profile', now, self.api.profile, bundle['oauth'])
         if not matches_identity(account, actual):
             raise SwitcherError('OAuth token ownership does not match the saved account')
+        if self.state.load(record).get('generation') != identity:
+            self.state.save(record, {'generation': identity})
         cache[account['emailAddress']] = identity
         self._verified_identities = cache
 
+    @contextmanager
+    def writer_operation(self):
+        directory = getattr(self.vault, 'writer_lock_directory', self.live.home)
+        with self.state.lock('claude-credential-operation', directory=directory), self.state.lock():
+            yield
+
     def capture(self, expected_email):
-        with self.state.lock():
+        with self.writer_operation():
             return self.capture_locked(expected_email)
 
     def capture_locked(self, expected_email):
@@ -159,6 +174,8 @@ class Switcher:
         if self.account_key(account['emailAddress']) != expected_email:
             raise SwitcherError(f'Log into the expected account first: {expected_email}')
         bundle = {'oauth': blob['claudeAiOauth'], 'account': account}
+        if not refresh_generation(bundle):
+            raise SwitcherError('Current login has no refresh token; authorize it before enrollment')
         self.verify_identity(bundle)
         with self.live.locked():
             current, current_account = self.live.read()
@@ -206,7 +223,8 @@ class Switcher:
                     raise SwitcherError('Login changed during enrollment recovery; retry later')
                 restore_journal = {'restore': previous, 'unexpected_account': account,
                                    'unexpected_generation': oauth_generation(blob['claudeAiOauth']),
-                                   'switched_at': time.time()}
+                                   'switched_at': time.time(),
+                                   'generation': self.state.load('session_refresh').get('generation', 0) + 1}
                 self.vault.write('__transaction__', restore_journal)
                 self.finish_enrollment_restore(restore_journal, latest, current)
             return self.account_key(previous['account']['emailAddress'])
@@ -228,11 +246,22 @@ class Switcher:
         if 'switched_at' not in journal:
             journal['switched_at'] = time.time()
             self.vault.write('__transaction__', journal)
-        if self.state.load('session_refresh').get('since', 0) < journal['switched_at']:
-            record_switch(self.state, journal['switched_at'])
+        if journal.get('generation') or self.state.load('session_refresh').get('since', 0) < journal['switched_at']:
+            record_switch(self.state, journal['switched_at'], journal.get('generation'))
         self.vault.delete('__transaction__')
 
     def refresh_inactive(self, email, bundle, now, *, measurement=False):
+        refresh_generation(bundle)
+        if self.account_key(bundle['account'].get('emailAddress')) != email:
+            raise SwitcherError('Saved account identity is inconsistent')
+        try:
+            self.verify_identity(bundle, now)
+        except ApiError as exc:
+            if exc.status != 401:
+                raise
+            record, identity = self.ownership_record(bundle)
+            if self.state.load(record).get('generation') != identity:
+                raise ApiError('profile', 401, 0, 'owner_unverified') from None
         # The native login can change independently of the switcher's operation lock.
         # Reading metadata under Claude's locks also works for the no-UI measurement path.
         with self.live.locked():
@@ -246,8 +275,12 @@ class Switcher:
                     or not known or fingerprint(live['claudeAiOauth']) != fingerprint(known['oauth'])):
                 raise SwitcherError('Live token generation changed before inactive refresh; retry later')
             current = self.vault.read(email)
-            if current is None or current['oauth'] != bundle['oauth']:
+            if current != bundle:
                 raise SwitcherError('Saved token changed before inactive refresh; retry later')
+            if (fingerprint(live['claudeAiOauth']) == fingerprint(current['oauth'])
+                    or (live['claudeAiOauth'].get('refreshToken') and
+                        live['claudeAiOauth']['refreshToken'] == current['oauth'].get('refreshToken'))):
+                raise SwitcherError('Active and inactive credentials overlap; verify enrollment')
             return self._rotate(email, current, now)
 
     def _rotate(self, email, bundle, now):
@@ -260,7 +293,7 @@ class Switcher:
         except ApiError as error:
             if generation and error.oauth_error == 'invalid_grant':
                 self.vault.write(email, dict(bundle, rejected_refresh=generation))
-            elif error.status and 400 <= error.status < 500 and error.status != 408:
+            elif error.not_sent or (error.status and 400 <= error.status < 500 and error.status != 408):
                 self.vault.write(email, bundle)
             raise
         renewed = {'oauth': oauth, 'account': bundle['account']}
@@ -325,7 +358,13 @@ class Switcher:
             if not allow_network:
                 return
             # A native refresh can replace the token between the credential and metadata writes.
-            actual = self.api.profile(oauth)
+            limits = self.state.load('api_backoff')
+            now = time.time()
+            owners = {self.account_key(entry['emailAddress']) for entry in allowed}
+            deadline = max(limits.get(owner, {}).get('profile', 0) for owner in owners)
+            if deadline > now:
+                raise ApiError('profile', 429, deadline - now)
+            actual = self.request_metadata('pending-recovery', 'profile', now, self.api.profile, oauth)
             recovered = next((entry for entry in (account, *allowed) if matches_identity(entry, actual)), None)
             if recovered is None:
                 raise SwitcherError('Pending swap found a renewed login; manual recovery required')
@@ -338,7 +377,7 @@ class Switcher:
                     and account.get('organizationUuid') == recovered.get('organizationUuid')):
                 recovered = account
             recovered_email = self.account_key(recovered['emailAddress'])
-            self.vault.write(recovered_email, {'oauth': oauth, 'account': recovered})
+            self.backup_active(recovered_email, {'oauth': oauth, 'account': recovered})
             if account != recovered:
                 self.live.write_account(recovered)
             runtime = self.state.load('runtime')
@@ -348,7 +387,9 @@ class Switcher:
                 runtime['switched_at'] = journal.get('switched_at', time.time())
             self.state.save('runtime', runtime)
             if recovered_email == self.account_key(after['account']['emailAddress']):
-                record_switch(self.state, runtime['switched_at'])
+                marker = self.state.load('session_refresh')
+                if journal.get('generation') or marker.get('since', 0) < runtime['switched_at']:
+                    record_switch(self.state, runtime['switched_at'], journal.get('generation'))
             self.vault.delete('__transaction__')
 
     def switch_to(self, expected, target_email, now, reading=None, token_id=None, *, clock=None,
@@ -373,21 +414,24 @@ class Switcher:
         if not policy.available(reading, clock()):
             raise SwitcherError('Target account no longer has verified capacity')
         with self.state.lock('preference', blocking=True), self.live.locked():
+            if self.vault.read(target_email) != target:
+                raise SwitcherError('Target credential changed before commit; retry on the next poll')
             blob, account = self.live.read()
-            if (account['emailAddress'] != expected['account']['emailAddress']
+            if (any(account.get(key) != expected['account'].get(key)
+                    for key in ('emailAddress', 'accountUuid', 'organizationUuid'))
                     or fingerprint(blob['claudeAiOauth']) != fingerprint(expected['oauth'])):
                 raise SwitcherError('Live login changed during preflight; retry on the next poll')
             before = {'oauth': blob['claudeAiOauth'], 'account': account}
             outgoing = self.account_key(account['emailAddress'])
-            if self.vault.read(outgoing) != before:
-                self.vault.write(outgoing, before)
+            self.backup_active(outgoing, before)
             committed_at = clock()
             if not policy.available(reading, committed_at):
                 raise SwitcherError('Target account no longer has verified capacity')
             if preference is not None and self.preference() != preference:
                 return False
+            generation = self.state.load('session_refresh').get('generation', 0) + 1
             self.vault.write('__transaction__', {'before': before, 'after': target,
-                                                'switched_at': committed_at})
+                                                'switched_at': committed_at, 'generation': generation})
             patched = dict(blob)
             patched['claudeAiOauth'] = target['oauth']
             try:
@@ -407,7 +451,7 @@ class Switcher:
             runtime.update(active=target_email, verified_active=target_email, switched_at=committed_at,
                            settle_until=clock() + self.config['settle_seconds'])
             self.state.save('runtime', runtime)
-            record_switch(self.state, committed_at)
+            record_switch(self.state, committed_at, generation)
             self.vault.delete('__transaction__')
             return True
 
@@ -422,6 +466,10 @@ class Switcher:
         elif current_fp == fingerprint(before['oauth']) and current_account == before['account']:
             self.vault.delete('__transaction__')
 
+    def backup_active(self, email, bundle):
+        if refresh_generation(bundle) and self.vault.read(email) != bundle:
+            self.vault.write(email, bundle)
+
     def ensure_writer_enabled(self):
         if self.state.load('halt'):
             raise SwitcherError('Account writer halted; resolve the cause before resume')
@@ -429,7 +477,7 @@ class Switcher:
     def tick(self, apply=False, now=None):
         clock = time.time if now is None else (lambda: now)
         try:
-            with self.state.lock():
+            with self.writer_operation() if apply else self.state.lock():
                 if apply:
                     self.ensure_writer_enabled()
                 return self._tick_locked(apply, clock)
@@ -477,8 +525,7 @@ class Switcher:
                 latest, identity = self.live.read()
                 if identity != account or latest['claudeAiOauth'] != active['oauth']:
                     raise SwitcherError('Claude renewed its login; retry on the next poll')
-                if self.vault.read(email) != active:
-                    self.vault.write(email, active)
+                self.backup_active(email, active)
         settle_until = runtime.get('settle_until', 0)
         preference = self.preference()
         immediate = (preference.get('immediate') is True
@@ -488,7 +535,11 @@ class Switcher:
             try:
                 if candidate == email and active_error:
                     raise active_error
-                bundle = active if candidate == email else self.vault.read(candidate)
+                try:
+                    bundle = active if candidate == email else self.vault.read(candidate)
+                except KeychainError:
+                    errors[candidate] = 'saved_credential_unavailable'
+                    continue
                 if bundle is None:
                     errors[candidate] = 'not_enrolled'
                     continue
@@ -497,12 +548,14 @@ class Switcher:
                 if candidate != email:
                     refresh_generation(bundle)
                 expiry = bundle['oauth'].get('expiresAt')
+                refreshed = False
                 if (candidate != email and isinstance(expiry, (int, float))
                         and expiry <= (now + 120) * 1000):
                     if not apply or (now < settle_until and not immediate):
                         errors[candidate] = 'inactive_token_needs_refresh'
                         continue
                     bundle = self.refresh_inactive(candidate, bundle, now)
+                    refreshed = True
                 try:
                     if candidate != email:
                         self.verify_identity(bundle, now)
@@ -510,21 +563,22 @@ class Switcher:
                 except ApiError as error:
                     if not (error.status == 401 and candidate != email and apply
                             and (now >= settle_until or immediate)
-                            and not isinstance(expiry, (int, float)) and bundle['oauth'].get('refreshToken')):
+                            and not refreshed and bundle['oauth'].get('refreshToken')):
                         raise
                     bundle = self.refresh_inactive(candidate, bundle, now)
                     self.verify_identity(bundle, now)
                     readings[candidate] = self.read_usage(candidate, bundle['oauth'], now)
                 reading_tokens[candidate] = fingerprint(bundle['oauth'])
             except ApiError as exc:
+                if candidate == email and exc.status == 401:
+                    active_error = exc
                 stages[candidate] = exc.operation
                 if exc.oauth_error:
                     oauth_errors[candidate] = exc.oauth_error
                 errors[candidate] = f'http_{exc.status}' if exc.status else 'metadata_unavailable'
             except SwitcherError:
                 errors[candidate] = 'authentication_needs_attention'
-            except KeychainError:
-                # Only the switcher's saved bundle is accessed in this per-candidate block.
+            except SavedCredentialError:
                 errors[candidate] = 'saved_credential_unavailable'
         preferred = self.account_key(preference.get('preferred'))
         first = preferred or self.config['primary']
@@ -541,7 +595,9 @@ class Switcher:
                 decision = Decision(None, 'active_authentication_unverified')
         if apply and not preferred and decision.target is None and errors.get(fallback) == 'authentication_needs_attention':
             raise SwitcherError('Fallback account ownership could not be verified')
+        reauth = [name for name, error in oauth_errors.items() if error in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')]
         report = {'observed_at': now, 'active': email, 'target': decision.target,
+                  'reauthentication_required': reauth,
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,
                   'switch_threshold': self.config['threshold'],
                   'oauth_errors': oauth_errors,
@@ -561,6 +617,7 @@ class Switcher:
             runtime['verified_active'] = email
         runtime.update(active=email, sampled_at=now, usage=report['usage'], errors=errors,
                        policy=self.config.get('policy', DEFAULT_POLICY_NAME),
+                       reauthentication_required=reauth,
                        preferred=preferred, last_preference=preference, target=decision.target,
                        error_stages=stages, oauth_errors=oauth_errors)
         if getattr(self, 'writer_daemon', False):
@@ -585,8 +642,8 @@ class Switcher:
             self.state.save('runtime', runtime)
         return report
 
-    def next_delay(self, now):
-        runtime = self.state.load('runtime')
+    def next_delay(self, now, observation=None):
+        runtime = self.state.load('runtime') if observation is None else observation
         # A failed lookup keeps the last windows (marked stale); they still tell how close the
         # account is, so 429 answers do not shrink the interval.
         active = saved_usage(runtime.get('usage', {}).get(runtime.get('active')))
@@ -604,8 +661,8 @@ class Switcher:
                 elif isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset:
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
-        deadlines = [min((t for t in limits.get(key, {}).values() if t > now), default=0)
-                     for key in self.accounts]
+        deadlines = [max(0, limits.get(key, {}).get('usage', 0) - now) for key in self.accounts]
+        deadlines = [now + delay if delay else 0 for delay in deadlines]
         if all(deadlines):
             wake = max(wake, min(deadlines))
         elif any(deadlines):

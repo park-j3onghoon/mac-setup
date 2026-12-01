@@ -89,7 +89,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
             patch.object(launcher, 'RUNTIME', self.home),
             patch.object(launcher, 'raise_file_limit'),
             patch.object(launcher, 'load_settings', return_value=profiles.DEFAULT_SETTINGS),
-            patch.object(profiles, 'credentials', return_value={'chatgptAccountId': 'requested'}),
+            patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'requested'}),
         ):
             for name in names:
                 self.assertEqual(launcher.main(['--account-register', name]), 0)
@@ -185,7 +185,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.rt.continue_thread('t', client)
         self.rt.continue_thread('t', client)
         self.assertEqual(turn, ['original-next'])
-        self.assertEqual(state.load(self.home / 'continuation-followups.json')['t'][0], turn[0])
+        self.rt.load_continuations()
+        self.assertEqual(self.rt.followups['t'][0], turn[0])
         self.rt.quota_periods['company'] = 1002
         self.rt.continue_thread('t', client)
         self.assertEqual(turn, ['original-next-next'])
@@ -208,18 +209,24 @@ class SwitcherBoundaryTest(unittest.TestCase):
             sample = dict(last[0])
             if sample.pop('fresh', False):
                 sample['usage_request_at'] = state.load(self.home / 'usage-request.json')['requested_at']
+                sample['accounts'] = {name: dict(value, account_id=name) for name, value in sample['accounts'].items()}
             return sample
 
         def sleep(dt):
             self.now += dt
 
+        def direct(_state, _settings, *, observed_ids):
+            observed_ids['company'] = 'company'
+            return {'company': 5}
+
         with (
             patch.dict(os.environ, {}, clear=True),
+            patch.object(launcher, 'credentials', side_effect=lambda home: {'chatgptAccountId': home.name}),
             patch.object(launcher, 'load_settings', return_value=replace(profiles.DEFAULT_SETTINGS, homes=homes)),
             patch.object(launcher, 'RUNTIME', self.home),
             patch.object(launcher, 'raise_file_limit'),
             patch.object(launcher, 'load', side_effect=read),
-            patch.object(launcher, 'direct_usages', return_value={'company': 5}) as fallback,
+            patch.object(launcher, 'direct_usages', side_effect=direct) as fallback,
             patch.object(
                 launcher, 'time', Mock(time=lambda: self.now, monotonic=lambda: self.now, sleep=sleep)
             ),
@@ -323,7 +330,8 @@ class SwitcherBoundaryTest(unittest.TestCase):
 
     def test_refresh_can_complete_during_a_slow_quota_read(self):
         entered, release, refreshed = threading.Event(), threading.Event(), threading.Event()
-        auth = lambda _: {'chatgptAccountId': 'a', 'expires': 1e12, 'accessToken': 'fixture'}
+        auth = lambda _: {'chatgptAccountId': 'a', 'expires': 1e12,
+                          'accessToken': 'replacement' if refreshed.is_set() else 'fixture'}
         with patch.object(profiles, 'credentials', side_effect=auth):
             profile = profiles.Profile('company', self.home)
             profile.client = Mock(closed=False)

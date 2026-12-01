@@ -78,8 +78,16 @@ def handle_message(process, line):
         message = json.loads(line)
     except (ValueError, UnicodeDecodeError):
         return None
+    if not isinstance(message, dict):
+        return None
     request_id = message.get("id")
-    if request_id not in (1, 2):
+    if 'method' in message:
+        if type(request_id) in (int, str):
+            reply = {'id': request_id, 'error': {'code': -32601, 'message': 'Unsupported request'}}
+            process.stdin.write((json.dumps(reply) + '\n').encode())
+            process.stdin.flush()
+        return None
+    if type(request_id) is not int or request_id not in (1, 2) or not ('result' in message or 'error' in message):
         return None
     if "error" in message:
         # Never include server diagnostics: they may contain credential details.

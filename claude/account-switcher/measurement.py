@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import time
 
+from switchcore.policy import LONGEST_POLL_SECONDS
 from transcript_usage import project
 from api import ApiError
 from macos import KeychainError
@@ -19,6 +20,9 @@ from storage import SwitcherError, read_json
 TOKEN_FIELDS = ('input_tokens', 'cache_creation_input_tokens',
                 'cache_read_input_tokens', 'output_tokens')
 MAX_LINE_BYTES = 1 << 20
+MAX_MEASUREMENT_INTERVAL = LONGEST_POLL_SECONDS + 15
+SAMPLE_BYTES = 8 << 20
+SAMPLE_SECONDS = .25
 
 
 class TokenTail:
@@ -34,6 +38,8 @@ class TokenTail:
         self.directories = {}
         self.next_discovery = 0
         self.retry_files = set()
+        self.pending_paths = []
+        self.pass_started = None
         self.cold = {}
 
     def discover(self, now):
@@ -82,7 +88,21 @@ class TokenTail:
             self.retry_files.intersection_update(present)
             self.cold = {path: value for path, value in self.cold.items() if path in present}
         scan_started = time.monotonic()
-        for path in paths:
+        remaining = SAMPLE_BYTES
+        if not self.pending_paths:
+            self.pass_started = now
+        else:
+            existing = set(paths)
+            self.retry_files.update(existing - self.files.keys() - self.cold.keys())
+            paths = [path for path in self.pending_paths if path in existing]
+        self.pending_paths = []
+        deferred = False
+        for position, path in enumerate(paths):
+            if position and (remaining <= 0 or time.monotonic() - scan_started >= SAMPLE_SECONDS):
+                self.pending_paths.extend(paths[position:])
+                self.retry_files.update(paths[position:])
+                deferred = True
+                break
             cold = self.cold.get(path)
             if cold and now < cold[0]:
                 continue
@@ -131,9 +151,15 @@ class TokenTail:
                         else:
                             verified_offset = offset
                     stream.seek(offset)
+                    batch_start = offset
+                    delayed_path = False
                     errors += int(discarding)
                     line = b''
                     while limit is None or stream.tell() < limit:
+                        consumed = stream.tell() - batch_start
+                        if consumed and (consumed >= remaining or time.monotonic() - scan_started >= SAMPLE_SECONDS):
+                            delayed_path = stream.tell() < (info.st_size if limit is None else limit)
+                            break
                         size = MAX_LINE_BYTES + 1 if limit is None else min(MAX_LINE_BYTES + 1, limit - stream.tell())
                         start = stream.tell()
                         line = stream.readline(size)
@@ -205,12 +231,17 @@ class TokenTail:
                         for field, a, b in zip(TOKEN_FIELDS, before, after):
                             counts[model][field] += b - a
                         counts[model]['requests'] += int(prior is None)
+                    remaining -= max(0, stream.tell() - batch_start)
                     if offset != verified_offset:
                         stream.seek(max(0, offset - 64))
                         anchor = hashlib.sha256(stream.read(min(offset, 64))).digest()
                 self.files[path] = (identity, offset, discarding, anchor)
                 self.cold.pop(path, None)
-                if not line or not line.endswith(b'\n'):
+                if delayed_path:
+                    self.pending_paths.append(path)
+                    self.retry_files.add(path)
+                    deferred = True
+                elif not line or not line.endswith(b'\n'):
                     self.retry_files.discard(path)
             except OSError:
                 self.retry_files.add(path)
@@ -218,9 +249,11 @@ class TokenTail:
         if self.oldest_event is not None and self.oldest_event < cutoff:
             self.seen = {key: value for key, value in self.seen.items() if value[0] >= cutoff}
             self.oldest_event = min((value[0] for value in self.seen.values()), default=None)
-        self.last_scan = now
+        if not deferred:
+            self.last_scan = self.pass_started
         return {'baseline': baseline, 'by_model': {} if baseline else dict(counts),
-                'read_errors': errors, 'basis': 'newly_observed_cumulative_counter_increments'}
+                'read_errors': errors, 'scan_deferred': deferred,
+                'basis': 'newly_observed_cumulative_counter_increments'}
 
 
 def observe(app):
@@ -231,7 +264,7 @@ def observe(app):
         threshold = app.state.load('service_settings').get('threshold')
     except (SwitcherError, ValueError, OSError):
         threshold = None
-    with app.state.lock():
+    with app.writer_operation():
         account = read_json(app.live.config).get('oauthAccount', {})
         email = app.account_key(account.get('emailAddress'))
         if email not in app.accounts:
@@ -254,7 +287,8 @@ def observe(app):
                 if app.account_key(bundle.get('account', {}).get('emailAddress')) != candidate:
                     errors[candidate] = 'authentication_needs_attention'
                     continue
-                if bundle['oauth'].get('expiresAt', 0) <= (time.time() + 120) * 1000:
+                expiry = bundle['oauth'].get('expiresAt')
+                if isinstance(expiry, (int, float)) and expiry <= (time.time() + 120) * 1000:
                     if candidate == email:
                         errors[candidate] = 'active_token_needs_native_refresh'
                         continue
@@ -270,7 +304,7 @@ def observe(app):
                     current = app.vault.read_active_for_measurement()
                     if (current and current.get('claudeAiOauth') == active['oauth']
                             and read_json(app.live.config).get('oauthAccount') == account):
-                        app.vault.write(email, active)
+                        app.backup_active(email, active)
                 reading = app.read_usage(candidate, bundle['oauth'], time.time())
                 readings[candidate] = asdict(reading)
             except ApiError as exc:
@@ -378,7 +412,7 @@ class Measurement:
         if not self.enabled(now) or not self.previous:
             return
         previous = self.previous['captured_at']
-        if not 0 < now - previous <= 180:
+        if not 0 < now - previous <= MAX_MEASUREMENT_INTERVAL:
             return
         try:
             saved = self.state.load('manual_measurement')
@@ -393,7 +427,7 @@ class Measurement:
             return
         self.tokens.reset(started)
         baseline = self.tokens.sample(previous, prefixes=prefixes)
-        if baseline['read_errors'] or len(self.tokens.files) != len(prefixes):
+        if baseline['read_errors'] or baseline.get('scan_deferred') or len(self.tokens.files) != len(prefixes):
             self.tokens.reset(now)
 
     def save_manual_interval(self, row):
@@ -418,7 +452,9 @@ class Measurement:
                 {k: w.get(k) for k in ('name', 'percent', 'resets_at', 'blocked')}
                 for w in reading['windows']]}
         tokens = self.tokens.sample(now)
-        changed = bool(report.get('switched') or report.get('identity_changed'))
+        overlap = report.get('measurement_overlap')
+        gap = bool(report.get('measurement_gap') or overlap is not None and overlap.is_set())
+        changed = bool(gap or report.get('switched') or report.get('identity_changed'))
         if self.pending:
             carried, prior_active, prior_changed = self.pending
             changed |= prior_changed or prior_active != report.get('active')
@@ -429,18 +465,22 @@ class Measurement:
             tokens['read_errors'] += carried['read_errors']
             tokens['baseline'] |= carried['baseline']
         self.pending = (tokens, report.get('active'), changed)
+        if tokens.get('scan_deferred'):
+            return None
+        if tokens['baseline']:
+            tokens['by_model'] = {}
         previous = self.previous
         stable = bool(previous and previous.get('active') == report.get('active')
-                      and not changed and not previous.get('switched')
+                      and not changed and not previous.get('switched') and not previous.get('measurement_gap')
                       and not report.get('identity_changed') and not previous.get('identity_changed')
                       and not tokens['baseline'] and not tokens['read_errors']
                       and not previous.get('tokens', {}).get('read_errors')
-                      and 0 < now - previous['captured_at'] <= 180)
+                      and 0 < now - previous['captured_at'] <= MAX_MEASUREMENT_INTERVAL)
         row = {'schema': 1, 'captured_at': now, 'plan_start': self.plan_start,
                'poll_started_at': report['observed_at'], 'switch_threshold': report.get('switch_threshold'),
                'source': report.get('source', 'switcher_poll'),
                'active': report.get('active'), 'switched': bool(report.get('switched')),
-               'identity_changed': bool(report.get('identity_changed')),
+               'identity_changed': bool(report.get('identity_changed')), 'measurement_gap': gap,
                'usage': usage, 'errors': report.get('errors', {}), 'tokens': tokens,
                'token_interval_seconds': now - previous['captured_at'] if previous else None,
                'token_account_estimate': report.get('active') if stable else None,
@@ -575,7 +615,7 @@ def summarize(state, since=None, until=None):
                 first = row['captured_at'] if first is None else min(first, row['captured_at'])
                 last = max(last or 0, row['captured_at'])
                 for d in row.get('quota_deltas', []):
-                    if not d['valid'] or not 45 <= d['seconds'] <= 90:
+                    if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
                         continue
                     checked_at = row.get('usage', {}).get(d['account'], {}).get('checked_at', at)
                     if since is not None and checked_at - d['seconds'] < since:
@@ -617,5 +657,5 @@ def summarize(state, since=None, until=None):
                         'token_read_errors': token_read_errors, 'gaps_over_180_seconds': long_gaps},
             'latest': latest_sample(state),
             'error': state.load('measurement_error'),
-            'note': 'Observed 45-90s quota deltas; not an exact rolling 60s maximum. '
+            'note': 'Observed quota deltas over the actual polling intervals; not an exact rolling 60s maximum. '
                     'Token counts are local log-counter increments, account attribution is approximate.'}

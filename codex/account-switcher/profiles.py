@@ -13,8 +13,8 @@ import threading
 import time
 
 from policy import DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable
-from rpc import Rpc
-from state import RUNTIME, load, read_checkpoint, save, snapshot
+from rpc import Rpc, RpcRejected
+from state import RUNTIME, load, lock_before, read_checkpoint, save, snapshot
 from switchcore.choices import pick
 from switchcore.policy import POLICIES, SwitchPolicy
 
@@ -94,19 +94,31 @@ def credentials(home):
         return {"accessToken": token, "chatgptAccountId": account,
                 "chatgptPlanType": auth["chatgpt_plan_type"], "expires": expires}
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
-        raise UsageUnavailable("Saved ChatGPT login cannot be read") from error
+        raise LoginUnreadable("Saved ChatGPT login cannot be read") from error
+
+
+class LoginUnreadable(UsageUnavailable):
+    pass
+
+
+class LoginExpired(UsageUnavailable):
+    pass
+
+
+class RefreshUnconfirmed(UsageUnavailable):
+    pass
 
 
 class RegistrationMismatch(UsageUnavailable):
     pass
 
 
-def registered_accounts(homes, runtime_dir, previous_state=None, *, registration=None):
+def registered_accounts(homes, runtime_dir, previous_state=None, *, registration=None, deadline=None, persist=True):
     directory = Path(runtime_dir)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / 'profile-bindings.json'
     with (directory / 'profile-bindings.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_before(lock, time.monotonic() + 20 if deadline is None else deadline)
         bindings = read_checkpoint(path)
         if not all(isinstance(value, str) and value for value in bindings.values()):
             raise UsageUnavailable('Invalid saved workspace registration')
@@ -137,7 +149,7 @@ def registered_accounts(homes, runtime_dir, previous_state=None, *, registration
                     bindings[name] = credentials(home)['chatgptAccountId']
                 except UsageUnavailable:
                     continue
-        if bindings != original:
+        if persist and bindings != original:
             save(bindings, path, durable=True)
         return bindings
 
@@ -201,11 +213,14 @@ class Profile:
                 self.account_id = (value['chatgptAccountId'] if self.bindings_dir is None else
                                    registered_accounts({self.name: self.home}, self.bindings_dir).get(self.name))
             if value["chatgptAccountId"] != self.account_id:
-                raise UsageUnavailable(f"The saved {self.name} workspace changed")
-            if (self.failed_refresh and self.failed_refresh[0] == value['expires']
-                    and value['expires'] <= time.time() and time.monotonic() < self.failed_refresh[1]):
-                raise UsageUnavailable(f"The saved {self.name} login has expired")
-            refresh = (force and generation == self.refresh_generation) or value['expires'] < time.time() + 300
+                raise RegistrationMismatch(f"The saved {self.name} workspace changed")
+            original = value['accessToken']
+            backing_off = (self.failed_refresh and self.failed_refresh[0] == original
+                           and time.monotonic() < self.failed_refresh[1])
+            if backing_off and self.failed_refresh[2] and not force and value['expires'] <= time.time():
+                raise LoginExpired(f"The saved {self.name} login has expired")
+            refresh = (generation == self.refresh_generation if force else
+                       value['expires'] < time.time() + 300 and (not backing_off or value['expires'] <= time.time()))
             if refresh:
                 try:
                     client = self._connect(cancel)
@@ -213,18 +228,25 @@ class Profile:
                         client.request("account/read", {"refreshToken": True}, timeout=8)
                     else:
                         client.request("account/read", {"refreshToken": True}, timeout=8, cancel=cancel)
-                except UsageUnavailable:
-                    if cancel is None or not cancel.is_set():
-                        self._disconnect()
-                    raise
-                value = credentials(self.home)
+                except (OSError, UsageUnavailable) as error:
+                    if cancel is not None and cancel.is_set():
+                        raise
+                    self._disconnect()
+                    value = credentials(self.home)
+                    if force or isinstance(error, RpcRejected) or value['expires'] <= time.time():
+                        raise
+                    self.failed_refresh = (original, time.monotonic() + 60, False)
+                else:
+                    value = credentials(self.home)
+                    if force and value['accessToken'] == original:
+                        raise RefreshUnconfirmed('Forced refresh returned the rejected credential')
+                    self.failed_refresh = None
                 if value['expires'] <= time.time():
-                    self.failed_refresh = (value['expires'], time.monotonic() + 60)
-                    raise UsageUnavailable(f"The saved {self.name} login is still expired after refresh")
-                self.failed_refresh = None
+                    self.failed_refresh = (value['accessToken'], time.monotonic() + 60, True)
+                    raise LoginExpired(f"The saved {self.name} login is still expired after refresh")
             if value["chatgptAccountId"] != self.account_id:
-                raise UsageUnavailable(f"The saved {self.name} workspace changed")
-            if refresh:
+                raise RegistrationMismatch(f"The saved {self.name} workspace changed")
+            if refresh and value['accessToken'] != original:
                 self.refresh_generation += 1
             value.pop("expires")
             return value
@@ -237,7 +259,7 @@ class Profile:
             result = client.request("account/rateLimits/read", timeout=20)
             with self.lock:
                 if self.client is not client or self.account_id != account_id or result.get("accountId") != account_id:
-                    raise UsageUnavailable(f"The {self.name} usage belongs to another workspace")
+                    raise RegistrationMismatch(f"The {self.name} usage belongs to another workspace")
             return snapshot(result)
         except Exception:
             with self.lock:

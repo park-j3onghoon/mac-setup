@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 import signal
+import subprocess
 import threading
 import time
 
+from switchcore.policy import StrictPriorityPolicy
 from policy import UsageUnavailable, choose, is_available
 from profiles import Profile, RegistrationMismatch, load_settings, registered_accounts
 from runtime import Runtime, prepare_home, server_package_cache
@@ -17,6 +19,7 @@ from state import (DRAIN_REPORT, RUNTIME, STATE_FILE, changed_file, known_window
 
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
+IMMEDIATE_REQUEST_SECONDS = 120
 
 
 def collect(profiles):
@@ -39,12 +42,17 @@ def check_upgrade(runtime, state):
     if server_package_cache(installed, runtime.home) and installed.parent.parent.name != state["runtime_version"]:
         state["upgrade_target"] = installed.parent.parent.name
         def checkpoint(active):
-            state.update(restore_account=active, upgrade_status='draining', drain_started_at=time.time(),
+            state.update(restore_account=active, upgrade_status='draining', drain_signal_sent=False, drain_started_at=time.time(),
                          updated_at=time.time())
             save(state, runtime.home / STATE_FILE.name, durable=True)
         runtime.before_drain = checkpoint
         try:
-            state["upgrade_status"] = "draining" if runtime.drain_for_upgrade(installed) else "waiting_for_idle"
+            if runtime.drain_for_upgrade(installed):
+                state.update(upgrade_status='draining', drain_signal_sent=True)
+                save(state, runtime.home / STATE_FILE.name, durable=True)
+            else:
+                if state.get('upgrade_status') != 'verifying_drain':
+                    state['upgrade_status'] = 'waiting_for_idle'
         except (OSError, ValueError):
             if state.get('upgrade_status') == 'draining':
                 state['upgrade_status'] = 'waiting_for_idle'
@@ -67,6 +75,7 @@ def monitor(runtime, profiles, stop, state):
     next_release = 0
     next_upgrade = 0
     next_interrupt = 0
+    drain_deadline = None
     retry_switch_at = 0
     idle_retry_delay = 2
     desired = None
@@ -78,10 +87,22 @@ def monitor(runtime, profiles, stop, state):
     next_limit_check = 0
     while not stop.is_set():
         if not runtime.running():
-            if state.get("upgrade_status") in DRAIN_STATUSES:
+            if state.get("upgrade_status") in DRAIN_STATUSES or state.get('socket_recovery'):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()
+        if runtime.recover_missing_socket() is True:
+            state.update(socket_recovery=True, restore_account=runtime.active, active=None,
+                         status='waiting_for_socket', updated_at=now)
+            if now - saved_at >= 30 or not saved_at:
+                save(state, runtime.home / STATE_FILE.name, durable=True)
+                saved_at = now
+            stop.wait(2)
+            continue
+        if isinstance(runtime.package_cleanup_error, str):
+            state['package_cleanup_error'] = runtime.package_cleanup_error
+        else:
+            state.pop('package_cleanup_error', None)
         if state.get('pid') == os.getpid() and not state.get('pid_start'):
             state['pid_start'] = process_start(os.getpid())
         if now < previous_wall:
@@ -90,24 +111,29 @@ def monitor(runtime, profiles, stop, state):
             saved_content = None
         previous_wall = now
         report = changed_file(DRAIN_REPORT)
-        if (report and state.get("upgrade_status") not in DRAIN_STATUSES
-                and (report['pid'], report['pid_start']) == (runtime.pid, runtime.pid_start)):
+        if (state.get("upgrade_status") not in DRAIN_STATUSES and runtime.pid and runtime.pid_start
+                and isinstance(report.get('observed_at'), (float, int))
+                and (report.get('pid'), report.get('pid_start')) == (runtime.pid, runtime.pid_start)):
             # 감독 밖에서 보낸 SIGHUP도 Codex의 같은 drain이라 이 서버가 종료돼야 터미널이 새 턴을 보낼 수 있다.
-            state.update(upgrade_status='draining', drain_started_at=report['observed_at'])
+            state.update(upgrade_status='draining', drain_signal_sent=True, drain_started_at=report['observed_at'])
         if state.get("runtime_version") and state.get("upgrade_status") not in DRAIN_STATUSES and now >= next_upgrade:
             try:
                 check_upgrade(runtime, state)
                 state.pop("upgrade_error", None)
-            except (OSError, KeyError, ValueError) as error:
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
                 state["upgrade_error"] = type(error).__name__
                 state['upgrade_checked_at'] = now
-            next_upgrade = time.time() + 15
+            next_upgrade = time.time() + (2 if runtime.upgrade_inspection else 15)
         if state.get("upgrade_status") == "draining":
             started = state.setdefault('drain_started_at', now)
-            if now < started or now - started >= 120:
+            if drain_deadline is None:
+                drain_deadline = time.monotonic() + max(0, 120 - max(0, now - started))
+            if time.monotonic() >= drain_deadline:
                 state['upgrade_status'] = 'drain_timeout'
                 state['upgrade_error'] = 'Server did not exit within 120 seconds'
                 next_poll = 0
+        else:
+            drain_deadline = None
         if state.get("upgrade_status") == "drain_timeout" and now >= next_interrupt:
             # 기다리는 동안 모든 터미널의 새 턴이 거절되므로 남은 턴을 끝내 서버를 교체한다.
             next_interrupt = now + 15
@@ -116,9 +142,11 @@ def monitor(runtime, profiles, stop, state):
             except Exception as error:
                 state['upgrade_error'] = type(error).__name__
             else:
+                if isinstance(runtime.drain_errors, dict):
+                    state['drain_thread_errors'] = runtime.drain_errors
                 if interrupted:
                     state['last_drain_interrupt'] = {'at': now, 'turns': interrupted}
-        if state.get("upgrade_status") == "draining":
+        if state.get('upgrade_status') in ('verifying_drain', 'draining'):
             if state.get('active') or state.get('restore_account') != runtime.active or now - saved_at >= 30:
                 state.update(updated_at=now, active=None, restore_account=runtime.active)
                 save(state)
@@ -146,6 +174,11 @@ def monitor(runtime, profiles, stop, state):
             if last == request and now < retry_at:
                 continue
             errors = state.setdefault('registration_errors', {})
+            previous_id = profile.account_id
+            if isinstance(previous_id, str) and previous_id != binding.get('account_id'):
+                runtime.workspace_handoffs[name] = {'previous': previous_id, 'registered': binding.get('account_id')}
+                state['workspace_handoffs'] = dict(runtime.workspace_handoffs)
+                save(state, runtime.home / STATE_FILE.name, durable=True)
             try:
                 profile.register(binding.get('account_id'))
             except RegistrationMismatch as error:
@@ -170,6 +203,10 @@ def monitor(runtime, profiles, stop, state):
                          preference_immediate=requested.get('immediate') is True)
             next_poll = retry_switch_at = 0
             idle_retry_delay = 2
+        if state.get('preference_immediate'):
+            requested_at = state.get('preference_at')
+            if not isinstance(requested_at, (int, float)) or not 0 <= now - requested_at <= IMMEDIATE_REQUEST_SECONDS:
+                state.pop('preference_immediate', None)
         if now >= next_release:
             complete = True
             try:
@@ -194,7 +231,7 @@ def monitor(runtime, profiles, stop, state):
                 prior = existing.get(name)
                 if account:
                     prior = usage_history(account, prior, changed_file(RUNTIME / f'direct-usage-{name}.json'))
-                history[name] = record(prior, value)
+                history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             if manual > state.get('usage_request_at', 0):
                 state['usage_request_at'] = manual
@@ -223,8 +260,13 @@ def monitor(runtime, profiles, stop, state):
                     if name in fresh and usable(fresh[name]):
                         desired = name
                         break
-            if runtime.active and len(fresh) == 2 and not any(usable(v) for v in fresh.values()):
+            runtime.initial_threshold_account = None
+            if len(fresh) == 2 and not any(usable(v) for v in fresh.values()):
                 desired = runtime.active
+                if desired is None and isinstance(policy, StrictPriorityPolicy):
+                    desired = next((name for name in (state['preferred'], *profiles)
+                                    if fresh[name]['used_percent'] < 100), None)
+                    runtime.initial_threshold_account = desired
             if state['preferred'] in fresh and not usable(fresh[state['preferred']]):
                 state.pop('preference_immediate', None)
             if desired != previous_desired:
@@ -242,10 +284,14 @@ def monitor(runtime, profiles, stop, state):
             try:
                 old = runtime.active
                 changed = runtime.select(desired, force=state.get('preference_immediate', False)
-                                         and desired == state["preferred"])
+                                         and desired == state["preferred"]
+                                         and 0 <= time.time() - state['preference_at'] <= IMMEDIATE_REQUEST_SECONDS)
                 if changed and runtime.active == state['preferred']:
                     state.pop('preference_immediate', None)
                 if changed and old != runtime.active:
+                    if isinstance(runtime.workspace_handoffs, dict):
+                        runtime.workspace_handoffs.clear()
+                        state.pop('workspace_handoffs', None)
                     runtime.restore_error = None
                     state.pop('restore_error', None)
                     next_poll = time.time() + poll_delay(state['accounts'], runtime.active, policy=policy)
@@ -276,6 +322,8 @@ def monitor(runtime, profiles, stop, state):
             state['continuation_error'] = runtime.continuation_error
         else:
             state.pop('continuation_error', None)
+        if isinstance(runtime.invalid_receipts, dict):
+            state['invalid_continuation_count'] = len(runtime.invalid_receipts) + len(runtime.invalid_followups)
         uncertain = getattr(runtime, 'uncertain_continuations', {})
         if isinstance(uncertain, dict) and uncertain:
             state['uncertain_continuation_count'] = len(uncertain)
@@ -292,15 +340,26 @@ def monitor(runtime, profiles, stop, state):
 def run_runtimes(profiles, stop, state, settings):
     while not stop.is_set():
         runtime = Runtime(profiles, policy=settings.policy, server_config=settings.server_config)
+        pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
+        if started and not runtime.socket.exists() and process_start(pid) == started:
+            state.update(status='waiting_for_socket', active=None, updated_at=time.time())
+            save(state, runtime.home / STATE_FILE.name)
+            stop.wait(2)
+            continue
+        runtime.workspace_handoffs = dict(state.get('workspace_handoffs', {}))
         try:
             runtime.start(restore_account=state.get("restore_account"))
             if isinstance(runtime.restore_error, str):
                 state['restore_error'] = runtime.restore_error
             same_runtime = (runtime.pid, runtime.pid_start) == (state.get("runtime_pid"), state.get("runtime_pid_start"))
-            if not same_runtime or state.get("upgrade_status") not in DRAIN_STATUSES:
+            if same_runtime and state.get('upgrade_status') in DRAIN_STATUSES and not state.get('drain_signal_sent'):
+                state['upgrade_status'] = 'verifying_drain'
+            elif not same_runtime or state.get("upgrade_status") not in DRAIN_STATUSES:
                 state.pop("upgrade_status", None)
                 state.pop("upgrade_target", None)
                 state.pop("restore_account", None)
+            if not same_runtime:
+                state.pop('socket_recovery', None)
             state.update(runtime_pid=runtime.pid, runtime_pid_start=runtime.pid_start,
                          runtime_version=runtime.client.version)
             if not monitor(runtime, profiles, stop, state):

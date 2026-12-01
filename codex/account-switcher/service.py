@@ -16,7 +16,7 @@ import time
 
 from policy import UsageUnavailable
 from runtime import SOCKET, peer_process, prepare_home, process_start
-from state import RUNTIME, load
+from state import RUNTIME, load, lock_before
 
 
 LABEL = 'local.codex-account-switcher'
@@ -100,12 +100,25 @@ def finish_pending_reload():
             time.sleep(2)
 
 
-def install_service(*, watch=True):
+def install_service(*, watch=True, deadline=None):
+    deadline = time.monotonic() + 60 if deadline is None else deadline
     destination = service_plist()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.with_suffix('.install-lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_before(lock, deadline)
         install_registration(destination, watch)
+
+
+def publish_registration(destination, data):
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{LABEL}-', dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def install_registration(destination, watch):
@@ -126,10 +139,11 @@ def install_registration(destination, watch):
     }
     pending = destination.with_suffix('.reload-pending')
     registered = job_status(target)
-    already_loaded = False
+    already_loaded = replace_loaded = False
+    original = destination.read_bytes() if destination.exists() else None
     if registered.returncode == 0:
         try:
-            saved = plistlib.loads(destination.read_bytes())
+            saved = plistlib.loads(original or b'')
         except (FileNotFoundError, ValueError, plistlib.InvalidFileException):
             saved = {}
         output = registered.stdout if isinstance(registered.stdout, str) else ''
@@ -153,32 +167,41 @@ def install_registration(destination, watch):
                 return
         else:
             already_loaded = False
+            replace_loaded = True
+            if not saved:
+                raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
+    publish_registration(destination, plistlib.dumps(configuration))
+    if already_loaded:
+        return
+    removed = False
+    try:
+        if replace_loaded:
             result = launchctl('bootout', target)
             if result.returncode:
                 raise UsageUnavailable("Could not replace the obsolete supervisor registration")
-    descriptor, temporary = tempfile.mkstemp(prefix=f'.{LABEL}-', dir=destination.parent)
-    try:
-        with os.fdopen(descriptor, 'wb') as stream:
-            plistlib.dump(configuration, stream)
-        os.replace(temporary, destination)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    if already_loaded:
-        return
-    result = launchctl('bootstrap', domain, str(destination))
-    if result.returncode and job_status(target).returncode:
-        raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+            removed = True
+        result = launchctl('bootstrap', domain, str(destination))
+        if result.returncode and job_status(target).returncode:
+            raise UsageUnavailable(f'Automatic supervisor registration failed: status={result.returncode}')
+    except (OSError, subprocess.SubprocessError, UsageUnavailable):
+        if original is not None:
+            publish_registration(destination, original)
+            if removed and job_status(target).returncode:
+                rollback = launchctl('bootstrap', domain, str(destination))
+                if rollback.returncode and job_status(target).returncode:
+                    raise UsageUnavailable('Previous service file restored; supervisor bootstrap failed')
+        raise
     pending.unlink(missing_ok=True)
 
 
 def ensure(settings):
-    prepare_home(config=settings.server_config)
-    install_service()
     started_at = time.time()
     deadline = time.monotonic() + 60
+    prepare_home(config=settings.server_config)
+    install_service(deadline=deadline)
     while time.monotonic() < deadline:
         state = load()
-        if state.get("active") and state.get("upgrade_status") != "draining" and SOCKET.exists() and running(state):
+        if state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain") and SOCKET.exists() and running(state):
             try:
                 with socket.socket(socket.AF_UNIX) as probe:
                     probe.settimeout(.3)

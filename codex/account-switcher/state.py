@@ -18,6 +18,18 @@ DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 _cache = {}
 
 
+def lock_before(stream, deadline):
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UsageUnavailable('Timed out waiting for the local switcher lock')
+            time.sleep(min(.05, remaining))
+
+
 def changed_file(path):
     try:
         info = path.stat()
@@ -63,11 +75,17 @@ def snapshot(result, observed_at=None):
 
 def record(previous, current):
     previous = previous or {}
+    if current.get('account_id') and previous.get('account_id') not in (None, current['account_id']):
+        previous = {}
+    if previous.get('observed_at', 0) > current.get('observed_at', 0):
+        previous, current = current, previous
+    current = dict(current, windows={name: dict(w) for name, w in current['windows'].items()})
     for field, blocked in (('ordinary_usage_allowed', False), ('spend_control_reached', True)):
         observed = field + '_observed_at'
         before = previous.get(observed, previous.get('observed_at', 0))
         after = current.get(observed, current.get('observed_at', 0))
-        if previous.get(field) is not None and current.get(field) is None:
+        if previous.get(field) is not None and (current.get(field) is None or before > after
+                                                or before == after and previous[field] is blocked):
             current[field], current[observed] = previous[field], before
         elif current.get(field) is not None:
             current[observed] = after
@@ -81,11 +99,16 @@ def record(previous, current):
         if old.get("previous_resets_at"):
             window["previous_resets_at"] = old["previous_resets_at"]
         before, after = old.get("resets_at"), window.get("resets_at")
+        if before and after is None:
+            window['resets_at'] = before
         if before and after and before <= current["observed_at"] and after > before:
             window["last_reset_confirmed_at"] = current["observed_at"]
             window["previous_resets_at"] = before
     if history:
         current['window_history'] = history
+        for missing in history.values():
+            if missing.get('resets_at') is None or missing['resets_at'] > current['observed_at']:
+                current['used_percent'] = max(current['used_percent'], missing.get('used_percent', 0))
     return current
 
 

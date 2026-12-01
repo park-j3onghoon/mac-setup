@@ -1,0 +1,153 @@
+import hashlib
+import socket
+import tempfile
+from types import SimpleNamespace
+from urllib.error import URLError
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from api import Anthropic, ApiError, parse_usage
+from macos import KeychainError
+import switcher
+from helpers import NOW, make_app
+from storage import LockBusy, State, SwitcherError
+from switchcore.policy import StrictPriorityPolicy
+
+
+class WriterConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app = make_app(self.root)
+        self.primary, self.standby = self.app.accounts
+
+    def test_target_renewed_during_preflight_keeps_its_new_generation(self):
+        """사용량 확인 뒤 갱신된 대상 인증을 이전 사본으로 교체하지 않는다."""
+        app = self.app
+        newer = app.vault.read(self.standby)
+        newer['oauth']['refreshToken'] = 'renewed'
+        app.api.before_usage = lambda: app.vault.write(self.standby, newer)
+
+        with self.assertRaises(SwitcherError):
+            app.switch_to(app.vault.read(self.primary), self.standby, NOW)
+
+        self.assertEqual(app.vault.read(self.standby), newer)
+        self.assertEqual(app.vault.active_writes, 0)
+
+    def test_other_state_directory_cannot_capture_during_a_write(self):
+        """다른 상태 경로가 같은 기본 로그인의 쓰기 구간에 진입하지 않는다."""
+        app = self.app
+        other = State(self.root / 'moved')
+        with app.writer_operation(), patch.object(app, 'state', other):
+            with self.assertRaises(LockBusy):
+                app.capture(self.primary)
+
+        self.assertFalse(other.load('roster'))
+
+    def test_uncertain_rotation_names_only_the_login_to_reauthorize(self):
+        saved = self.app.vault.read(self.standby)
+        saved['rotation_pending'] = hashlib.sha256(saved['oauth']['refreshToken'].encode()).hexdigest()
+        self.app.vault.write(self.standby, saved)
+
+        report = self.app.tick(True, NOW)
+
+        self.assertEqual(report['reauthentication_required'], [self.standby])
+        self.assertEqual(self.app.state.load('runtime')['reauthentication_required'], [self.standby])
+
+    def test_changed_outgoing_identity_does_not_overwrite_registered_backup(self):
+        app = self.app
+        saved = app.vault.read(self.primary)
+        app.api.before_usage = lambda: app.live.write_account(dict(saved['account'], accountUuid='another'))
+
+        with self.assertRaises(SwitcherError):
+            app.switch_to(saved, self.standby, NOW)
+
+        self.assertEqual(app.vault.read(self.primary), saved)
+
+    def test_duplicate_active_refresh_token_is_not_rotated_as_the_standby(self):
+        app = self.app
+        saved = app.vault.read(self.standby)
+        saved['oauth']['refreshToken'] = app.vault.read(self.primary)['oauth']['refreshToken']
+        app.vault.write(self.standby, saved)
+
+        with self.assertRaises(SwitcherError):
+            app.refresh_inactive(self.standby, saved, NOW)
+
+        self.assertEqual(app.api.refreshes, 0)
+
+    def test_incomplete_active_login_preserves_the_renewable_backup(self):
+        app = self.app
+        original = app.vault.read(self.primary)
+        app.vault.active['claudeAiOauth'].pop('refreshToken')
+
+        with self.assertRaises(SwitcherError):
+            app.capture(self.primary)
+        app.tick(True, NOW)
+
+        self.assertEqual(app.vault.read(self.primary), original)
+
+    def test_a_partial_set_of_windows_does_not_establish_capacity(self):
+        reading = parse_usage({'limits': [{'kind': 'weekly_scoped', 'percent': 1}]}, NOW)
+        self.assertFalse(self.app.policy.available(reading, NOW))
+
+    def test_strict_policy_cannot_commit_an_expired_reading(self):
+        reading = self.app.read_usage(self.standby, self.app.vault.read(self.standby)['oauth'], NOW)
+        self.assertFalse(StrictPriorityPolicy(90, 60).available(reading, NOW + 1800))
+
+    def test_early_unauthorized_standby_refreshes_once_and_active_unauthorized_fails_over(self):
+        for denied, expected_refreshes in ((self.primary, 0), (self.standby, 1)):
+            with self.subTest(account=denied), tempfile.TemporaryDirectory() as root:
+                app = make_app(root)
+                ordinary = app.api.usage
+                token = app.vault.read(denied)['oauth']['accessToken']
+                def usage(oauth, now):
+                    if oauth['accessToken'] == token:
+                        raise ApiError('usage', 401)
+                    return ordinary(oauth, now)
+                app.api.usage = usage
+                self.assertTrue(app.tick(True, NOW)['switched'])
+                self.assertEqual(app.api.refreshes, expected_refreshes)
+
+    def test_definite_connect_failure_releases_rotation_reservation(self):
+        api = Anthropic()
+        with patch.object(api.opener, 'open', side_effect=URLError(socket.gaierror())), \
+                patch.object(self.app.api, 'refresh', api.refresh), self.assertRaises(ApiError):
+            self.app.refresh_inactive(self.standby, self.app.vault.read(self.standby), NOW)
+        self.assertNotIn('rotation_pending', self.app.vault.read(self.standby))
+
+    def test_once_apply_records_native_keychain_halt(self):
+        args = SimpleNamespace(command='once', apply=True)
+        with patch.object(self.app.live, 'read', side_effect=KeychainError('native unavailable')), \
+                self.assertRaises(KeychainError):
+            switcher.run_app_command(args, self.app.state, self.app)
+        self.assertEqual(self.app.state.load('halt')['error_type'], 'KeychainError')
+
+    def test_rejected_unbound_identity_never_rotates(self):
+        saved = self.app.vault.read(self.standby)
+        with patch.object(self.app.api, 'profile', side_effect=ApiError('profile', 401)):
+            with self.assertRaises(ApiError) as failure:
+                self.app.refresh_inactive(self.standby, saved, NOW)
+        self.assertEqual(failure.exception.oauth_error, 'owner_unverified')
+        self.assertEqual(self.app.api.refreshes, 0)
+
+    def test_recovery_obeys_backoff_for_both_possible_owners(self):
+        saved = self.app.vault.read(self.primary)
+        after = self.app.vault.read(self.standby)
+        self.app.vault.active['claudeAiOauth']['accessToken'] = 'unknown-generation'
+        self.app.state.save('api_backoff', {self.standby: {'profile': NOW + 900}})
+        with patch('service.time.time', return_value=NOW), patch.object(self.app.api, 'profile') as profile:
+            with self.assertRaises(ApiError):
+                self.app.recover_journal({'before': saved, 'after': after})
+        profile.assert_not_called()
+
+    def test_install_refreshes_only_expired_backup_without_switching_live(self):
+        saved = self.app.vault.read(self.standby)
+        saved['oauth']['expiresAt'] = 1
+        self.app.vault.write(self.standby, saved)
+        with patch('switcher.Path.home', return_value=self.root), \
+                patch('switcher.subprocess.run', return_value=Mock(returncode=0)):
+            switcher.install_service(self.app)
+        self.assertEqual(self.app.api.refreshes, 1)
+        self.assertEqual(self.app.vault.active_writes, 0)

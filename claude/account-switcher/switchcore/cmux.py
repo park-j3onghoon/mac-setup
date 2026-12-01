@@ -42,5 +42,10 @@ class CmuxTerminal:
         if result.returncode:
             raise OSError(f'cmux send-key failed: status={result.returncode}')
 
+    def type_keys(self, pane, keys):
+        result = self._run('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
+        if result.returncode:
+            raise OSError(f'cmux rpc failed: status={result.returncode}')
+
     def _run(self, *args):
         return self.runner([self.path, *args], capture_output=True, text=True, timeout=10, check=False)

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from refresh import (CONTINUE_PROMPT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
+from refresh import (CONTINUE_PROMPT, KEEP_SHELL_DRAFT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
                      ended_with_limit_error, input_ready, is_interruption, live_session,
                      record_switch, stuck_sessions, switch_pending)
@@ -193,11 +193,16 @@ class FakeRunner:
         self.typed = []
 
     def __call__(self, argv, **kwargs):
+        if argv[0] == '/usr/bin/pmset':
+            return Mock(returncode=0, stdout='Current System Capabilities are: CPU Graphics Network')
         if argv[0] == '/bin/ps' and self.ps_timeouts:
             self.ps_timeouts -= 1
             raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
         if argv[0] == '/bin/ps':
             return Mock(returncode=0, stdout=self.children if '-ax' in argv else f'{STARTED}\n')
+        if argv[1:3] == ['rpc', 'terminal.input']:
+            self.typed.append(json.loads(argv[3])['text'])
+            return Mock(returncode=0, stdout=json.dumps({'queued': False, 'surface_id': SURFACE}))
         if argv[1:3] == ['rpc', 'terminal.paste']:
             params = json.loads(argv[3])
             self.typed.append(params['text'])
@@ -224,7 +229,8 @@ class RefusingRunner(FakeRunner):
         if argv[:3] == ['/bin/ps', '-o', 'stat=,comm=']:
             return Mock(returncode=0, stdout=f"{'Ss+' if self.foreground else 'Ss'} {self.shell}\n")
         result = super().__call__(argv, **kwargs)
-        text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
+        text = (json.loads(argv[3])['text'] if argv[1:3] in (['rpc', 'terminal.paste'], ['rpc', 'terminal.input'])
+                else None)
         if text == '/restart':
             self.fixture.note({'type': 'system', 'subtype': 'informational',
                                'content': 'Unknown command: /restart'})
@@ -282,6 +288,9 @@ class FakeTerminal:
 
     def press_enter(self, pane):
         self.typed.append((pane, 'Enter'))
+
+    def type_keys(self, pane, keys):
+        self.typed.append((pane, keys))
 
 
 class InputReadyTests(unittest.TestCase):
@@ -670,7 +679,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        relaunch = shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS])
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
         self.assertEqual((outcome, runner.typed, runner.pressed),
                          ('restarted_and_continued', ['/exit', relaunch, CONTINUE_PROMPT], ['enter']))
         self.assertGreaterEqual(fixture.started_at(pid=102), stopped_at + TASK_GRACE_SECONDS)
@@ -813,8 +822,15 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual((outcome, runner.typed), ('no_switch', []))
 
+    def test_pipeline_worker_and_caffeinate_descendant_preserve_running_work(self):
+        fixture = self.fixture()
+        from refresh import background_work
+        for tree in ({101: [(202, 'caffeinate')], 202: [(203, 'sh')]}, {101: [(202, 'convert')]}):
+            self.assertTrue(background_work({'pid': 101, 'sessionId': SESSION}, tree,
+                                           fixture.home / 'projects', fixture.clock(), runner=Mock()))
+
     def test_a_refused_restart_exits_and_resumes_the_session_with_its_own_command(self):
-        """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 셸에서 세션이 처음 받은 명령 그대로 다시 띄우고 이어서 넣는다."""
+        """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 zsh에 쓰던 줄을 push-line(ESC q)으로 비켜 두고 세션이 처음 받은 명령 그대로 다시 띄운 뒤 이어서 넣는다."""
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())
         runner = RefusingRunner(fixture)
@@ -822,13 +838,14 @@ class SelfRestartTests(unittest.TestCase):
         with patch('refresh.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        relaunch = shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS])
+        relaunch = KEEP_SHELL_DRAFT + shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]) + '\r'
         self.assertEqual((outcome, runner.typed),
                          ('restarted_and_continued', ['/restart', '/exit', relaunch, CONTINUE_PROMPT]))
 
     def test_a_refused_restart_the_helper_cannot_relaunch_is_left_to_the_user(self):
-        """셸에서 뜬 세션이 아니거나 새 프로세스로 옮길 수 없는 옵션이 있으면 `/exit`를 넣지 않고 거부로 남긴다."""
+        """zsh에서 뜬 세션이 아니거나(bash는 쓰던 줄을 비켜 둘 키가 없다) 새 프로세스로 옮길 수 없는 옵션이 있으면 `/exit`를 넣지 않고 거부로 남기며, 같은 전환에서는 `/restart`를 다시 넣지 않는다."""
         for shell, arguments in (('cmux', [CLAUDE, '--resume', SESSION, *OPTIONS]),
+                                 ('-bash', [CLAUDE, '--resume', SESSION, *OPTIONS]),
                                  ('-zsh', [CLAUDE, '--settings', '/custom/settings.json', *OPTIONS])):
             with self.subTest(shell=shell, arguments=arguments):
                 fixture = SessionFixture(Path(self.tmp.name) / shell)
@@ -837,9 +854,17 @@ class SelfRestartTests(unittest.TestCase):
                 runner = RefusingRunner(fixture, shell=shell)
 
                 with patch('refresh.process_arguments', return_value=arguments):
-                    outcome = fixture.restart(runner).run()
+                    outcomes = [fixture.restart(runner).run() for _ in range(2)]
 
-                self.assertEqual((outcome, runner.typed), ('restart_refused', ['/restart']))
+                self.assertEqual((outcomes, runner.typed), (['restart_refused'] * 2, ['/restart']))
+
+    def test_refused_restart_leaves_the_terminal_input_untouched(self):
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = RefusingRunner(fixture)
+        for _ in range(2):
+            self.assertEqual(fixture.restart(runner).run(), 'restart_refused')
+        self.assertEqual(runner.typed, ['/restart'])
 
     def test_restart_that_never_happens_is_reported(self):
         """`/restart`를 넣어도 등록 시작 시각이 그대로면 재시작 미확인으로 알리고 더 넣지 않는다."""
@@ -1116,8 +1141,11 @@ class StuckSessionTests(unittest.TestCase):
         self.assertEqual(self.found(user_text('작업해 줘'), assistant_text('끝났습니다.')), [])
         outside = 'claude TERM=xterm'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=outside), [])
-        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=7'
+        managed = f'claude CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_PID=101'
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=managed), [])
+        inherited = managed.replace('PID=101', 'PID=7')
+        self.assertEqual(self.found(user_text('작업해 줘'), limit_error(), environment=inherited),
+                         [(SESSION, SURFACE, 101, '--helper')])
         self.assertEqual(self.found(*cut), [])
         self.assertEqual(self.found(*retried, window_open=False), [])
         # Within the window a restart can still move it to the new account.

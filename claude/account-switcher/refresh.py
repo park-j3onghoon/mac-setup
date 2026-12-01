@@ -23,6 +23,7 @@ import time
 
 from launch_options import relaunch_command
 from macos import Keychain, KeychainError, NativeKeychain, process_arguments, system_awake
+from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
@@ -30,8 +31,6 @@ ALTERNATE_PROFILE_ENV = ('CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
                          'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
                          'ANTHROPIC_PROFILE', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
                          'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
-# managed_session.py sets these on the sessions it reopens itself after a switch.
-MANAGED_ENVIRONMENT = ('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID', 'MAC_SETUP_MANAGED_CLAUDE_PID')
 # What to check before going on, after a restart or an interruption.
 CONTINUE_STEPS = (
     '먼저 마지막 요청, 실행 중인 프로세스와 남은 결과를 '
@@ -73,6 +72,12 @@ LIMIT_WAIT_STEP_SECONDS = 30
 # account. The user chose 10 minutes over waiting for the work (2026-11-30).
 TASK_GRACE_SECONDS = 600
 WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
+# zsh's push-line (ESC q in its default emacs keymap) sets aside a command line the user started at
+# the prompt and gives it back once the command typed after it ends, so a relaunch neither sends nor
+# loses that draft (2026-12-01 cmux 0.64.22 test pane: draft set aside, command ran, draft restored).
+# bash and sh have no such key, so only a session started from zsh is relaunched.
+RELAUNCH_SHELL = 'zsh'
+KEEP_SHELL_DRAFT = '\x1bq'
 MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 LIMIT_ERROR = re.compile(r'hit your .*limit|usage limit reached', re.I)
 # Claude Code 2.1.331 offers /restart only while its process holds freshly fetched feature flags
@@ -93,8 +98,13 @@ PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your mes
 RULE_MIN_DASHES = 10
 
 
-def record_switch(state, switched_at):
-    state.save(STATE, {'since': switched_at, 'notify_sessions': True})
+def record_switch(state, switched_at, generation=None):
+    previous = state.load(STATE)
+    latest = previous.get('generation', 0)
+    if generation is None:
+        generation = latest + 1
+    if generation > latest:
+        state.save(STATE, {'since': switched_at, 'generation': generation, 'notify_sessions': True})
 
 
 def receipt_name(session_id, pane):
@@ -149,14 +159,12 @@ def offers_stop_tasks(screen):
     return STOP_TASKS_CHOICE in lines and lines[-1].startswith('Enter to confirm')
 
 
-def notification_text(entry):
+def message_text(entry):
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
     if isinstance(content, str):
         return content
-    origin = entry.get('origin')
-    if isinstance(content, list) and (isinstance(origin, dict) and origin.get('kind') == 'task-notification'
-                                      or entry.get('promptSource') == 'system'):
+    if isinstance(content, list):
         return ''.join(block['text'] for block in content if isinstance(block, dict)
                        and block.get('type') == 'text' and isinstance(block.get('text'), str))
     return ''
@@ -166,7 +174,7 @@ def is_generated(entry):
     origin = entry.get('origin')
     system = (entry.get('promptSource') == 'system' or
               isinstance(origin, dict) and origin.get('kind') == 'task-notification')
-    return bool(entry.get('isMeta') or system and notification_text(entry).lstrip().startswith(GENERATED_PREFIXES))
+    return bool(entry.get('isMeta') or system and message_text(entry).lstrip().startswith(GENERATED_PREFIXES))
 
 
 def latest_message(projects_dir, session_id):
@@ -250,7 +258,7 @@ def prompt_counts(path, prompt):
             break
         if entry['type'] == 'assistant' and not entry.get('isApiErrorMessage'):
             answered = True
-        elif entry['type'] == 'user' and notification_text(entry).strip() == prompt:
+        elif entry['type'] == 'user' and not is_generated(entry) and message_text(entry).strip() == prompt:
             total += 1
             attempts += not answered
     return attempts, total
@@ -314,6 +322,13 @@ def compact_record(stream, start, end):
     stream.seek(start)
     if end - start <= 32768:
         return stream.read(end - start)
+    try:
+        projected = project(stream, end - start, error_record=True)
+        if projected.get('isApiErrorMessage') and projected.get('type') == 'assistant':
+            return json.dumps(projected).encode()
+    except (ValueError, UnicodeError):
+        pass
+    stream.seek(start)
     result = bytearray()
     inside = escaped = False
     literal = bytearray()
@@ -367,14 +382,6 @@ def compact_record(stream, start, end):
                     result.extend(literal)
                 result.append(34)
                 inside = False
-    if b'isApiErrorMessage' in result:
-        try:
-            entry = json.loads(result)
-        except ValueError:
-            return result
-        if isinstance(entry, dict) and entry.get('isApiErrorMessage'):
-            stream.seek(start)
-            return stream.read(end - start)
     return result
 
 
@@ -443,29 +450,38 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             continue
         if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
             continue
-        started = entry.get('startedAt')
-        if switched_at is not None and type(started) in (int, float) and 0 < started < switched_at * 1000:
-            mode = '--helper'
-        elif switched_at is not None:
+        try:
+            started = entry.get('startedAt')
+            if switched_at is not None and type(started) in (int, float) and 0 < started < switched_at * 1000:
+                mode = '--helper'
+            elif switched_at is not None:
+                continue
+            elif is_interruption(last):
+                attempts, total = prompt_counts(transcript, RESUME_PROMPT)
+                mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
+            elif is_limit_error(last):
+                # Past the window a continue goes in once; after that only a new switch can help.
+                tried = switch_pending(state, now) is None and prompt_counts(transcript, CONTINUE_PROMPT)[1]
+                mode = None if tried else '--helper'
+            else:
+                mode = None
+            if not mode:
+                continue
+            environment = process_environment(pid, runner)
+            if any(environment.get(key) for key in ALTERNATE_PROFILE_ENV):
+                continue
+            if switched_at and (environment.get('TMUX') or environment.get('STY')):
+                continue
+            # A session managed_session.py reopened hands itself over; a separate Claude started
+            # from inside it only inherits the variables.
+            managed = (environment.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID') == session_id
+                       or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
+            since = switch_pending(state, now) if managed and mode == '--resume' else None
+            if managed and (mode == '--helper' or since and entry.get('startedAt', 0) < since * 1000):
+                continue
+            pane = terminal.pane_in(environment)
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
             continue
-        elif is_interruption(last):
-            attempts, total = prompt_counts(transcript, RESUME_PROMPT)
-            mode = '--resume' if attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL else None
-        elif is_limit_error(last):
-            # Past the window a continue goes in once; after that only a new switch can help.
-            tried = (switch_pending(state, now) is None
-                     and prompt_counts(transcript, CONTINUE_PROMPT)[1])
-            mode = None if tried else '--helper'
-        else:
-            mode = None
-        if not mode:
-            continue
-        environment = process_environment(pid, runner)
-        if any(environment.get(key) for key in (*MANAGED_ENVIRONMENT, *ALTERNATE_PROFILE_ENV)):
-            continue
-        if switched_at and (environment.get('TMUX') or environment.get('STY')):
-            continue
-        pane = terminal.pane_in(environment)
         if pane:
             found.append((session_id, pane, pid, '--switch-helper' if switched_at else mode))
     return found
@@ -480,11 +496,11 @@ def process_environment(pid, runner=subprocess.run):
 
 
 def parent_shell(pid, runner):
-    """The interactive shell a session runs from, else None."""
+    """The zsh a session runs from, else None."""
     result = runner(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True,
                     timeout=5, check=False)
     parent = result.stdout.strip()
-    if result.returncode or not parent.isdecimal() or process_state(int(parent), runner)[1] not in WORKING_CHILDREN:
+    if result.returncode or not parent.isdecimal() or process_state(int(parent), runner)[1] != RELAUNCH_SHELL:
         return None
     return int(parent)
 
@@ -542,27 +558,34 @@ def wraps_mcp(descendants, runner):
     except ValueError:
         return False
     # Only inspect the package or program that the interpreter runs, not its task arguments.
-    program = next((arg for arg in argv[1:] if not arg.startswith('-')), '')
+    arguments = argv[2:] if name in ('uv', 'npm', 'bun') and argv[1:2] in (['run'], ['exec']) else argv[1:]
+    program = next((arg for arg in arguments if not arg.startswith('-')), '')
     return bool(MCP_NAME.search(program))
 
 
 def background_work(session, children, projects_dir, now, runner=subprocess.run, *, check_completion=False):
     """Treat task shells, children without stdio streams on fds 0 and 1, and running subagents as
     active work."""
-    servers, stack = [], [session['pid']]
+    servers, stack = [], [(session['pid'], None)]
     while stack:
-        for child, name in children.get(stack.pop(), []):
+        parent, verified_child = stack.pop()
+        for child, name in children.get(parent, []):
             # ps shows a child that exited but was never reaped as <defunct>: `/restart` execs in
             # place, and a child of the image before it stayed so for a day (2026-11-27).
-            if name in ('caffeinate', '<defunct>'):
+            if name == '<defunct>':
+                continue
+            if name == 'caffeinate':
+                stack.append((child, None))
                 continue
             # Ordinary task shells remain busy. A shell that wraps an identifiable MCP server and
             # every other child must talk over stdio streams like Claude Code's own MCP servers
             # (2026-11-23: `uv run …/mcp_server.py` and its python over unix sockets).
-            if name in WORKING_CHILDREN and not wraps_mcp(children.get(child, []), runner):
+            descendants = children.get(child, [])
+            wrapped = (descendants[0][0] if wraps_mcp(descendants, runner) else None)
+            if child != verified_child and not wrapped and not wraps_mcp([(child, name)], runner):
                 return True
             servers.append(str(child))
-            stack.append(child)
+            stack.append((child, wrapped))
     if servers:
         # A task, also one a shell execs, keeps /dev/null or its task output file on fd 0 or 1
         # (2026-11-23: Bash and Monitor tasks).
@@ -626,6 +649,7 @@ class SelfRestart:
         self.registry_hint = None
         self.ancestors = None
         self.first_lookup = self.monotonic()
+        self.last_resumed = None
         self.receipt = receipt_name(session_id, pane)
 
     def session(self):
@@ -706,6 +730,9 @@ class SelfRestart:
         pending = self.pending()
         if pending:
             return self.confirm(pending)
+        saved = self.state.load(self.receipt)
+        if saved.get('phase') == 'restart_refused' and saved.get('since') == last_switch(self.state):
+            return 'restart_refused'
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
                 and self.predates(last_switch(self.state))):
@@ -726,7 +753,7 @@ class SelfRestart:
         if since is None:
             return 'no_switch'
         pending = {key: self.last_session[key] for key in ('pid', 'procStart', 'startedAt')}
-        pending.update(phase='waiting', since=since)
+        pending.update(phase='waiting', since=since, session_id=self.session_id)
         self.state.save(self.receipt, pending)
         return self.confirm(pending)
 
@@ -762,6 +789,8 @@ class SelfRestart:
                 if not self.wait(answered, RESTART_TIMEOUT_SECONDS if typed else 0):
                     return 'restart_unconfirmed' if typed else 'not_ready'
             if not restarted() and not self.relaunch():
+                self.state.save(self.receipt, {'phase': 'restart_refused', 'since': pending['since'],
+                                               'session_id': self.session_id})
                 return 'restart_refused'
         def needs_continuation():
             return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
@@ -773,7 +802,7 @@ class SelfRestart:
             outcome = 'restarted_and_continued'
         else:
             outcome = 'restarted_continuation_deferred'
-        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since']})
+        self.state.save(self.receipt, {'phase': outcome, 'since': pending['since'], 'session_id': self.session_id})
         return outcome
 
     def unfinished_id(self):
@@ -795,7 +824,10 @@ class SelfRestart:
         True once the new process registers. A session exited here is quiet or stalled at a limit, so
         the `/exit` question about its background work gets 「Exit and stop tasks」."""
         pid = self.last_session['pid']
-        command = relaunch_command(process_arguments(pid), self.session_id)
+        try:
+            command = relaunch_command(process_arguments(pid), self.session_id)
+        except OSError:  # the process ended meanwhile
+            return False
         shell = parent_shell(pid, self.runner)
         if not (command and shell and self.type('/exit')):
             return False
@@ -809,7 +841,7 @@ class SelfRestart:
 
         if not self.wait(exited, RESTART_TIMEOUT_SECONDS):
             return False
-        self.terminal.submit(self.pane, command)
+        self.terminal.type_keys(self.pane, KEEP_SHELL_DRAFT + command + '\r')
         session = self.wait(lambda: live_session(self.config_home, self.session_id, self.runner),
                             RESTART_TIMEOUT_SECONDS)
         if session is None:
@@ -838,13 +870,13 @@ class SelfRestart:
             except FileNotFoundError:
                 self.transcript = None
                 raise SessionUnavailable('Session transcript is being replaced') from None
-            if not is_interruption(entry):
+            if not is_interruption(entry) or entry == self.last_resumed:
                 return 'resume_superseded'
             if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
                 return 'resume_gave_up'
             if entry.get('error') == LOGIN_ENDED and not (self.session() and self.login_stored()):
                 return None
-            return entry if system_awake(self.runner) and self.answerable() else None
+            return entry if system_awake(self.runner, unknown=False) and self.answerable() else None
 
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
@@ -858,7 +890,10 @@ class SelfRestart:
             # The user may continue meanwhile or start a draft after the last look.
             return last_message(self.projects, self.session_id, self.transcript_path()) == result
 
-        return 'resumed' if self.type(RESUME_PROMPT, only_if=still_cut, once_for=result.get('uuid')) else 'resume_not_ready'
+        if self.type(RESUME_PROMPT, only_if=still_cut, once_for=result.get('uuid')):
+            self.last_resumed = result
+            return 'resumed'
+        return 'resume_not_ready'
 
     def transcript_path(self):
         """The hook's transcript, else the newest one of this session."""

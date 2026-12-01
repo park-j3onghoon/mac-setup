@@ -10,6 +10,7 @@ continue prompt once the Mac is awake. Set ACCOUNT_SWITCHER_STATE_DIR to use ano
 directory (tests).
 """
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ LOG = 'session-restarts.log'
 # Only a process started inside cmux may read or type into a surface ("Access denied - only
 # processes started inside cmux can connect", 2026-11-25), so sessions' own hooks start the sweep.
 SWEEP_SECONDS = 60
+RESTART_LOG_BYTES = 1 << 20
 
 
 def state_dir():
@@ -61,16 +63,14 @@ def hook():
                 or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
             return 0
         sweep_if_due(state)
-        if session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID'):
-            return 0
+        managed_session = session_id == os.environ.get('MAC_SETUP_MANAGED_CLAUDE_SESSION_ID')
         managed_pid = os.environ.get('MAC_SETUP_MANAGED_CLAUDE_PID', '')
         if managed_pid.isdecimal():
             try:
                 managed = read_json(Path.home() / '.claude/sessions' / f'{managed_pid}.json')
             except (FileNotFoundError, ValueError):
                 managed = {}
-            if managed.get('sessionId') == session_id:
-                return 0
+            managed_session |= managed.get('sessionId') == session_id
         restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
         hint = transcript_hint(session_id, payload.get('transcript_path'))
         restart.transcript = hint
@@ -95,6 +95,9 @@ def hook():
         except SessionUnavailable:
             # The Stop hook must return while a temporarily missing transcript is republished.
             needed = True
+        if managed_session:
+            needed = False
+            interrupted = interrupted and not pending and not restart.needed()
         modes = [mode for mode, wanted in (('--resume', interrupted), ('--helper', needed))
                  if wanted]
         if not modes:
@@ -123,9 +126,13 @@ def configured_terminal(state):
 
 
 def record_outcome(state, session_id, outcome):
-    with (state.root / LOG).open('a') as stream:
-        stream.write(json.dumps({'at': time.time(), 'session': str(session_id)[:8],
-                                 'outcome': outcome}) + '\n')
+    path = state.root / LOG
+    with state.lock('session-restart-log', blocking=True):
+        if path.exists() and path.stat().st_size >= RESTART_LOG_BYTES:
+            path.replace(path.with_suffix('.log.1'))
+        with open(path, 'a', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as stream:
+            stream.write(json.dumps({'at': time.time(), 'session': str(session_id)[:8],
+                                     'outcome': outcome}) + '\n')
 
 
 def launch(arguments, environment):
@@ -142,10 +149,14 @@ def helper_lock(mode, session_id, pane):
 def sweep_if_due(state):
     """Start a detached sweep at most once a SWEEP_SECONDS from any session's turn end."""
     now = time.time()
-    if now - state.load('sweep').get('at', 0) < SWEEP_SECONDS:
+    try:
+        with state.lock('sweep-launch'):
+            if 0 <= now - state.load('sweep').get('at', -SWEEP_SECONDS) < SWEEP_SECONDS:
+                return
+            launch(['--sweep'], os.environ.copy())
+            state.save('sweep', {'at': now})
+    except LockBusy:
         return
-    state.save('sweep', {'at': now})
-    launch(['--sweep'], os.environ.copy())
 
 
 def run_sweep():
@@ -182,6 +193,7 @@ def sweep(state, *, switched_at=None):
     process's terminal access and type into the stopped session's own pane."""
     terminal_name = configured_terminal(state)
     terminal = pick('terminal', terminal_name, TERMINALS)()
+    state.prune_handoffs(Path.home() / '.claude/sessions')
     for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
         try:
             with state.lock(helper_lock(mode, session_id, pane)):
@@ -199,22 +211,44 @@ def sweep(state, *, switched_at=None):
 def helper(session_id, pane, mode='--helper'):
     state = State(state_dir())
     resume = mode == '--resume'
-    # A resume helper waits for the one before it: that one may have just typed the prompt whose
-    # turn failed again and started this helper.
     try:
         name = os.environ.get('CLAUDE_SWITCHER_TERMINAL', DEFAULT_TERMINAL)
         terminal = pick('terminal', name, TERMINALS)()
-        restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
-        with state.lock(helper_lock(mode, session_id, pane), blocking=resume):
-            restart.require_foreground = mode == '--switch-helper'
-            chain = os.environ.get('CLAUDE_SWITCHER_ANCESTORS')
-            if chain is not None:
-                restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
-            restart.transcript = transcript_hint(session_id, os.environ.get('CLAUDE_SWITCHER_TRANSCRIPT'))
-            pid = os.environ.get('CLAUDE_SWITCHER_REGISTRY_PID', '')
-            if pid.isdecimal():
-                restart.registry_hint = {'pid': int(pid)}
-            outcome = restart.resume() if resume else restart.run()
+        key = helper_lock(mode, session_id, pane)
+        ticket_name = key + '-pending'
+        ticket = state.root / (ticket_name + '.json')
+        context = {key: os.environ.get(key) for key in (
+            'CLAUDE_SWITCHER_ANCESTORS', 'CLAUDE_SWITCHER_TRANSCRIPT', 'CLAUDE_SWITCHER_REGISTRY_PID')}
+        with ExitStack() as owner:
+            with state.lock(key + '-schedule', blocking=True):
+                try:
+                    owner.enter_context(state.lock(key))
+                except LockBusy:
+                    if resume:
+                        state.save(ticket_name, context)
+                    return 0
+                ticket.unlink(missing_ok=True)
+            last_resumed = None
+            while True:
+                restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
+                restart.require_foreground = mode == '--switch-helper'
+                restart.last_resumed = last_resumed
+                chain = context.get('CLAUDE_SWITCHER_ANCESTORS')
+                if chain is not None:
+                    restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
+                restart.transcript = transcript_hint(session_id, context.get('CLAUDE_SWITCHER_TRANSCRIPT'))
+                pid = context.get('CLAUDE_SWITCHER_REGISTRY_PID') or ''
+                if pid.isdecimal():
+                    restart.registry_hint = {'pid': int(pid)}
+                outcome = restart.resume() if resume else restart.run()
+                last_resumed = restart.last_resumed
+                with state.lock(key + '-schedule', blocking=True):
+                    if resume and ticket.exists():
+                        context = state.load(ticket_name)
+                        ticket.unlink()
+                        continue
+                    owner.close()
+                    break
     except LockBusy:
         return 0  # Another helper already handles this session.
     except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as exc:

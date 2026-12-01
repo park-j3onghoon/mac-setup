@@ -194,7 +194,8 @@ class ProxyTest(unittest.TestCase):
 
         self.proxy.inspect_idle()
 
-        self.assertEqual(list(self.proxy.discoveries), ['next'])
+        self.assertEqual(list(self.proxy.discoveries), ['next', 'first'])
+        self.assertGreater(self.proxy.discoveries['first'], 0)
         self.proxy.inspect_idle()
         request = json.loads(self.server.send.call_args.args[0])
         self.assertEqual(request['params'], {'threadId': 'next'})
@@ -238,6 +239,27 @@ class ProxyTest(unittest.TestCase):
         }}})
         self.proxy.inspect_idle()
         self.assertEqual(self.proxy.idle.threads['child']['parent'], 'thread')
+
+    def test_archive_or_delete_confirmation_can_arrive_before_request_response(self):
+        for operation, notice in [('archive', 'archived'), ('delete', 'deleted')]:
+            self.send_client({'id': 1, 'method': 'thread/' + operation, 'params': {'threadId': 'old'}})
+            self.send_server({'method': 'thread/' + notice, 'params': {'threadId': 'old'}})
+            self.send_server({'id': 1, 'result': {}})
+            self.assertEqual(json.loads(self.client.send.call_args.args[0]), {'id': 1, 'result': {}})
+            self.assertFalse(self.proxy.request_sizes)
+
+    def test_deleted_owner_settles_both_directions_and_discards_late_replies(self):
+        self.send_client({'id': 1, 'method': 'thread/read', 'params': {'threadId': 'old'}})
+        self.send_server({'id': 2, 'method': 'fixture/approval', 'params': {'threadId': 'old'}})
+        self.send_server({'method': 'thread/deleted', 'params': {'threadId': 'old'}})
+        self.assertEqual(self.proxy.request_bytes, 0)
+        self.assertEqual(self.proxy.owner_counts['old'], 0)
+        self.client.send.reset_mock()
+        self.server.send.reset_mock()
+        self.send_server({'id': 1, 'result': {}})
+        self.send_client({'id': 2, 'result': {}})
+        self.client.send.assert_not_called()
+        self.server.send.assert_not_called()
 
     def test_pending_request_limit_releases_capacity_after_responses(self):
         """양방향 요청이 상한에 닿으면 거절하고 응답 또는 승인 해결 뒤에는 용량을 돌려준다."""
@@ -361,6 +383,17 @@ class ProxyTest(unittest.TestCase):
                 return self.proxy.pending[request['id']]
             self.proxy.pending[request['id']].put({'result': server.request(request['method'], request['params'])})
         self.fail('unsubscribe was not requested')
+
+    def test_input_during_inflight_unsubscribe_waits_for_ack(self):
+        reply = self.reach_unsubscribe()
+        before = self.server.send.call_count
+        self.send_client({'id': 99, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
+        self.proxy.inspect_idle()
+        self.assertEqual(self.server.send.call_count, before)
+        reply.put({'result': {}})
+        for _ in range(3):
+            self.proxy.inspect_idle()
+        self.assertIn('thread', self.proxy.wake_requests)
 
     def test_late_unsubscribe_success_suppresses_the_park_notification(self):
         self.reach_unsubscribe()
@@ -603,6 +636,23 @@ class ProxyTest(unittest.TestCase):
         ids = [json.loads(call.args[0])['id'] for call in self.server.send.call_args_list]
         self.assertIn(1, ids)
         self.assertNotIn(0, ids)
+
+    def test_switcher_receives_drain_reason_through_routing(self):
+        raw = json.dumps({'id': 42, 'error': {'data': {'reason': 'serverShuttingDown'}}}).encode()
+        self.proxy.receive('server', raw)
+        side, payload, route = self.proxy.events.get_nowait()
+        with patch.object(self.proxy, 'report_drain') as report:
+            self.proxy.forward_server(route, payload)
+        report.assert_called_once()
+
+    def test_retracking_child_preserves_realtime_and_environment(self):
+        self.proxy.idle.realtime.add('thread')
+        self.send_server({'method': 'thread/environment/connected', 'params': {'threadId': 'thread'}})
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, 1)
+        self.assertTrue(self.proxy.idle.environments['thread'])
+        self.assertIn('thread', self.proxy.idle.realtime)
+        self.send_server({'method': 'thread/environment/disconnected', 'params': {'threadId': 'thread'}})
+        self.assertFalse(self.proxy.idle.environments['thread'])
 
     def test_settings_changed_by_another_connection_keep_current_runtime(self):
         """실제로 변경된 sticky 설정은 이전 start params로 덮어쓰지 않는다."""

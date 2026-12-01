@@ -90,6 +90,36 @@ class State:
     def save(self, name, data):
         write_json(self.root / f'{name}.json', data)
 
+    def prune_handoffs(self, registry):
+        active_ids, active_pids = None, set()
+        cutoff = time.time() - 7 * 86400
+        for path in self.root.glob('handoff-*.json'):
+            key = path.stem.removeprefix('handoff-')
+            if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+                continue
+            try:
+                if path.is_symlink() or path.stat().st_mtime >= cutoff:
+                    continue
+                if active_ids is None:
+                    active_ids = set()
+                    for registration in registry.glob('*.json'):
+                        try:
+                            session = read_json(registration)
+                        except FileNotFoundError:
+                            continue
+                        except (ValueError, OSError, SwitcherError):
+                            return
+                        active_ids.add(session.get('sessionId'))
+                        active_pids.add(session.get('pid'))
+                with self.lock('restart-' + key), self.lock('restart-resume-' + key):
+                    receipt = read_json(path)
+                    if ((not receipt.get('session_id') or receipt['session_id'] not in active_ids)
+                            and (not receipt.get('pid') or receipt['pid'] not in active_pids)
+                            and path.stat().st_mtime < cutoff):
+                        path.unlink()
+            except (OSError, ValueError, SwitcherError):
+                continue
+
     def prune_restart_locks(self):
         for path in self.root.glob('restart-*.lock'):
             try:

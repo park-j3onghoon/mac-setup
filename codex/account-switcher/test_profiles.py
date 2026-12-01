@@ -181,6 +181,21 @@ class ProfileTest(unittest.TestCase):
         self.assertTrue(all(result['accessToken'] == 'new' for result in results))
         profile.client.request.assert_called_once()
 
+    def test_proactive_failure_can_use_unexpired_login_but_forced_refresh_requires_rotation(self):
+        credential = {'accessToken': 'fixture', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 120}
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), patch('profiles.time.time', return_value=100):
+            profile = Profile('company', Path('/unused'))
+            client = Mock(closed=False)
+            client.request.side_effect = UsageUnavailable('temporary')
+            profile.client = client
+            self.assertEqual(profile.tokens()['accessToken'], 'fixture')
+            self.assertEqual(profile.tokens()['accessToken'], 'fixture')
+            client.request.assert_called_once()
+            profile.client = Mock(closed=False)
+            with self.assertRaisesRegex(UsageUnavailable, 'rejected credential'):
+                profile.tokens(force=True)
+
     def test_failed_refresh_reconnects_on_next_usage_lookup(self):
         """갱신 요청이 실패한 연결을 버리고 다음 조회에서는 새 연결로 사용량을 읽는다."""
         credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',

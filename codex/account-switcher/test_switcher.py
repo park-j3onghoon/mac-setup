@@ -1,5 +1,6 @@
 from contextlib import ExitStack, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,13 @@ class PolicyTest(unittest.TestCase):
     def test_workspace_spend_control_blocks_usage(self):
         self.assertEqual(utilization({"rateLimits": {"spendControlReached": True}}), 100)
         self.assertEqual(utilization({"ordinaryUsageAllowed": False}), 100)
+
+    def test_reverse_request_with_usage_id_is_not_a_usage_response(self):
+        process = SimpleNamespace(stdin=BytesIO())
+        self.assertIsNone(handle_message(process, b'{"id":2,"method":"server/question","params":{}}'))
+        reply = json.loads(process.stdin.getvalue())
+        self.assertEqual((reply['id'], reply['error']['code']), (2, -32601))
+        self.assertEqual(handle_message(process, b'{"id":2,"result":{"quota":1}}'), {'quota': 1})
 
     def test_server_errors_do_not_echo_secrets(self):
         with self.assertRaises(UsageUnavailable) as error:
@@ -132,10 +140,12 @@ class LauncherTest(unittest.TestCase):
     def test_stopped_service_status_honors_saved_personal_preference(self):
         """서비스가 꺼져 있어도 다음 실행에서 선택할 개인 계정을 표시한다."""
         output = StringIO()
-        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}}
-                     for percent in (76, 0)]
+        ids = {name: name for name in ('company', 'personal')}
+        snapshots = [{"used_percent": percent, "observed_at": 100, "windows": {}, "account_id": name}
+                     for name, percent in zip(ids, (76, 0))]
         with patch("service.running", return_value=False), \
              patch.object(launcher, "load", return_value={"preferred": "personal"}), \
+             patch.object(launcher, "profile_identities", return_value=(ids, ids)), \
              patch.object(launcher, "read_snapshot", side_effect=snapshots), \
              redirect_stdout(output):
             launcher.show_status()
@@ -178,11 +188,15 @@ class LauncherTest(unittest.TestCase):
         run.assert_called_once_with(["resume", "--last"], DEFAULT_SETTINGS)
 
     def test_full_company_falls_back_without_rewriting_credentials(self):
+        def sample(_state, _settings, *, observed_ids):
+            observed_ids.update(company='company', personal='personal')
+            return {'company': 90, 'personal': 5}
         with patch.dict(launcher.os.environ, {}, clear=True), \
              patch.object(launcher, "load", return_value={}), \
              patch("service.running", return_value=False), \
              patch.object(Path, "is_file", return_value=True), \
-             patch.object(launcher, "direct_usages", return_value={'company': 90, 'personal': 5}), \
+             patch.object(launcher, 'credentials', return_value={'chatgptAccountId': 'personal'}), \
+             patch.object(launcher, "direct_usages", side_effect=sample), \
              patch.object(launcher.os, "execve", side_effect=SystemExit) as run:
             with self.assertRaises(SystemExit):
                 launcher.main(["--cd", "/project", "exec", "do work"])

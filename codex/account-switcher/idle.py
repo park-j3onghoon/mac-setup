@@ -23,7 +23,7 @@ import uuid
 from policy import UsageUnavailable
 from runtime import peer_process
 from state import DRAIN_REPORT, save
-from unix_ws import UnixWebSocket, read_handshake
+from unix_ws import UnixWebSocket, read_handshake, wait_ready
 
 
 RESUME_FIELDS = {"model", "modelProvider", "serviceTier", "cwd", "runtimeWorkspaceRoots",
@@ -80,6 +80,16 @@ def routing(message, side):
     if side == 'client' and message.get('method') in ('thread/start', 'thread/resume', 'thread/fork'):
         fields |= RESUME_FIELDS
     route['params'] = {key: params[key] for key in fields if key in params}
+    if side == 'server':
+        data = (message.get('error') or {}).get('data')
+        if isinstance(data, dict) and data.get('reason') == 'serverShuttingDown':
+            route['error'] = {'data': {'reason': 'serverShuttingDown'}}
+        if message.get('method') == 'thread/settings/updated':
+            settings = params.get('threadSettings') or {}
+            route['params']['threadSettings'] = {k: settings[k] for k in RESUME_FIELDS if k in settings}
+            route['params']['permissionsChanged'] = any(k in settings for k in ('sandboxPolicy', 'activePermissionProfile', 'permissions', 'sandbox'))
+        if message.get('method') in ('thread/environment/connected', 'thread/environment/disconnected'):
+            route['params']['environmentId'] = params.get('environmentId')
     if side == 'server' and message.get('method') in ('execCommandApproval', 'applyPatchApproval'):
         if params.get('conversationId'):
             route['params']['threadId'] = params['conversationId']
@@ -97,16 +107,22 @@ def routing(message, side):
         if thread:
             route['result']['thread'] = {key: thread[key] for key in
                                         ('id', 'parentThreadId', 'ephemeral') if key in thread}
+            if 'environments' in thread and isinstance(thread['environments'], list):
+                route['result']['thread']['environments'] = [
+                    item.get('environmentId', item.get('id')) if isinstance(item, dict) else
+                    item if isinstance(item, str) else None for item in thread['environments']]
     return route
 
 
 class IdleThreads:
-    def __init__(self, request, delay, can_park=lambda: True):
+    def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0):
         self.request, self.delay = request, delay
         self.can_park = can_park
+        self.discovery_revision = discovery_revision
         self.threads = {}
         self.sleeping = set()
         self.realtime = set()
+        self.environments = defaultdict(set)
         self.inspecting = None
         self.child_counts = Counter()
         self.due = []
@@ -117,6 +133,7 @@ class IdleThreads:
         saved = self.threads.pop(thread_id, None)
         self.sleeping.discard(thread_id)
         self.realtime.discard(thread_id)
+        self.environments.pop(thread_id, None)
         self.scheduled.pop(thread_id, None)
         if saved and saved["parent"]:
             parent = saved["parent"]
@@ -128,11 +145,22 @@ class IdleThreads:
         thread = result["thread"]
         blocked = (thread["ephemeral"] or params.get('environments') is not None or any(params.get(key) for key in
                    ("dynamicTools", "selectedCapabilityRoots", "environments", "history")))
-        self.forget(thread["id"])
+        owner = thread['id']
+        if isinstance(thread.get('environments'), list):
+            self.environments[owner] = {item.get('environmentId', item.get('id')) if isinstance(item, dict) else item
+                                        for item in thread['environments']}
+        saved = self.threads.get(owner, {})
+        params = {**saved.get('params', {}), **params}
+        if saved.get('parent'):
+            self.child_counts[saved['parent']] -= 1
+            if not self.child_counts[saved['parent']]:
+                del self.child_counts[saved['parent']]
+        self.scheduled.pop(owner, None)
+        self.sleeping.discard(owner)
         self.threads[thread["id"]] = {
             "ephemeral": thread["ephemeral"],
             "params": {key: value for key, value in params.items() if key in RESUME_FIELDS},
-            "last_activity": now, "blocked": blocked,
+            "last_activity": now, "blocked": blocked or saved.get("blocked", False),
             "parent": thread.get("parentThreadId"),
         }
         parent = thread.get("parentThreadId")
@@ -234,8 +262,12 @@ class IdleThreads:
         started = time.monotonic()
         for thread_id, saved in candidates:
             activity = saved['last_activity']
+            revision = self.discovery_revision()
+            if cache.get('revision') != revision:
+                cache.clear()
+                cache['revision'] = revision
             was_sleeping = thread_id in self.sleeping
-            if (saved["blocked"] or (was_sleeping and not saved["parent"])
+            if (saved["blocked"] or self.environments.get(thread_id) or (was_sleeping and not saved["parent"])
                     or now - saved["last_activity"] < self.delay):
                 continue
             self.inspecting = thread_id
@@ -308,10 +340,10 @@ class IdleThreads:
             if not turns["data"]:
                 self.touch(thread_id, now + (time.monotonic() - started))
                 continue
-            if not self.can_park():
+            if not self.can_park() or revision != self.discovery_revision():
                 self.schedule(thread_id, now + 1, earlier=True)
                 continue
-            if (self.threads.get(thread_id) is not saved or saved['blocked'] or thread_id in self.realtime
+            if (self.threads.get(thread_id) is not saved or saved['blocked'] or self.environments.get(thread_id) or thread_id in self.realtime
                     or saved['last_activity'] != activity):
                 continue
             # thread/closed 종료 알림보다 먼저 표시한다. TUI는 이 알림을 받으면 종료한다.
@@ -370,7 +402,7 @@ class ClientSocket(UnixWebSocket):
                             "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accepted + "\r\n\r\n").encode())
         connection.settimeout(None)
 
-    def send_frame(self, opcode, data, deadline=None):
+    def send_frame(self, opcode, data, deadline=None, **options):
         length = len(data)
         if length < 126:
             header = bytes([0x80 | opcode, length])
@@ -378,7 +410,7 @@ class ClientSocket(UnixWebSocket):
             header = bytes([0x80 | opcode, 126]) + struct.pack("!H", length)
         else:
             header = bytes([0x80 | opcode, 127]) + struct.pack("!Q", length)
-        self.write((header, data), deadline)
+        self.write((header, data), deadline, **options)
 
 
 class ForwardQueue(queue.Queue):
@@ -455,8 +487,10 @@ class Proxy:
         self.client_requests = {}
         self.server_requests = {}
         self.request_sizes = {}
+        self.cancelled_requests = set()
         self.request_bytes = 0
         self.discoveries = {}
+        self.discovery_revision = 0
         self.wake_dirty = True
         self.wakeups = WakeSchedule(self.wake_changed)
         self.next_wake_check = 0
@@ -471,13 +505,14 @@ class Proxy:
         self.global_transitions = {}
         self.early_closes = {}
         self.uncertain_unsubscribes = {}
+        self.unsubscribe_waiters = {}
         self.unsubscribe_lock = threading.RLock()
         self.wake_retry_limits = {}
         self.retried_timeouts = set()
         self.check_params = {}
         self.writers = {}
         self.stopped = threading.Event()
-        self.idle = IdleThreads(self.request, delay, self.can_park)
+        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision)
         self.initialized = False
         self.drain_reported = False
         self.prefix = "idle-" + uuid.uuid4().hex + "-"
@@ -492,7 +527,7 @@ class Proxy:
         self.global_transitions = {key: until for key, until in self.global_transitions.items()
                                    if until > now}
         return (owner not in self.wakeups and owner not in self.wake_requests and owner not in self.resuming
-                and not self.events.blocks(owner) and not self.discoveries
+                and not self.events.blocks(owner) and owner not in self.discoveries
                 and not self.owner_counts[owner] and not self.global_transitions)
 
     def request(self, method, params):
@@ -543,6 +578,9 @@ class Proxy:
         target = self.pending.get(request_id)
         if side == 'server' and 'method' not in message and (
                 target is not None or isinstance(request_id, str) and request_id.startswith(self.prefix)):
+            data = (message.get('error') or {}).get('data')
+            if isinstance(data, dict) and data.get('reason') == 'serverShuttingDown' and not self.drain_reported:
+                self.report_drain()
             with self.unsubscribe_lock:
                 owner = self.uncertain_unsubscribes.pop(request_id, None)
                 if owner is not None:
@@ -589,20 +627,23 @@ class Proxy:
         self.events.put((side, payload, route))
 
     def run(self, owner_exited=None):
-        writers = []
-        for side, transport in (('client', self.client), ('server', self.upstream)):
-            outgoing = ForwardQueue(self.request_byte_limit // 2)
-            self.writers[side] = outgoing
-            writer = threading.Thread(target=self.write_messages, args=(outgoing, transport), daemon=True)
-            writer.start()
-            writers.append(writer)
-        readers = [threading.Thread(target=self.read, args=(side, transport), daemon=True)
-                   for side, transport in (("client", self.client), ("server", self.upstream))]
-        for reader in readers:
-            reader.start()
+        writers, readers = [], []
         next_check = time.monotonic() + 1
         next_owner_check = 0
         try:
+            try:
+                for side, transport in (('client', self.client), ('server', self.upstream)):
+                    outgoing = ForwardQueue(self.request_byte_limit // 2)
+                    self.writers[side] = outgoing
+                    writer = threading.Thread(target=self.write_messages, args=(outgoing, transport), daemon=True)
+                    writer.start()
+                    writers.append(writer)
+                for side, transport in (('client', self.client), ('server', self.upstream)):
+                    reader = threading.Thread(target=self.read, args=(side, transport), daemon=True)
+                    reader.start()
+                    readers.append(reader)
+            except RuntimeError as error:
+                raise OSError('Could not start proxy workers') from error
             while True:
                 if owner_exited is not None and time.monotonic() >= next_owner_check:
                     if owner_exited():
@@ -642,7 +683,7 @@ class Proxy:
                 self.close()
             for reader in readers:
                 reader.join(timeout=2)
-            for outgoing in self.writers.values():
+            for outgoing in list(self.writers.values())[:len(writers)]:
                 outgoing.put((None, None))
             for writer in writers:
                 writer.join(timeout=2)
@@ -676,6 +717,14 @@ class Proxy:
         # prolonged transport stall, let the TUI reconnect rather than inventing a rejection.
         if any(now >= deadline for deadline in self.explicit_resumes.values()):
             raise OSError('No response to the terminal resume request')
+        for owner, deadline in list(self.unsubscribe_waiters.items()):
+            if not self.unsubscribing(owner):
+                self.unsubscribe_waiters.pop(owner)
+                self.flush_deferred(owner)
+            elif now >= deadline:
+                self.unsubscribe_waiters.pop(owner)
+                self.flush_deferred(owner, failed=True)
+                raise OSError('Subscription order is unknown; reconnect to resume the thread')
         if self.wakeups or self.wake_requests:
             self.advance_wakes(now)
         if self.checks is None:
@@ -796,7 +845,7 @@ class Proxy:
             if target is None:
                 self.wakeups.pop(owner)
                 self.flush_deferred(owner)
-            elif target not in self.wake_requests and target not in self.resuming:
+            elif target not in self.wake_requests and target not in self.resuming and not self.unsubscribing(target):
                 params = self.idle.resume_params(target)
                 end = self.wake_retry_limits.setdefault(target, now + 30)
                 self.wake_requests[target] = self.begin_request('thread/resume', params), end
@@ -805,17 +854,24 @@ class Proxy:
         self.next_wake_check = min(future, default=0)
 
     def inspect_threads(self, now):
-        for thread_id in list(self.discoveries):
+        for thread_id, retry_at in list(self.discoveries.items()):
+            if retry_at is not None and now < retry_at:
+                continue
+            self.discoveries.pop(thread_id)
+            self.discoveries[thread_id] = now + 5
             try:
                 thread = (yield 'thread/read', {'threadId': thread_id})['thread']
-            finally:
-                self.discoveries.pop(thread_id, None)
+            except (GeneratorExit, UsageUnavailable):
+                self.discoveries[thread_id] = time.monotonic() + 5
+                raise
+            self.discoveries.pop(thread_id, None)
             if thread.get('parentThreadId') and thread_id not in self.idle.threads:
                 self.idle.track({'thread': thread}, {}, time.monotonic())
             elif not thread.get('parentThreadId'):
                 if len(self.external_roots) >= self.request_limit:
                     self.external_roots.pop(next(iter(self.external_roots)))
                 self.external_roots[thread_id] = time.monotonic() + 300
+            break
         yield from self.idle.inspect(now)
 
     def cancel_inspection(self, error=None):
@@ -857,9 +913,19 @@ class Proxy:
             except queue.Full:
                 pass
 
+    def unsubscribing(self, owner):
+        with self.unsubscribe_lock:
+            return (self.check_id is not None and self.check_method == 'thread/unsubscribe'
+                    and self.check_params.get('threadId') == owner
+                    or owner in self.uncertain_unsubscribes.values()
+                    or any(method == 'thread/unsubscribe' and params.get('threadId') == owner
+                           for method, params in self.client_requests.values()))
+
     def forward_client(self, message, payload):
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
+        if not method and self.discard_cancelled('server', message.get('id')):
+            return
         if method == "initialized":
             self.initialized = True
         if method and thread_id and method != 'thread/unarchive':
@@ -868,14 +934,17 @@ class Proxy:
                     self.idle.touch(thread_id, time.monotonic())
                 needs_wake = (thread_id in self.idle.sleeping
                               and method not in ('thread/resume', 'thread/unsubscribe'))
-                if needs_wake or thread_id in self.wakeups or thread_id in self.resuming:
+                waiting = self.unsubscribing(thread_id)
+                if waiting or needs_wake or thread_id in self.wakeups or thread_id in self.resuming:
                     if (self.deferred_count >= self.request_limit
                             or self.deferred_bytes + len(payload) > self.request_byte_limit):
                         raise OSError('Too many requests awaiting resume')
                     self.deferred[thread_id].append((payload, message))
                     self.deferred_count += 1
                     self.deferred_bytes += len(payload)
-                    if needs_wake and thread_id not in self.resuming:
+                    if waiting:
+                        self.unsubscribe_waiters.setdefault(thread_id, time.monotonic() + 30)
+                    elif needs_wake and thread_id not in self.resuming:
                         self.wakeups.setdefault(thread_id, 0)
                         self.next_wake_check = 0
                     return
@@ -896,6 +965,10 @@ class Proxy:
     def forward_server(self, message, payload):
         method, params = message.get("method"), message.get("params") or {}
         thread_id = params.get("threadId")
+        if not method and self.discard_cancelled('client', message.get('id')):
+            return
+        if method in ('thread/archived', 'thread/deleted') and thread_id:
+            self.cancel_thread_requests(thread_id, method)
         if method in ('thread/archived', 'thread/deleted') or (method == 'thread/closed' and thread_id not in self.idle.sleeping):
             self.external_roots.pop(thread_id, None)
             self.explicit_resumes.pop(thread_id, None)
@@ -946,12 +1019,28 @@ class Proxy:
                         # 기존 runtime의 evicted ephemeral 자식 상태는 RPC로 열거할 수 없다.
                         self.idle.preserve(message["result"]["thread"]["id"])
                 if request and request[0] == "thread/unsubscribe" and "result" in message:
-                    self.idle.forget(request[1].get("threadId"))
+                    owner = request[1].get('threadId')
+                    if owner in self.unsubscribe_waiters and owner in self.idle.threads:
+                        self.idle.sleeping.add(owner)
+                    else:
+                        self.idle.forget(owner)
                 if request and request[0] == "thread/resume":
                     owner = request[1].get("threadId")
                     self.resuming.discard(owner)
                     self.explicit_resumes.pop(owner, None)
                     self.flush_deferred(owner, failed="result" not in message)
+        if method in ('thread/environment/connected', 'thread/environment/disconnected') and thread_id:
+            if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
+                raise OSError('Too many undiscovered environments')
+            connected = self.idle.environments[thread_id]
+            environment = params.get('environmentId')
+            if method.endswith('/connected'):
+                connected.add(environment)
+            else:
+                connected.discard(environment)
+                if not connected:
+                    self.idle.environments.pop(thread_id, None)
+            self.idle.touch(thread_id, time.monotonic())
         if method in ('thread/realtime/started', 'thread/realtime/closed'):
             self.realtime_changed(thread_id, method.endswith('/started'))
         if thread_id and method and (method == "thread/status/changed" or method.startswith(("thread/goal/", "thread/queue/"))):
@@ -964,7 +1053,19 @@ class Proxy:
         if method == "thread/settings/updated":
             self.idle.preserve(thread_id)
             if thread_id in self.idle.sleeping:
-                self.idle.threads[thread_id]['params'] = {}
+                overrides = self.idle.threads[thread_id]['params']
+                if params.get('permissionsChanged'):
+                    for key in ('sandbox', 'permissions'):
+                        overrides.pop(key, None)
+                    if isinstance(overrides.get('config'), dict):
+                        overrides['config'] = {key: value for key, value in overrides['config'].items()
+                                               if key not in ('sandbox_mode', 'permissions', 'approval_policy')
+                                               and not key.startswith('sandbox_')}
+                for key, value in params.get('threadSettings', {}).items():
+                    if value is None:
+                        overrides.pop(key, None)
+                    elif key in RESUME_FIELDS:
+                        overrides[key] = value
         if method == "serverRequest/resolved":
             self.release_request('server', params['requestId'])
             self.server_requests.pop(params["requestId"], None)
@@ -977,7 +1078,9 @@ class Proxy:
                 and self.external_roots.get(thread_id, 0) <= time.monotonic()):
             if len(self.discoveries) >= self.request_limit:
                 raise OSError('Too many undiscovered threads')
-            self.discoveries[thread_id] = None
+            if thread_id not in self.discoveries:
+                self.discovery_revision += 1
+                self.discoveries[thread_id] = None
         self.send('client', payload)
 
     def report_drain(self):
@@ -1007,9 +1110,31 @@ class Proxy:
                 self.idle.realtime.discard(owner)
             self.idle.touch(owner, time.monotonic())
 
+    def discard_cancelled(self, side, request_id):
+        key = (side, request_id)
+        if key in self.cancelled_requests:
+            self.cancelled_requests.remove(key)
+            return True
+        return False
+
+    def cancel_thread_requests(self, thread_id, notification):
+        for (side, request_id), owner in list(self.request_owners.items()):
+            if owner != thread_id:
+                continue
+            operation = self.client_requests.get(request_id, (None,))[0] if side == 'client' else None
+            if (operation, notification) in (('thread/archive', 'thread/archived'), ('thread/delete', 'thread/deleted')):
+                continue
+            if len(self.cancelled_requests) >= self.request_limit:
+                raise OSError('Reconnect to discard outstanding deleted-thread replies')
+            self.cancelled_requests.add((side, request_id))
+            (self.client_requests if side == 'client' else self.server_requests).pop(request_id, None)
+            self.release_request(side, request_id)
+            self.send(side, json.dumps({'id': request_id, 'error': {
+                'code': -32600, 'message': 'Thread no longer available'}}).encode())
+
     def retain_request(self, side, request_id, size, owner=None):
         key = (side, request_id)
-        if (key in self.request_sizes or len(self.request_sizes) >= self.request_limit
+        if (key in self.cancelled_requests or key in self.request_sizes or len(self.request_sizes) >= self.request_limit
                 or self.request_bytes + size > self.request_byte_limit):
             raise OSError('Too many pending proxy requests')
         self.request_sizes[key] = size
@@ -1045,7 +1170,7 @@ def start_proxy(upstream, delay):
         )
         os.close(write_fd)
         write_fd = None
-        if select.select([read_fd], [], [], 10)[0] and os.read(read_fd, 1) == b'1' and process.poll() is None:
+        if wait_ready([read_fd], timeout=10) and os.read(read_fd, 1) == b'1' and process.poll() is None:
             return endpoint
         raise UsageUnavailable("Idle resource proxy did not start")
     except BaseException:

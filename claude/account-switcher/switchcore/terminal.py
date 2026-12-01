@@ -28,3 +28,8 @@ class Terminal(Protocol):
     def press_enter(self, pane: str) -> None:
         """Press Enter alone, to take the choice a Claude Code question has selected. OSError when
         the terminal does not take the key."""
+
+    def type_keys(self, pane: str, keys: str) -> None:
+        """Send keys as typed, control characters included and without bracketed paste, in one
+        request, so a shell's line editor reads them. OSError when the terminal does not take
+        them. Only code constants and a session's own quoted command line go in."""
