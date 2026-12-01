@@ -158,7 +158,7 @@ class ReviewBotTest(unittest.TestCase):
             return review_bot.main(['--state-dir', str(self.state_dir), *args])
 
     def run_bot(self, auto=False):
-        return self.bot('run', '--requester', 'alice', '--requester', 'bob', *(('--auto-repo', REPO) if auto else ()))
+        return self.bot('run', *(('--auto-repo', REPO) if auto else ()))
 
     def state(self):
         return json.loads((self.state_dir / 'state.json').read_text())
@@ -534,10 +534,23 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.run_claude.call_count, review_bot.MAX_ATTEMPTS + 1)
         self.assertEqual((entry['request'], entry['status'], entry['attempts']), (REQUESTED_AGAIN_AT, 'failed', 1))
 
-    def test_requests_from_other_people_are_neither_reviewed_nor_recorded(self):
+    def test_explicit_requester_filter_skips_other_senders(self):
         """정한 사람이 아닌 사람이 보낸 요청은 리뷰하지 않고 기록도 남기지 않는다."""
-        self.requests[7]['requester'] = 'someone'
+        self.pulls[8] = pull_request(8)
+        self.requests[8] = {'requester': 'bob', 'requested_at': REQUESTED_AT}
 
+        self.bot('run', '--requester', 'alice')
+
+        self.assertEqual(list(self.state()['prs']), [f'{REPO}#7'])
+        self.assertEqual(self.entry(7)['status'], 'draft')
+
+    def test_search_result_without_a_direct_request_to_me_is_skipped(self):
+        pages = self.search_pages()
+        events = pages[0]['data']['search']['nodes'][0]['timelineItems']['nodes']
+        events[-1]['requestedReviewer'] = {'login': 'another-reviewer'}
+        self.fetch_pages.side_effect = lambda: pages
+
+        self.bot('install')
         self.run_bot()
 
         self.run_claude.assert_not_called()
@@ -773,11 +786,11 @@ class ReviewBotTest(unittest.TestCase):
 
     def test_first_install_skips_waiting_requests_and_reinstall_keeps_records(self):
         """처음 설치할 때 기다리던 요청은 리뷰하지 않고, 다시 설치하면 그사이 온 요청도 그대로 리뷰한다."""
-        self.bot('install', '--requester', 'alice')
+        self.bot('install')
         self.run_bot()
         self.pulls[8] = pull_request(8)
         self.requests[8] = {'requester': 'alice', 'requested_at': REQUESTED_AGAIN_AT}
-        self.bot('install', '--requester', 'alice')
+        self.bot('install')
 
         self.run_bot()
 
@@ -785,6 +798,19 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.entry(8)['status'], 'draft')
         self.assertEqual(self.run_claude.call_count, 1)
         self.assertEqual(self.register.call_count, 2)
+
+    def test_reinstall_without_requester_filter_reviews_pending_requests_from_any_sender(self):
+        self.requests[7]['requester'] = 'bob'
+        self.pulls[8] = pull_request(8)
+        self.requests[8] = {'requester': 'charlie', 'requested_at': REQUESTED_AGAIN_AT}
+        self.bot('install', '--requester', 'alice')
+
+        self.bot('install')
+        launch_args = self.register.call_args.args[0]['ProgramArguments']
+        review_bot.main(launch_args[2:])
+
+        self.assertEqual((self.entry(7)['requester'], self.entry(7)['status']), ('bob', 'draft'))
+        self.assertEqual((self.entry(8)['requester'], self.entry(8)['status']), ('charlie', 'draft'))
 
     def test_first_install_removes_records_from_the_old_commit_based_bot(self):
         """처음 설치할 때 요청 시각이 없는 옛 꼴 기록을 지운다."""

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""정한 사람이 나에게 직접 보낸 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. 자동 레포는 확인 뒤 GitHub에 올리고,
+"""나에게 직접 온 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. 자동 레포는 확인 뒤 GitHub에 올리고,
 나머지는 초안으로 둔다. 같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전마다 Claude 계정
 전환기에 두 계정의 주간 사용량을 새로 읽게 해, 모두 찼거나 확인하지 못하면 새 리뷰를 다음 실행으로 미룬다.
 
 launchd가 10분마다 `run`을 부른다.
-- 켜기: /usr/bin/python3 review_bot.py install --requester LOGIN [--auto-repo OWNER/REPO]
+- 켜기: /usr/bin/python3 review_bot.py install [--requester LOGIN] [--auto-repo OWNER/REPO]
   (처음 켤 때 이미 기다리던 요청은 건너뛴다)
 - 끄기: launchctl bootout gui/$(id -u)/local.review-bot
 - 한 PR 바로 초안 만들기: /usr/bin/python3 review_bot.py review --repo OWNER/REPO NUMBER
@@ -181,12 +181,12 @@ def main(argv=None):
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description='정한 사람이 나에게 직접 보낸 리뷰 요청을 ai-review로 리뷰한다')
+    parser = argparse.ArgumentParser(description='나에게 직접 온 리뷰 요청을 ai-review로 리뷰한다')
     parser.add_argument('--state-dir', default=str(DEFAULT_STATE_DIR))
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('run', 'install'):
         command = commands.add_parser(name)
-        command.add_argument('--requester', action='append', required=True, help='이 GitHub login이 보낸 요청만 리뷰한다')
+        command.add_argument('--requester', action='append', default=[], help='처리할 요청자의 GitHub login. 기본값은 모든 요청자')
         command.add_argument('--auto-repo', action='append', default=[], help='확인 없이 리뷰를 올릴 레포')
     review = commands.add_parser('review')
     review.add_argument('--repo', required=True)
@@ -231,7 +231,7 @@ def poll(requesters, auto_repos, state_dir):
                     continue
                 if request['request'] is None:
                     log(state_dir, f'{request["key"]} 마지막 100개 리뷰 요청에 나에게 온 것이 없어 건너뜀')
-                elif request['requester'] in requesters:
+                elif accepts_requester(request['requester'], requesters):
                     job = handle(request, mode_of(request, auto_repos), state, state_dir, login)
                     if job is not None:
                         jobs.append(job)
@@ -401,6 +401,10 @@ def hold(state, state_dir, kind, detail):
     state['quota'] = quota
 
 
+def accepts_requester(requester, requesters):
+    return not requesters or requester in requesters
+
+
 def mode_of(request, auto_repos):
     return Mode.AUTO if request['repo'] in auto_repos else Mode.DRAFT
 
@@ -457,7 +461,7 @@ def install(requesters, auto_repos, state_dir):
         # 요청 시각이 없는 옛 꼴(커밋 기준 봇) 기록은 새 기준으로 읽을 수 없어 버린다.
         state['prs'] = {key: entry for key, entry in state['prs'].items() if 'request' in entry}
         for request in parse_review_requests(fetch_review_request_pages(), current_login()):
-            if request['requester'] in requesters:
+            if request['request'] is not None and accepts_requester(request['requester'], requesters):
                 waiting = record(request, mode_of(request, auto_repos), note='설치 전부터 대기')
                 state['prs'].setdefault(request['key'], waiting)
         state['installedAt'] = now_utc()
@@ -471,7 +475,8 @@ def install(requesters, auto_repos, state_dir):
         'StandardOutPath': str(state_dir / 'launchd.log'),
         'StandardErrorPath': str(state_dir / 'launchd.log'),
     })
-    print(f'{LABEL} 등록: {INTERVAL_SECONDS // 60}분마다 {", ".join(requesters)}의 리뷰 요청 확인 -> {PLIST}')
+    senders = ', '.join(requesters) or '모든 요청자'
+    print(f'{LABEL} 등록: {INTERVAL_SECONDS // 60}분마다 {senders}의 리뷰 요청 확인 -> {PLIST}')
 
 
 def options(flag, values):
