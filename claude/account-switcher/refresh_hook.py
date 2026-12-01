@@ -117,12 +117,16 @@ def start_helpers(payload, state):
         switching = pending or switch_pending(restart.state, time.time())
         if not (limited or interrupted or switching):
             return
-        try:
-            restart.ancestors = hook_ancestors()
-        except (OSError, subprocess.SubprocessError) as failure:
-            # Without the process chain a resume helper still finds the session by its id.
-            record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
-            restart.ancestors = None
+        registration = parent_registration(session_id)
+        if registration:
+            restart.last_session, restart.ancestors = registration, [registration['pid']]
+        else:
+            try:
+                restart.ancestors = hook_ancestors()
+            except (OSError, subprocess.SubprocessError) as failure:
+                # Without the process chain a resume helper still finds the session by its id.
+                record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
+                restart.ancestors = None
         needed = limited or bool(pending) or restart.ancestors is not None and restart.needed()
         if managed_session:
             needed = False
@@ -149,6 +153,20 @@ def start_helpers(payload, state):
         environment['CLAUDE_SWITCHER_REGISTRY_PID'] = str(restart.last_session['pid'])
     for mode in modes:
         launch([mode, session_id, pane], environment)
+
+
+def parent_registration(session_id):
+    """This session's registration found through the process that runs the hook, else None. Claude Code
+    runs the hook command through `/bin/sh -c`, which execs it, so that process is the session itself; one
+    file read spares ps -ax (20 ms with 1,100 processes, 2026-12-01) on the turn ends of the 8 hours after a
+    switch."""
+    pid = os.getppid()
+    try:
+        entry = read_json(Path.home() / '.claude/sessions' / f'{pid}.json')
+    except (FileNotFoundError, ValueError, SwitcherError):
+        return None
+    owned = (entry.get('pid'), entry.get('sessionId'), entry.get('kind')) == (pid, session_id, 'interactive')
+    return entry if owned else None
 
 
 def configured_terminal(state):

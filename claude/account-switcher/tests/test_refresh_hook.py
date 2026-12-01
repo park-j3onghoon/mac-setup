@@ -311,6 +311,29 @@ class HookTests(unittest.TestCase):
         log = (state.root / refresh_hook.LOG).read_text()
         self.assertEqual((result, json.loads(log)['outcome']), (0, 'hook_error:JSONDecodeError'))
 
+    def test_a_turn_end_after_a_switch_reads_its_own_registration_without_listing_processes(self):
+        """전환 뒤 8시간 동안의 턴 끝은 ps -ax 없이 훅을 띄운 프로세스의 등록 하나로 재시작 여부를 정한다."""
+        home = Path(self.tmp.name) / 'home'
+        (home / '.claude/sessions').mkdir(parents=True)
+        parent = os.getppid()
+        started = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(parent)], capture_output=True, text=True,
+                                 check=True, env={'LC_ALL': 'C', 'TZ': 'UTC'}).stdout.strip()
+        since = time.time() - 60
+        State(self.state_dir).save('session_refresh', {'since': since, 'generation': 1, 'notify_sessions': True})
+        for started_at, launched in ((since - 600, [['--helper', 'abc-123', 'S-1']]), (since + 10, [])):
+            (home / '.claude/sessions' / f'{parent}.json').write_text(json.dumps({
+                'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
+                'startedAt': int(started_at * 1000)}))
+            with self.subTest(started_at=started_at), patch.object(refresh_hook, 'hook_ancestors') as ancestors, \
+                    patch('refresh_hook.Path.home', return_value=home), patch.object(refresh_hook, 'launch') as start, \
+                    patch('sys.stdin', io.StringIO('{"session_id":"abc-123"}')):
+                refresh_hook.hook()
+
+                ancestors.assert_not_called()
+                self.assertEqual([call.args[0] for call in start.call_args_list], launched)
+                if launched:
+                    self.assertEqual(start.call_args.args[1]['CLAUDE_SWITCHER_REGISTRY_PID'], str(parent))
+
     def test_an_unavailable_registration_starts_no_helper_and_is_logged(self):
         """훅이 등록에서 자기 세션을 확인하지 못하면 15초 뒤 session_ended로 끝날 도우미를 띄우지 않고 이유를 남긴다."""
         unavailable = SessionUnavailable('Waiting for the source process registration')
