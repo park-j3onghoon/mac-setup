@@ -352,3 +352,19 @@ class LogRotationTests(unittest.TestCase):
                 rotate_logs(state)
 
             opened.assert_not_called()
+
+
+class ClaudeLockPriorityTests(unittest.TestCase):
+    PROCESS, BACKGROUND = 4, 0x1000  # PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG in <sys/resource.h>
+
+    def test_claude_locks_are_held_at_normal_priority_by_a_background_service(self):
+        """Background로 도는 서비스는 Claude Code 잠금을 쥔 동안만 일반 우선순위로 돌고 놓으면 Background로 돌아간다."""
+        os.setpriority(self.PROCESS, 0, self.BACKGROUND)
+        self.addCleanup(os.setpriority, self.PROCESS, 0, 0)
+        with tempfile.TemporaryDirectory() as folder:
+            live = make_app(folder).live
+
+            with live.locked():
+                inside = os.getpriority(self.PROCESS, 0)
+
+            self.assertEqual((inside, os.getpriority(self.PROCESS, 0)), (0, 1))

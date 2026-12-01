@@ -271,6 +271,23 @@ def owned_directory_lock(path, timeout, owner_fd):
             pass
 
 
+PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG = 4, 0x1000  # <sys/resource.h>; os.PRIO_DARWIN_* needs Python 3.12
+
+
+@contextmanager
+def normal_priority():
+    """Run at normal priority while holding Claude Code's locks. launchd's Background ProcessType made
+    /usr/bin/security about 3 times slower (14 to 45 ms), and Claude sessions wait on these locks meanwhile."""
+    background = os.getpriority(PRIO_DARWIN_PROCESS, 0) == 1
+    if background:
+        os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+    try:
+        yield
+    finally:
+        if background:
+            os.setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+
+
 class LiveClaude:
     def __init__(self, config_home, config_path, vault):
         self.home = Path(config_home).expanduser().resolve()
@@ -280,6 +297,7 @@ class LiveClaude:
     @contextmanager
     def locked(self):
         with ExitStack() as stack:
+            stack.enter_context(normal_priority())
             for path in (self.home / '.oauth_refresh.lock',
                          Path(str(self.home) + '.lock'),
                          Path(str(self.config) + '.lock')):
