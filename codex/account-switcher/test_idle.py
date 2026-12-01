@@ -219,7 +219,7 @@ class ProxyTest(unittest.TestCase):
 
             self.assertGreater(first.get('requested_at', 0), 0)
             self.assertEqual(base.read_record(Path(directory) / 'usage-request.json'), first)
-            self.assertEqual(self.proxy.events.get_nowait()[1], payload)
+            self.assertEqual(self.client.send.call_args.args[0], payload)
 
             base.save({'usage_request_at': first['requested_at']}, Path(directory) / 'account-switcher.json')
             self.proxy.receive('server', payload)
@@ -362,9 +362,6 @@ class ProxyTest(unittest.TestCase):
         closed = {'method': 'thread/closed', 'params': {'threadId': 'child'}}
 
         self.proxy.receive('server', json.dumps(closed).encode())
-        while self.proxy.events.qsize():
-            side, payload, route = self.proxy.events.get_nowait()
-            self.proxy.forward_server(route, payload)
 
         self.assertNotIn('child', self.proxy.idle.threads)
         self.assertNotIn('child', self.proxy.idle.sleeping)
@@ -463,6 +460,36 @@ class ProxyTest(unittest.TestCase):
             worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
 
+    def test_messages_are_relayed_without_waiting_for_the_main_loop(self):
+        """수신 스레드가 해석한 메시지를 주 루프에 넘기지 않고 바로 전달해 메시지마다 스레드 전환이 한 번 줄어든다
+        (12-01 점검 P-088). 그래서 주 루프가 다른 일을 하는 동안에도 요청과 응답이 흐른다."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900, NO_SWITCH)
+        busy, finish = threading.Event(), threading.Event()
+
+        def check_terminal_slowly():
+            busy.set()
+            return finish.wait(5)
+
+        worker = threading.Thread(target=proxy.run, args=(check_terminal_slowly,), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(busy.wait(2))
+            request = b'{"id":1,"method":"thread/read","params":{"threadId":"thread"}}'
+            reply = b'{"id":1,"result":{}}'
+
+            client.incoming.put(request)
+            forwarded = server.outgoing.get(timeout=2)
+            server.incoming.put(reply)
+            answered = client.outgoing.get(timeout=2)
+
+            self.assertEqual((forwarded, answered), (request, reply))
+        finally:
+            finish.set()
+            proxy.close()
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+
     def test_forwarding_parses_each_payload_only_once(self):
         """원문 bytes를 보존하며 전달용 메시지를 한 번만 파싱한다."""
         client, server = Transport(), Transport()
@@ -490,13 +517,7 @@ class ProxyTest(unittest.TestCase):
         }}
         response = {'id': 10, 'result': {'thread': {'id': 'new', 'ephemeral': False, 'parentThreadId': None}}}
         for side, message in (('client', request), ('server', response)):
-            raw = json.dumps(message).encode()
-            self.proxy.receive(side, raw)
-            _, payload, route = self.proxy.events.get_nowait()
-            if side == 'client':
-                self.proxy.forward_client(route, payload)
-            else:
-                self.proxy.forward_server(route, payload)
+            self.proxy.receive(side, json.dumps(message).encode())
 
         saved = self.proxy.idle.threads['new']
         self.assertEqual(saved['params']['config'], {'permission': 'original'})
@@ -532,9 +553,8 @@ class ProxyTest(unittest.TestCase):
         self.proxy.inspect_idle()
         payload = b'{"method":"thread/closed","params":{"threadId":"thread"}}'
         self.proxy.receive('server', payload)
-        self.assertTrue(self.proxy.events.empty())
         self.proxy.receive('server', json.dumps({'id': request_id, 'result': {}}).encode())
-        self.assertTrue(self.proxy.events.empty())
+        self.client.send.assert_not_called()
         self.assertIn('thread', self.proxy.idle.sleeping)
 
     def test_close_before_timeout_is_released_only_after_unsubscribe_rejection(self):
@@ -544,9 +564,9 @@ class ProxyTest(unittest.TestCase):
         self.proxy.receive('server', payload)
         self.proxy.check_deadline = 0
         self.proxy.inspect_idle()
-        self.assertTrue(self.proxy.events.empty())
+        self.client.send.assert_not_called()
         self.proxy.receive('server', json.dumps({'id': request_id, 'error': {'message': 'rejected'}}).encode())
-        self.assertEqual(self.proxy.events.get_nowait()[1], payload)
+        self.assertEqual(self.client.send.call_args.args[0], payload)
         self.assertNotIn('thread', self.proxy.idle.sleeping)
 
     def test_cold_resume_leaves_persisted_model_and_effort_in_charge(self):
@@ -584,8 +604,6 @@ class ProxyTest(unittest.TestCase):
             self.send_client({'id': request_id, 'method': 'thread/backgroundTerminals/list',
                               'params': {'threadId': 'thread'}})
             self.proxy.receive('server', json.dumps({'id': request_id, 'error': {'message': detail}}).encode())
-            _, raw, route = self.proxy.events.get_nowait()
-            self.proxy.forward_server(route, raw)
             reply = json.loads(self.client.send.call_args.args[0])
             if request_id == 1:
                 self.assertEqual(reply['result'], {'data': [], 'nextCursor': None})
@@ -633,8 +651,6 @@ class ProxyTest(unittest.TestCase):
         self.proxy.idle.sleeping.add('thread')
         notice = {'method': 'thread/status/changed', 'params': {'threadId': 'thread', 'status': {'type': 'active'}}}
         self.proxy.receive('server', json.dumps(notice).encode())
-        _, raw, route = self.proxy.events.get_nowait()
-        self.proxy.forward_server(route, raw)
         self.assertEqual(json.loads(self.client.send.call_args.args[0]), notice)
         self.proxy.inspect_idle()
         self.assertEqual(json.loads(self.server.send.call_args.args[0])['method'], 'thread/resume')
@@ -767,7 +783,7 @@ class ProxyTest(unittest.TestCase):
         self.assertNotIn('thread', self.proxy.idle.sleeping)
         payload = b'{"method":"thread/closed","params":{"threadId":"thread"}}'
         self.proxy.receive('server', payload)
-        self.assertEqual(self.proxy.events.get_nowait()[1], payload)
+        self.assertEqual(self.client.send.call_args.args[0], payload)
 
     def test_timed_out_unsubscribe_resumes_before_next_input(self):
         """회수 응답이 유실되면 실제 회수 여부를 모르므로 다음 입력 전에 resume한다."""
@@ -779,7 +795,7 @@ class ProxyTest(unittest.TestCase):
 
         self.assertIn('thread', self.proxy.idle.sleeping)
         self.proxy.receive('server', json.dumps({'id': request_id, 'result': {}}).encode())
-        self.assertTrue(self.proxy.events.empty())
+        self.client.send.assert_not_called()
         self.proxy.idle.request = Mock(return_value={})
         self.send_client({'id': 99, 'method': 'turn/start', 'params': {'threadId': 'thread'}})
         self.proxy.inspect_idle()
@@ -802,8 +818,9 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(outgoing.qsize(), 12000)
 
     def test_slow_consumer_disconnects_at_byte_budget_without_blocking_reader(self):
-        """소비자가 멈춰도 byte 상한에서 종료하며 내부 RPC reader를 막지 않는다."""
-        self.proxy.events.max_bytes = 100
+        """터미널이 읽지 않아 송신 대기열이 byte 상한에 닿으면 종료하며 내부 RPC reader를 막지 않는다."""
+        outgoing = ForwardQueue(100)
+        self.proxy.writers['client'] = outgoing
         payload = json.dumps({'method': 'fixture', 'params': {'data': 'x' * 35}}).encode()
         self.server.messages.return_value = iter([payload, payload])
 
@@ -811,18 +828,18 @@ class ProxyTest(unittest.TestCase):
 
         self.client.close.assert_called()
         self.server.close.assert_called()
-        self.assertLessEqual(self.proxy.events.queued_bytes, 100)
+        self.assertLessEqual(outgoing.queued_bytes, 100)
 
     def test_forwarded_bytes_release_queue_budget_and_internal_replies_bypass_it(self):
-        """전달한 payload의 예산을 반환하고 내부 응답은 가득 찬 전달 queue를 우회한다."""
-        self.proxy.events.max_bytes = 100
-        payload = b'{"method":"fixture","params":{}}'
-        self.proxy.receive('server', payload)
-        self.proxy.events.get_nowait()
-        self.assertEqual(self.proxy.events.queued_bytes, 0)
+        """송신 스레드가 꺼낸 payload의 예산을 반환하고 내부 응답은 가득 찬 송신 대기열을 거치지 않는다."""
+        outgoing = ForwardQueue(100)
+        self.proxy.writers['client'] = outgoing
+        self.proxy.receive('server', b'{"method":"fixture","params":{}}')
+        outgoing.get_nowait()
+        self.assertEqual(outgoing.queued_bytes, 0)
         response = queue.Queue(maxsize=1)
         self.proxy.pending['internal'] = response
-        self.proxy.events.max_bytes = 1
+        outgoing.max_bytes = 1
 
         self.proxy.receive('server', b'{"id":"internal","result":{}}')
 
@@ -858,10 +875,8 @@ class ProxyTest(unittest.TestCase):
 
     def test_switcher_receives_drain_reason_through_routing(self):
         raw = json.dumps({'id': 42, 'error': {'data': {'reason': 'serverShuttingDown'}}}).encode()
-        self.proxy.receive('server', raw)
-        side, payload, route = self.proxy.events.get_nowait()
         with patch.object(self.proxy, 'report_drain') as report:
-            self.proxy.forward_server(route, payload)
+            self.proxy.receive('server', raw)
         report.assert_called_once()
 
     def test_retracking_child_preserves_realtime_and_environment(self):
@@ -975,8 +990,7 @@ class ProxyTest(unittest.TestCase):
 
         self.proxy.read("server", self.server)
 
-        self.assertEqual(self.proxy.events.get_nowait(), ("server", None))
-        self.assertTrue(self.proxy.events.empty())
+        self.client.send.assert_not_called()
 
 
 class SwitchGateTest(unittest.TestCase):
