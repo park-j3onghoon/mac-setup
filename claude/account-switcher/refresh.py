@@ -1315,9 +1315,9 @@ class SelfRestart:
 
     def left(self, record):
         """True once the process `/exit` went to is gone: its registration removed, or its pid now another
-        process. A record from before 12-01 names none."""
+        process. A record from before 12-01 names none: then no live process may hold the session."""
         if record.get('pid') is None:
-            return True
+            return live_session(self.config_home, self.session_id, self.runner) is None
         try:
             entry = json.loads((self.config_home / 'sessions' / f"{record['pid']}.json").read_text())
         except FileNotFoundError:

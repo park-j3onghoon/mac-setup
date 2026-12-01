@@ -1274,18 +1274,21 @@ class SelfRestartTests(unittest.TestCase):
 
     def test_the_old_process_of_a_recorded_relaunch_is_not_taken_for_the_new_one(self):
         """12-01 재시작 검토 3: `/exit`가 세션을 끝내지 못한 채 다시 띄우기 기록이 남으면, 다음 도우미가 아직 도는 옛 프로세스를 새로 뜬 프로세스로 보고 옛 계정 세션에 이어하기를 넣었다. 기록의 옛 프로세스가 아직 돌면 2분까지는 끝나기를 기다리고(아무것도 넣지 않음), 그 뒤에는 기록을 버리고 재시작부터 한다."""
-        for age, expected, kept in ((30, ('not_ready:exiting', []), True),
-                                    (300, ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]), False)):
-            with self.subTest(age=age):
-                fixture = SessionFixture(Path(self.tmp.name) / str(age), status='waiting')
+        cases = ((30, True, ('not_ready:exiting', []), True),
+                 (300, True, ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]), False),
+                 (30, False, ('not_ready:exiting', []), True))  # a record from before 12-01 names no process
+        for age, names_process, expected, kept in cases:
+            with self.subTest(age=age, names_process=names_process):
+                fixture = SessionFixture(Path(self.tmp.name) / f'{age}-{names_process}', status='waiting')
                 record_switch(fixture.state, SWITCHED_AT)
                 fixture.transcript(user_text('작업해 줘'), limit_error())
                 runner = FakeRunner(fixture)
                 restart = fixture.restart(runner)
+                exited = {'pid': 101, 'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000)}
                 fixture.state.save(restart.relaunching, {
-                    'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100, 'pid': 101,
-                    'procStart': STARTED, 'startedAt': int(fixture.started_at() * 1000), 'since': SWITCHED_AT,
-                    'unfinished': None, 'at': fixture.clock() - age, 'tries': 0})
+                    'session_id': SESSION, 'pane': SURFACE, 'command': 'claude --resume x', 'shell': 100,
+                    **(exited if names_process else {}), 'since': SWITCHED_AT, 'unfinished': None,
+                    'at': fixture.clock() - age, 'tries': 0})
 
                 outcome = restart.run()
 
