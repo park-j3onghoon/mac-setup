@@ -137,13 +137,17 @@ def vault_namespace(state, previous_root=None):
             config = state.load('config')
             names = set(state.load('roster')) | {'__transaction__'}
             names.update(config[key] for key in ('primary', 'fallback') if key in config)
-            def populated(namespace):
-                vault = Vault(keychain, namespace, security_store=security_store(state))
+            def populated(namespace, store):
+                vault = Vault(keychain, namespace, security_store=store.get('store') == 'security')
                 return any(vault.read(name) is not None for name in names)
-            if saved and namespace != candidate and populated(namespace):
+            # The old folder's saved logins are where its vault_store.json says: after migrate-vault-security,
+            # its old items are copies from before the move, and only its security items are current.
+            store = read_json(source / 'vault_store.json') if (source / 'vault_store.json').exists() else {}
+            if saved and namespace != candidate and populated(namespace, state.load('vault_store')):
                 raise SwitcherError('Destination vault already contains enrolled credentials')
-            if not populated(candidate):
+            if not populated(candidate, store):
                 raise SwitcherError('No enrolled credentials found for the old state directory')
+            state.save('vault_store', store)
         state.save('vault_namespace', {'namespace': candidate})
         return candidate
 

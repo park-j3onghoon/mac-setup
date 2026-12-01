@@ -343,6 +343,22 @@ class AuthStabilityTests(unittest.TestCase):
         store.write.assert_not_called()
         self.assertEqual(switcher.vault_namespace(self.state), expected)
 
+    def test_moved_state_folder_keeps_reading_the_security_items(self):
+        """security 항목으로 옮긴 뒤 상태 폴더를 옮겨도 migrate-vault가 옛 폴더의 저장소 방식을 함께 가져와, 새 폴더도
+        옛 항목(지우기 전이면 옮기기 전 사본)이 아니라 security 항목을 읽는다."""
+        old = State(self.root / 'old-state-dir')
+        old.save('vault_store', {'store': 'security', 'migrated_at': NOW})
+        expected = hashlib.sha256(str(old.root.resolve()).encode()).hexdigest()[:16]
+        stores = {False: Mock(), True: Mock()}
+        stores[False].read.return_value = None
+        stores[True].read.side_effect = lambda name: {'exists': True} if name == self.primary else None
+
+        with patch('switcher.Keychain'), patch('switcher.Vault', side_effect=lambda keychain, namespace,
+                                                    security_store=False: stores[security_store]):
+            namespace = switcher.vault_namespace(self.state, old.root)
+
+        self.assertEqual((namespace, switcher.security_store(self.state)), (expected, True))
+
     def test_inactive_401_refreshes_even_without_expiry(self):
         saved = self.app.vault.read(self.fallback)
         del saved['oauth']['expiresAt']
