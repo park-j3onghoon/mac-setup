@@ -14,6 +14,11 @@ import threading
 import time
 
 
+# Claude Code touches a lock directory while it holds it (2.1.333 strings: "holder has not touched it for"),
+# and this switcher every second; one untouched for longer most likely lost its holder.
+ABANDONED_LOCK_SECONDS = 60
+
+
 class SwitcherError(RuntimeError):
     """An operator-safe error message, never an upstream response or token."""
 
@@ -198,6 +203,13 @@ def directory_lock(path, timeout=5):
         os.close(fd)
 
 
+def untouched_seconds(path):
+    try:
+        return time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return 0  # released just now
+
+
 def directory_identity(path):
     info = path.stat()
     return [info.st_dev, info.st_ino, info.st_birthtime]
@@ -225,6 +237,10 @@ def owned_directory_lock(path, timeout, owner_fd):
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
+            untouched = untouched_seconds(path)
+            if untouched > ABANDONED_LOCK_SECONDS:
+                raise RetryLater(f'Claude lock untouched for {untouched:.0f} s, its holder may be gone: {path}. '
+                                 'A Claude session reclaims it when it next refreshes; remove it if none runs')
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)

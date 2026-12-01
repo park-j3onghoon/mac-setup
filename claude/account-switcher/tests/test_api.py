@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
 from io import BytesIO
+import os
+import re
 import tempfile
+import time
 import subprocess
 import sys
 import unittest
@@ -11,7 +14,7 @@ from unittest.mock import patch
 from api import Anthropic, ApiError, NoRedirect, parse_usage
 from switchcore.policy import PriorityPolicy
 from helpers import NOW
-from storage import SwitcherError, directory_lock
+from storage import RetryLater, SwitcherError, directory_lock
 from pathlib import Path
 
 
@@ -141,6 +144,22 @@ class ApiTests(unittest.TestCase):
             with self.assertRaises(SwitcherError):
                 with directory_lock(path, timeout=0):
                     self.fail('must preserve the replacement lock')
+            self.assertTrue(path.is_dir())
+
+    def test_abandoned_claude_lock_is_reported_with_its_path_without_waiting(self):
+        """오래 손대지 않은 Claude 잠금(주인이 죽은 경우)은 빼앗지 않되, 5초를 기다리지 않고 그 상태와 정리할 경로를 알린다."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / '.oauth_refresh.lock'
+            path.mkdir()
+            old = time.time() - 3 * 3600
+            os.utime(path, (old, old))
+            started = time.monotonic()
+
+            with self.assertRaisesRegex(RetryLater, 'untouched for 10800 s.*' + re.escape(str(path))):
+                with directory_lock(path):
+                    self.fail('must not enter')
+
+            self.assertLess(time.monotonic() - started, 1)
             self.assertTrue(path.is_dir())
 
     def test_owner_record_failure_releases_the_new_directory_lock(self):
