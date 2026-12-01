@@ -10,6 +10,16 @@ from storage import SwitcherError, read_json
 from switchcore.policy import StrictPriorityPolicy
 
 
+def rate_limited(usage, tokens, seconds):
+    """The fake usage call, answering HTTP 429 with this Retry-After for the given tokens."""
+    def call(oauth, now):
+        if oauth['accessToken'] in tokens:
+            from api import ApiError
+            raise ApiError('usage', 429, seconds)
+        return usage(oauth, now)
+    return call
+
+
 class ServiceTests(unittest.TestCase):
     def test_sleep_during_usage_query_does_not_accept_stale_capacity(self):
         """절전 뒤에는 주기 시작 시각으로 오래된 사용량을 승인하지 않는다."""
@@ -687,6 +697,28 @@ class ServiceTests(unittest.TestCase):
         delay = app.next_delay(NOW)
         # then
         self.assertEqual(delay, 540)
+
+    def test_one_rate_limited_account_does_not_pull_the_next_poll_forward(self):
+        """한 계정만 조회 제한(Retry-After)을 받아도 백그라운드 조회는 정상 간격보다 앞당기지 않는다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.api.usage = rate_limited(app.api.usage, {'token-work'}, 30)
+
+        app.tick(apply=True, now=NOW)
+
+        self.assertEqual(app.next_delay(NOW), 540)
+
+    def test_dashboard_request_is_retried_right_after_the_rate_limit(self):
+        """처리하지 못한 대시보드 즉시 요청은 정상 간격이 아니라 조회 제한 기한 직후 다시 시도한다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.state.save('preference', {'preferred': 'work@example.com', 'requested_at': NOW, 'immediate': True})
+        app.api.usage = rate_limited(app.api.usage, {'token-personal', 'token-work'}, 30)
+
+        report = app.tick(apply=True, now=NOW)
+
+        self.assertEqual(report['reason'], 'pinned_account_unverified')
+        self.assertAlmostEqual(app.next_delay(NOW), 30, delta=1)
 
     def test_metadata_rate_limit_is_backed_off(self):
         """조회 서버의 제한 응답은 계정 한도 소진으로 오해하지 않는다."""

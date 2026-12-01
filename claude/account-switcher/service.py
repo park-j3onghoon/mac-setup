@@ -74,6 +74,11 @@ def validate_config(config):
             raise SwitcherError(str(error)) from error
 
 
+def request_pending(preference, runtime):
+    """Whether a dashboard switch request (immediate) has not been carried out yet."""
+    return preference.get('immediate') is True and preference.get('requested_at') != runtime.get('preference_at')
+
+
 def saved_usage(value):
     """The last reading runtime.json keeps for an account, stale or not; None before the first."""
     if not value:
@@ -555,8 +560,7 @@ class Switcher:
                 self.backup_active(email, active)
         settle_until = runtime.get('settle_until', 0)
         preference = self.preference()
-        immediate = (preference.get('immediate') is True
-                     and preference.get('requested_at') != runtime.get('preference_at'))
+        immediate = request_pending(preference, runtime)
         readings, errors, reading_tokens, stages, oauth_errors = {}, {}, {}, {}, {}
         for candidate in self.accounts:
             try:
@@ -705,12 +709,13 @@ class Switcher:
                 elif isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset:
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
-        deadlines = [max(0, limits.get(key, {}).get('usage', 0) - now) for key in self.accounts]
-        deadlines = [now + delay if delay else 0 for delay in deadlines]
-        if all(deadlines):
-            wake = max(wake, min(deadlines))
-        elif any(deadlines):
-            wake = min(wake, min(t for t in deadlines if t))
+        deadlines = [limits.get(key, {}).get('usage', 0) for key in self.accounts]
+        waiting = [deadline for deadline in deadlines if deadline > now]
+        if waiting and observation is None and request_pending(self.preference(), runtime):
+            # The dashboard waits 45 seconds for a switch (usage.py SWITCH_TIMEOUT_SECONDS).
+            wake = min(wake, min(waiting))
+        elif waiting and len(waiting) == len(deadlines):
+            wake = max(wake, min(waiting))
         # Metadata 429/network failures must not become a tight polling loop.
         wake = max(wake, runtime.get('retry_after', 0))
         return max(2, wake - now)
