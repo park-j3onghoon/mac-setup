@@ -1,5 +1,6 @@
 """Reopen the foreground Claude process on a committed local account switch."""
 
+from datetime import datetime
 import json
 import math
 import os
@@ -47,6 +48,9 @@ def receipt_in_history(projects, sid, since, generation=None):
                     continue
                 if entry.get('type') in ('user', 'assistant'):
                     readable = True
+                    # The recovery message goes in after the switch; reading backwards, the rest is older.
+                    if written_before(entry, since):
+                        break
                 if entry.get('type') != 'user':
                     continue
                 message = entry.get('message')
@@ -65,6 +69,15 @@ def receipt_in_history(projects, sid, since, generation=None):
         except OSError:
             incomplete = True
     return False if readable and not incomplete else None
+
+
+def written_before(entry, since):
+    """True for a transcript record whose `timestamp` (「2026-11-30T05:17:22.328Z」) is earlier than since."""
+    stamp = entry.get('timestamp')
+    try:
+        return isinstance(stamp, str) and datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() < since
+    except ValueError:
+        return False
 
 
 def notice(message):

@@ -154,6 +154,19 @@ class ManagedSessionTests(unittest.TestCase):
             (project / 'same.jsonl').write_text(json.dumps({'type': 'user', 'message': {'content': 17}}))
             self.assertIsNone(receipt_in_history(root / 'projects', 'same', 10))
 
+    def test_records_from_before_the_switch_are_not_searched_for_the_recovery_message(self):
+        """복구 지시는 전환 뒤에만 들어가므로 그 앞 기록은 읽지 않아, 오래된 깨진 줄이 있어도 지시가 없다고 확정한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'projects' / 'one'
+            project.mkdir(parents=True)
+            old = {'type': 'user', 'timestamp': '2033-05-18T03:31:40.000Z', 'message': {'content': 'hello'}}
+            new = {'type': 'assistant', 'timestamp': '2033-05-18T03:35:00.000Z', 'message': {'content': []}}
+            (project / 'same.jsonl').write_text('{broken\n' + json.dumps(old) + '\n' + json.dumps(new) + '\n')
+
+            found = receipt_in_history(Path(directory) / 'projects', 'same', 2_000_000_000.0)
+
+            self.assertIs(found, False)
+
     def test_equal_wall_times_preserve_distinct_recovery_generations(self):
         with tempfile.TemporaryDirectory() as directory:
             state = State(Path(directory) / 'state')
