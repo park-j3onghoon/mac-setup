@@ -73,6 +73,20 @@ def interruption(kind='computer_slept', uuid='e0'):
                                           'content': [{'type': 'text', 'text': text}]}}
 
 
+def login_expired(uuid='e0'):
+    """The error Claude Code 2.1.332 writes when its refresh token is rejected (2026-11-30 20:28)."""
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'authentication_failed',
+            'message': {'model': '<synthetic>', 'stop_reason': 'stop_sequence',
+                        'content': [{'type': 'text', 'text': 'Login expired · Please run /login'}]}}
+
+
+def stored_login(access_token):
+    """`security find-generic-password -w` output for Claude's login item; 2.1.332 empties the
+    tokens when it rejects a login."""
+    return Mock(returncode=0, stdout=json.dumps({'claudeAiOauth': {
+        'accessToken': access_token, 'refreshToken': access_token and 'refresh', 'expiresAt': 0}}).encode())
+
+
 def tool_call(uuid='t0'):
     return {'type': 'assistant', 'uuid': uuid, 'message': {
         'role': 'assistant', 'stop_reason': 'tool_use',
@@ -837,7 +851,7 @@ class SelfRestartTests(unittest.TestCase):
 
 
 class ResumeTests(unittest.TestCase):
-    """응답이 잠자기나 연결 끊김으로 끊긴 세션에 이어하기 문구를 넣는 도우미."""
+    """응답이 잠자기, 연결 끊김이나 로그인 만료로 끊긴 세션에 이어하기 문구를 넣는 도우미."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -851,12 +865,32 @@ class ResumeTests(unittest.TestCase):
         return fixture
 
     def test_only_interruptions_are_resumed_and_limits_or_credits_are_left_to_the_user(self):
-        """잠자기, 연결 실패, 무응답, 스트림 멈춤만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
+        """잠자기, 연결 실패, 무응답, 스트림 멈춤, 로그인 만료만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
         for kind in ('computer_slept', 'connection_failed', 'no_response', 'stream_idle_timeout'):
             self.assertTrue(is_interruption(interruption(kind)), kind)
+        self.assertTrue(is_interruption(login_expired()))
         for kind in ('usage_limit_reached', 'model_requires_usage_credits'):
             self.assertFalse(is_interruption(interruption(kind)), kind)
         self.assertFalse(is_interruption(tool_call()))
+
+    def test_a_turn_cut_by_an_ended_login_is_continued_once_a_login_is_stored_again(self):
+        """로그인 만료로 끊긴 턴은 Claude Code가 비운 로그인이 다시 저장될 때(어느 세션에서든 /login)까지 기다렸다가 이어하기 문구를 한 번 넣는다."""
+        fixture = self.fixture(user_text('작업해 줘'), tool_call(), login_expired())
+        normal, typed_at = FakeRunner(fixture), []
+        normal.screen_text = screen('❯ Once fixed, resend your message')
+        signed_in_at = fixture.clock() + 3600
+
+        def runner(argv, **kwargs):
+            if argv[0] == '/usr/bin/security':
+                return stored_login('new-access' if fixture.clock() >= signed_in_at else '')
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                typed_at.append(fixture.clock())
+            return normal(argv, **kwargs)
+
+        outcome = fixture.restart(runner).resume()
+
+        self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+        self.assertGreaterEqual(typed_at[0], signed_in_at)
 
     def test_a_turn_cut_by_sleep_is_continued_once_the_lid_opens(self):
         """뚜껑을 닫은 채 잠깐 깬 동안(그래픽 없음)에는 넣지 않고, 완전히 깨어나 입력창이 비면 이어하기 문구를 한 번 넣는다."""
@@ -1016,6 +1050,8 @@ class StuckSessionTests(unittest.TestCase):
         self.assertEqual(self.found(user_text('작업해 줘'), limit_error()),
                          [(SESSION, SURFACE, 101, '--helper')])
         self.assertEqual(self.found(user_text('작업해 줘'), interruption()),
+                         [(SESSION, SURFACE, 101, '--resume')])
+        self.assertEqual(self.found(user_text('작업해 줘'), login_expired()),
                          [(SESSION, SURFACE, 101, '--resume')])
 
     def test_sessions_a_helper_cannot_continue_are_left_out(self):

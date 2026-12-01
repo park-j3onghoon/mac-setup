@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Claude Code Stop/StopFailure hook: restart this session after an account switch, and continue
-a turn that sleep or a lost connection cut.
+a turn that sleep, a lost connection or an ended login cut.
 
 The hook itself only checks and returns, so a turn never waits on it. When the session
 stopped at a usage limit or started before the latest switch, it launches a detached helper

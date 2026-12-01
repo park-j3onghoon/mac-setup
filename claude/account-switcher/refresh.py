@@ -1,15 +1,17 @@
 """Restart existing, unmanaged Claude sessions after an account change on their own terminal pane,
-and continue turns that sleep or a lost connection cut.
+and continue turns that sleep, a lost connection or an ended login cut.
 
 The helper types `/restart` only into an empty input box and leaves a draft alone: the turn the
 user ends by sending it runs the hook again. Keep the receipt until Claude publishes its new
 startedAt, then continue if the original limit stop is still the last real conversation event.
-A turn an interruption cut gets RESUME_PROMPT once the Mac is fully awake; the tries are counted
-from the transcript itself, so a turn that ends normally starts the count again.
+A turn an interruption cut gets RESUME_PROMPT once the Mac is fully awake, after an ended login
+also once a login is stored again; the tries are counted from the transcript itself, so a turn that
+ends normally starts the count again.
 """
 
 import contextlib
 from datetime import datetime
+import getpass
 import hashlib
 import json
 import os
@@ -20,7 +22,7 @@ import subprocess
 import time
 
 from launch_options import relaunch_command
-from macos import process_arguments, system_awake
+from macos import KeychainError, NativeKeychain, process_arguments, system_awake
 from switchcore.terminal import TerminalUnavailable
 
 DEFAULT_TERMINAL = 'cmux'
@@ -39,12 +41,16 @@ CONTINUE_STEPS = (
     '직전 프롬프트가 부족하거나 이상하면 질문하고 이어서 해.'
 )
 CONTINUE_PROMPT = '계정 전환 전에 하던 작업을 이어서 해줘. ' + CONTINUE_STEPS
-RESUME_PROMPT = '잠자기나 연결 끊김으로 응답이 중간에 끊겼어. 하던 작업을 이어서 해줘. ' + CONTINUE_STEPS
+RESUME_PROMPT = '잠자기, 연결 끊김이나 로그인 만료로 응답이 중간에 끊겼어. 하던 작업을 이어서 해줘. ' + CONTINUE_STEPS
 # API errors that cut a turn without anyone deciding to stop (transcripts of 2026-11-10~24:
 # computer_slept 10, no_response 4, connection_failed 3, stream_idle_timeout 2). A usage limit
 # waits for the account switch and model_requires_usage_credits needs the user.
 INTERRUPTIONS = frozenset({'computer_slept', 'connection_failed', 'no_response',
                            'stream_idle_timeout'})
+# Claude Code 2.1.332 empties the stored login when its refresh token is rejected and ends the turn
+# with this error (「Login expired · Please run /login」); a resend works once any session signs in
+# again (2026-11-30 20:28: three sessions stopped; 2026-12-01 10:21: a resend was answered).
+LOGIN_ENDED = 'authentication_failed'
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
@@ -222,9 +228,18 @@ def ended_with_limit_error(projects_dir, session_id, transcript=None):
 
 
 def is_interruption(entry):
-    """Sleep or a lost connection cut the turn (Claude Code 2.1.330 `apiError`, 2026-11-23)."""
+    """Sleep, a lost connection (Claude Code 2.1.330 `apiError`, 2026-11-23) or an ended login cut
+    the turn."""
     return bool(entry and entry['type'] == 'assistant' and entry.get('isApiErrorMessage')
-                and entry.get('apiError') in INTERRUPTIONS)
+                and (entry.get('apiError') in INTERRUPTIONS or entry.get('error') == LOGIN_ENDED))
+
+
+def has_stored_login(runner):
+    try:
+        login = NativeKeychain(None, getpass.getuser(), runner).read().get('claudeAiOauth')
+    except KeychainError:
+        return False
+    return isinstance(login, dict) and bool(login.get('accessToken'))
 
 
 def prompt_counts(path, prompt):
@@ -834,6 +849,8 @@ class SelfRestart:
                 return 'resume_superseded'
             if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
                 return 'resume_gave_up'
+            if entry.get('error') == LOGIN_ENDED and not has_stored_login(self.runner):
+                return None
             return entry if system_awake(self.runner) and self.answerable() else None
 
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
