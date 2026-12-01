@@ -401,7 +401,9 @@ def without_cmux_hooks(arguments):
     while rest:
         if rest[0] == "--dangerously-bypass-hook-trust":
             del rest[0]
-        elif rest[:2] == ["--enable", "hooks"] or (rest[0] == "-c" and rest[1:2] and rest[1].startswith("hooks.")):
+        elif rest[:2] == ["--enable", "hooks"]:
+            del rest[:2]
+        elif rest[0] == "-c" and len(rest) > 1 and rest[1].startswith("hooks."):
             del rest[:2]
         else:
             break
@@ -481,12 +483,13 @@ def main(arguments):
     explicit = os.environ.get("CODEX_ACCOUNT", "auto")
     if explicit not in ("auto", "company", "personal"):
         raise UsageUnavailable("CODEX_ACCOUNT must be auto, company, or personal")
-    if command_name(arguments) in MANAGEMENT and explicit == "auto":
+    command = command_name(arguments)
+    if command in MANAGEMENT and explicit == "auto":
         explicit = "company"
-        if command_name(arguments) in CLOUD:
-            print("[codex] company: Codex Cloud tasks use the company workspace. "
-                  "Other: CODEX_ACCOUNT=personal codex cloud", file=sys.stderr)
-    if explicit == "auto" and command_name(arguments) in SESSION_STORE:
+        if command in CLOUD:
+            print(f"[codex] company: Codex Cloud tasks use the company workspace. "
+                  f"For personal: CODEX_ACCOUNT=personal codex {command}", file=sys.stderr)
+    if explicit == "auto" and command in SESSION_STORE:
         return launch_session_store(arguments, settings)
     automatic = explicit == "auto" and interactive(arguments) and "--no-daemon" not in options
     unsupported = option_without_remote(options)
@@ -521,7 +524,7 @@ def main(arguments):
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
     home = settings.homes[selected]
-    needs_login = command_name(arguments) in SELECTED or interactive(arguments)
+    needs_login = command in SELECTED or interactive(arguments)
     if not local_provider and needs_login and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")
     environment = dict(os.environ, CODEX_HOME=str(home))
