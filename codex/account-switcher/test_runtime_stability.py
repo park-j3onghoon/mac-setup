@@ -1,6 +1,7 @@
 """Account, quota and receipt recovery with an isolated home and local RPC fixtures."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 import fcntl
+import io
 import json
 import os
 import resource
@@ -387,14 +388,24 @@ class RuntimeStabilityTest(unittest.TestCase):
         with self.assertRaises(UsageUnavailable):
             self.rt.observe_account()
 
-    def test_migrate_regular_config_preserves_original_contents(self):
+    def test_settings_a_session_saved_are_announced_and_only_the_latest_is_kept(self):
+        """자동 세션이 저장해 일반 파일이 된 설정은 되돌리기 전에 알리고 최근 것 하나만 보관한다."""
         fixed, shared = self.home / 'company.toml', self.home / 'runtime'
         fixed.write_text('company')
         shared.mkdir()
-        (shared / 'config.toml').write_text('old')
-        runtime.prepare_home(shared, self.home, config=fixed)
-        self.assertEqual((shared / 'config.toml').readlink(), fixed)
-        self.assertEqual(next(shared.glob('previous-config-*/config.toml')).read_text(), 'old')
+        (shared / 'previous-config-older').mkdir()
+        (shared / 'previous-config-older' / 'config.toml').write_text('older')
+        for saved in ('first', 'second', 'third'):
+            (shared / 'config.toml').unlink(missing_ok=True)
+            (shared / 'config.toml').write_text(saved)
+            notice = io.StringIO()
+            with redirect_stderr(notice):
+                runtime.prepare_home(shared, self.home, config=fixed)
+
+            self.assertEqual((shared / 'config.toml').readlink(), fixed)
+            self.assertIn(str(shared / 'previous-config.toml'), notice.getvalue())
+        self.assertEqual((shared / 'previous-config.toml').read_text(), 'third')
+        self.assertEqual(list(shared.glob('previous-config-*')), [])
 
     def monitor(self, saved, batches, request=None, files=None):
         stop, clock = Mock(), [1000]

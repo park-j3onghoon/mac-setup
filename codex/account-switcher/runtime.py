@@ -14,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -86,8 +87,15 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
             replacement = Path(directory) / 'config.toml'
             replacement.symlink_to(config)
             if not target.is_symlink():
-                backup = Path(tempfile.mkdtemp(prefix='previous-config-', dir=home))
-                os.link(target, backup / 'config.toml')
+                # A setting saved by an automatic session replaced the link with a file; keep the latest
+                # one and say where it went, since the company config does not have it.
+                backup = home / 'previous-config.toml'
+                backup.unlink(missing_ok=True)
+                os.link(target, backup)
+                for older in home.glob('previous-config-*'):
+                    shutil.rmtree(older)
+                print(f'[codex] An automatic session saved settings; they are now in {backup}. '
+                      f'Copy what you need into {config} (diff "{config}" "{backup}").', file=sys.stderr)
             os.replace(replacement, target)
     elif target.exists() and not target.is_symlink():
         raise UsageUnavailable(f'Cannot link shared configuration over {target}')
