@@ -22,6 +22,14 @@ class LockBusy(SwitcherError):
     """A different process currently owns the requested lock."""
 
 
+class UnreadableStateFile(ValueError):
+    """A state file that is not a JSON object. State files hold no secrets, so the message names it."""
+
+    def __init__(self, path):
+        super().__init__(f'State file is not a JSON object: {path}')
+        self.path = Path(path)
+
+
 def fingerprint(oauth):
     token = oauth.get('accessToken')
     if not isinstance(token, str) or not token:
@@ -85,7 +93,12 @@ class State:
         path = self.root / f'{name}.json'
         if path.is_symlink():
             raise SwitcherError('State files must not be symlinks')
-        return read_json(path) if path.exists() else ({} if default is None else default)
+        if not path.exists():
+            return {} if default is None else default
+        try:
+            return read_json(path)
+        except (ValueError, SwitcherError):
+            raise UnreadableStateFile(path) from None
 
     def save(self, name, data):
         write_json(self.root / f'{name}.json', data)

@@ -269,3 +269,57 @@ class HealthWriteTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DamagedStateFileTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app = make_app(temp.name)
+        self.mac = Mac()
+
+    def run_service(self, polls):
+        """Run the real poll until `polls` polls started; return their reports (None for a failed one)."""
+        reports = []
+
+        def tick(*args):
+            reports.append(None)
+            reports[-1], delay, log = tick_once(*args)
+            return reports[-1], delay, log
+
+        stop = Mock()
+        stop.is_set.side_effect = lambda: len(reports) >= polls
+        with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
+                patch('switcher.time.monotonic', side_effect=lambda: self.mac.monotonic), \
+                patch('switcher.system_awake', return_value=True), patch('switcher.notify'), \
+                patch('switcher.StateChanges', return_value=contextlib.nullcontext(StateFolder(self.mac, []))), \
+                patch('switcher.tick_once', side_effect=tick), patch('switcher.Measurement'), \
+                patch('switcher.measure_and_review'), contextlib.redirect_stdout(io.StringIO()):
+            run(self.app, True)
+        return reports
+
+    def test_damaged_state_file_is_set_aside_and_the_next_poll_switches(self):
+        """runtime, halt, api_backoff 파일이 비거나 깨져도 서비스가 끝나지 않고 그 파일을 .corrupt로 옮긴 뒤 다음 조회에서 계정을 넘긴다."""
+        for name, damage in (('runtime', ''), ('halt', ''), ('api_backoff', '[]')):
+            with self.subTest(name=name):
+                self.setUp()
+                (self.app.state.root / f'{name}.json').write_text(damage)
+
+                reports = self.run_service(2)
+
+                self.assertEqual((self.app.state.root / f'{name}.json.corrupt').read_text(), damage)
+                self.assertTrue(reports[-1]['switched'])
+
+    def test_damaged_roster_is_set_aside_so_enrollment_can_rebuild_it(self):
+        """roster.json이 깨지면 .corrupt로 옮겨, 그 뒤 capture로 다시 등록하면 전환이 이어진다."""
+        (self.app.state.root / 'roster.json').write_text('{')
+        self.run_service(1)
+
+        for email in self.app.accounts:
+            self.app.live.write_account(self.app.vault.read(email)['account'])
+            self.app.vault.active['claudeAiOauth'] = self.app.vault.read(email)['oauth']
+            self.app.capture(email)
+        reports = self.run_service(3)
+
+        self.assertEqual(set(self.app.state.load('roster')), set(self.app.accounts))
+        self.assertIsNotNone(reports[-1])

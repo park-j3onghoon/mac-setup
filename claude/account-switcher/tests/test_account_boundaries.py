@@ -363,7 +363,7 @@ class BoundaryTests(unittest.TestCase):
             self.assertFalse(log.exists())
             refresh_hook.helper('session', 'surface')
 
-        self.assertEqual(json.loads(log.read_text())['outcome'], 'error:SwitcherError')
+        self.assertEqual(json.loads(log.read_text())['outcome'], 'error:UnreadableStateFile')
 
     def test_new_plan_begins_with_a_baseline_after_unobserved_gap(self):
         """두 주기 사이 교체한 측정 계획에 휴지기 요청을 귀속하지 않는다."""

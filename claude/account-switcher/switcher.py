@@ -34,7 +34,8 @@ from measurement import Measurement, observe, summarize
 from monitoring import review_if_due, start as start_monitoring
 from refresh import ALTERNATE_PROFILE_ENV, record_switch
 from service import Switcher, refresh_generation
-from storage import LiveClaude, LockBusy, State, SwitcherError, email_key, fingerprint, read_json
+from storage import (LiveClaude, LockBusy, State, SwitcherError, UnreadableStateFile, email_key, fingerprint,
+                     read_json)
 
 
 AUDITED_VERSION = '2.1.323'
@@ -239,6 +240,8 @@ def tick_once(app, apply, log):
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
         log.halted = halt_on_writer_error(app, apply, exc)
         report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
+        if isinstance(exc, UnreadableStateFile):
+            set_aside(app.state, exc)
         return None, max(60, getattr(exc, 'retry_after', 0)), log
     log.halted = False
     save_running_health(app, health, report, log)
@@ -259,6 +262,16 @@ def tick_once(app, apply, log):
     if 'http_429' in report['errors'].values():
         delay += random.uniform(0, RATE_LIMIT_JITTER * delay)
     return report, delay, log
+
+
+def set_aside(state, error):
+    """Move a damaged state file to <name>.corrupt so the next poll starts it afresh. A read precedes
+    every write of these files, so the service could never replace one itself. config.json holds the
+    operator's settings and stays for the operator."""
+    if error.path.parent != state.root or error.path.name == 'config.json':
+        raise error
+    os.replace(error.path, error.path.with_name(error.path.name + '.corrupt'))
+    log_line(state_file_set_aside=error.path.name)
 
 
 def save_running_health(app, name, report, log):
@@ -538,33 +551,36 @@ def run(app, apply):
         power = Wakefulness(system_awake)
         log, delay, requested, ticked_at = PollLog(), 0, requested_preference(app), time.time()
         while not stopping.is_set():
-            wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, log.halted)
-            if stopping.is_set():
-                break
-            if apply:
-                try:
-                    rotate_logs(app.state)
-                except OSError as exc:
-                    log_line(log_rotation_error=type(exc).__name__)
-            if time.monotonic() >= next_lock_cleanup:
-                app.state.prune_restart_locks()
-                next_lock_cleanup = time.monotonic() + 3600
-            requested = requested_preference(app)
-            ticked_at = time.time()
-            if measuring is not None and not measuring.done():
-                overlap.set()
-                skipped = True
-            report, delay, log = tick_once(app, apply, log)
-            if apply and (measuring is None or measuring.done()):
-                if measuring is not None:
+            try:
+                wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, log.halted)
+                if stopping.is_set():
+                    break
+                if apply:
                     try:
-                        measuring.result()
-                    except (OSError, ValueError, SwitcherError) as error:
-                        log_line(measurement_error=type(error).__name__)
-                overlap = threading.Event()
-                measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
-                                           overlap=overlap, skipped=skipped)
-                skipped = False
+                        rotate_logs(app.state)
+                    except OSError as exc:
+                        log_line(log_rotation_error=type(exc).__name__)
+                if time.monotonic() >= next_lock_cleanup:
+                    app.state.prune_restart_locks()
+                    next_lock_cleanup = time.monotonic() + 3600
+                requested = requested_preference(app)
+                ticked_at = time.time()
+                if measuring is not None and not measuring.done():
+                    overlap.set()
+                    skipped = True
+                report, delay, log = tick_once(app, apply, log)
+                if apply and (measuring is None or measuring.done()):
+                    if measuring is not None:
+                        try:
+                            measuring.result()
+                        except (OSError, ValueError, SwitcherError) as error:
+                            log_line(measurement_error=type(error).__name__)
+                    overlap = threading.Event()
+                    measuring = monitor.submit(measure_and_review, app, measurement, report, delay,
+                                               overlap=overlap, skipped=skipped)
+                    skipped = False
+            except UnreadableStateFile as error:
+                set_aside(app.state, error)
 
 
 def install_service(app):
@@ -707,7 +723,11 @@ def run_state_command(args, state):
             vault_namespace(state, args.from_state_dir)
     elif args.command == 'resume':
         # Clear a Keychain halt only after confirming `security find-generic-password` works.
-        print(json.dumps({'cleared': state.load('halt') or None}, indent=2))
+        try:
+            cleared = state.load('halt') or None
+        except UnreadableStateFile as error:
+            cleared = str(error)
+        print(json.dumps({'cleared': cleared}, indent=2))
         state.save('halt', {})
     else:
         return None
@@ -876,7 +896,7 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (SwitcherError, KeychainError) as exc:
+    except (SwitcherError, KeychainError, UnreadableStateFile) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
