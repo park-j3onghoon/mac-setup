@@ -1168,6 +1168,24 @@ class CodexReviewTest(unittest.TestCase):
             with self.subTest(since=since), self.assertRaisesRegex(ValueError, '읽기 제한 파일'):
                 review_bot.prepare_codex_diff(self.repo, self.base, head, since, patch)
 
+    def test_incremental_merge_that_keeps_the_first_parent_still_checks_the_conflict_resolution(self):
+        self.git('checkout', '-qb', 'side', self.base)
+        (self.repo / '.env.local').write_text('side fixture\n')
+        self.git('commit', '-qam', 'side')
+        self.git('checkout', '-qb', 'review', self.head)
+        (self.repo / '.env.local').write_text('first parent fixture\n')
+        self.git('commit', '-qam', 'first parent')
+        since = self.git('rev-parse', 'HEAD')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git('merge', '--no-edit', 'side')
+        self.git('checkout', '--ours', '.env.local')
+        self.git('add', '.env.local')
+        self.git('commit', '-qm', 'resolve')
+        head = self.git('rev-parse', 'HEAD')
+
+        with self.assertRaisesRegex(ValueError, '읽기 제한 파일'):
+            review_bot.prepare_codex_diff(self.repo, self.base, head, since, self.run_dir / 'review.diff')
+
 
 class GitHubReviewTest(unittest.TestCase):
     def test_posts_every_comment_with_its_range_and_without_local_draft_metadata(self):

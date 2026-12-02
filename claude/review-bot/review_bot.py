@@ -61,7 +61,7 @@ QUOTA_LOCK = threading.Lock()
 CLONE_LOCK = threading.Lock()
 # 요청이 끝난 뒤 게시를 확인한 기록의 보존 기간.
 RECORD_DAYS = 7
-# 주간 사용량이 이 % 이상인 계정은 찼다. 모든 계정이 차면 사용자 작업에 남은 한도를 봇이 쓰지 않게 리뷰를 미룬다.
+# 자동 리뷰는 실행 계정의 가장 많이 쓴 한도 창에 이 비율만큼 쌓이면 다음 확인으로 미룬다.
 QUOTA_LIMIT = 90
 # 전환기 읽기 요청은 대시보드 「지금 확인」과 같은 값을 쓴다: 20초 안의 읽기는 지금 읽은 것으로 보고, 답을 20초 기다린다.
 READING_FRESH_SECONDS = 20
@@ -125,6 +125,7 @@ DIFF_PIPE_COMMANDS = ('sort -u', 'grep -c .')
 GIT_DENIED_OPTIONS = ('--output', '--no-index', '--contents', '-O', '--open-files-in-pager')
 GH_WRITE_OPTIONS = ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')
 SECRET_FILES = ('**/.env*', '**/*.pem', '**/*.key')
+REVIEW_PATHS = ('.', *(f':(exclude,glob){pattern}' for pattern in SECRET_FILES))
 # launchd의 PATH는 짧다. -p는 마지막 턴 10분 뒤 백그라운드 서브에이전트를 멈추므로 끝까지 기다리게 하고,
 # 전체 시간은 REVIEW_TIMEOUT_SECONDS로 끊는다.
 ENV = {
@@ -1104,8 +1105,7 @@ def run_codex(request, since, run_dir, account):
         source = Path(temporary).resolve() / 'source'
         source.mkdir()
         archive = source.parent / 'head.tar'
-        git(clone, 'archive', '--format=tar', f'--output={archive}', head, '--', '.',
-            *(f':(exclude,glob){pattern}' for pattern in SECRET_FILES))
+        git(clone, 'archive', '--format=tar', f'--output={archive}', head, '--', *REVIEW_PATHS)
         run_command(['/usr/bin/tar', '-xf', str(archive), '-C', str(source)], timeout=GIT_TIMEOUT_SECONDS)
         prompt = (
             f'{CLAUDE_HOME}/CLAUDE.md와 그 지침을 읽고 {CLAUDE_HOME}/skills/ai-review/SKILL.md의 '
@@ -1155,14 +1155,18 @@ def prepare_codex_diff(clone, base_ref, head, since, output):
     patch = ('--no-ext-diff', '--no-textconv', f'--output={output}')
     protected = [f':(glob){pattern}' for pattern in SECRET_FILES]
     if since and not git(clone, 'rev-list', '--first-parent', '--min-parents=3', span).stdout.strip():
-        if git(clone, 'log', '--first-parent', '-m', '--format=%H', '-1', span, '--', *protected).stdout.strip():
-            raise ValueError('읽기 제한 파일이 바뀌어 전체 변경을 검토할 수 없음')
-        if git(clone, 'log', '--first-parent', '--reverse', '--remerge-diff', '-p', '--format=commit %H%n%B',
-               *patch, span, check=False).returncode == 0:
-            return span
+        # With path filters, --sparse keeps merges whose resolution took the first parent's version.
+        history = ('log', '--first-parent', '--reverse', '--sparse', '--remerge-diff')
+        names = git(clone, *history, '--name-only', '--no-renames', '--format=', span, '--', *protected, check=False)
+        if names.returncode == 0:
+            if names.stdout.strip():
+                raise ValueError('읽기 제한 파일이 바뀌어 전체 변경을 검토할 수 없음')
+            if git(clone, *history, '-p', '--format=commit %H%n%B', *patch, span, '--', *REVIEW_PATHS,
+                   check=False).returncode == 0:
+                return span
     if git(clone, 'diff', '--name-only', '--no-renames', base, head, '--', *protected).stdout.strip():
         raise ValueError('읽기 제한 파일이 바뀌어 전체 변경을 검토할 수 없음')
-    git(clone, 'diff', *patch, base, head)
+    git(clone, 'diff', *patch, base, head, '--', *REVIEW_PATHS)
     return f'{base}..{head}'
 
 
