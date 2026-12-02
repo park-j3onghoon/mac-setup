@@ -699,6 +699,10 @@ class SelfRestartTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        # A child in a fake process table holds a task's output file, as a Bash task shell does.
+        stdio = patch('macos.has_stream_stdio', return_value=False)
+        stdio.start()
+        self.addCleanup(stdio.stop)
 
     def fixture(self, **kwargs):
         fixture = SessionFixture(self.tmp.name, **kwargs)
@@ -919,6 +923,19 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
         self.assertGreater(fixture.started_at(), shell_ends)
+
+    def test_a_limit_stopped_session_whose_children_talk_over_stdio_is_restarted_at_once(self):
+        """12-01 22시: 이름에 mcp가 없는 플러그인 MCP 서버(`uv run …/example_broker.py`와 그 python)를 단 대화형 세션 11개가
+        모두 작업 중으로 나왔다. 그러면 한도에 멈춘 세션은 10분 뒤 `/exit`로 나갔다 다시 뜬다. Claude Code와 fd 0과 1의
+        소켓으로 이야기하는 자식은 작업이 아니므로 바로 `/restart`로 다시 띄우고 이어서 넣는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error(at=fixture.clock()))
+        runner = FakeRunner(fixture, children='202 101 uv\n203 202 python\n')
+
+        with patch('macos.has_stream_stdio', side_effect=lambda pid: pid in (202, 203)):
+            fixture.restart(runner).run()
+
+        self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
 
     def test_limit_stopped_session_with_endless_background_work_stops_it_and_resumes(self):
         """11-30 에뮬레이터 세션: 한도에 멈추고 10분이 지나도 백그라운드 셸이 돌면, 작업 중에는 거부되는 `/restart` 대신 `/exit`에서 그 작업을 멈추고 셸에서 같은 명령으로 다시 띄운 뒤 이어서 넣는다."""
@@ -1163,12 +1180,13 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual((outcome, runner.typed), ('no_switch', []))
 
-    def test_pipeline_worker_and_caffeinate_descendant_preserve_running_work(self):
+    def test_a_task_under_caffeinate_or_one_its_shell_execs_is_running_work(self):
+        """caffeinate 밑의 작업 셸과, 작업 셸이 exec해 작업 출력 파일을 그대로 쥔 명령은 실행 중인 작업이다."""
         fixture = self.fixture()
         from refresh import background_work
         for tree in ({101: [(202, 'caffeinate')], 202: [(203, 'sh')]}, {101: [(202, 'convert')]}):
             self.assertTrue(background_work({'pid': 101, 'sessionId': SESSION}, tree,
-                                           fixture.home / 'projects', fixture.clock(), runner=Mock()))
+                                           fixture.home / 'projects', fixture.clock()))
 
     def test_a_refused_restart_exits_and_resumes_the_session_with_its_own_command(self):
         """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 zsh에 쓰던 줄을 push-line(ESC q)으로 비켜 두고 세션이 처음 받은 명령 그대로 다시 띄운 뒤 이어서 넣는다."""
@@ -1229,7 +1247,7 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.typed), ('not_ready', ['/restart']))
 
     def test_reported_background_work_holds_the_restart_back_and_none_skips_the_process_checks(self):
-        """턴 끝(Stop 훅)에 Claude Code가 알린 백그라운드 작업 수를 기준으로 삼는다. 작업이 있으면 ps가 못 보는 작업(MCP 작업 등)이어도 넣지 않고, 없으면 ps·lsof 없이 바로 `/restart`를 넣는다."""
+        """턴 끝(Stop 훅)에 Claude Code가 알린 백그라운드 작업 수를 기준으로 삼는다. 작업이 있으면 ps가 못 보는 작업(MCP 작업 등)이어도 넣지 않고, 없으면 ps 없이 바로 `/restart`를 넣는다."""
         for tasks, expected in (([{'type': 'mcp_task'}], ('not_ready', [])), ([], ('restarted', ['/restart']))):
             with self.subTest(tasks=tasks):
                 fixture = SessionFixture(Path(self.tmp.name) / str(len(tasks)))
@@ -1242,7 +1260,7 @@ class SelfRestartTests(unittest.TestCase):
                 outcome = fixture.restart(runner).run()
 
                 self.assertEqual((outcome, runner._mock_wraps.typed), expected)
-                checks = [call for call in runner.call_args_list if '-ax' in call.args[0] or 'lsof' in call.args[0][0]]
+                checks = [call for call in runner.call_args_list if '-ax' in call.args[0]]
                 self.assertEqual(checks, [])
 
     def test_a_stalled_session_listing_a_scheduled_task_is_not_exited(self):

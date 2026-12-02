@@ -113,7 +113,6 @@ LIMIT_WAIT_STEP_SECONDS = 30
 # emulator or a dev server never ends (2026-11-30), and the session does nothing more on the old
 # account. The user chose 10 minutes over waiting for the work (2026-11-30).
 TASK_GRACE_SECONDS = 600
-WORKING_CHILDREN = frozenset({'zsh', 'bash', 'sh'})
 # zsh's push-line (ESC q in its default emacs keymap) sets aside a command line the user started at
 # the prompt and gives it back once the command typed after it ends, so a relaunch neither sends nor
 # loses that draft (2026-12-01 cmux 0.64.22 test pane: draft set aside, command ran, draft restored).
@@ -143,7 +142,6 @@ CMUX_WRAPPER_VARIABLES = ('CMUX_AGENT_LAUNCH_ARGV_B64', 'CMUX_AGENT_LAUNCH_CWD',
                           'CMUX_AGENT_LAUNCH_EXECUTABLE', 'CMUX_AGENT_LAUNCH_KIND', 'CMUX_CLAUDE_HOOK_CMUX_BIN')
 # sh exports its own pid, then execs the command in its place.
 OWN_PID_AS_CMUX_CLAUDE_PID = ['/bin/sh', '-c', 'export CMUX_CLAUDE_PID=$$; exec "$0" "$@"']
-MCP_NAME = re.compile(r'(?:^|[/@._-])mcp(?:$|[/._-])', re.I)
 # Claude Code 2.1.333 marks every usage-limit stop with this apiError and `error` rate_limit (also the
 # StopFailure hook's `error`), also when its words are not 「You've hit your … limit」 (「You're out
 # of usage credits」, 「Your org is out of usage」); the words stay a fallback for records without it.
@@ -912,68 +910,25 @@ def process_children(runner):
     return children
 
 
-def wraps_mcp(descendants):
-    """True when the one descendant is an MCP server by its name or by the program its interpreter runs, read
-    from its argv with sysctl rather than a ps per child (three per session at every check, 12-01 P-010)."""
-    if len(descendants) != 1:
-        return False
-    pid, name = descendants[0]
-    if MCP_NAME.search(name):
-        return True
-    if name not in ('node', 'npm', 'npx', 'bun', 'uv', 'uvx', 'python', 'python3'):
-        return False
-    from macos import process_arguments
-    try:
-        argv = process_arguments(pid)
-    except OSError:  # it exited meanwhile
-        return False
-    # Only inspect the package or program that the interpreter runs, not its task arguments.
-    arguments = argv[2:] if name in ('uv', 'npm', 'bun') and argv[1:2] in (['run'], ['exec']) else argv[1:]
-    program = next((arg for arg in arguments if not arg.startswith('-')), '')
-    return bool(MCP_NAME.search(program))
-
-
-def background_work(session, children, projects_dir, now, runner=subprocess.run, *, check_completion=False):
-    """Treat task shells, children without stdio streams on fds 0 and 1, and running subagents as
-    active work."""
-    servers, stack = [], [(session['pid'], None)]
+def background_work(session, children, projects_dir, now, *, check_completion=False):
+    """Treat children without stdio streams on fds 0 and 1, and running subagents, as active work."""
+    from macos import has_stream_stdio
+    stack = [session['pid']]
     while stack:
-        parent, verified_child = stack.pop()
-        for child, name in children.get(parent, []):
+        for child, name in children.get(stack.pop(), []):
             # ps shows a child that exited but was never reaped as <defunct>: `/restart` execs in
             # place, and a child of the image before it stayed so for a day (2026-11-27).
             if name == '<defunct>':
                 continue
             if name == 'caffeinate':
-                stack.append((child, None))
+                stack.append(child)
                 continue
-            # Ordinary task shells remain busy. A shell that wraps an identifiable MCP server and
-            # every other child must talk over stdio streams like Claude Code's own MCP servers
-            # (2026-11-23: `uv run …/mcp_server.py` and its python over unix sockets).
-            descendants = children.get(child, [])
-            wrapped = (descendants[0][0] if wraps_mcp(descendants) else None)
-            if child != verified_child and not wrapped and not wraps_mcp([(child, name)]):
+            # Claude Code runs Bash and Monitor tasks in a shell that holds the task output file on fd 1, which a
+            # command the shell execs keeps, and talks over sockets on fds 0 and 1 to the MCP servers and hooks it
+            # starts, whose own children are not tasks (2.1.333: Bash and Monitor 2026-11-23; Bash, `uv run …`
+            # servers and a hook 2026-12-02).
+            if not has_stream_stdio(child):
                 return True
-            servers.append(str(child))
-            stack.append((child, wrapped))
-    if servers:
-        # A task, also one a shell execs, keeps /dev/null or its task output file on fd 0 or 1
-        # (2026-11-23: Bash and Monitor tasks).
-        descriptors = runner(['/usr/sbin/lsof', '-nP', '-a', '-p', ','.join(servers), '-d', '0,1', '-Fft'],
-                             capture_output=True, text=True, timeout=5, check=False)
-        if descriptors.returncode not in (0, 1) or (descriptors.returncode and descriptors.stderr):
-            raise SessionUnavailable('Could not check session task output')
-        streams = set()
-        pid = fd = None
-        for field in descriptors.stdout.splitlines():
-            if field.startswith('p'):
-                pid = field[1:]
-            elif field.startswith('f'):
-                fd = field[1:]
-            elif field in ('tPIPE', 'tFIFO', 'tunix'):
-                streams.add((pid, fd))
-        if any((pid, fd) not in streams for pid in servers for fd in ('0', '1')):
-            return True
     # Agents run inside the Claude process, so one last written before this process started died
     # with an earlier process (2026-11-23: 22c0f27e kept agents killed on 11-13).
     started = session.get('startedAt', 0) / 1000
@@ -1843,7 +1798,7 @@ class SelfRestart:
         tasks = self.reported_tasks(session)
         if tasks or self.refusals()[:1] == ['background_work']:
             return None
-        if tasks is None and background_work(session, self.children(), self.projects, self.clock(), self.runner):
+        if tasks is None and background_work(session, self.children(), self.projects, self.clock()):
             return None
         return session
 
