@@ -1,4 +1,5 @@
 import io
+import itertools
 from contextlib import contextmanager, nullcontext, suppress
 import json
 import os
@@ -198,6 +199,48 @@ class HookTests(unittest.TestCase):
             refresh_hook.hook()
 
         self.assertEqual([call.args[0][-3:] for call in popen.call_args_list], [['--resume', 'abc-123', 'S-1']])
+
+    def test_a_helper_that_parks_its_wait_logs_nothing_and_its_session_stays_held(self):
+        """기다림을 감시에 맡긴 도우미는 결과를 남기지 않고 잠금을 놓는다. 맡긴 기록에는 기다리던 자리와 기한, 다시 띄울 모드와 문맥이 남고, 그 기록이 있는 동안 턴 끝과 1분 점검은 그 세션에 재시작 도우미를 새로 띄우지 않는다(12-01 P-010)."""
+        state = State(self.state_dir)
+        with patch.object(refresh_hook, 'SelfRestart') as restart, \
+                patch.dict(os.environ, CLAUDE_SWITCHER_REGISTRY_PID='4242'):
+            restart.return_value.run.side_effect = refresh.Parked('window', {'pending': {'since': 95}}, 1234.5)
+            restart.return_value.last_session, restart.return_value.last_resumed = {'pid': 4242}, None
+            refresh_hook.helper('abc-123', 'S-1')
+        with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), patch('subprocess.Popen') as popen, \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[('abc-123', 'S-1', 4242, '--switch-helper')]):
+            refresh_hook.hook()
+            refresh_hook.sweep(state)
+
+        key = refresh_hook.helper_lock('--helper', 'abc-123', 'S-1')
+        record = state.load_record(refresh.PARKED + key)
+        self.assertEqual({name: record[name] for name in ('site', 'args', 'deadline', 'mode', 'session_id', 'pane',
+                                                          'terminal', 'last_session')},
+                         {'site': 'window', 'args': {'pending': {'since': 95}}, 'deadline': 1234.5, 'mode': '--helper',
+                          'session_id': 'abc-123', 'pane': 'S-1', 'terminal': 'cmux', 'last_session': {'pid': 4242}})
+        self.assertEqual(record['context']['CLAUDE_SWITCHER_REGISTRY_PID'], '4242')
+        self.assertFalse((self.state_dir / refresh_hook.LOG).exists())
+        self.assertFalse(refresh.lock_held(state, key))
+        popen.assert_not_called()
+
+    def test_a_woken_helper_takes_up_the_parked_wait_and_a_newer_cut_looks_again_from_the_start(self):
+        """감시가 깨운 도우미는 맡긴 기록(기다리던 자리와 기한, 세션 프로세스)을 받아 이어 간다. 새로 끊긴 턴에 훅이 띄운 이어하기 도우미는 맡긴 기다림을 받지 않고 처음부터 본다. 어느 쪽이든 기록은 지운다."""
+        state = State(self.state_dir)
+        for mode, environment, takes_up in (('--helper', {refresh_hook.WOKEN: '1'}, True), ('--resume', {}, False)):
+            with self.subTest(mode=mode):
+                key = refresh_hook.helper_lock(mode, 'abc-123', 'S-1')
+                record = {'site': 'resume' if mode == '--resume' else 'window', 'args': {}, 'deadline': 1.0,
+                          'at': time.time(), 'mode': mode, 'session_id': 'abc-123', 'pane': 'S-1', 'terminal': 'cmux',
+                          'context': {}, 'last_session': {'pid': 7}, 'last_resumed': None}
+                state.save(refresh.PARKED + key, record)
+                with patch.object(refresh_hook, 'SelfRestart') as restart, patch.dict(os.environ, environment):
+                    restart.return_value.run.return_value = 'restarted'
+                    restart.return_value.resume.return_value = 'resumed'
+                    refresh_hook.helper('abc-123', 'S-1', mode)
+
+                taken = restart.return_value.parked == record and restart.return_value.last_session == {'pid': 7}
+                self.assertEqual((taken, (state.root / f'{refresh.PARKED}{key}.json').exists()), (takes_up, False))
 
     def test_a_failed_turn_is_judged_before_its_error_is_written(self):
         """실패 훅이 오류 항목보다 먼저 와도, 한도 문장이면 재시작 도우미를, 다른 실패면 이어하기 도우미를 띄운다."""
@@ -513,7 +556,7 @@ class HookTests(unittest.TestCase):
             'pid': parent, 'sessionId': 'abc-123', 'kind': 'interactive', 'procStart': started,
             'startedAt': int(time.time() * 1000)}))
         state = State(self.state_dir)
-        receipt = state.root / (refresh_hook.receipt_name('abc-123', 'S-1') + '.json')
+        receipt = state.root / (refresh.receipt_name('abc-123', 'S-1') + '.json')
         switch = json.dumps({'since': time.time() - 60, 'generation': 1, 'notify_sessions': True})
         for switch_record, receipt_record in (('', '{}'), (switch, '{')):
             (state.root / 'session_refresh.json').write_text(switch_record)
@@ -698,6 +741,87 @@ class WatcherTests(unittest.TestCase):
             self.watch(2, on_wake=ended)
 
         self.assertEqual(helpers[0].returncode, 0)
+
+    def park(self, session, **fields):
+        """A wait the helper of session left to the watcher."""
+        key = refresh_hook.helper_lock('--switch-helper', session, f'S-{session}')
+        record = dict({'site': 'window', 'args': {}, 'deadline': 10 ** 9, 'at': time.time(), 'mode': '--switch-helper',
+                       'session_id': session, 'pane': f'S-{session}', 'terminal': 'cmux',
+                       'context': {'CLAUDE_SWITCHER_REGISTRY_PID': '42'}, 'last_session': None, 'last_resumed': None},
+                      **fields)
+        self.state.save(refresh.PARKED + key, record)
+        return key
+
+    def test_the_watcher_wakes_a_parked_wait_once_its_check_settles_sharing_one_snapshot_a_round(self):
+        """감시는 맡긴 기다림마다 그 도우미가 하던 확인을 맡은 지 30초 뒤부터 30초마다, 세션 등록이나 전환 기록이 바뀌면 바로 하고, 확인이 끝난 기다림에만 같은 모드의 도우미를 그 문맥으로 띄운다. 한 번에 보는 기다림은 ps 스냅샷 하나를 나눠 쓴다(12-01 P-010)."""
+        class StandIn:
+            def __init__(self, due):
+                self.due, self.checks, self.changes = due, 0, 0
+
+            def signals(self):
+                return [self.changes]
+
+            def parked_due(self, record):
+                self.children()
+                self.checks += 1
+                return self.due
+        stand_ins = {'a': StandIn(True), 'b': StandIn(False)}
+        for session in stand_ins:
+            self.park(session)
+        waits, seen = {}, []
+        with patch.object(refresh_hook, 'parked_restart', lambda state, record: stand_ins[record['session_id']]), \
+                patch.object(refresh_hook, 'process_children', return_value={}) as snapshots, \
+                patch.object(refresh_hook, 'launch') as launch:
+            for at in (0, 10, 30, 60):
+                self.clock = at
+                stand_ins['b'].changes += at == 10  # its session's registration changed
+                refresh_hook.wake_parked(self.state, waits)
+                seen.append((snapshots.call_count, stand_ins['a'].checks, stand_ins['b'].checks, launch.call_count))
+
+        self.assertEqual(seen, [(0, 0, 0, 0), (1, 0, 1, 0), (2, 1, 1, 1), (3, 2, 2, 2)])
+        self.assertEqual([call.args[0] for call in launch.call_args_list], [['--switch-helper', 'a', 'S-a']] * 2)
+        environment = launch.call_args.args[1]
+        self.assertEqual((environment[refresh_hook.WOKEN], environment['CLAUDE_SWITCHER_REGISTRY_PID']), ('1', '42'))
+
+    def test_the_watcher_passes_over_a_wait_its_helper_takes_up_and_drops_one_from_before_the_boot(self):
+        """도우미가 잠금을 쥔 기다림은 건너뛰고, 이 부팅 전에 맡긴 기다림(그 도우미와 세션은 재부팅으로 끝났다)은 결과 없이 지운다."""
+        held = self.park('held')
+        self.park('stale', at=1.0)
+        with patch.object(refresh_hook, 'parked_restart') as stand_in, patch.object(refresh_hook, 'launch') as launch, \
+                self.state.lock(held):
+            refresh_hook.wake_parked(self.state, {})
+
+        self.assertEqual((stand_in.call_count, launch.call_count), (0, 0))
+        self.assertEqual(sorted(path.stem for path in self.state.root.glob(f'{refresh.PARKED}*.json')),
+                         [refresh.PARKED + held])
+
+    def test_waits_due_together_get_helpers_two_seconds_apart_before_a_switch_is_dispatched(self):
+        """한꺼번에 깰 기다림은 전환 분배처럼 2초 간격으로 띄우고, 새 전환이 오면 분배보다 먼저 띄운다. 한도에 멈춰 전환을 기다리던 세션은 전에도 그 도우미가 몇 초 안에 이어 갔다."""
+        for session in ('a', 'b'):
+            self.park(session)
+        steps = Mock()
+        steps.dispatch_switch.return_value = []
+        # The switch record changes after the watcher first saw the waits.
+        stand_in = Mock(signals=Mock(side_effect=itertools.count()), parked_due=Mock(return_value=True))
+        with patch.object(refresh_hook, 'parked_restart', return_value=stand_in), \
+                patch.object(refresh_hook, 'launch', steps.launch), patch.object(refresh_hook.time, 'sleep', steps.sleep), \
+                patch.object(refresh_hook, 'dispatch_switch', steps.dispatch_switch), \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[]):
+            self.watch(2)
+
+        self.assertEqual([name for name, *_ in steps.mock_calls][:5],
+                         ['dispatch_switch', 'launch', 'sleep', 'launch', 'dispatch_switch'])
+        self.assertEqual(steps.sleep.call_args.args, (refresh_hook.DISPATCH_GAP_SECONDS,))
+
+    def test_while_a_wait_is_parked_the_watcher_looks_every_three_seconds(self):
+        """맡긴 기다림이 있는 동안 감시는 3초마다 깨어 세션 등록과 전환 기록이 바뀌었는지 본다. 없으면 1분 점검까지 잔다."""
+        self.park('a')
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=[]), \
+                patch.object(refresh_hook, 'parked_restart', return_value=Mock(signals=Mock(return_value=[1]),
+                                                                               parked_due=Mock(return_value=False))):
+            self.watch(2, on_wake=None)
+
+        self.assertEqual(self.clock, 2 * refresh.WAIT_STEP_SECONDS)
 
     def test_a_saved_state_file_wakes_the_watcher_at_once(self):
         """상태 파일이 저장되면 감시 프로세스가 기다리는 시간과 관계없이 바로 깨어난다."""

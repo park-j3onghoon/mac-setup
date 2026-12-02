@@ -225,16 +225,35 @@ class SessionFixture:
                            sleep=self.clock.sleep, clock=self.clock)
 
 
+def with_input(screen_text, keys):
+    """screen_text with keys typed into its input box, as Claude Code draws them: a backspace deletes the
+    character before it. Keys for a shell or a question (ESC, Enter) leave the box alone."""
+    box = refresh.input_text(screen_text)
+    if box is None or any(key in '\x1b\r' for key in keys):
+        return screen_text
+    for key in keys:
+        box = box[:-1] if key == refresh.BACKSPACE else box + key
+    lines = screen_text.splitlines()
+    prompt = max(i for i, line in enumerate(lines) if line.strip().startswith('❯') and refresh.is_rule(lines[i - 1]))
+    lines[prompt] = f'❯ {box}' if box else '❯'
+    return '\n'.join(lines)
+
+
+def typed_keys(argv):
+    """The keys of a cmux `terminal.input` request, '' for any other call."""
+    return json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.input'] else ''
+
+
 class FakeRunner:
-    """Answers ps and cmux like the real tools and records typed text. Typing `/restart`
-    re-registers the session with a new startedAt, as Claude Code's exec restart does, and can
-    bring up the usage-limit choices."""
+    """Answers ps and cmux like the real tools and records typed text. Keys typed into the input box show
+    there, and Enter or a paste with its submit key sends the box (sent); `/restart` re-registers the session with
+    a new startedAt, as Claude Code's exec restart does, and can bring up the usage-limit choices."""
 
     def __init__(self, fixture, children='', restarts=True, ps_timeouts=0, choices=False):
         self.fixture, self.children, self.restarts = fixture, children, restarts
         self.ps_timeouts, self.choices = ps_timeouts, choices
         self.screen_text = screen()
-        self.typed = []
+        self.typed, self.sent = [], []
 
     def __call__(self, argv, **kwargs):
         if argv[0] == '/usr/bin/pmset':
@@ -245,17 +264,34 @@ class FakeRunner:
         if argv[0] == '/bin/ps':
             return Mock(returncode=0, stdout=self.children if '-ax' in argv else f'{STARTED}\n')
         if argv[1:3] == ['rpc', 'terminal.input']:
-            self.typed.append(json.loads(argv[3])['text'])
+            keys = json.loads(argv[3])['text']
+            self.typed.append(keys)
+            self.screen_text = with_input(self.screen_text, keys)
             return Mock(returncode=0, stdout=json.dumps({'queued': False, 'surface_id': SURFACE}))
         if argv[1:3] == ['rpc', 'terminal.paste']:
             params = json.loads(argv[3])
             self.typed.append(params['text'])
-            if params['text'] == '/restart' and self.restarts:
-                self.fixture.register('idle', self.fixture.clock() + 1)
-                if self.choices:
-                    self.screen_text = limit_choices()
+            self.screen_text = with_input(self.screen_text, params['text'])
+            self.send()
             return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
+        if argv[1:2] == ['send-key'] and argv[-1] == 'enter' and refresh.input_text(self.screen_text):
+            self.send()
+            return Mock(returncode=0, stdout='OK\n')
         return Mock(returncode=0, stdout=self.screen_text if argv[1] == 'read-screen' else '')
+
+    def send(self):
+        """Send what the input box holds and empty it."""
+        text = refresh.input_text(self.screen_text)
+        self.screen_text = with_input(self.screen_text, refresh.BACKSPACE * len(text))
+        self.sent.append(text)
+        self.entered(text)
+
+    def entered(self, text):
+        """What Claude Code does with text sent from its input box."""
+        if text == '/restart' and self.restarts:
+            self.fixture.register('idle', self.fixture.clock() + 1)
+            if self.choices:
+                self.screen_text = limit_choices()
 
 
 class RefusingRunner(FakeRunner):
@@ -273,15 +309,17 @@ class RefusingRunner(FakeRunner):
         if argv[:3] == ['/bin/ps', '-o', 'stat=,comm=']:
             return Mock(returncode=0, stdout=f"{'Ss+' if self.foreground else 'Ss'} {self.shell}\n")
         result = super().__call__(argv, **kwargs)
-        text = (json.loads(argv[3])['text'] if argv[1:3] in (['rpc', 'terminal.paste'], ['rpc', 'terminal.input'])
-                else None)
+        text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.input'] else None
+        if text and ' --resume ' in text:
+            self.fixture.register('idle', self.fixture.clock() + 1, pid=102)
+        return result
+
+    def entered(self, text):
+        super().entered(text)
         if text == '/restart' and self.note:
             self.fixture.note(self.note)
         elif text == '/exit':
             self.exit()
-        elif text and ' --resume ' in text:
-            self.fixture.register('idle', self.fixture.clock() + 1, pid=102)
-        return result
 
     def exit(self):
         (self.fixture.home / 'sessions' / '101.json').unlink()
@@ -291,50 +329,53 @@ class RefusingRunner(FakeRunner):
 class TaskStoppingRunner(RefusingRunner):
     """Claude Code 2.1.332 with background work running: `/exit` first asks whether to stop it, and
     Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40). Work ps
-    cannot see (2.1.333 MCP tasks) asks without children."""
+    cannot see (2.1.333 MCP tasks) asks without children. pressed records the keys the question got."""
 
     def __init__(self, fixture, children, question=stop_tasks_question(), note=UNKNOWN_COMMAND):
         super().__init__(fixture, note=note)
         self.children, self.question, self.pressed = children, question, []
 
     def __call__(self, argv, **kwargs):
-        if argv[1:2] == ['send-key']:
+        if argv[1:2] == ['send-key'] and not refresh.input_text(self.screen_text):
             self.pressed.append(argv[-1])
             if self.screen_text == self.question:
                 self.children, self.screen_text = '', screen()
                 self.exit()
             return Mock(returncode=0, stdout='OK\n')
-        text = json.loads(argv[3])['text'] if argv[1:3] == ['rpc', 'terminal.paste'] else None
-        if text == '/exit':
-            self.typed.append(text)
-            self.screen_text = self.question
-            return Mock(returncode=0, stdout=json.dumps({'submitted': True, 'surface_id': SURFACE}))
         return super().__call__(argv, **kwargs)
+
+    def entered(self, text):
+        if text == '/exit':
+            self.screen_text = self.question
+            return
+        super().entered(text)
 
 
 class FakeTerminal:
-    """A terminal other than cmux: shows an empty prompt and records what it types. Typing
+    """A terminal other than cmux: shows Claude's input box and records what it types. Enter sends the box;
     `/restart` re-registers the session, as Claude Code's exec restart does."""
 
     def __init__(self, fixture):
-        self.fixture, self.typed = fixture, []
+        self.fixture, self.typed, self.shown = fixture, [], screen()
 
     def pane_in(self, environment):
         return environment.get('FAKE_PANE')
 
     def read_screen(self, pane, lines):
-        return screen()
+        return self.shown
 
     def submit(self, pane, text):
         self.typed.append((pane, text))
-        if text == '/restart':
-            self.fixture.register('idle', self.fixture.clock() + 1)
 
     def press_enter(self, pane):
         self.typed.append((pane, 'Enter'))
+        if refresh.input_text(self.shown) == '/restart':
+            self.fixture.register('idle', self.fixture.clock() + 1)
+        self.shown = screen()
 
     def type_keys(self, pane, keys):
         self.typed.append((pane, keys))
+        self.shown = with_input(self.shown, keys)
 
 
 def deferred_continue_fixture(root):
@@ -362,33 +403,74 @@ class InputReadyTests(unittest.TestCase):
         self.assertTrue(input_ready(screen('❯\u00a0Resend your message to try again')))
         self.assertFalse(input_ready(screen('❯\u00a0Resend your message')))
 
-    def test_paste_and_submit_use_one_rpc_without_a_timed_input_gap(self):
-        """문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다."""
+    def test_a_sentence_is_pasted_and_submitted_in_one_rpc_without_a_timed_input_gap(self):
+        """이어하기 지시 같은 문장은 문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다."""
         runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout='{"submitted":true}')])
         restart = SelfRestart(None, '/fixture', SESSION, SURFACE,
                               CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
 
-        typed = restart.type('/restart')
+        typed = restart.type(CONTINUE_PROMPT)
 
         self.assertTrue(typed)
         restart.sleep.assert_not_called()
         mutation = runner.call_args_list[-1].args[0]
         self.assertEqual(mutation[1:3], ['rpc', 'terminal.paste'])
         self.assertEqual(json.loads(mutation[3]), {
-            'surface_id': SURFACE, 'text': '/restart', 'submit_key': 'enter'})
+            'surface_id': SURFACE, 'text': CONTINUE_PROMPT, 'submit_key': 'enter'})
 
     def test_partial_paste_does_not_retry_or_send_a_separate_enter(self):
-        """붙여넣기만 수락되고 제출이 확인되지 않으면 명령이나 Enter를 다시 보내지 않는다."""
+        """붙여넣기만 수락되고 제출이 확인되지 않으면 문장이나 Enter를 다시 보내지 않는다."""
         runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout='{"submitted":false}')])
         restart = SelfRestart(None, '/fixture', SESSION, SURFACE, CmuxTerminal(runner=runner, path='/fixture'),
                               runner=runner)
 
         with self.assertRaises(OSError):
-            restart.type('/restart')
+            restart.type(CONTINUE_PROMPT)
 
         self.assertEqual(runner.call_count, 2)
+
+    def test_a_slash_command_gets_enter_only_once_the_input_box_shows_exactly_it(self):
+        """`/restart` 같은 슬래시 명령은 Enter 없이 넣고, 입력창이 정확히 그 명령으로 그려지면 그때 Enter를 누른다(11-19 점검 9)."""
+        runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
+                                  Mock(returncode=0, stdout='{"queued":false}'),
+                                  Mock(returncode=0, stdout=screen()),
+                                  Mock(returncode=0, stdout=screen('❯ /restart')),
+                                  Mock(returncode=0, stdout='OK\n')])
+        restart = SelfRestart(None, '/fixture', SESSION, SURFACE,
+                              CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
+
+        typed = restart.type('/restart')
+
+        calls = [call.args[0][1:] for call in runner.call_args_list]
+        self.assertTrue(typed)
+        self.assertEqual([call[0] for call in calls], ['read-screen', 'rpc', 'read-screen', 'read-screen', 'send-key'])
+        self.assertEqual(json.loads(calls[1][2]), {'surface_id': SURFACE, 'text': '/restart'})
+        self.assertEqual(calls[4], ['send-key', '--surface', SURFACE, 'enter'])
+
+    def test_keys_the_user_types_while_the_helper_types_a_command_never_reach_the_model(self):
+        """빈 입력창을 본 뒤 사용자가 친 글자는 모델로 가지 않는다. 명령 앞에 붙었으면(abc/restart) 명령만 지워 초안을 되돌리고, 명령 뒤에 붙었으면(/restartx) 그대로 둔다. 둘 다 Enter를 누르지 않고 결과에 남긴다(11-19 점검 9: /restartUSER_DRAFT가 제출됨)."""
+        for before, after, outcome, left in (('abc', '', 'not_ready:input_changed', 'abc'),
+                                             ('', 'x', 'not_ready:input_mixed', '/restartx')):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as tmp:
+                fixture = SessionFixture(tmp)
+                record_switch(fixture.state, SWITCHED_AT)
+                runner = FakeRunner(fixture)
+
+                def user_types(argv, **kwargs):
+                    command = '/restart' in (typed_keys(argv), json.loads(argv[3])['text'] if argv[1:2] == ['rpc'] else '')
+                    if command:
+                        runner.screen_text = with_input(runner.screen_text, before)
+                    result = runner(argv, **kwargs)
+                    if command:
+                        runner.screen_text = with_input(runner.screen_text, after)
+                    return result
+
+                result = fixture.restart(user_types).run()
+
+                self.assertEqual((result, refresh.input_text(runner.screen_text), runner.sent), (outcome, left, []))
+                self.assertEqual(fixture.started_at(), SWITCHED_AT - 600)
 
     def test_draft_typed_after_the_ready_check_is_left_alone(self):
         """준비 확인 뒤에 사용자가 초안을 쓰기 시작하면 마지막 화면 확인에서 멈추고 아무것도 넣지 않는다."""
@@ -714,7 +796,7 @@ class SelfRestartTests(unittest.TestCase):
         # when
         outcome = restart.run()
         # then
-        self.assertEqual((outcome, terminal.typed), ('restarted', [('pane-7', '/restart')]))
+        self.assertEqual((outcome, terminal.typed), ('restarted', [('pane-7', '/restart'), ('pane-7', 'Enter')]))
 
     def test_a_failed_screen_read_is_checked_again(self):
         """화면을 한 번 못 읽으면 아직 준비 안 된 것으로 보고 다시 본 뒤 `/restart`를 넣는다."""
@@ -816,7 +898,7 @@ class SelfRestartTests(unittest.TestCase):
                 normal, typed_at = FakeRunner(fixture), []
 
                 def runner(argv, **kwargs):
-                    if argv[1:3] == ['rpc', 'terminal.paste']:
+                    if argv[1:2] == ['send-key']:
                         typed_at.append(fixture.clock())
                     return normal(argv, **kwargs)
 
@@ -1200,7 +1282,7 @@ class SelfRestartTests(unittest.TestCase):
                 commands = []
 
                 def flaky(argv, **kwargs):
-                    if argv[1:3] == ['rpc', 'terminal.input']:
+                    if ' --resume ' in typed_keys(argv):
                         commands.append(argv)
                         if len(commands) == 1 and failure == 'refused':
                             return Mock(returncode=1, stdout='')
@@ -1224,7 +1306,7 @@ class SelfRestartTests(unittest.TestCase):
         runner = RefusingRunner(fixture)
 
         def unconfirmed(argv, **kwargs):
-            if argv[1:3] == ['rpc', 'terminal.input']:
+            if ' --resume ' in typed_keys(argv):
                 raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
             return runner(argv, **kwargs)
 
@@ -1383,7 +1465,7 @@ class SelfRestartTests(unittest.TestCase):
         modes = []
 
         def record_mode(argv, **kwargs):
-            if argv[1:3] == ['rpc', 'terminal.input']:
+            if ' --resume ' in typed_keys(argv):
                 modes.extend(oct(path.stat().st_mode & 0o777) for path in fixture.state.root.glob('relaunch-*.json'))
             return runner(argv, **kwargs)
 
@@ -1434,7 +1516,7 @@ class SelfRestartTests(unittest.TestCase):
 
         def draft_after_restart(argv, **kwargs):
             result = runner(argv, **kwargs)
-            if '/restart' in runner.typed:
+            if argv[1:2] == ['send-key'] and '/restart' in runner.typed:
                 runner.screen_text = screen('❯ 잠깐')
             return result
 
@@ -1455,7 +1537,7 @@ class SelfRestartTests(unittest.TestCase):
         runner = FakeRunner(fixture)
 
         def unanswered(argv, **kwargs):
-            if argv[1:3] == ['rpc', 'terminal.paste']:
+            if argv[1:3] == ['rpc', 'terminal.input']:
                 raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
             return runner(argv, **kwargs)
 
@@ -1938,6 +2020,90 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((outcome, answering.typed), ('resume_not_ready', []))
 
 
+class ParkingTests(unittest.TestCase):
+    """12-01 P-010: 오래 기다리는 도우미는 PARK_SECONDS 뒤 기다림을 감시 프로세스에 맡기고 끝난다. 감시는 그 도우미가 하던
+    확인으로 깨울 때를 정하고, 깨운 도우미는 맡긴 자리에서 같은 기한으로 이어 가 기다리던 도우미와 같은 결과를 남긴다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def park(self, restart, run):
+        """What helper() keeps of the wait restart leaves to the watcher while run() goes on."""
+        restart.park_after = refresh.PARK_SECONDS
+        with self.assertRaises(refresh.Parked) as left:
+            run()
+        wait = left.exception
+        return json.loads(json.dumps({'site': wait.site, 'args': wait.site_args, 'deadline': wait.deadline,
+                                      'last_session': restart.last_session, 'last_resumed': restart.last_resumed}))
+
+    def take_up(self, fixture, runner, record):
+        """A helper the watcher woke for record, or the watcher's stand-in that checks it."""
+        restart = fixture.restart(runner)
+        restart.park_after = refresh.PARK_SECONDS
+        restart.parked, restart.last_session, restart.last_resumed = record, record['last_session'], record['last_resumed']
+        return restart
+
+    def test_a_restart_wait_is_left_to_the_watcher_and_taken_up_where_it_was(self):
+        """응답 중인 세션을 기다리는 도우미는 0, 3, 9, 21, 45, 75초에 보고 기다림을 맡긴다. 감시의 확인은 세션이 바쁜 동안은 깨우지 않고 쉬면 깨우며, 깨운 도우미는 그 기다림에서 이어 `/restart`를 넣는다."""
+        fixture = SessionFixture(self.tmp.name, status='busy')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'))
+        runner = FakeRunner(fixture)
+        started = fixture.clock()
+        helper = fixture.restart(runner)
+
+        record = self.park(helper, helper.run)
+        left_after = fixture.clock() - started
+        watcher = self.take_up(fixture, runner, record)
+        while_busy = watcher.parked_due(record)
+        fixture.register('idle', SWITCHED_AT - 600)
+        once_idle = watcher.parked_due(record)
+        outcome = self.take_up(fixture, runner, record).run()
+
+        self.assertEqual((record['site'], left_after, while_busy, once_idle), ('ready', 75, False, True))
+        self.assertEqual(record['deadline'], started + READY_TIMEOUT_SECONDS)
+        self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_parked_wait_ends_with_the_outcome_its_helper_would_have_logged(self):
+        """맡긴 기다림도 끝나는 때와 결과는 그대로다. 전환을 기다리던 한도 멈춤은 사용자가 이어 가면 session_ended:user_continued, 기한(8시간)이 지나면 no_switch로 끝나고, 감시는 그 둘에서 깨운다."""
+        for event, expected in (('user_continued', 'session_ended:user_continued'), ('deadline', 'no_switch')):
+            with self.subTest(event=event):
+                fixture = SessionFixture(Path(self.tmp.name) / event)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = FakeRunner(fixture)
+                helper = fixture.restart(runner)
+                record = self.park(helper, helper.run)
+                watcher = self.take_up(fixture, runner, record)
+                waiting = watcher.parked_due(record)
+                if event == 'user_continued':
+                    fixture.note(user_text('계속해 줘'))
+                    fixture.note(assistant_text('계속합니다.'))
+                else:
+                    fixture.clock.sleep(REFRESH_WINDOW_SECONDS)
+
+                due = watcher.parked_due(record)
+                outcome = self.take_up(fixture, runner, record).run()
+
+                self.assertEqual((record['site'], record['args'], waiting, due, outcome),
+                                 ('switch', {'was_limited': True}, False, True, expected))
+
+    def test_a_parked_resume_is_taken_up_without_the_gap_after_the_error(self):
+        """이어하기 도우미도 입력창 초안이 남아 있으면 기다림을 맡긴다. 감시가 깨운 도우미는 오류 뒤 30초를 다시 기다리지 않고 바로 이어하기 문구를 넣는다."""
+        fixture = SessionFixture(self.tmp.name)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+        runner = FakeRunner(fixture)
+        runner.screen_text = screen('❯ 아직 쓰는 중')
+        helper = fixture.restart(runner)
+        record = self.park(helper, helper.resume)
+        runner.screen_text = screen()
+        woke_at = fixture.clock()
+
+        outcome = self.take_up(fixture, runner, record).resume()
+
+        self.assertEqual((record['site'], outcome, runner.typed, fixture.clock()), ('resume', 'resumed', [RESUME_PROMPT], woke_at))
+
+
 class StuckSessionTests(unittest.TestCase):
     """훅이 다시 오지 않는 멈춘 세션을 찾는다(11-25 ai봇)."""
 
@@ -2083,6 +2249,21 @@ class StuckSessionTests(unittest.TestCase):
 
         self.assertEqual(results, [[(SESSION, SURFACE, 101, '--resume')]] * 3)
         self.assertEqual(walks.call_count, 2)
+
+    def test_a_session_a_helper_holds_is_passed_over_before_its_cut_turn_is_walked(self):
+        """도우미가 잡고 있는 세션은 1분 점검과 전환 분배가 그 창의 도우미 잠금을 먼저 보고 거른다. 잘린 턴을 걷지 않는다(12-01 P-014, P-052)."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), interruption())
+
+        with fixture.state.lock(refresh.helper_lock('--resume', SESSION, SURFACE)), \
+                patch('refresh.prompt_counts', wraps=refresh.prompt_counts) as walks:
+            held = self.found(fixture=fixture)
+        with fixture.state.lock(refresh.helper_lock('--switch-helper', SESSION, SURFACE)), \
+                patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            dispatched = stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock(), switched_at=SWITCHED_AT)
+
+        self.assertEqual((held, walks.call_count, dispatched), ([], 0, []))
 
     def test_a_helper_that_waited_in_vain_leaves_its_stop_to_the_user(self):
         """창이 지난 한도 멈춤과 끊긴 턴의 도우미가 입력창 초안 때문에 8시간 동안 아무것도 넣지 못하고 끝나면, 1분 점검이 같은 멈춤에 도우미를 다시 띄우지 않는다(전에는 8시간 폴링이 끝없이 되풀이됐다)."""

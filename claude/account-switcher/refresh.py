@@ -124,6 +124,12 @@ KEEP_SHELL_DRAFT = '\x1bq'
 # whole window: once no answer has lasted this much awake time since the Mac last woke, it counts as awake.
 # A lid-closed maintenance wake lasts 2 to 45 seconds, so it still waits.
 UNKNOWN_POWER_SECONDS = 60
+# How long a helper checks a long wait itself before it leaves the wait to the watcher in a parked- record and
+# ends (12-01 P-010: each waiting helper ran ps and lsof every 30 seconds for hours, 14 MB apiece). Its checks
+# at 0, 3, 9, 21, 45 and 75 seconds outlast UNKNOWN_POWER_SECONDS, so a helper the watcher woke can count that
+# minute itself.
+PARK_SECONDS = 90
+PARKED = 'parked-'
 
 
 def shell_keys(command):
@@ -181,6 +187,12 @@ LOCAL_COMMAND_PREFIXES = ('<command-name>', '<local-command-')
 PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your message',
                 'Run /rewind to go back')
 RULE_MIN_DASHES = 10
+# What a terminal sends for the Backspace key; Claude Code 2.1.333 reads each such byte as one backspace.
+BACKSPACE = '\x7f'
+# How long the helper looks for Claude Code to draw the keys it typed: a screen read right after typing may
+# still show the input box as it was.
+DRAW_SECONDS = 3
+DRAW_STEP_SECONDS = 0.1
 STRING_BODY = re.compile(br'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 
 
@@ -195,6 +207,25 @@ def record_switch(state, switched_at, generation=None):
 
 def receipt_name(session_id, pane):
     return 'handoff-' + sha256(f'{session_id}/{pane}'.encode()).hexdigest()[:32]
+
+
+def helper_lock(mode, session_id, pane):
+    return ('restart-resume-' if mode == '--resume' else 'restart-') + \
+        receipt_name(session_id, pane).removeprefix('handoff-')
+
+
+def helper_running(state, mode, session_id, pane):
+    """True while a helper of this mode holds the session or left its wait to the watcher."""
+    lock = helper_lock(mode, session_id, pane)
+    return (state.root / f'{PARKED}{lock}.json').exists() or lock_held(state, lock)
+
+
+def lock_held(state, name):
+    try:
+        with state.lock(name):
+            return False
+    except LockBusy:
+        return True
 
 
 def session_key(session_id):
@@ -259,6 +290,21 @@ def input_ready(screen):
     return not footer or bool(re.fullmatch(
         r'(?:(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
         r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
+
+
+def input_text(screen):
+    """The text in Claude's input box (❯ between two rules) with its lines joined, '' when it shows only a hint,
+    or None when the screen shows no input box. Unlike input_ready() it also reads a box with the slash command
+    menu below it."""
+    lines = screen.splitlines()
+    for i in range(len(lines) - 1, 0, -1):
+        if not (lines[i].strip().startswith('❯') and is_rule(lines[i - 1])):
+            continue
+        end = next((j for j in range(i + 1, len(lines)) if is_rule(lines[j])), None)
+        if end is not None:
+            text = ''.join(line.strip() for line in lines[i:end]).removeprefix('❯').strip()
+            return '' if text in PROMPT_HINTS else text
+    return None
 
 
 def asks_about_background_work(screen):
@@ -646,13 +692,14 @@ def process_start(pid, runner):
 
 
 def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switched_at=None):
-    """(session id, terminal pane, pid, helper mode) of each live session a helper should handle: at a
-    switch every interactive session started before it, else each one whose last turn stopped at a
+    """(session id, terminal pane, pid, helper mode) of each live session a helper should handle and none
+    holds: at a switch every interactive session started before it, else each one whose last turn stopped at a
     limit or an interruption that a helper can still continue, or whose handoff for the pending switch its
     helper left open: a restart it never recorded the end of (it failed or was killed), or a continue of the
     turn the restart cut that it put off. A turn end starts that helper; this finds
     a session that stayed stopped after its helper ended (2026-11-25: ai봇 stayed at its limit after the
-    restart window passed in its sleep, and an idle session has no next turn)."""
+    restart window passed in its sleep, and an idle session has no next turn). A session a helper holds is
+    passed over before its cut turn is walked: the sweep walked it every minute only to drop it (12-01 P-014)."""
     from macos import process_environment
     config_home, now, found, registered = Path(config_home), time.time(), [], {}
     cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
@@ -693,6 +740,8 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
                        or environment.get('MAC_SETUP_MANAGED_CLAUDE_PID') == str(pid))
             since = switching if managed and mode == '--resume' else None
             if managed and (mode != '--resume' or since and entry.get('startedAt', 0) < since * 1000):
+                continue
+            if pane and mode and helper_running(state, mode, session_id, pane):
                 continue
             if pane and mode == '--resume':
                 attempts, total = stop_counts(cache, counted, session_id, transcript, 'resume')
@@ -863,7 +912,9 @@ def process_children(runner):
     return children
 
 
-def wraps_mcp(descendants, runner):
+def wraps_mcp(descendants):
+    """True when the one descendant is an MCP server by its name or by the program its interpreter runs, read
+    from its argv with sysctl rather than a ps per child (three per session at every check, 12-01 P-010)."""
     if len(descendants) != 1:
         return False
     pid, name = descendants[0]
@@ -871,11 +922,10 @@ def wraps_mcp(descendants, runner):
         return True
     if name not in ('node', 'npm', 'npx', 'bun', 'uv', 'uvx', 'python', 'python3'):
         return False
-    command = runner(['/bin/ps', '-p', str(pid), '-o', 'args='], capture_output=True,
-                     text=True, timeout=5, check=False)
+    from macos import process_arguments
     try:
-        argv = shlex.split(command.stdout) if not command.returncode else []
-    except ValueError:
+        argv = process_arguments(pid)
+    except OSError:  # it exited meanwhile
         return False
     # Only inspect the package or program that the interpreter runs, not its task arguments.
     arguments = argv[2:] if name in ('uv', 'npm', 'bun') and argv[1:2] in (['run'], ['exec']) else argv[1:]
@@ -901,8 +951,8 @@ def background_work(session, children, projects_dir, now, runner=subprocess.run,
             # every other child must talk over stdio streams like Claude Code's own MCP servers
             # (2026-11-23: `uv run …/mcp_server.py` and its python over unix sockets).
             descendants = children.get(child, [])
-            wrapped = (descendants[0][0] if wraps_mcp(descendants, runner) else None)
-            if child != verified_child and not wrapped and not wraps_mcp([(child, name)], runner):
+            wrapped = (descendants[0][0] if wraps_mcp(descendants) else None)
+            if child != verified_child and not wrapped and not wraps_mcp([(child, name)]):
                 return True
             servers.append(str(child))
             stack.append((child, wrapped))
@@ -980,6 +1030,15 @@ class WindowPassed(Exception):
     """REFRESH_WINDOW_SECONDS passed since the switch: the session's own token has expired."""
 
 
+class Parked(Exception):
+    """The helper leaves its long wait to the watcher: the wait at site with site_args, until deadline
+    (monotonic)."""
+
+    def __init__(self, site, site_args, deadline):
+        super().__init__(site)
+        self.site, self.site_args, self.deadline = site, site_args, deadline
+
+
 class SelfRestart:
     """Restart one terminal's session after an account switch and continue a limit stop."""
 
@@ -1003,6 +1062,11 @@ class SelfRestart:
         self.no_login_seen = None
         self.receipt = receipt_name(session_id, pane)
         self.relaunching = 'relaunch-' + self.receipt.removeprefix('handoff-')
+        # The process table background_work() reads; the watcher gives all its waits one snapshot a round.
+        self.children = functools.partial(process_children, runner)
+        self.cut_read = {}  # the cut turn's last entry and resume counts, by transcript stamp
+        self.park_after = None  # seconds a long wait goes on here before Parked; None never parks
+        self.parked = None  # the parked wait this helper takes up
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -1091,6 +1155,7 @@ class SelfRestart:
         try:
             while True:
                 outcome = self._run()
+                self.parked = None
                 if outcome:
                     return outcome
         except SessionEnded as ended:
@@ -1104,6 +1169,8 @@ class SelfRestart:
             return 'not_ready:exiting'  # the exit a helper typed may still be ending the process
         if relaunching:  # the exit did not end the session: restart it from the start
             self.drop_relaunch()
+        if self.parked:
+            return self.resume_parked()
         pending = self.pending()
         if pending:
             return self.confirm(pending)
@@ -1115,23 +1182,31 @@ class SelfRestart:
         was_limited = self.limited()
         if (was_limited and switch_pending(self.state, self.clock()) is None
                 and self.predates(last_switch(self.state))):
-            return self.continue_limit_stop('continued_after_window')
+            return self.continue_limit_stop('continued_after_window', last_switch(self.state))
         if was_limited and self.started_after_stop():
-            return self.continue_limit_stop('continued_after_restart')
+            return self.continue_limit_stop('continued_after_restart', last_switch(self.state))
         if not was_limited and waits_to_continue(saved, switch_pending(self.state, self.clock())):
             return self.continue_deferred(saved)
+        return self.await_switch(was_limited)
 
-        def awaiting_switch():
-            if self.needed():
-                return True
-            if was_limited:
-                self.session()
-                if not self.limited():
-                    raise SessionEnded('user_continued')
-            return False
+    def resume_parked(self):
+        """Go on with the parked wait this helper took up, where the helper that parked it left it."""
+        site, args = self.parked['site'], self.parked['args']
+        if site == 'switch':
+            return self.await_switch(args['was_limited'])
+        if site in ('ready', 'window'):
+            return self.confirm(args['pending'])
+        if site == 'deferred':
+            return self.continue_deferred(args['receipt'])
+        if site == 'limit':
+            return self.continue_limit_stop(args['outcome'], args['since'])
+        raise ValueError(f'unreachable: parked wait {site}')
 
+    def await_switch(self, was_limited):
+        """Wait for a switch after this session's process started, then restart the session for it."""
         since = None
-        if self.wait(awaiting_switch, REFRESH_WINDOW_SECONDS if was_limited else SWITCH_TIMEOUT_SECONDS):
+        if self.wait_or_park('switch', {'was_limited': was_limited},
+                             REFRESH_WINDOW_SECONDS if was_limited else SWITCH_TIMEOUT_SECONDS):
             since = switch_pending(self.state, self.clock())
         if since is None:
             return self.gave_up('no_switch') if was_limited else 'no_switch'
@@ -1139,6 +1214,17 @@ class SelfRestart:
         pending.update(phase='waiting', since=since, session_id=self.session_id)
         self.state.save(self.receipt, pending)
         return self.confirm(pending)
+
+    def switch_awaited(self, was_limited):
+        """True once a switch came after this session's process started; a limit stop the user went on from
+        ends the wait."""
+        if self.needed():
+            return True
+        if was_limited:
+            self.session()
+            if not self.limited():
+                raise SessionEnded('user_continued')
+        return False
 
     def confirm(self, pending):
         """Type `/restart` once the session is quiet with an empty input box, then continue a
@@ -1154,13 +1240,13 @@ class SelfRestart:
                     and current['startedAt'] >= pending['since'] * 1000)
 
         if not self.retry(restarted):
-            session = self.ready_before(pending['since'])
+            session = self.ready_before(pending)
             if not session:
                 # 2026-11-25 02:46: subagents kept the session busy until the window passed in
                 # a lid-closed wake, and the session stayed stopped at its limit until the user
                 # came back.
                 if self.limited():
-                    return self.continue_limit_stop('continued_after_window')
+                    return self.continue_limit_stop('continued_after_window', last_switch(self.state))
                 return self.finish(pending, self.unready('not_ready'))
             refusals = self.refusals()
             unfinished = self.unfinished_id()
@@ -1174,7 +1260,7 @@ class SelfRestart:
             if not session.get('stop_tasks'):
                 # The user may restart meanwhile or start a draft after the last look.
                 if not self.type('/restart', only_if=lambda: not restarted()):
-                    return self.finish(pending, 'not_ready')
+                    return self.finish(pending, self.unready('not_ready'))
                 self.wait(answered, RESTART_TIMEOUT_SECONDS)
                 outcome = None if self.retry(restarted) else self.refused(refusals)
                 if outcome:
@@ -1205,26 +1291,26 @@ class SelfRestart:
         continue went in for it. None when a newer switch comes first: the restart for it continues the
         turn."""
         unfinished = receipt['unfinished']
-
-        def still_cut():
-            return self.unfinished_id() == unfinished
-
-        def due():
-            since = switch_pending(self.state, self.clock())
-            if since != receipt['since']:
-                return 'switched' if since else 'continuation_deferred'
-            return self.ready() if still_cut() else 'continuation_superseded'
-
         if self.state.load_record('continue-' + session_key(self.session_id)).get('entry') == unfinished:
             return self.finish(receipt, 'continuation_already_tried')
-        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        result = self.wait_or_park('deferred', {'receipt': receipt}, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
         if result == 'switched':
             return None
         if isinstance(result, str):
             return self.finish(receipt, result)
-        if result and self.type(CONTINUE_PROMPT, only_if=still_cut, once_for=unfinished):
+        if result and self.type(CONTINUE_PROMPT, only_if=lambda: self.unfinished_id() == unfinished,
+                                once_for=unfinished):
             return self.finish(receipt, 'continued_after_restart')
         return self.finish(receipt, self.unready('continuation_deferred'))
+
+    def deferred_continue_due(self, receipt):
+        """The session once ready for the continue put off after the restart for receipt's switch, or why that
+        continue is no longer due: a newer switch, the switch's window passed, or the cut turn is no longer the
+        last one."""
+        since = switch_pending(self.state, self.clock())
+        if since != receipt['since']:
+            return 'switched' if since else 'continuation_deferred'
+        return self.ready() if self.unfinished_id() == receipt['unfinished'] else 'continuation_superseded'
 
     def gave_up(self, outcome):
         """Keep the stop this helper waited on in vain, so the sweep starts no helper for it again until
@@ -1301,7 +1387,7 @@ class SelfRestart:
         self.state.save(self.relaunching, record)
         if not self.type('/exit'):
             self.drop_relaunch()
-            return 'not_ready'
+            return self.unready('not_ready')
 
         def exited():
             """True once the shell holds the pane and the process left, the outcome once the helper declined the
@@ -1390,36 +1476,11 @@ class SelfRestart:
     def _resume(self):
         # The hook starts this helper as the turn fails, before Claude Code writes the error
         # entry (2026-11-24 11:17: the transcript still ended with the prompt), so look later.
-        self.sleep(RESUME_GAP_SECONDS)
-
-        read = {}
-
-        def due():
-            path = self.transcript_path()
-            try:
-                # A long cut turn is walked again only once the transcript grew or changed.
-                info = path.stat()
-                stamp = (path, info.st_size, info.st_mtime_ns)
-                if read.get('stamp') != stamp:
-                    read.update(stamp=stamp, entry=last_entry(path), counts=prompt_counts(path, RESUME_PROMPT))
-            except FileNotFoundError:
-                self.transcript = None
-                raise SessionUnavailable('Session transcript is being replaced') from None
-            entry, (attempts, total) = read['entry'], read['counts']
-            if is_api_error(entry) and not is_interruption(entry):
-                return f"resume_skipped:{entry.get('apiError') or entry.get('error')}"
-            if not is_interruption(entry) or entry == self.last_resumed:
-                return 'resume_superseded'
-            if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
-                return 'resume_gave_up'
-            if waits_for_login(entry) and not (self.session() and self.login_stored()):
-                return None
-            # pmset only once the session waits with an empty prompt (a draft can stay for hours).
-            return entry if self.answerable() and self.awake() else None
-
+        if not self.resuming(('resume', {})):
+            self.sleep(RESUME_GAP_SECONDS)
         # Waiting time counts only while the Mac is awake: time.monotonic stops in sleep
         # (2026-11-24: 95 hours behind the wall clock since the 11-18 boot).
-        result = self.wait(due, REFRESH_WINDOW_SECONDS)
+        result = self.wait_or_park('resume', {}, REFRESH_WINDOW_SECONDS)
         if result is None:
             return self.gave_up(self.unready('resume_not_ready'))
         if isinstance(result, str):
@@ -1433,6 +1494,30 @@ class SelfRestart:
             self.last_resumed = result
             return 'resumed'
         return 'resume_not_ready'
+
+    def resume_due(self):
+        """The entry of the cut turn once the resume can go in, the outcome once it never will, else None."""
+        path = self.transcript_path()
+        try:
+            # A long cut turn is walked again only once the transcript grew or changed.
+            info = path.stat()
+            stamp = (path, info.st_size, info.st_mtime_ns)
+            if self.cut_read.get('stamp') != stamp:
+                self.cut_read.update(stamp=stamp, entry=last_entry(path), counts=prompt_counts(path, RESUME_PROMPT))
+        except FileNotFoundError:
+            self.transcript = None
+            raise SessionUnavailable('Session transcript is being replaced') from None
+        entry, (attempts, total) = self.cut_read['entry'], self.cut_read['counts']
+        if is_api_error(entry) and not is_interruption(entry):
+            return f"resume_skipped:{entry.get('apiError') or entry.get('error')}"
+        if not is_interruption(entry) or entry == self.last_resumed:
+            return 'resume_superseded'
+        if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
+            return 'resume_gave_up'
+        if waits_for_login(entry) and not (self.session() and self.login_stored()):
+            return None
+        # pmset only once the session waits with an empty prompt (a draft can stay for hours).
+        return entry if self.answerable() and self.awake() else None
 
     def awake(self):
         """Whether the Mac is fully awake for a resume; an unknown pmset answer counts as asleep until it has
@@ -1492,22 +1577,25 @@ class SelfRestart:
             return None
         return session if self.input_empty() else None
 
-    def ready_before(self, since):
-        """The session ready or stalled while the switch is pending, else None."""
-        def ready_while_pending():
-            if switch_pending(self.state, self.clock()) is None:
-                raise WindowPassed
-            return self.ready_or_stalled()
-        expires = since + REFRESH_WINDOW_SECONDS
+    def ready_before(self, pending):
+        """The session ready or stalled while the switch pending waits for is pending, else None. Past
+        READY_TIMEOUT_SECONDS only a switch helper or a session at a limit goes on waiting, to the window's end."""
+        expires = pending['since'] + REFRESH_WINDOW_SECONDS
+        args = {'pending': pending}
         try:
-            session = self.wait(ready_while_pending,
-                                min(READY_TIMEOUT_SECONDS, max(0, expires - self.clock())))
-            if session is None and (getattr(self, 'require_foreground', False) or self.limited()):
-                session = self.wait(ready_while_pending, max(0, expires - self.clock()),
-                                    LIMIT_WAIT_STEP_SECONDS)
+            if not self.resuming(('window', args)):
+                session = self.wait_or_park('ready', args, min(READY_TIMEOUT_SECONDS, max(0, expires - self.clock())))
+                if session or not (getattr(self, 'require_foreground', False) or self.limited()):
+                    return session
+            return self.wait_or_park('window', args, max(0, expires - self.clock()), LIMIT_WAIT_STEP_SECONDS)
         except WindowPassed:
             return None
-        return session
+
+    def ready_while_pending(self):
+        """ready_or_stalled() while a switch is pending; WindowPassed once none is."""
+        if switch_pending(self.state, self.clock()) is None:
+            raise WindowPassed
+        return self.ready_or_stalled()
 
     def started_after_stop(self):
         """True when this session's process started after the latest switch and after its limit stop, so
@@ -1521,22 +1609,18 @@ class SelfRestart:
         entry = last_entry(self.transcript_path())
         return is_limit_error(entry) and entry_time(entry) * 1000 < session['startedAt']
 
-    def continue_limit_stop(self, outcome):
+    def continue_limit_stop(self, outcome, since):
         """Continue a limit stop without a restart, returning outcome once typed: past the window the
         session's own token has expired, and Claude Code 2.1.331 renews it from the credential store,
         taking the stored login when it differs from the one it held
         (`tengu_oauth_token_refresh_race_resolved`); a process started after the switch holds the new
         login already. Once per stop, so a stop on the live account too cannot loop through the hook. None
-        when a newer switch comes first: the session may hold an older login, and the restart for that switch
-        continues the stop."""
+        when a switch newer than since comes first: the session may hold an older login, and the restart for
+        that switch continues the stop."""
         if prompt_counts(self.transcript_path(), CONTINUE_PROMPT)[1]:
             return 'continuation_already_tried'
-        since = last_switch(self.state)
-
-        def due():
-            return 'switched' if last_switch(self.state) != since else self.ready_or_stalled()
-
-        result = self.wait(due, REFRESH_WINDOW_SECONDS, LIMIT_WAIT_STEP_SECONDS)
+        result = self.wait_or_park('limit', {'outcome': outcome, 'since': since}, REFRESH_WINDOW_SECONDS,
+                                   LIMIT_WAIT_STEP_SECONDS)
         if result == 'switched':
             return None
         if not result:
@@ -1545,9 +1629,16 @@ class SelfRestart:
             return outcome
         return 'continuation_deferred'
 
+    def limit_continue_due(self, since):
+        """'switched' once a switch newer than since came, else ready_or_stalled()."""
+        return 'switched' if last_switch(self.state) != since else self.ready_or_stalled()
+
     def type(self, text, only_if=None, *, once_for=None):
-        """Type text with Enter in one request when a last look finds the input box empty; look and
-        type again after a slow look or a terminal that refused the request."""
+        """Type text and Enter when a last look finds the input box empty: a slash command as
+        enter_command() does, other text with Enter in one request. Look and type again after a slow look
+        or a terminal that refused the request. False when nothing went in; last_failure then tells when the
+        input box changed under the helper."""
+        self.last_failure = None
         key = 'continue-' + session_key(self.session_id) if once_for else None
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
             return self.retry(lambda: self.type_once(text, only_if, key, once_for))
@@ -1564,6 +1655,8 @@ class SelfRestart:
                 return False
         if not self.input_empty():
             return False
+        if text.startswith('/'):
+            return self.enter_command(text)
         if key:
             # A terminal submission may succeed before its reply or transcript is visible.
             self.state.save(key, {'entry': once_for})
@@ -1574,6 +1667,43 @@ class SelfRestart:
                 self.state.save(key, typed)
             raise
         return True
+
+    def enter_command(self, command):
+        """Type a slash command without Enter, then press Enter only when the input box shows exactly the
+        command (11-19 check 9: a draft typed after the last look went to the model with the command in
+        one paste). Keys the user typed meanwhile in front of the command are left with the command deleted
+        again; anything else stays as it is. A key typed after this look still joins the command, but
+        Claude Code 2.1.333 keeps an unknown command away from the model when its name matches
+        `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (`M7e`), and a space only adds arguments."""
+        unconfirmed = None
+        try:
+            self.terminal.type_keys(self.pane, command)
+        except TerminalUnavailable:
+            raise  # typed nothing: type() tries again
+        except OSError as error:
+            unconfirmed = error  # the screen tells whether the keys went in
+        shown = self.drawn_input('')
+        if unconfirmed and not shown:
+            raise unconfirmed
+        if shown == command:
+            self.retry(lambda: self.terminal.press_enter(self.pane))
+            return True
+        self.last_failure = 'input_mixed'
+        if shown is not None and shown.endswith(command):
+            self.terminal.type_keys(self.pane, BACKSPACE * len(command))
+            if self.drawn_input(shown) == shown.removesuffix(command):
+                self.last_failure = 'input_changed'
+        return False
+
+    def drawn_input(self, before):
+        """The input box's text once Claude Code draws it differently from before, or as it stands after
+        DRAW_SECONDS; None when no input box shows."""
+        deadline = self.monotonic() + DRAW_SECONDS
+        while True:
+            shown = input_text(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
+            if shown != before or self.monotonic() >= deadline:
+                return shown
+            self.sleep(DRAW_STEP_SECONDS)
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
@@ -1586,11 +1716,16 @@ class SelfRestart:
                     raise
             self.sleep(WAIT_STEP_SECONDS)
 
-    def wait(self, check, timeout, step=WAIT_STEP_SECONDS):
+    def wait(self, check, timeout, step=WAIT_STEP_SECONDS, *, park=None):
         """Check immediately, then back off to 30 seconds; every check reads fresh state. In between, look
         every WAIT_STEP_SECONDS at the files a switch or the session's turn end rewrites and check at once
-        when one changed: a helper saw them up to 29 seconds late (a median 14)."""
-        deadline = self.monotonic() + timeout
+        when one changed: a helper saw them up to 29 seconds late (a median 14). A long wait named by park
+        (site, args) keeps the deadline of the parked wait this helper took up there, and raises Parked
+        rather than check here past park_after seconds."""
+        started = self.monotonic()
+        deadline = started + timeout
+        if park and self.resuming(park):
+            deadline, self.parked = self.parked['deadline'], None
         while True:
             self.last_failure = None
             seen = self.signals()
@@ -1605,11 +1740,48 @@ class SelfRestart:
             if self.monotonic() >= deadline:
                 return None
             due = min(self.monotonic() + step, deadline)
+            if park and self.park_after is not None and due - started > self.park_after:
+                raise Parked(*park, deadline)
             while self.monotonic() < due:
                 self.sleep(min(WAIT_STEP_SECONDS, due - self.monotonic()))
                 if self.signals() != seen:
                     break
             step = min(step * 2, LIMIT_WAIT_STEP_SECONDS)
+
+    def wait_or_park(self, site, args, timeout, step=WAIT_STEP_SECONDS):
+        """wait() for the check of the long wait at site with args, which this helper may leave to the
+        watcher."""
+        return self.wait(self.parked_check(site, args), timeout, step, park=(site, args))
+
+    def resuming(self, park):
+        """True when this helper took up the parked wait park (site, args) and has not reached it yet."""
+        return self.parked is not None and (self.parked['site'], self.parked['args']) == park
+
+    def parked_check(self, site, args):
+        """The check of the long wait at site with args: the helper's own wait and the watcher both make it."""
+        if site == 'switch':
+            return lambda: self.switch_awaited(args['was_limited'])
+        if site in ('ready', 'window'):
+            return self.ready_while_pending
+        if site == 'deferred':
+            return lambda: self.deferred_continue_due(args['receipt'])
+        if site == 'limit':
+            return lambda: self.limit_continue_due(args['since'])
+        if site == 'resume':
+            return self.resume_due
+        raise ValueError(f'unreachable: wait site {site}')
+
+    def parked_due(self, record):
+        """True once the helper of the parked wait record should take it up: its check found what it waits for
+        or why it ends, its session ended, or its deadline passed."""
+        if self.monotonic() >= record['deadline']:
+            return True
+        try:
+            return bool(self.parked_check(record['site'], record['args'])())
+        except (SessionEnded, WindowPassed):
+            return True
+        except TRANSIENT:
+            return False
 
     def signals(self):
         """When the switch record and this session's registry file last changed: the service rewrites
@@ -1671,8 +1843,7 @@ class SelfRestart:
         tasks = self.reported_tasks(session)
         if tasks or self.refusals()[:1] == ['background_work']:
             return None
-        if tasks is None and background_work(session, process_children(self.runner), self.projects,
-                                             self.clock(), self.runner):
+        if tasks is None and background_work(session, self.children(), self.projects, self.clock(), self.runner):
             return None
         return session
 

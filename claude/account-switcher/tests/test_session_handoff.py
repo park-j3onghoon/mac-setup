@@ -87,8 +87,9 @@ class HandoffTests(unittest.TestCase):
     def test_shell_free_task_and_old_incomplete_agent_remain_busy(self):
         session = {'pid':101,'sessionId':SESSION}
         process = Mock(return_value=Mock(stdout='', returncode=0))
-        self.assertTrue(refresh.background_work(session,{101:[(201,'python3')]},
-                                               self.restart.projects, SWITCHED_AT, process))
+        with patch('macos.process_arguments', return_value=['python3', '-m', 'http.server']):
+            self.assertTrue(refresh.background_work(session,{101:[(201,'python3')]},
+                                                   self.restart.projects, SWITCHED_AT, process))
         self.fixture.subagent({})
         self.assertTrue(refresh.background_work(session,{},self.restart.projects, SWITCHED_AT, process))
 

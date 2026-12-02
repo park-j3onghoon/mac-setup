@@ -6,11 +6,14 @@ The hook itself only checks and returns, so a turn never waits on it. When the s
 stopped at a usage limit or started before the latest switch, it launches a detached helper
 (`--helper`) that waits for the switch and does the restart through the session's own terminal
 pane (see refresh.py). When an interruption cut the turn, a `--resume` helper types the
-continue prompt once the Mac is awake. Set ACCOUNT_SWITCHER_STATE_DIR to use another state
+continue prompt once the Mac is awake. A helper whose wait outlasts PARK_SECONDS leaves it to the
+watcher (`--watch-switches`) in a parked- record and ends; the watcher makes the same check and starts
+a helper to go on from there once it is due. Set ACCOUNT_SWITCHER_STATE_DIR to use another state
 directory (tests).
 """
 
 from contextlib import ExitStack, contextmanager, suppress
+import functools
 import json
 import os
 from pathlib import Path
@@ -22,10 +25,11 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE, LOGIN_ENDED,  # noqa: E402
-                     LOGIN_UNSAVED_TEXT, REFRESH_WINDOW_SECONDS, SelfRestart, SessionEnded, SessionUnavailable,
-                     hook_ancestors, is_interruption, is_limit_error, last_message, note_turn_end, receipt_name,
-                     stuck_sessions, switch_pending)
+from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE,  # noqa: E402
+                     LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, PARK_SECONDS, PARKED,
+                     REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
+                     helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
+                     lock_held, note_turn_end, process_children, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -47,6 +51,10 @@ WATCH_HANDOVER_SECONDS = 60
 # once, and one timed out (2026-11-30 12:21: 16 helpers within 24 seconds, one TimeoutExpired).
 DISPATCH_GAP_SECONDS = 2
 RESTART_LOG_BYTES = 1 << 20
+# What a helper's starter tells it about the session, and the mark of a helper the watcher started to take up
+# the parked wait of its lock.
+CONTEXT = ('CLAUDE_SWITCHER_ANCESTORS', 'CLAUDE_SWITCHER_TRANSCRIPT', 'CLAUDE_SWITCHER_REGISTRY_PID')
+WOKEN = 'CLAUDE_SWITCHER_PARKED'
 # Claude Code 2.1.333 StopFailure `error` values a resend can get past, and `unknown`: sleep or a lost
 # connection is server_error. invalid_request (prompt_too_long, image_error), billing and model errors fail
 # the same way again: 19 of 25 resume helpers of 2026-11-25~30 found no error entry to continue. Of
@@ -160,16 +168,11 @@ def start_helpers(payload, state):
              if wanted]
     if not modes:
         return
-    environment = os.environ.copy()
-    for key in ('CLAUDE_SWITCHER_ANCESTORS', 'CLAUDE_SWITCHER_REGISTRY_PID', 'CLAUDE_SWITCHER_TRANSCRIPT'):
-        environment.pop(key, None)
-    if restart.ancestors is not None:
-        environment['CLAUDE_SWITCHER_ANCESTORS'] = ','.join(str(pid) for pid in restart.ancestors)
-    environment['CLAUDE_SWITCHER_TERMINAL'] = terminal_name
-    if hint:
-        environment['CLAUDE_SWITCHER_TRANSCRIPT'] = str(hint)
-    if isinstance(restart.last_session, dict):
-        environment['CLAUDE_SWITCHER_REGISTRY_PID'] = str(restart.last_session['pid'])
+    registered = restart.last_session if isinstance(restart.last_session, dict) else None
+    context = {'CLAUDE_SWITCHER_ANCESTORS': None if restart.ancestors is None else ','.join(map(str, restart.ancestors)),
+               'CLAUDE_SWITCHER_TRANSCRIPT': hint and str(hint),
+               'CLAUDE_SWITCHER_REGISTRY_PID': registered and str(registered['pid'])}
+    environment = helper_environment(state, terminal_name, context)
     for mode in modes:
         launch([mode, session_id, pane], environment)
 
@@ -226,20 +229,6 @@ def launch(arguments, environment):
                             stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
 
 
-def helper_lock(mode, session_id, pane):
-    return ('restart-resume-' if mode == '--resume' else 'restart-') + \
-        receipt_name(session_id, pane).removeprefix('handoff-')
-
-
-def helper_running(state, mode, session_id, pane):
-    """True while a helper of this mode holds the session."""
-    try:
-        with state.lock(helper_lock(mode, session_id, pane)):
-            return False
-    except LockBusy:
-        return True
-
-
 def start_watcher_if_due(state):
     """Start the watcher from this turn end, at most once a SWEEP_SECONDS, while none runs or the
     running one is due for replacement."""
@@ -294,19 +283,22 @@ def run_sweep():
 
 
 def watch_switches(state):
-    """Dispatch each new switch and sweep stopped sessions every SWEEP_SECONDS, also while every session
-    idles and no turn ends, until a newer watcher claims the watch. A failed step is logged and tried
-    again on the next wake."""
+    """Dispatch each new switch, sweep stopped sessions every SWEEP_SECONDS and wake the helpers of parked
+    waits, also while every session idles and no turn ends, until a newer watcher claims the watch. A failed
+    step is logged and tried again on the next wake."""
     with ExitStack() as watch:
         take_watch(state, watch)
         listener = watch.enter_context(reap_listener(state.root))
         wait = watch.enter_context(folder_changes(state.root, listener))
-        helpers, due, failure = [], 0.0, None
+        helpers, due, failure, waits = [], 0.0, None, {}
         while state.load_record(WATCH).get('pid', os.getpid()) == os.getpid():
             # Popen only reaps finished children when it starts another: 15 helpers stayed <defunct> for
             # a day (2026-12-01).
             helpers = reap_helpers(helpers, listener)
             try:
+                # Parked waits first: a session stopped at a limit waits for a switch there, and its helper
+                # noticed the switch within seconds while the dispatch of the others takes 2 seconds a session.
+                helpers += wake_parked(state, waits)
                 helpers += dispatch_switch(state)
                 if time.monotonic() >= due:
                     due = time.monotonic() + SWEEP_SECONDS
@@ -319,7 +311,60 @@ def watch_switches(state):
                 if type(error).__name__ != failure:
                     record_outcome(state, 'watch', f'watch_error:{type(error).__name__}')
                 failure = type(error).__name__
-            wait(max(0, due - time.monotonic()))
+            wake = min(due, time.monotonic() + WAIT_STEP_SECONDS) if waits else due
+            wait(max(0, wake - time.monotonic()))
+
+
+def wake_parked(state, waits):
+    """Start the helper of each parked wait whose check finds what it waits for or why it ends, whose session
+    ended or whose deadline passed, DISPATCH_GAP_SECONDS apart as a switch's dispatch does; returns them. Like
+    the helper that parked it, a wait is checked every LIMIT_WAIT_STEP_SECONDS, by its deadline, and at once
+    when the switch record or its session's registration changed (waits keeps its SelfRestart, with the
+    caches, and when to look again); all checks of a round share one process snapshot. A record parked before
+    the Mac started is dropped: its helper and session ended with that boot."""
+    boot = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
+    snapshot = functools.cache(lambda: process_children(subprocess.run))
+    helpers, parked = [], set()
+    for path in sorted(state.root.glob(f'{PARKED}*.json')):
+        record = state.load_record(path.stem)
+        if not record or record['at'] < boot:
+            path.unlink(missing_ok=True)
+            continue
+        parked.add(path.stem)
+        if lock_held(state, path.stem.removeprefix(PARKED)):
+            continue  # its helper is taking it up
+        watched = waits.get(path.stem)
+        if not watched or watched['at'] != record['at']:
+            # Its helper checked it last just before it parked the wait.
+            restart = parked_restart(state, record)
+            waits[path.stem] = {'at': record['at'], 'restart': restart, 'signals': restart.signals(),
+                                'next': min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline'])}
+            continue
+        restart = watched['restart']
+        signals = restart.signals()
+        if time.monotonic() < watched['next'] and signals == watched['signals']:
+            continue
+        watched.update(next=min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline']), signals=signals)
+        restart.children = snapshot
+        if not restart.parked_due(record):
+            continue
+        if helpers:
+            time.sleep(DISPATCH_GAP_SECONDS)
+        if lock_held(state, path.stem.removeprefix(PARKED)):
+            continue  # a resume helper a newer cut started has it
+        environment = dict(helper_environment(state, record['terminal'], record['context']), **{WOKEN: '1'})
+        helpers.append(launch([record['mode'], record['session_id'], record['pane']], environment))
+    for name in waits.keys() - parked:
+        del waits[name]
+    return helpers
+
+
+def parked_restart(state, record):
+    """The SelfRestart whose checks stand for those of the helper that parked record."""
+    terminal = pick('terminal', record['terminal'], TERMINALS)()
+    restart = helper_restart(state, record['session_id'], record['pane'], record['mode'], terminal, record['context'])
+    restart.last_session, restart.last_resumed = record['last_session'], record['last_resumed']
+    return restart
 
 
 @contextmanager
@@ -427,20 +472,20 @@ def sweep(state, *, switched_at=None):
     state.prune_handoffs(Path.home() / '.claude/sessions')
     helpers = []
     for session_id, pane, pid, mode in stuck_sessions(Path.home() / '.claude', state, terminal, switched_at=switched_at):
-        if helper_running(state, mode, session_id, pane):
-            continue
         if helpers:
             time.sleep(DISPATCH_GAP_SECONDS)
-        environment = os.environ.copy()
-        environment.pop('CLAUDE_SWITCHER_ANCESTORS', None)
-        environment.pop('CLAUDE_SWITCHER_TRANSCRIPT', None)
-        environment.update(ACCOUNT_SWITCHER_STATE_DIR=str(state.root),
-                           CLAUDE_SWITCHER_REGISTRY_PID=str(pid), CLAUDE_SWITCHER_TERMINAL=terminal_name)
+        # A turn end may have started a helper for the session during the gaps before it.
+        if helper_running(state, mode, session_id, pane):
+            continue
+        environment = helper_environment(state, terminal_name, {'CLAUDE_SWITCHER_REGISTRY_PID': str(pid)})
         helpers.append(launch([mode, session_id, pane], environment))
     return helpers
 
 
 def helper(session_id, pane, mode='--helper'):
+    """Handle the session in pane as mode says and log the outcome. A long wait goes on in the watcher once it
+    outlasts PARK_SECONDS here (a parked- record, no outcome yet); a helper the watcher starts for that record
+    takes it up where it was left."""
     state = State(state_dir())
     resume = mode == '--resume'
     try:
@@ -449,8 +494,8 @@ def helper(session_id, pane, mode='--helper'):
         key = helper_lock(mode, session_id, pane)
         ticket_name = key + '-pending'
         ticket = state.root / (ticket_name + '.json')
-        context = {key: os.environ.get(key) for key in (
-            'CLAUDE_SWITCHER_ANCESTORS', 'CLAUDE_SWITCHER_TRANSCRIPT', 'CLAUDE_SWITCHER_REGISTRY_PID')}
+        parked_path = state.root / f'{PARKED}{key}.json'
+        context = {key: os.environ.get(key) for key in CONTEXT}
         with ExitStack() as owner:
             with state.lock(key + '-schedule', blocking=True):
                 try:
@@ -460,27 +505,28 @@ def helper(session_id, pane, mode='--helper'):
                         state.save(ticket_name, context)
                     return 0
                 ticket.unlink(missing_ok=True)
+                # Any other helper, a resume one a newer cut started, looks again from the start instead.
+                parked = state.load_record(parked_path.stem) if os.environ.get(WOKEN) else {}
+                parked_path.unlink(missing_ok=True)
             last_resumed = None
             while True:
-                restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
-                restart.require_foreground = mode == '--switch-helper'
+                restart = helper_restart(state, session_id, pane, mode, terminal, context)
                 restart.last_resumed = last_resumed
-                chain = context.get('CLAUDE_SWITCHER_ANCESTORS')
-                if chain is not None:
-                    restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
-                restart.transcript = transcript_hint(session_id, context.get('CLAUDE_SWITCHER_TRANSCRIPT'))
-                if restart.transcript is None:
-                    # A sweep passes no path; found once, the checks of hours of waiting read it directly
-                    # instead of searching every project folder.
-                    with suppress(SessionUnavailable):  # none yet: each check looks again
-                        restart.transcript = restart.transcript_path()
-                pid = context.get('CLAUDE_SWITCHER_REGISTRY_PID') or ''
-                if pid.isdecimal():
-                    restart.registry_hint = {'pid': int(pid)}
-                outcome = restart.resume() if resume else restart.run()
+                if parked:
+                    restart.parked, restart.last_session = parked, parked['last_session']
+                    restart.last_resumed, parked = parked['last_resumed'], {}
+                try:
+                    outcome = restart.resume() if resume else restart.run()
+                except Parked as wait:
+                    state.save(parked_path.stem, {
+                        'site': wait.site, 'args': wait.site_args, 'deadline': wait.deadline, 'at': time.time(),
+                        'mode': mode, 'session_id': session_id, 'pane': pane, 'terminal': name, 'context': context,
+                        'last_session': restart.last_session, 'last_resumed': restart.last_resumed})
+                    outcome = None
                 last_resumed = restart.last_resumed
                 with state.lock(key + '-schedule', blocking=True):
                     if resume and ticket.exists():
+                        parked_path.unlink(missing_ok=True)  # the ticket's look replaces the wait parked here
                         context = state.load(ticket_name)
                         ticket.unlink()
                         continue
@@ -490,8 +536,39 @@ def helper(session_id, pane, mode='--helper'):
         return 0  # Another helper already handles this session.
     except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as exc:
         outcome = f'error:{type(exc).__name__}'
-    record_outcome(state, session_id, outcome)
+    if outcome is not None:
+        record_outcome(state, session_id, outcome)
     return 0
+
+
+def helper_restart(state, session_id, pane, mode, terminal, context):
+    """The SelfRestart a helper of mode runs for the session with the context its starter passed."""
+    restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
+    restart.require_foreground = mode == '--switch-helper'
+    restart.park_after = PARK_SECONDS
+    chain = context.get('CLAUDE_SWITCHER_ANCESTORS')
+    if chain is not None:
+        restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
+    restart.transcript = transcript_hint(session_id, context.get('CLAUDE_SWITCHER_TRANSCRIPT'))
+    if restart.transcript is None:
+        # A sweep passes no path; found once, the checks of hours of waiting read it directly
+        # instead of searching every project folder.
+        with suppress(SessionUnavailable):  # none yet: each check looks again
+            restart.transcript = restart.transcript_path()
+    pid = context.get('CLAUDE_SWITCHER_REGISTRY_PID') or ''
+    if pid.isdecimal():
+        restart.registry_hint = {'pid': int(pid)}
+    return restart
+
+
+def helper_environment(state, terminal_name, context):
+    """The environment of a helper started for a session: this process's, with that session's context."""
+    environment = os.environ.copy()
+    for key in (*CONTEXT, WOKEN):
+        environment.pop(key, None)
+    environment.update({key: value for key, value in context.items() if value is not None})
+    environment.update(ACCOUNT_SWITCHER_STATE_DIR=str(state.root), CLAUDE_SWITCHER_TERMINAL=terminal_name)
+    return environment
 
 
 if __name__ == '__main__':
