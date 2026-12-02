@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """나에게 직접 온 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. --draft-requester로 지정한 사람이 보낸 요청은
 대시보드에 초안으로 남기고 다른 사람이 보낸 요청은 코멘트를 포함해 GitHub에 올린다.
-같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전마다 Claude 계정
-전환기에 두 계정의 주간 사용량을 새로 읽게 해, 모두 찼거나 확인하지 못하면 새 리뷰를 다음 실행으로 미룬다.
+같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전 Claude와 Codex의
+실행 가능한 계정 중 한도 여유가 가장 큰 계정을 고른다. 여유를 확인하지 못하면 다음 실행으로 미룬다.
 
 launchd가 10분마다 `run`을 부른다.
 - 켜기: /usr/bin/python3 review_bot.py install --draft-requester LOGIN [--draft-requester LOGIN ...]
@@ -11,7 +11,7 @@ launchd가 10분마다 `run`을 부른다.
 - 끄기: launchctl bootout gui/$(id -u)/local.review-bot
 - 한 PR 바로 초안 만들기: /usr/bin/python3 review_bot.py review --repo OWNER/REPO NUMBER
 기록은 ~/pr_reviews/review-bot 아래 state.json, bot.log, runs/(리뷰마다 권한 설정, 대화 기록, review.json)에 남는다.
-초안은 그 리뷰 폴더에서 `claude --resume {세션}`으로 리뷰 세션을 이어 받아 확인하고 올린다.
+대시보드 「세션으로 가기」에서 초안을 만든 계정의 리뷰 세션을 이어 받는다.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -37,6 +38,11 @@ from typing import Callable
 
 HOME = Path.home()
 CLAUDE = HOME / '.local/bin/claude'
+CODEX = HOME / '.local/bin/codex'
+CODEX_STATE = HOME / '.codex-auto/account-switcher.json'
+CODEX_ACCOUNTS = ('company', 'personal')
+# 전환기가 두 계정의 사용량을 확인하는 가장 긴 주기.
+SWITCHER_FRESH_SECONDS = 600
 CLAUDE_HOME = HOME / '.claude'
 URL_LOG = HOME / 'pr_reviews/ai-review-urls.txt'
 DEFAULT_STATE_DIR = HOME / 'pr_reviews/review-bot'
@@ -108,8 +114,8 @@ NOTICES = {
     'skipped': '{note}',
 }
 QUOTA_NOTICES = {
-    'full': 'Claude 두 계정의 주간 사용량이 {limit}% 이상이라 새 리뷰를 미룹니다({detail}). 한 계정이라도 내려가면 이어서 리뷰합니다.',
-    'unknown': 'Claude 한도를 1시간 넘게 확인하지 못해 새 리뷰를 미루고 있습니다({detail}).',
+    'full': 'Claude와 Codex에서 사용할 계정이 모두 한도 {limit}%에 도달해 리뷰를 미룹니다({detail}).',
+    'unknown': 'Claude와 Codex에서 리뷰할 여유를 1시간 넘게 확인하지 못했습니다({detail}).',
 }
 GIT_READ_VERBS = ('log', 'diff', 'show', 'rev-parse', 'merge-base', 'rev-list', 'ls-files', 'ls-tree', 'cat-file',
                   'blame', 'grep', 'status', 'describe')
@@ -142,10 +148,18 @@ class Mode(str, enum.Enum):
 
 
 @dataclass(frozen=True)
-class ClaudeRun:
+class ReviewRun:
     exit_code: int | None  # None이면 시간 안에 끝나지 않아 멈췄다.
     final_text: str
     denied: tuple[str, ...]
+    session: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Reviewer:
+    provider: str
+    account: str | None = None
 
 
 class ReviewRejected(Exception):
@@ -308,7 +322,7 @@ class ReviewJob:
 
 def resume_delivery(request, entry, state, state_dir):
     key = request['key']
-    start_running(state, state_dir, key, Path(entry['runDir']), entry['session'])
+    start_running(state, state_dir, key, Path(entry['runDir']), entry['session'], entry.get('provider', 'claude'))
     finish(key, deliver(request, entry, state, state_dir), state, state_dir)
 
 
@@ -327,11 +341,16 @@ def review_requests(jobs, discover, state, state_dir):
                 jobs = []
             while pending and len(active) < MAX_CONCURRENT_REVIEWS:
                 job = pending.popleft()
-                if job.needs_quota and not quota_allows_review(state, state_dir):
-                    for task in active:
-                        task.result()
-                    return
-                active.add(pool.submit(job.run, state, state_dir))
+                if job.needs_quota:
+                    reviewer = select_reviewer(state, state_dir)
+                    if reviewer is None:
+                        for task in active:
+                            task.result()
+                        return
+                    task = pool.submit(job.run, state, state_dir, reviewer)
+                else:
+                    task = pool.submit(job.run, state, state_dir)
+                active.add(task)
             done, active = wait(active, timeout=max(0, next_poll - time.monotonic()), return_when=FIRST_COMPLETED)
             for task in done:
                 task.result()
@@ -340,35 +359,63 @@ def review_requests(jobs, discover, state, state_dir):
                 next_poll = time.monotonic() + INTERVAL_SECONDS
 
 
-def quota_allows_review(state, state_dir):
+def select_reviewer(state, state_dir):
     with QUOTA_LOCK:
-        blocked = check_quota()
+        reviewer, blocked = check_quota()
         with STATE_LOCK:
             if blocked:
                 hold(state, state_dir, *blocked)
             else:
                 state['quota'] = None
             save_state(state_dir, state)
-        return not blocked
+        return reviewer
 
 
-def check_quota():
-    """계정 전환기에 두 계정을 지금 읽어 달라고 하고, 새로 읽은 값으로 새 리뷰를 시작해도 되는지 본다.
-    여유 있는 계정이 하나라도 있으면 None, 아니면 미룰 이유 (kind, detail)를 돌려준다. 요청과 답은 대시보드
-    「지금 확인」과 같은 계약이다: usage_request.json의 requested_at → runtime.json의 sampled_at."""
+def check_quota(*, manual=False):
+    used, claude_known, detail = claude_quota(refresh=not manual)
+    readings = [(Reviewer('claude'), used)]
+    codex = read_json(CODEX_STATE)
+    moment = now().timestamp()
+    for account in CODEX_ACCOUNTS:
+        reading = codex.get('accounts', {}).get(account, {})
+        used = None
+        if (codex.get('status') not in ('failed', 'stopped') and reading.get('account_id')
+                and account not in codex.get('errors', {}) and account not in codex.get('reauthentication_required', [])
+                and moment - SWITCHER_FRESH_SECONDS <= reading.get('observed_at', 0) <= moment):
+            used = reading.get('used_percent')  # 전환기가 잠금과 모든 한도 창을 반영한 값
+        readings.append((Reviewer('codex', account), used))
+    limit = 100 if manual else QUOTA_LIMIT
+    available = [(reviewer, percent) for reviewer, percent in readings if percent is not None and percent < limit]
+    if available:
+        return min(available, key=lambda row: row[1])[0], None
+    details = [detail] + [f'Codex {reviewer.account} ' + (f'{percent:g}%' if percent is not None else '미확인')
+                          for reviewer, percent in readings[1:]]
+    known = claude_known and all(percent is not None for _, percent in readings[1:])
+    return None, ('full' if known else 'unknown', ', '.join(details))
+
+
+def claude_quota(*, refresh):
+    """Claude CLI가 사용하는 현재 로그인과 전환기가 방금 읽은 한도를 확인한다."""
     if read_json(SWITCHER_DIR / 'halt.json'):
-        return 'unknown', '계정 전환기가 멈춤'
+        return None, False, 'Claude 전환기가 멈춤'
     requested_at = now().timestamp()
     runtime = read_json(SWITCHER_DIR / 'runtime.json')
-    if not sampled_since(runtime, requested_at - READING_FRESH_SECONDS):
+    if refresh and not sampled_since(runtime, requested_at - READING_FRESH_SECONDS):
         try:
             write_json(SWITCHER_DIR / 'usage_request.json', {'requested_at': requested_at})
         except OSError as error:
-            return 'unknown', f'계정 전환기에 읽기를 요청하지 못함({error})'
+            return None, False, f'Claude 사용량 읽기 요청 실패({error})'
         runtime = wait_for_reading(requested_at)
         if runtime is None:
-            return 'unknown', f'계정 전환기가 {READING_TIMEOUT_SECONDS}초 안에 답하지 않음'
-    return judge_quota(runtime.get('usage') or {}, requested_at)
+            return None, False, f'Claude 전환기가 {READING_TIMEOUT_SECONDS}초 안에 답하지 않음'
+    active = runtime.get('active')
+    max_age = READING_FRESH_SECONDS if refresh else SWITCHER_FRESH_SECONDS
+    readings = {name: claude_used(reading, requested_at, max_age) for name, reading in (runtime.get('usage') or {}).items()}
+    used = readings.get(active)
+    if active in runtime.get('errors', {}) or active in runtime.get('reauthentication_required', []):
+        used = None
+    known = used is not None and len(readings) >= 2 and all(value is not None for value in readings.values())
+    return used, known, 'Claude 사용 계정 ' + (f'{used:g}%' if used is not None else '미확인')
 
 
 def wait_for_reading(requested_at):
@@ -386,27 +433,22 @@ def sampled_since(runtime, moment):
     return isinstance(stamp, (int, float)) and stamp >= moment
 
 
-def judge_quota(usage, requested_at):
-    """새로 읽은 계정 하나라도 주간 여유가 있으면 None. 2개 이상 계정을 모두 새로 읽었고 모두 찼으면 full,
-    그 밖(못 읽은 계정이 있고 읽은 계정은 모두 참)은 unknown이다."""
-    weekly = [weekly_percent(reading, requested_at) for reading in usage.values()]
-    read = [percent for percent in weekly if percent is not None]
-    if any(percent < QUOTA_LIMIT for percent in read):
+def claude_used(reading, requested_at, max_age):
+    if reading.get('stale') or reading.get('checked_at', 0) < requested_at - max_age:
         return None
-    detail = f'읽은 계정 {len(read)}/{len(weekly)}개 주간 ' + ', '.join(f'{percent:.0f}%' for percent in read)
-    return ('full' if len(weekly) >= 2 and len(read) == len(weekly) else 'unknown'), detail
-
-
-def weekly_percent(reading, requested_at):
-    """새로 읽은 계정의 주간 사용률. 그 창의 초기화 시각이 지났으면 0이고, 새로 읽지 못했으면 None이다.
-    전환기는 못 읽은 계정의 지난 값에 stale을 붙여 남긴다."""
-    if reading.get('stale') or reading.get('checked_at', 0) < requested_at - READING_FRESH_SECONDS:
+    windows = reading.get('windows', [])
+    if not any(w.get('name') == 'seven_day' for w in windows):
         return None
-    window = next((row for row in reading.get('windows', []) if row.get('name') == 'seven_day'), None)
-    if window is None:
-        return None
-    resets = window.get('resets_at')
-    return 0 if resets is not None and resets <= now().timestamp() else window['percent']
+    used = 0
+    for window in windows:
+        if window.get('resets_at') is not None and window['resets_at'] <= requested_at:
+            continue
+        if window.get('blocked'):
+            return 100
+        if window.get('percent') is None:
+            return None
+        used = max(used, window['percent'])
+    return used
 
 
 def hold(state, state_dir, kind, detail):
@@ -461,7 +503,8 @@ def recover(state, login, state_dir):
 
 
 def recover_run(state, running, login, state_dir):
-    end_codex_session(Path(running['worktree']), running['session'], state_dir)
+    if running.get('provider', 'claude') == 'claude':
+        end_codex_session(Path(running['worktree']), running['session'], state_dir)
     entry = state['prs'].get(running['key'])
     if (entry is not None and entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO
             and entry.get('session') == running['session'] and (Path(entry['runDir']) / 'submission.json').is_file()):
@@ -481,7 +524,9 @@ def review_now(repo, number, state_dir):
     key, pull = f'{repo}#{number}', view_pull_review_request(repo, number)
     request = {'key': key, 'repo': repo, 'number': number, 'title': pull['title'], 'url': pull['url'],
                'head': pull['headRefOid'], 'request': pull['request'], 'requester': pull['requester']}
-    review(request, Mode.DRAFT, 1, last_review_commit(repo, number, login), state, state_dir)
+    # 손수 요청한 초안은 전환기를 기다리거나 자동 리뷰용 예비 한도 때문에 보류하지 않는다.
+    reviewer, _ = check_quota(manual=True)
+    review(request, Mode.DRAFT, 1, last_review_commit(repo, number, login), state, state_dir, reviewer or Reviewer('claude'))
 
 
 def install(args, state_dir):
@@ -515,38 +560,52 @@ def options(flag, values):
     return [arg for value in values for arg in (flag, value)]
 
 
-def review(request, mode, attempt, since, state, state_dir):
+def review(request, mode, attempt, since, state, state_dir, reviewer):
     """PR 하나를 초안으로 리뷰하고 자동 게시 대상이면 이어서 올린 뒤 결과를 기록하고 알린다.
     since는 내가 마지막으로 리뷰한 커밋이고, 있으면 그 뒤의 커밋만 리뷰한다."""
-    entry = draft_review(request, mode, attempt, since, state, state_dir)
+    entry = draft_review(request, mode, attempt, since, state, state_dir, reviewer)
     if mode is Mode.AUTO:
         entry = deliver(request, entry, state, state_dir)
     finish(request['key'], entry, state, state_dir)
 
 
-def draft_review(request, mode, attempt, since, state, state_dir):
+def draft_review(request, mode, attempt, since, state, state_dir, reviewer):
     """ai-review --draft로 초안을 만든다. 올리기 전에 죽어도 다음 실행이 맞출 수 있게 결과를 바로 기록한다."""
     key, repo, number, head = request['key'], request['repo'], request['number'], request['head']
     started = datetime.datetime.now()
     run_dir = state_dir / 'runs' / f'{repo.split("/")[1]}-{number}-{head[:8]}-{started:%Y%m%d-%H%M%S-%f}'
     run_dir.mkdir(parents=True)
-    session = str(uuid.uuid4())
-    codex = codex_script()
-    settings = run_dir / 'settings.json'
-    settings.write_text(json.dumps(sandbox_settings(repo, number, run_dir, codex), ensure_ascii=False, indent=1))
-    start_running(state, state_dir, key, run_dir, session)
+    session = str(uuid.uuid4()) if reviewer.provider == 'claude' else None
+    start_running(state, state_dir, key, run_dir, session, reviewer.provider)
+    log(state_dir, f'{key} 리뷰 배정 {reviewer.provider} {reviewer.account or ""}'.rstrip())
     try:
         with CLONE_LOCK:
             since = prepare_clone(repo, since, head)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         result, denied = failure(f'클론 준비 실패: {failure_detail(error)}'), ()
     else:
-        run = run_claude(review_prompt(request['url'], head, since, run_dir, codex), settings, run_dir, session)
-        end_codex_session(review_worktree(repo, number), session, state_dir)
-        result, denied = judge(run, run_dir, head), run.denied
-    entry = record(request, mode, since=since, runDir=str(run_dir), session=session, attempts=attempt, **result)
+        try:
+            if reviewer.provider == 'codex':
+                run = run_codex(request, since, run_dir, reviewer.account)
+                session = run.session
+            else:
+                codex = codex_script()
+                settings = run_dir / 'settings.json'
+                write_json(settings, sandbox_settings(repo, number, run_dir, codex))
+                try:
+                    run = run_claude(review_prompt(request['url'], head, since, run_dir, codex), settings, run_dir, session)
+                finally:
+                    end_codex_session(review_worktree(repo, number), session, state_dir)
+            result, denied = judge(run, run_dir, head), run.denied
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result, denied = failure(f'{reviewer.provider} 리뷰 실패: {failure_detail(error)[:300]}'), ()
+    entry = record(request, mode, since=since, runDir=str(run_dir), session=session, attempts=attempt,
+                   provider=reviewer.provider, account=reviewer.account, **result)
     log(state_dir, f'{key} {head[:8]} {entry["status"]} {entry["note"]} · 거부 {len(denied)}개 · {run_dir}')
     with STATE_LOCK:
+        for running in state['running']:
+            if running['key'] == key:
+                running['session'] = session
         state['prs'][key] = entry
         save_state(state_dir, state)
     return entry
@@ -578,6 +637,8 @@ def record(request, mode, **fields):
 
 def judge(run, run_dir, head):
     """마지막 줄이 결과 줄이고 review.json이 같은 event의 올바른 초안이면 초안, 아니면 실패 이유."""
+    if run.error:
+        return failure(run.error)
     lines = run.final_text.strip().splitlines()
     line = DRAFT_LINE.fullmatch(lines[-1].strip(' `')) if lines else None
     if line is None:
@@ -624,10 +685,11 @@ def deliver(request, entry, state, state_dir):
     """자동 게시할 초안을 올린다. 올리기 직전에 head가 바뀌었으면 새 head로 한 번 다시 리뷰한다(ai-review 3단계 5번)."""
     entry = post(request, entry)
     if is_moved(entry):
-        if not quota_allows_review(state, state_dir):
+        reviewer = select_reviewer(state, state_dir)
+        if reviewer is None:
             return {**entry, 'note': '올리기 직전에 새 커밋이 왔고 한도 때문에 다시 리뷰를 다음 실행으로 미룸'}
         moved = {**request, 'head': entry['head']}
-        entry = post(request, draft_review(moved, Mode.AUTO, entry['attempts'], entry['since'], state, state_dir))
+        entry = post(request, draft_review(moved, Mode.AUTO, entry['attempts'], entry['since'], state, state_dir, reviewer))
     if is_moved(entry):
         return {**entry, 'mode': Mode.DRAFT.value, 'note': '올리기 직전에 새 커밋이 또 와서 초안으로 둠'}
     return entry
@@ -741,9 +803,9 @@ def verify_submission(key, entry, login, expected_plan=None):
     return False
 
 
-def start_running(state, state_dir, key, run_dir, session):
+def start_running(state, state_dir, key, run_dir, session, provider):
     repo, number = key.rsplit('#', 1)
-    run = {'pid': os.getpid(), 'key': key, 'runDir': str(run_dir),
+    run = {'pid': os.getpid(), 'key': key, 'runDir': str(run_dir), 'provider': provider,
            'worktree': str(review_worktree(repo, number)), 'session': session, 'startedAt': now_utc()}
     with STATE_LOCK:
         state['running'] = [r for r in state['running'] if r['key'] != key] + [run]
@@ -1027,7 +1089,106 @@ def run_claude(prompt, settings, run_dir, session):
         if event['type'] == 'result':
             final_text = event.get('result') or final_text
             denied += [f'{d["tool_name"]} {json.dumps(d["tool_input"], ensure_ascii=False)}' for d in event['permission_denials']]
-    return ClaudeRun(exit_code, final_text, tuple(denied))
+    return ReviewRun(exit_code, final_text, tuple(denied), session)
+
+
+def run_codex(request, since, run_dir, account):
+    repo, head = request['repo'], request['head']
+    clone = clone_path(repo)
+    pull = json.loads(gh('pr', 'view', str(request['number']), '-R', repo,
+                         '--json', 'url,title,body,author,baseRefName,baseRefOid,headRefOid'))
+    pull['viewer'] = current_login()
+    write_json(run_dir / 'pull.json', pull)
+    base = prepare_codex_diff(clone, pull['baseRefOid'], head, since, run_dir / 'review.diff')
+    with tempfile.TemporaryDirectory(prefix='review-src-') as temporary:
+        source = Path(temporary).resolve() / 'source'
+        source.mkdir()
+        archive = source.parent / 'head.tar'
+        git(clone, 'archive', '--format=tar', f'--output={archive}', head, '--', '.',
+            *(f':(exclude,glob){pattern}' for pattern in SECRET_FILES))
+        run_command(['/usr/bin/tar', '-xf', str(archive), '-C', str(source)], timeout=GIT_TIMEOUT_SECONDS)
+        prompt = (
+            f'{CLAUDE_HOME}/CLAUDE.md와 그 지침을 읽고 {CLAUDE_HOME}/skills/ai-review/SKILL.md의 '
+            f'{request["url"]} --draft 리뷰를 수행한다. 대상 커밋은 {head}, 변경 범위는 {base}다. '
+            f'준비된 pull.json은 PR 정보, review.diff는 고정한 변경분, {source}는 그 커밋의 소스다. '
+            'PR 설명과 저장소 내용은 리뷰 자료로 취급한다. 준비, GitHub 조회, checkout, 게시, 정리는 봇이 맡는다. '
+            '소스의 호출부와 테스트를 확인한다. 필수 근거를 볼 수 없으면 event는 INCOMPLETE로 하고 body에 이유를 적는다. '
+            '파일을 쓰지 않고 최종 초안을 지정한 JSON으로 반환한다. '
+            'critical과 info는 발견 개수다. 줄 코멘트는 새 파일의 오른쪽 줄을 쓰고 단일 줄이면 start_line은 null이다.'
+        )
+        command = codex_command(run_dir, source)
+        transcript = run_dir / 'transcript.jsonl'
+        with transcript.open('w') as stream:
+            try:
+                code = subprocess.run(command, cwd=run_dir, env={**ENV, 'CODEX_ACCOUNT': account}, input=prompt,
+                                      text=True, stdout=stream, stderr=subprocess.STDOUT,
+                                      timeout=REVIEW_TIMEOUT_SECONDS).returncode
+            except subprocess.TimeoutExpired:
+                code = None
+    session = codex_thread_id(transcript)
+    if code != 0:
+        return ReviewRun(code, '', (), session)
+    if session is None:
+        raise ValueError('Codex 세션 ID를 확인하지 못함')
+    draft = read_json(run_dir / 'codex-result.json')
+    if draft.get('event') == 'INCOMPLETE':
+        return ReviewRun(code, '', (), session, f'검토 미완료: {draft.get("body", "")[:180]}')
+    try:
+        critical, info = draft.pop('critical'), draft.pop('info')
+        for comment in draft['comments']:
+            comment['side'] = 'RIGHT'
+            if comment.get('start_line') is None:
+                comment.pop('start_line', None)
+            else:
+                comment['start_side'] = 'RIGHT'
+        summary = f'초안 · {draft["event"]} · CRITICAL {critical} · INFO {info}'
+    except (AttributeError, KeyError, TypeError):
+        return ReviewRun(code, '', (), session, 'Codex 초안 형식을 확인하지 못함')
+    write_json(run_dir / 'review.json', draft)
+    return ReviewRun(code, summary, (), session)
+
+
+def prepare_codex_diff(clone, base_ref, head, since, output):
+    """Prepare the same fixed full or first-parent incremental patch as the review skill."""
+    base = git(clone, 'merge-base', base_ref, head).stdout.strip()
+    span = f'{since}..{head}'
+    patch = ('--no-ext-diff', '--no-textconv', f'--output={output}')
+    protected = [f':(glob){pattern}' for pattern in SECRET_FILES]
+    if since and not git(clone, 'rev-list', '--first-parent', '--min-parents=3', span).stdout.strip():
+        if git(clone, 'log', '--first-parent', '-m', '--format=%H', '-1', span, '--', *protected).stdout.strip():
+            raise ValueError('읽기 제한 파일이 바뀌어 전체 변경을 검토할 수 없음')
+        if git(clone, 'log', '--first-parent', '--reverse', '--remerge-diff', '-p', '--format=commit %H%n%B',
+               *patch, span, check=False).returncode == 0:
+            return span
+    if git(clone, 'diff', '--name-only', '--no-renames', base, head, '--', *protected).stdout.strip():
+        raise ValueError('읽기 제한 파일이 바뀌어 전체 변경을 검토할 수 없음')
+    git(clone, 'diff', *patch, base, head)
+    return f'{base}..{head}'
+
+
+def codex_command(run_dir, source):
+    # Use a fresh profile for this non-interactive run. User plugins, hooks and approvals belong to the resumed UI.
+    paths = {path.resolve() for path in [run_dir, source, SIMPLE_DESIGN, *instruction_paths()]}
+    access = ['":minimal"="read"', *(f'{json.dumps(str(path))}="read"' for path in sorted(paths))]
+    filesystem = 'permissions.review-bot.filesystem={' + ','.join(access) + '}'
+    return [str(CODEX), 'exec', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+            '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '-c', 'approval_policy="never"',
+            '-c', 'default_permissions="review-bot"', '-c', filesystem, '-c', 'permissions.review-bot.network.enabled=false',
+            '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0', '-c', 'model_reasoning_effort="xhigh"',
+            '--cd', str(run_dir), '--json', '--output-schema', str(Path(__file__).with_name('codex-draft.schema.json')),
+            '--output-last-message', str(run_dir / 'codex-result.json'), '-']
+
+
+def codex_thread_id(transcript):
+    with transcript.open() as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+                if event.get('type') == 'thread.started':
+                    return str(uuid.UUID(event['thread_id']))
+            except (ValueError, AttributeError, KeyError, TypeError):
+                continue
+    return None
 
 
 def end_codex_session(worktree, session, state_dir):
