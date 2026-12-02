@@ -13,9 +13,12 @@ import threading
 import time
 
 
-# Claude Code touches a lock directory while it holds it (2.1.333 strings: "holder has not touched it for"),
-# and this switcher every second; one untouched for longer most likely lost its holder.
-ABANDONED_LOCK_SECONDS = 60
+# Claude Code 2.1.330-2.1.333 takes its lock directories with a bundled proper-lockfile, touches each every
+# 5 s while holding it (7.5 s for .storage-write.lock) and takes over one untouched for longer than `stale`
+# by removing it and creating it again: 60 s for .oauth_refresh.lock and ~/.claude.lock, 15 s for
+# .storage-write.lock and the library default 10 s for ~/.claude.json.lock. The longest of them takes
+# over no lock that a Claude session would not take over itself.
+STALE_LOCK_SECONDS = 60
 # Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
 # against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
 # open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
@@ -46,10 +49,6 @@ class UnreadableStateFile(ValueError):
 
 class RetryLater(SwitcherError):
     """A condition that clears by itself; a later poll tries the same step again."""
-
-
-class AbandonedLock(RetryLater):
-    """A Claude lock directory untouched for ABANDONED_LOCK_SECONDS; waiting a few seconds does not help."""
 
 
 def fingerprint(oauth):
@@ -113,17 +112,33 @@ class State:
         info = self.root.stat()
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
             raise SwitcherError('State directory must be owned by you with mode 0700')
+        # name -> ((inode, mtime ns, size), bytes) of the last read. Every writer of this folder (State.save,
+        # the dashboard) replaces a file, so the same identity means the same bytes.
+        self.last_read = {}
 
     def load(self, name, default=None):
+        """A new dict on every call, which the caller may change. A file is read again only when it changed;
+        its kept bytes are parsed again rather than deep-copied (5.7 us against 19.8 us for runtime.json,
+        2026-12-01)."""
         path = self.root / f'{name}.json'
-        if path.is_symlink():
-            raise SwitcherError('State files must not be symlinks')
-        if not path.exists():
-            return {} if default is None else default
         try:
-            return read_json(path)
-        except (ValueError, SwitcherError):
+            info = path.lstat()
+        except FileNotFoundError:
+            self.last_read.pop(name, None)
+            return {} if default is None else default
+        if stat.S_ISLNK(info.st_mode):
+            raise SwitcherError('State files must not be symlinks')
+        identity = (info.st_ino, info.st_mtime_ns, info.st_size)
+        kept = self.last_read.get(name)
+        raw = kept[1] if kept and kept[0] == identity else path.read_bytes()
+        try:
+            data = json.loads(raw)
+        except ValueError:
             raise UnreadableStateFile(path) from None
+        if not isinstance(data, dict):
+            raise UnreadableStateFile(path)
+        self.last_read[name] = identity, raw
+        return data
 
     def halt(self):
         """halt.json. A damaged one still halts: only resume, which replaces it, lets the writer go on."""
@@ -228,9 +243,6 @@ def directory_locks(paths, timeout=5):
         try:
             for path in paths:
                 stack.enter_context(directory_lock(path, timeout=0))
-        except AbandonedLock:
-            stack.close()
-            raise
         except RetryLater:
             stack.close()
             if time.monotonic() >= deadline:
@@ -245,7 +257,8 @@ def directory_locks(paths, timeout=5):
 
 @contextmanager
 def directory_lock(path, timeout=5):
-    """Reclaim only our recorded directory after its kernel-held owner lock is released."""
+    """Reclaim our recorded directory once its kernel-held owner lock is released, and any directory untouched
+    for STALE_LOCK_SECONDS."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
     held = _owner_records.__dict__.setdefault('held', set())
@@ -337,13 +350,12 @@ def owned_directory_lock(path, timeout, owner_fd):
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
-            touched = touched_at(path)
-            if time.time() - touched > ABANDONED_LOCK_SECONDS:
-                # The last touch, unlike the time since, stays the same while the lock sits there, so the
-                # service reports and notifies one reason rather than a new one every poll.
-                since = time.strftime('%Y-%m-%d %H:%M', time.localtime(touched))
-                raise AbandonedLock(f'Claude lock untouched since {since}, its holder may be gone: {path}. '
-                                    'A Claude session reclaims it when it next refreshes; remove it if none runs')
+            if time.time() - touched_at(path) > STALE_LOCK_SECONDS:
+                try:
+                    path.rmdir()
+                except FileNotFoundError:
+                    pass
+                continue
             if time.monotonic() >= deadline:
                 raise RetryLater(f'Claude is busy: lock={path.name}')
             time.sleep(0.1)
@@ -421,20 +433,28 @@ class LiveClaude:
             yield
 
     def read(self):
-        """The login item and account. The access token may be empty: Claude Code 2.1.332 empties it
-        when the server refuses its refresh token, until the next /login."""
-        blob = self.vault.read_active()
+        """The login item and account, for a caller that decides under Claude's locks what to write. The
+        access token may be empty: Claude Code 2.1.332 empties it when the server refuses its refresh token,
+        until the next /login."""
+        return self.parse(self.vault.read_active(), self.config.read_bytes())
+
+    def read_snapshot(self):
+        """read() taking Claude's locks only for the login item and the bytes of ~/.claude.json, which is
+        parsed after they are released (291 KB on 2026-12-01)."""
+        with self.locked():
+            blob, raw = self.vault.read_active(), self.config.read_bytes()
+        return self.parse(blob, raw)
+
+    def parse(self, blob, raw):
         if not isinstance(blob, dict) or not isinstance(blob.get('claudeAiOauth'), dict):
             raise SwitcherError('Default Claude subscription login was not found')
-        account = self.account()
+        account = self.account(raw)
         if not isinstance(account, dict) or not account.get('emailAddress'):
             raise SwitcherError('Default Claude account identity is missing')
         return blob, account
 
-    def account(self):
-        """oauthAccount of ~/.claude.json, parsed again only when the file's bytes changed: callers read it
-        under Claude's locks, and the file held 291 KB on 2026-12-01."""
-        raw = self.config.read_bytes()
+    def account(self, raw):
+        """oauthAccount of these ~/.claude.json bytes, parsed again only when they changed."""
         if raw != self.parsed_config[0]:
             config = json.loads(raw)
             if not isinstance(config, dict):

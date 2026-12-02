@@ -271,8 +271,7 @@ class Switcher:
         expected_email = self.account_key(expected_email)
         if expected_email not in self.accounts:
             raise SwitcherError('Account is not in the configured two-account roster')
-        with self.live.locked():
-            blob, account = self.live.read()
+        blob, account = self.live.read_snapshot()
         if self.account_key(account['emailAddress']) != expected_email:
             raise SwitcherError(f'Log into the expected account first: {expected_email}')
         fingerprint(blob['claudeAiOauth'])
@@ -305,8 +304,7 @@ class Switcher:
             self.finish_enrollment_restore(journal, blob, account)
 
     def finish_enrollment_intent(self, journal, *, restore=False):
-        with self.live.locked():
-            blob, account = self.live.read()
+        blob, account = self.live.read_snapshot()
         email = self.account_key(account['emailAddress'])
         expected, previous = journal['enrollment'], journal['previous']
         if email == self.account_key(previous['account']['emailAddress']):
@@ -635,10 +633,14 @@ class Switcher:
             self.clear_journal()
 
     def backup_active(self, email, bundle):
-        # An emptied login would replace the last renewable copy with one no request can use.
-        if (bundle['oauth'].get('accessToken') and refresh_generation(bundle)
-                and self.vault.read(email) != bundle):
+        if self.backup_due(email, bundle):
             self.vault.write(email, bundle)
+
+    def backup_due(self, email, bundle):
+        """Whether the saved copy differs from this renewable login. An emptied login would replace the last
+        renewable copy with one no request can use."""
+        return bool(bundle['oauth'].get('accessToken') and refresh_generation(bundle)
+                    and self.vault.read(email) != bundle)
 
     def ensure_writer_enabled(self):
         if self.state.halt():
@@ -678,14 +680,9 @@ class Switcher:
             raise SwitcherError('A pending swap needs recovery; run once --apply')
         roster = self.state.load('roster')
         enrolled = all(roster.get(e, {}).get('registered') for e in self.accounts)
-        with self.live.locked():
-            blob, account = self.live.read()
-            email = self.account_key(account['emailAddress'])
-            active = {'oauth': blob['claudeAiOauth'], 'account': account}
-            # A login verified before needs no network, so its backup follows this read under the same locks.
-            backed_up = apply and enrolled and email in self.accounts and self.identity_verified(active)
-            if backed_up:
-                self.backup_active(email, active)
+        blob, account = self.live.read_snapshot()
+        email = self.account_key(account['emailAddress'])
+        active = {'oauth': blob['claudeAiOauth'], 'account': account}
         if email not in self.accounts:
             raise SwitcherError('Current Claude login is outside the configured account roster')
         if apply and not enrolled:
@@ -703,8 +700,9 @@ class Switcher:
                 self.verify_identity(active, clock())
         except (ApiError, EmptyLogin) as error:
             active_error = error
-        if apply and active_error is None and not backed_up and not expired:
-            # Capture Claude's latest token generation, never a startup-time copy.
+        if apply and self.identity_verified(active) and self.backup_due(email, active):
+            # Capture Claude's latest token generation, never a startup-time copy: the copy is written under
+            # the locks of a read that still finds it live.
             with self.live.locked():
                 latest, identity = self.live.read()
                 if identity != account or latest['claudeAiOauth'] != active['oauth']:

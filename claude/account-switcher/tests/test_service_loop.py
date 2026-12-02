@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from helpers import make_app
 from macos import KeychainError
-from storage import SwitcherError
+from storage import State, SwitcherError, write_json
 from switcher import CHECK_SECONDS, PollLog, rotate_logs, run, run_state_command, tick_once
 
 
@@ -413,15 +414,44 @@ class ClaudeLockPriorityTests(unittest.TestCase):
 
 
 class PollReadTests(unittest.TestCase):
-    def test_a_normal_poll_reads_halt_and_runtime_twice_each(self):
-        """정상 주기 하나는 halt.json을 두 번(주기 앞, 쓰기 전), runtime.json을 두 번(주기 앞, 다음 대기 계산) 읽는다."""
-        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
-            app = make_app(folder)
-            app.api.percent['token-personal'] = 20
-            names = []
-            load = app.state.load
-            app.state.load = lambda name, *args: names.append(name) or load(name, *args)
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
 
+    def test_state_files_no_one_changed_are_not_read_again_in_the_next_poll(self):
+        """주기가 여러 번 확인하는 halt.json, preference.json, api_backoff.json, roster.json은 아무도 바꾸지 않았으면 다음 주기에 다시 열지 않는다."""
+        app = make_app(self.root)
+        app.api.percent['token-personal'] = 20
+        app.state.save('halt', {})
+        app.state.save('preference', {'preferred': None, 'requested_at': 1.0})
+        app.state.save('api_backoff', {})
+        with contextlib.redirect_stdout(io.StringIO()):
             tick_once(app, True, None)
+            for name in ('halt', 'preference', 'api_backoff', 'roster'):
+                (app.state.root / f'{name}.json').chmod(0)
 
-        self.assertEqual((names.count('halt'), names.count('runtime')), (2, 2))
+            report, _, _ = tick_once(app, True, None)
+
+        self.assertEqual(report['reason'], 'primary_available')
+
+    def test_a_state_file_another_process_replaced_is_read_again(self):
+        """대시보드처럼 다른 프로세스가 같은 크기의 다른 값으로 바꿔 쓴 상태 파일은 다음 읽기에 바로 보인다."""
+        state = State(self.root / 'state')
+        state.save('preference', {'preferred': 'a@example.com'})
+        state.load('preference')
+        write_json(state.root / 'preference.json', {'preferred': 'b@example.com'})
+
+        loaded = state.load('preference')
+
+        self.assertEqual(loaded, {'preferred': 'b@example.com'})
+
+    def test_a_loaded_value_changed_by_its_caller_does_not_change_the_next_load(self):
+        """돌려받은 값을 호출한 쪽이 고쳐도(runtime.update 등) 다음 읽기는 파일의 값을 돌려준다."""
+        state = State(self.root / 'state')
+        state.save('runtime', {'usage': {}})
+        state.load('runtime')['usage']['a@example.com'] = {'stale': True}
+
+        loaded = state.load('runtime')
+
+        self.assertEqual(loaded, {'usage': {}})

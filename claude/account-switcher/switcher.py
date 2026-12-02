@@ -985,8 +985,7 @@ def enroll(app, role):
 
 def capture_new_login(app, expected):
     """The account the official login left; saved when it is the expected one."""
-    with app.live.locked():
-        _, account = app.live.read()
+    _, account = app.live.read_snapshot()
     actual = app.account_key(account['emailAddress'])
     if actual == expected:
         app.capture_locked(actual)

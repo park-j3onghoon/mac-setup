@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from helpers import NOW, FakeSecurity, make_app
-from storage import SwitcherError, read_json
+from storage import SwitcherError, read_json, write_json
 from switchcore.policy import StrictPriorityPolicy
 
 
@@ -456,19 +456,62 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(first, {'work@example.com': NOW + 86400})
         self.assertEqual(app.state.load('runtime')['login_expires_soon'], {'work@example.com': NOW + 86400})
 
-    def test_verified_login_is_read_once_per_poll(self):
-        """지금 로그인의 신원이 이미 확인돼 있으면 주기마다 로그인을 한 번만 읽고 그 잠금 안에서 저장본까지 맞춘다."""
+    def test_unchanged_verified_login_is_read_once_per_poll(self):
+        """신원이 확인된 지금 로그인이 그대로면 주기마다 로그인 항목을 한 번만 읽고 보관본을 다시 쓰지 않는다."""
         app = self.app
         app.api.percent['token-personal'] = 20
         app.tick(apply=True, now=NOW)
-        app.vault.active['claudeAiOauth'] = dict(app.vault.active['claudeAiOauth'], expiresAt=(NOW + 9 * 3600) * 1000)
-        read = app.live.read
-        app.live.read = Mock(side_effect=read)
+        read_active, write = app.vault.read_active, app.vault.write
+        app.vault.read_active = Mock(side_effect=read_active)
+        app.vault.write = Mock(side_effect=write)
 
         app.tick(apply=True, now=NOW + 60)
 
-        self.assertEqual(app.live.read.call_count, 1)
-        self.assertEqual(app.vault.read('personal@example.com')['oauth']['expiresAt'], (NOW + 9 * 3600) * 1000)
+        self.assertEqual(app.vault.read_active.call_count, 1)
+        app.vault.write.assert_not_called()
+
+    def test_poll_parses_claude_config_and_compares_the_saved_login_after_releasing_claude_locks(self):
+        """주기의 첫 읽기는 Claude 잠금 안에서 로그인 항목과 ~/.claude.json 바이트만 읽고, ~/.claude.json 해석과 보관본 비교는 잠금을 놓은 뒤 한다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        config = read_json(app.live.config)
+        write_json(app.live.config, dict(config, numStartups=7))
+        lock = app.live.home / '.oauth_refresh.lock'
+        held = []
+        loads, read = json.loads, app.vault.read
+
+        def parse(raw, *args, **kwargs):
+            if isinstance(raw, bytes) and b'"oauthAccount"' in raw:
+                held.append(('parse', lock.exists()))
+            return loads(raw, *args, **kwargs)
+
+        def read_saved(name):
+            if name == 'personal@example.com':
+                held.append(('saved login', lock.exists()))
+            return read(name)
+
+        app.vault.read = read_saved
+        with patch('storage.json.loads', side_effect=parse):
+            app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(held, [('parse', False), ('saved login', False)])
+
+    def test_verified_login_that_differs_from_its_saved_copy_is_saved_under_claude_locks(self):
+        """신원이 확인된 로그인이 보관본과 다르면(토큰은 같고 만료 시각만 바뀜) Claude 잠금을 다시 잡고 그 안에서 같은 로그인인지 본 뒤 보관본을 바꾼다."""
+        app = self.app
+        app.api.percent['token-personal'] = 20
+        app.tick(apply=True, now=NOW)
+        renewed = dict(app.vault.active['claudeAiOauth'], expiresAt=(NOW + 9 * 3600) * 1000)
+        app.vault.active['claudeAiOauth'] = renewed
+        lock = app.live.home / '.oauth_refresh.lock'
+        held, write = [], app.vault.write
+        app.vault.write = lambda name, value: (held.append(lock.exists()), write(name, value))
+
+        app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(held, [True])
+        self.assertEqual(app.vault.read('personal@example.com')['oauth'], renewed)
 
     def test_unchanged_claude_config_is_not_parsed_again(self):
         """~/.claude.json 바이트가 지난 읽기와 같으면 다시 파싱하지 않는다(291KB, 잠금 안에서 읽는다)."""
