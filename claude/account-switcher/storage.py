@@ -232,6 +232,22 @@ class State:
             finally:
                 os.close(fd)
 
+    def lock_held(self, name):
+        """True while another process holds the lock name. Unlike lock() it creates and removes no file: the
+        watcher and the service sleep until a file in this folder changes, and the watcher looking at the lock
+        of its parked waits every round kept waking both (12-01 round-2 review W1)."""
+        try:
+            fd = os.open(self.root / f'{name}.lock', os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False  # its holder creates it before taking it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
 
 @contextmanager
 def directory_locks(paths, timeout=5):

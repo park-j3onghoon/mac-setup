@@ -215,15 +215,7 @@ def helper_lock(mode, session_id, pane):
 def helper_running(state, mode, session_id, pane):
     """True while a helper of this mode holds the session or left its wait to the watcher."""
     lock = helper_lock(mode, session_id, pane)
-    return (state.root / f'{PARKED}{lock}.json').exists() or lock_held(state, lock)
-
-
-def lock_held(state, name):
-    try:
-        with state.lock(name):
-            return False
-    except LockBusy:
-        return True
+    return (state.root / f'{PARKED}{lock}.json').exists() or state.lock_held(lock)
 
 
 def session_key(session_id):

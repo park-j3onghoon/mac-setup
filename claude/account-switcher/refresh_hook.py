@@ -29,7 +29,7 @@ from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT
                      LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, PARK_SECONDS, PARKED,
                      REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
                      helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
-                     lock_held, note_turn_end, process_children, stuck_sessions, switch_pending)
+                     note_turn_end, process_children, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -321,7 +321,8 @@ def wake_parked(state, waits):
     the helper that parked it, a wait is checked every LIMIT_WAIT_STEP_SECONDS, by its deadline, and at once
     when the switch record or its session's registration changed (waits keeps its SelfRestart, with the
     caches, and when to look again); all checks of a round share one process snapshot. A record parked before
-    the Mac started is dropped: its helper and session ended with that boot."""
+    the Mac started is dropped: its helper and session ended with that boot. Its lock is looked at only before
+    its helper would start: a helper that takes a wait up removes its record under that lock."""
     boot = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
     snapshot = functools.cache(lambda: process_children(subprocess.run))
     helpers, parked = [], set()
@@ -331,8 +332,6 @@ def wake_parked(state, waits):
             path.unlink(missing_ok=True)
             continue
         parked.add(path.stem)
-        if lock_held(state, path.stem.removeprefix(PARKED)):
-            continue  # its helper is taking it up
         watched = waits.get(path.stem)
         if not watched or watched['at'] != record['at']:
             # Its helper checked it last just before it parked the wait.
@@ -350,8 +349,8 @@ def wake_parked(state, waits):
             continue
         if helpers:
             time.sleep(DISPATCH_GAP_SECONDS)
-        if lock_held(state, path.stem.removeprefix(PARKED)):
-            continue  # a resume helper a newer cut started has it
+        if state.lock_held(path.stem.removeprefix(PARKED)):
+            continue  # its helper or a resume helper a newer cut started is taking it up
         environment = dict(helper_environment(state, record['terminal'], record['context']), **{WOKEN: '1'})
         helpers.append(launch([record['mode'], record['session_id'], record['pane']], environment))
     for name in waits.keys() - parked:
