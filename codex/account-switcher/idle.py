@@ -489,9 +489,10 @@ class Proxy:
     request_limit = 4096
     request_byte_limit = 256 << 20
 
-    def __init__(self, client, upstream, delay, gate):
+    def __init__(self, client, upstream, delay, gate, opened=lambda _thread_id: None):
         self.client, self.upstream = client, upstream
         self.gate = gate
+        self.opened = opened
         self.held = deque()
         self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
@@ -1118,6 +1119,9 @@ class Proxy:
                     if request[0] != "thread/start" and not message["result"]["thread"].get("parentThreadId"):
                         # 기존 runtime의 evicted ephemeral 자식 상태는 RPC로 열거할 수 없다.
                         self.idle.preserve(message["result"]["thread"]["id"])
+                    thread = message["result"]["thread"]
+                    if not thread.get("parentThreadId") and not thread.get("ephemeral"):
+                        self.opened(thread["id"])
                 if request and request[0] == "thread/unsubscribe" and "result" in message:
                     owner = request[1].get('threadId')
                     if owner in self.unsubscribe_waiters and owner in self.idle.threads:
@@ -1351,6 +1355,9 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
             save(status, endpoint.with_suffix('.json'))
         except OSError as error:
             print(f'Proxy status unavailable: {type(error).__name__}', file=sys.stderr)
+    def record_thread(thread_id):
+        status['thread_id'] = thread_id
+        record_status()
     try:
         # Kernel registration follows this process incarnation, even after reparenting/PID reuse.
         owner.control([select.kevent(owner_pid, filter=select.KQ_FILTER_PROC,
@@ -1388,7 +1395,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
                               connected_at=time.time())
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
-                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE)).run(finished)
+                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE), record_thread).run(finished)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass

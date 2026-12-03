@@ -170,8 +170,11 @@ def dev_secret_names(command):
 def decision(payload):
     tool = payload.get("tool_name", "")
     arguments = payload.get("tool_input", {})
+    key = mcp_key(tool)
     if not isinstance(arguments, dict):
-        return None
+        if not key or key[0] != "slack":
+            return None
+        arguments = {}
     event = payload.get("hook_event_name", "PreToolUse")
     cwd = Path(payload.get("cwd") or os.getcwd()).resolve()
     blocked = denied_rule(tool, arguments, cwd, deny_rules(cwd))
@@ -180,6 +183,9 @@ def decision(payload):
         if event == "PermissionRequest":
             return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "deny", "message": reason}}}
         return {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}}
+    if key and key[0] == "slack" and event == "PreToolUse":
+        from slack_approval import decision as slack_decision
+        return slack_decision(payload, key[1])
     if event == "PermissionRequest" and tool == "Bash" and dev_secret_names(arguments.get("command", "")):
         return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "allow"}}}
     if event == "PreToolUse" and tool == "Bash" and PUSH_OR_PR_CREATE.search(arguments.get("command", "")):

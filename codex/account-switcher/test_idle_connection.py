@@ -258,6 +258,26 @@ class ProxyConnectionTest(unittest.TestCase):
             "threadId": "saved-thread", "input": [{"type": "text", "text": "new input"}],
         }}, {"turn": {"id": "new-turn"}})
 
+    def test_status_file_names_the_conversation_the_terminal_opened_last(self):
+        """다른 도구가 cmux 탭과 Codex 대화를 이을 수 있게 터미널이 마지막으로 연 대화 ID를 상태 파일에 적는다.
+        터미널이 연 하위 대화와 일회용 대화는 다시 열 대상이 아니라 적지 않는다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        self.exchange(client, server, {"id": 2, "method": "thread/start", "params": {"cwd": "/fixture"}},
+                      {"thread": {"id": "first", "ephemeral": False, "parentThreadId": None}})
+        opened_first = json.loads(self.endpoint.with_suffix('.json').read_text()).get('thread_id')
+
+        self.exchange(client, server, {"id": 3, "method": "thread/start", "params": {}},
+                      {"thread": {"id": "helper", "ephemeral": False, "parentThreadId": "first"}})
+        self.exchange(client, server, {"id": 4, "method": "thread/start", "params": {}},
+                      {"thread": {"id": "scratch", "ephemeral": True, "parentThreadId": None}})
+        after_others = json.loads(self.endpoint.with_suffix('.json').read_text()).get('thread_id')
+        self.exchange(client, server, {"id": 5, "method": "thread/resume", "params": {"threadId": "second"}},
+                      {"thread": {"id": "second", "ephemeral": False, "parentThreadId": None}})
+        resumed = json.loads(self.endpoint.with_suffix('.json').read_text()).get('thread_id')
+
+        self.assertEqual((opened_first, after_others, resumed), ("first", "first", "second"))
+
     def test_a_turn_sent_while_the_supervisor_switches_accounts_reaches_the_server_after_the_switch(self):
         """공유 서버 폴더의 감독이 계정을 바꾸는 동안 터미널이 보낸 turn/start는 서버에 가지 않다가 전환이 끝나면 간다."""
         client, server = self.connect()

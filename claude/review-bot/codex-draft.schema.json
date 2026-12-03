@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event", "commit_id", "critical", "info", "body", "comments"],
+  "properties": {
+    "event": {"type": "string", "enum": ["APPROVE", "COMMENT", "INCOMPLETE"]},
+    "commit_id": {"type": "string"},
+    "critical": {"type": "integer", "minimum": 0},
+    "info": {"type": "integer", "minimum": 0},
+    "body": {"type": "string"},
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "start_line", "body"],
+        "properties": {
+          "path": {"type": "string"},
+          "line": {"type": "integer", "minimum": 1},
+          "start_line": {"type": ["integer", "null"]},
+          "body": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -65,6 +65,8 @@ class ReviewBotTest(unittest.TestCase):
         self.switcher = root / 'switcher'
         self.switcher.mkdir()
         self.patch('SWITCHER_DIR', self.switcher)
+        self.codex_state = root / 'account-switcher.json'
+        self.patch('CODEX_STATE', self.codex_state, create=True)
         self.patch('pause', self.pause)
         self.weekly = [{'percent': 40}, {'percent': 30}]
         self.switcher_answers = True
@@ -95,11 +97,16 @@ class ReviewBotTest(unittest.TestCase):
         self.patch('my_reviews', self.reviews_on)
         self.patch('send_review', self.send_review)
         self.run_claude = self.patch('run_claude', mock.Mock(side_effect=self.claude))
-        self.notify = self.patch('notify', mock.Mock())
+        self.codex_session = '12345678-1234-4567-89ab-123456789abc'
+        self.run_codex = self.patch('run_codex', mock.Mock(side_effect=self.codex), create=True)
+        process = mock.patch.object(subprocess, 'run')
+        self.run_process = process.start()
+        self.addCleanup(process.stop)
         self.register = self.patch('register_launch_agent', mock.Mock())
+        self.codex_usage(100, 100)
 
-    def patch(self, name, value):
-        patcher = mock.patch.object(review_bot, name, value)
+    def patch(self, name, value, **options):
+        patcher = mock.patch.object(review_bot, name, value, **options)
         self.addCleanup(patcher.stop)
         return patcher.start()
 
@@ -111,12 +118,21 @@ class ReviewBotTest(unittest.TestCase):
             (run_dir / 'review.json').write_text(json.dumps(draft, ensure_ascii=False))
         if self.heads_after_review:
             self.pulls[number]['headRefOid'] = self.heads_after_review.pop(0)
-        return review_bot.ClaudeRun(0, f'초안 전문\n\n{self.result_line}', ())
+        return review_bot.ReviewRun(0, f'초안 전문\n\n{self.result_line}', ())
 
     def search_pages(self):
         nodes = [search_node(self.pulls[number], **request) for number, request in self.requests.items()]
         chunks = [nodes[start:start + self.page_size] for start in range(0, len(nodes), self.page_size)] or [[]]
         return [{'data': {'search': {'nodes': chunk}}} for chunk in chunks]
+
+    def codex_usage(self, company, personal, **state):
+        accounts = {name: {'observed_at': self.now.timestamp(), 'account_id': name, 'used_percent': used}
+                    for name, used in [('company', company), ('personal', personal)]}
+        self.codex_state.write_text(json.dumps({'accounts': accounts, 'status': 'ready', **state}))
+
+    def codex(self, request, since, run_dir, account):
+        (run_dir / 'review.json').write_text(json.dumps({'commit_id': request['head'], **self.draft}))
+        return review_bot.ReviewRun(0, self.result_line, (), self.codex_session)
 
     def pull_review_pages(self, repo, number):
         pull = self.pulls[number]
@@ -134,7 +150,8 @@ class ReviewBotTest(unittest.TestCase):
     def answer_switcher(self, age=0):
         moment = self.now.timestamp() - age
         usage = {f'account{index}': self.switcher_reading(reading, moment) for index, reading in enumerate(self.weekly)}
-        (self.switcher / 'runtime.json').write_text(json.dumps({'sampled_at': moment, 'usage': usage}))
+        (self.switcher / 'runtime.json').write_text(json.dumps({'active': 'account0', 'sampled_at': moment,
+                                                               'usage': usage}))
         (self.switcher / 'usage_request.json').unlink(missing_ok=True)
 
     @staticmethod
@@ -187,7 +204,79 @@ class ReviewBotTest(unittest.TestCase):
                          ('draft', 'draft', HEAD, 'APPROVE', 0, 1))
         self.assertEqual(entry['session'], session)
         self.assertEqual(self.state()['running'], [])
-        self.assertIn('세션으로 가기', self.notify.call_args.args[0])
+        self.run_process.assert_not_called()
+
+    def test_claude_at_limit_routes_the_waiting_review_to_codex_and_saves_its_session(self):
+        self.weekly = [{'percent': 98}, {'percent': 95}]
+        self.codex_usage(40, 15)
+
+        self.run_bot()
+
+        self.run_claude.assert_not_called()
+        self.assertEqual(self.run_codex.call_args.args[-1], 'personal')
+        entry = self.entry()
+        self.assertEqual((entry['provider'], entry['account'], entry['session'], entry['sha'], entry['status']),
+                         ('codex', 'personal', self.codex_session, HEAD, 'draft'))
+        self.assertEqual(self.sent, [])
+        self.assertIsNone(self.state()['quota'])
+
+    def test_selects_capacity_on_the_account_that_will_run_each_review(self):
+        cases = [(12, 80, 40, 'claude'), (45, 23, 31, 'company'), (25, 25, 40, 'claude')]
+        for active, company, personal, expected in cases:
+            with self.subTest(expected=expected, active=active):
+                self.weekly = [{'percent': active}, {'percent': 1}]
+                self.answer_switcher()
+                self.codex_usage(company, personal)
+                self.bot('review', '--repo', REPO, '7')
+                self.assertEqual(self.entry().get('account') or self.entry().get('provider'), expected)
+
+    def test_known_eligible_codex_runs_when_claude_cannot_report_its_usage(self):
+        self.switcher_answers = False
+        self.codex_usage(5, 30, errors={'company': 'UsageUnavailable'})
+
+        self.run_bot(auto=True)
+
+        self.assertEqual(self.run_codex.call_args.args[-1], 'personal')
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_old_codex_reading_cannot_start_a_review(self):
+        self.codex_usage(10, 20)
+        self.now += datetime.timedelta(hours=1)
+        self.weekly = [{'percent': 98}, {'percent': 95}]
+
+        self.run_bot()
+
+        self.run_codex.assert_not_called()
+        self.run_claude.assert_not_called()
+        self.assertEqual(self.state()['quota']['kind'], 'unknown')
+
+    def test_more_used_short_window_decides_the_live_claude_capacity(self):
+        self.weekly = [{'percent': 10}, {'percent': 5}]
+        self.answer_switcher()
+        path = self.switcher / 'runtime.json'
+        runtime = json.loads(path.read_text())
+        runtime['usage']['account0']['windows'].append({'name': 'five_hour', 'percent': 80})
+        path.write_text(json.dumps(runtime))
+        self.codex_usage(40, 70)
+
+        self.run_bot()
+
+        self.assertEqual(self.entry()['account'], 'company')
+
+    def test_a_new_head_picks_the_provider_again_before_posting(self):
+        self.heads_after_review = [NEW_HEAD]
+        def finish_claude(*args):
+            result = self.claude(*args)
+            self.weekly = [{'percent': 98}, {'percent': 95}]
+            self.answer_switcher()
+            self.codex_usage(10, 55)
+            return result
+        self.run_claude.side_effect = finish_claude
+
+        self.run_bot(auto=True)
+
+        self.assertEqual([review['commit_id'] for review in self.sent], [NEW_HEAD])
+        self.assertEqual((self.entry()['provider'], self.entry()['account']), ('codex', 'company'))
 
     def test_auto_repo_request_is_posted_once_after_checks(self):
         """자동 레포 요청은 초안을 확인한 뒤 리뷰 한 건만 올리고, 리뷰 주소를 기록과 URL 기록에 남긴다."""
@@ -197,14 +286,19 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual([review['commit_id'] for review in self.sent], [HEAD])
         self.assertEqual((entry['status'], entry['reviewUrl']), ('posted', REVIEW_URL))
         self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
+        self.run_process.assert_not_called()
 
-    def test_installed_requester_policy_keeps_both_senders_on_the_dashboard_and_posts_others(self):
+    def test_installed_requester_policy_posts_chores_from_both_dashboard_senders(self):
         waiting = self.requests.pop(7)
         self.bot('install', '--draft-requester', 'Alice', '--draft-requester', 'Bob')
         for number, sender, repo in ((7, 'ALICE', REPO), (8, 'bob', 'acme/tools'),
-                                     (9, 'charlie', 'acme/tools'), (10, None, REPO)):
+                                     (9, 'charlie', 'acme/tools'), (10, None, REPO),
+                                     (11, 'alice', REPO), (12, 'Bob', 'acme/tools')):
             self.pulls[number] = pull_request(number, repo=repo)
             self.requests[number] = {**waiting, 'requester': sender}
+        self.pulls[7]['title'] = 'fix: revert chore: update dependencies'
+        for number in (10, 11, 12):
+            self.pulls[number]['title'] = 'chore: update dependencies'
         args = self.register.call_args.args[0]['ProgramArguments'][2:]
 
         review_bot.main(args)
@@ -215,8 +309,69 @@ class ReviewBotTest(unittest.TestCase):
             self.assertEqual((entry['mode'], entry['status']), ('draft', 'draft'))
             self.assertEqual(review_bot.read_draft(Path(entry['runDir']))['comments'], self.draft['comments'])
             self.assertTrue(entry['session'])
-        self.assertEqual((self.entry(9)['mode'], self.entry(9)['status']), ('auto', 'posted'))
+        for number in (9, 11, 12):
+            self.assertEqual((self.entry(number)['mode'], self.entry(number)['status']), ('auto', 'posted'))
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}] * 3)
+
+    def test_posting_a_chore_keeps_the_critical_comment_verdict(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.draft.update(event='COMMENT', body='수정이 필요합니다.')
+        self.result_line = '초안 · COMMENT · CRITICAL 1 · INFO 0'
+
+        self.bot('run', '--draft-requester', 'alice')
+
         self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_chore_renamed_during_review_waits_even_if_the_head_also_changes(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.heads_after_review = [NEW_HEAD]
+
+        def rename_during_review(*args):
+            self.pulls[7]['title'] = 'feat: change defaults'
+            return self.claude(*args)
+
+        self.run_claude.side_effect = rename_during_review
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        entry = self.entry()
+        self.assertEqual((entry['mode'], entry['status'], entry['title'], entry['head']),
+                         ('draft', 'draft', 'feat: change defaults', NEW_HEAD))
+        self.assertFalse(self.sent)
+        self.run_claude.assert_called_once()
+
+    def test_existing_chore_draft_is_posted_once_after_reviewing_the_current_head(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.run_bot()
+        state = self.state()
+        state['prs'][f'{REPO}#7'].pop('postingPolicy', None)
+        review_bot.save_state(self.state_dir, state)
+        self.pulls[7]['headRefOid'] = NEW_HEAD
+
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual([review['commit_id'] for review in self.sent], [NEW_HEAD])
+        self.assertEqual(self.entry()['status'], 'posted')
+
+    def test_manual_chore_draft_stays_on_the_dashboard(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.bot('review', '--repo', REPO, '7')
+
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual((self.entry()['mode'], self.entry()['status']), ('draft', 'draft'))
+        self.assertFalse(self.sent)
+
+    def test_renaming_a_dashboard_request_to_chore_posts_its_current_draft_once(self):
+        self.bot('run', '--draft-requester', 'alice')
+        self.pulls[7]['title'] = 'chore: refresh locks'
+
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+        self.run_claude.assert_called_once()
 
     def test_requester_policy_posts_a_critical_review_as_comments_only(self):
         self.draft.update(event='COMMENT', body='수정이 필요합니다.')
@@ -244,6 +399,8 @@ class ReviewBotTest(unittest.TestCase):
         with self.assertRaises(Crash):
             self.run_bot(auto=True)
 
+        self.bot('run', '--draft-requester', 'alice')
+        self.pulls[7]['title'] = 'chore: update dependencies'
         self.bot('run', '--draft-requester', 'alice')
 
         self.assertEqual(len(self.sent), 1)
@@ -399,7 +556,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertIn('unable to access', entry['note'])
 
     def test_reviews_wait_while_every_account_is_at_the_weekly_limit(self):
-        """두 계정을 새로 읽어 모두 주간 90% 이상이면 리뷰를 미루고 한도 대기를 적어 처음 한 번만 알린다."""
+        """두 계정이 모두 주간 90% 이상이면 리뷰를 미루고 대시보드에 한도 대기를 기록한다."""
         self.weekly = [{'percent': 90}, {'percent': 97}]
 
         self.run_bot()
@@ -407,8 +564,8 @@ class ReviewBotTest(unittest.TestCase):
 
         quota = self.state()['quota']
         self.run_claude.assert_not_called()
-        self.assertEqual((quota['kind'], quota['since'], quota['notified']), ('full', '2026-11-26T00:00:00Z', True))
-        self.notify.assert_called_once()
+        self.assertEqual((quota['kind'], quota['since']), ('full', '2026-11-26T00:00:00Z'))
+        self.run_process.assert_not_called()
         self.assertNotIn(f'{REPO}#7', self.state()['prs'])
 
     def test_fresh_readings_decide_whether_a_review_may_start(self):
@@ -443,21 +600,16 @@ class ReviewBotTest(unittest.TestCase):
         self.run_claude.assert_called_once()
 
     def test_switcher_that_does_not_answer_in_twenty_seconds_defers_the_review(self):
-        """전환기가 20초 안에 답하지 않으면 리뷰를 미루고, 1시간 넘게 이어질 때 한 번만 알린다."""
+        """전환기 응답이 늦어지면 첫 대기 시각을 대시보드에 유지한다."""
         self.switcher_answers = False
 
         self.run_bot()
-        self.now += datetime.timedelta(minutes=50)
-        self.run_bot()
-        notified_within_an_hour = self.notify.call_count
-        self.now += datetime.timedelta(minutes=20)
-        self.run_bot()
+        self.now += datetime.timedelta(hours=2)
         self.run_bot()
 
         quota = self.state()['quota']
         self.run_claude.assert_not_called()
-        self.assertEqual(notified_within_an_hour, 0)
-        self.notify.assert_called_once()
+        self.run_process.assert_not_called()
         self.assertEqual((quota['kind'], quota['since']), ('unknown', '2026-11-26T00:00:20Z'))
 
     def test_halted_switcher_is_not_asked_and_defers_the_review(self):
@@ -480,7 +632,7 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
 
         quota = self.state()['quota']
-        self.assertEqual((quota['kind'], quota['since'], quota['notified']), ('unknown', '2026-11-26T02:00:20Z', False))
+        self.assertEqual((quota['kind'], quota['since']), ('unknown', '2026-11-26T02:00:20Z'))
 
     def test_run_with_nothing_to_review_clears_the_wait(self):
         """미룰 리뷰가 없는 실행은 한도 기록을 지운다."""
@@ -493,8 +645,7 @@ class ReviewBotTest(unittest.TestCase):
 
         self.assertIsNone(self.state()['quota'])
 
-    def test_manual_review_and_posting_again_do_not_ask_the_switcher(self):
-        """손수 리뷰와 게시만 다시 하는 실행은 모델 한도를 쓰지 않거나 사람이 부른 것이라 읽기를 요청하지 않는다."""
+    def test_posting_again_needs_no_quota_and_a_manual_review_selects_a_provider(self):
         self.send_failures = [Crash()]
         with self.assertRaises(Crash):
             self.run_bot(auto=True)
@@ -502,15 +653,18 @@ class ReviewBotTest(unittest.TestCase):
         self.switcher_answers = False
 
         self.run_bot(auto=True)
+        self.assertFalse((self.switcher / 'usage_request.json').exists())
+        self.codex_usage(30, 60)
         self.bot('review', '--repo', REPO, '7')
 
         self.assertFalse((self.switcher / 'usage_request.json').exists())
         self.assertEqual(self.entry()['mode'], 'draft')
-        self.assertEqual(self.run_claude.call_count, 2)
+        self.assertEqual(self.entry()['provider'], 'codex')
+        self.run_claude.assert_called_once()
 
     def test_running_record_lives_while_reviewing_and_codex_is_cleaned_after_every_run(self):
         """리뷰 중에는 running이 있고 끝나면 지워지며, 성공과 실패와 시간 초과 모두 끝에 Codex를 정리한다."""
-        results = [review_bot.ClaudeRun(None, '', ()), review_bot.ClaudeRun(1, '', ())]
+        results = [review_bot.ReviewRun(None, '', ()), review_bot.ReviewRun(1, '', ())]
         seen = []
         self.run_claude.side_effect = lambda *args: (seen.append(self.state()['running'])
                                                      or results.pop(0))
@@ -545,7 +699,7 @@ class ReviewBotTest(unittest.TestCase):
     def test_review_again_before_posting_waits_when_quota_runs_out(self):
         """올리기 직전에 head가 바뀌어 다시 리뷰할 때도 한도를 먼저 보고, 막히면 다시 리뷰하지 않고 다음 실행으로 미룬다."""
         self.heads_after_review = [NEW_HEAD]
-        self.patch('check_quota', mock.Mock(side_effect=[None, ('full', '읽은 계정 2/2개 주간 95%, 97%')]))
+        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude'), None), (None, ('full', 'quota'))]))
 
         self.run_bot(auto=True)
 
@@ -560,21 +714,22 @@ class ReviewBotTest(unittest.TestCase):
         self.heads_after_review = [NEW_HEAD, 'c' * 40]
 
         self.run_bot(auto=True)
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.bot('run', '--draft-requester', 'alice')
 
         entry = self.entry()
         self.assertEqual(self.sent, [])
         self.assertEqual((entry['status'], entry['mode'], entry['sha']), ('draft', 'draft', NEW_HEAD))
-        self.assertIn('세션으로 가기', self.notify.call_args.args[0])
 
     def test_draft_with_a_secret_is_not_posted(self):
-        """초안에 토큰 꼴 문자열이 있으면 올리지 않고 실패로 알린다."""
+        """초안에 토큰 꼴 문자열이 있으면 게시 실패 사유를 기록한다."""
         self.draft['body'] = '키가 보입니다 AKIA' + 'A' * 16
 
         self.run_bot(auto=True)
 
         self.assertEqual(self.sent, [])
         self.assertEqual(self.entry()['status'], 'failed')
-        self.assertIn('비밀값', self.notify.call_args.args[0])
+        self.assertIn('비밀값', self.entry()['note'])
 
     def test_line_not_found_rejection_moves_line_comments_into_the_body(self):
         """줄을 찾지 못했다는 422면 줄 코멘트를 본문 끝으로 옮겨 한 번 더 보내 올린다."""
@@ -588,7 +743,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.entry()['status'], 'posted')
 
     def test_other_rejection_is_recorded_as_a_failure_with_its_message(self):
-        """그 밖의 게시 거절은 응답 메시지와 함께 실패로 적고 알린다."""
+        """그 밖의 게시 거절은 응답 메시지와 함께 실패로 기록한다."""
         self.send_failures = [review_bot.ReviewRejected(403, '{"message":"Resource not accessible"}')]
 
         self.run_bot(auto=True)
@@ -597,7 +752,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(entry['status'], 'failed')
         self.assertIn('Resource not accessible', entry['note'])
-        self.assertIn('리뷰 실패', self.notify.call_args.args[0])
+        self.run_process.assert_not_called()
 
     def test_review_fails_when_its_result_does_not_match_a_valid_draft(self):
         """결과 줄이 없거나, review.json이 없거나 꼴이 다르거나, 둘의 event가 다르면 그 리뷰는 실패다."""
@@ -642,17 +797,14 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(list(self.my_reviews), [(7, HEAD)])
         self.assertEqual(self.entry()['status'], 'posted')
 
-    def test_same_commit_request_after_my_review_notifies_once_without_reviewing_again(self):
-        """내 리뷰가 있는 커밋으로 다시 요청되면 다시 리뷰하지 않고, 몇 번을 돌아도 한 번만 알린다."""
+    def test_same_commit_request_after_my_review_is_recorded_as_skipped(self):
         self.run_bot(auto=True)
-        self.notify.reset_mock()
         self.requests[7]['requested_at'] = REQUESTED_AGAIN_AT
 
         self.run_bot(auto=True)
         self.run_bot(auto=True)
 
         self.assertEqual(self.run_claude.call_count, 1)
-        self.notify.assert_called_once()
         self.assertEqual(self.entry()['status'], 'skipped')
 
     def test_failed_review_is_retried_up_to_the_limit_and_again_on_a_new_request(self):
@@ -716,7 +868,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((entry['request'], entry['sha']), (REQUESTED_AGAIN_AT, NEW_HEAD))
 
     def test_fork_pull_request_is_left_for_a_manual_review(self):
-        """fork PR은 리뷰 worktree에 head를 받을 수 없어 리뷰하지 않고 손수 리뷰하라고 한 번 알린다."""
+        """fork PR은 리뷰 worktree에 head를 받을 수 없어 대시보드에 사유를 기록한다."""
         self.requests[7]['fork'] = True
 
         self.run_bot()
@@ -724,8 +876,7 @@ class ReviewBotTest(unittest.TestCase):
 
         self.run_claude.assert_not_called()
         self.assertEqual(self.entry()['status'], 'skipped')
-        self.notify.assert_called_once()
-        self.assertIn('fork', self.notify.call_args.args[0])
+        self.assertIn('fork', self.entry()['note'])
 
     def test_requests_on_every_search_page_are_handled(self):
         """검색 결과가 여러 페이지로 나뉘어도 모든 페이지의 요청을 처리한다."""
@@ -767,7 +918,7 @@ class ReviewBotTest(unittest.TestCase):
         for number in (8, 9):
             self.pulls[number] = pull_request(number)
             self.requests[number] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
-        self.patch('check_quota', mock.Mock(side_effect=[None, ('full', 'quota')]))
+        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude'), None), (None, ('full', 'quota'))]))
         self.run_bot()
         self.run_claude.assert_called_once()
         self.assertEqual(self.state()['queued'], [f'{REPO}#8', f'{REPO}#9'])
@@ -795,7 +946,7 @@ class ReviewBotTest(unittest.TestCase):
             else:
                 snapshots['next'] = self.state()['running']
                 third.set()
-            return review_bot.ClaudeRun(1, '', ())
+            return review_bot.ReviewRun(1, '', ())
 
         self.run_claude.side_effect = run
         self.run_bot()
@@ -814,7 +965,7 @@ class ReviewBotTest(unittest.TestCase):
                 self.assertTrue(wait_for_second.wait(2), 'new request waited for the first review to end')
             else:
                 wait_for_second.set()
-            return review_bot.ClaudeRun(1, '', ())
+            return review_bot.ReviewRun(1, '', ())
 
         self.run_claude.side_effect = run
         self.run_bot()
@@ -998,14 +1149,104 @@ class ReviewBotTest(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.register.call_args.args[0]['ProgramArguments'][-2:], ['--draft-requester', 'alice'])
 
-    def test_notifies_once_when_github_lookups_keep_failing(self):
-        """GitHub 조회가 연속으로 실패하면 정한 횟수째에 한 번만 알린다."""
+    def test_consecutive_github_lookup_failures_are_recorded_without_a_desktop_notification(self):
         self.fetch_pages.side_effect = subprocess.CalledProcessError(1, ['gh'], stderr='HTTP 401: Bad credentials')
 
-        for _ in range(review_bot.POLL_FAILURES_TO_NOTIFY + 1):
+        for _ in range(4):
             self.run_bot()
 
-        self.notify.assert_called_once()
+        self.assertEqual(self.state()['poll_failures'], 4)
+        self.run_process.assert_not_called()
+
+
+class CodexReviewTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo, self.run_dir = self.root / 'repo', self.root / 'run'
+        self.repo.mkdir()
+        self.run_dir.mkdir()
+        self.git('init', '-q')
+        (self.repo / 'price.py').write_text('rate = 1\n')
+        (self.repo / '.env.local').write_text('fixture only\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        self.base = self.git('rev-parse', 'HEAD')
+        (self.repo / 'price.py').write_text('rate = 2\n')
+        self.git('commit', '-qam', 'change')
+        self.head = self.git('rev-parse', 'HEAD')
+        self.request = {'repo': REPO, 'number': 7, 'url': f'https://github.com/{REPO}/pull/7', 'head': self.head}
+
+    def git(self, *args):
+        return subprocess.run(['/usr/bin/git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Example',
+                               '-c', 'user.email=example@example.invalid', '-c', 'commit.gpgSign=false',
+                               '-C', str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_codex_exec_reads_the_pinned_increment_and_produces_a_resumable_line_review(self):
+        session = '12345678-1234-4567-89ab-123456789abc'
+        execute = subprocess.run
+        def cli(command, **options):
+            if command[0] != str(review_bot.CODEX):
+                return execute(command, **options)
+            self.assertEqual(options['env']['CODEX_ACCOUNT'], 'personal')
+            self.assertNotIn('CODEX_HOME', options['env'])
+            self.assertIn('default_permissions="review-bot"', command)
+            self.assertIn('--ignore-user-config', command)
+            self.assertIn('permissions.review-bot.network.enabled=false', command)
+            source = Path(re.search(r', (/.+?/source)는 그 커밋', options['input']).group(1))
+            self.assertEqual((source / 'price.py').read_text(), 'rate = 2\n')
+            self.assertFalse((source / '.env.local').exists())
+            patch = (self.run_dir / 'review.diff').read_text()
+            self.assertIn(f'commit {self.head}', patch)
+            self.assertIn('+rate = 2', patch)
+            reply = {'event': 'COMMENT', 'commit_id': self.head, 'critical': 1, 'info': 0, 'body': '확인 부탁드립니다!',
+                     'comments': [{'path': 'price.py', 'line': 1, 'body': '요율을 확인해 주세요.', 'start_line': None}]}
+            Path(command[command.index('--output-last-message') + 1]).write_text(json.dumps(reply))
+            print(json.dumps({'type': 'thread.started', 'thread_id': session}), file=options['stdout'])
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(review_bot, 'clone_path', return_value=self.repo), \
+             mock.patch.object(review_bot, 'gh', return_value=json.dumps({'baseRefOid': self.base})), \
+             mock.patch.object(review_bot, 'current_login', return_value='me'), \
+             mock.patch.object(review_bot, 'instruction_paths', return_value=[]), \
+             mock.patch.object(subprocess, 'run', side_effect=cli):
+            run = review_bot.run_codex(self.request, self.base, self.run_dir, 'personal')
+            outcome = review_bot.judge(run, self.run_dir, self.head)
+
+        self.assertEqual((run.session, outcome['status'], outcome['critical']), (session, 'draft', 1))
+        comment, = review_bot.read_draft(self.run_dir)['comments']
+        self.assertEqual(comment['side'], 'RIGHT')
+        self.assertNotIn('start_line', comment)
+
+    def test_full_patch_checks_the_requested_commits_and_withholds_protected_changes(self):
+        patch = self.run_dir / 'review.diff'
+        review_bot.prepare_codex_diff(self.repo, self.base, self.head, None, patch)
+        self.assertIn('+rate = 2', patch.read_text())
+        (self.repo / '.env.local').write_text('changed fixture\n')
+        self.git('commit', '-qam', 'change fixture')
+        head = self.git('rev-parse', 'HEAD')
+        for since in (None, self.base):
+            with self.subTest(since=since), self.assertRaisesRegex(ValueError, '읽기 제한 파일'):
+                review_bot.prepare_codex_diff(self.repo, self.base, head, since, patch)
+
+    def test_incremental_merge_that_keeps_the_first_parent_still_checks_the_conflict_resolution(self):
+        self.git('checkout', '-qb', 'side', self.base)
+        (self.repo / '.env.local').write_text('side fixture\n')
+        self.git('commit', '-qam', 'side')
+        self.git('checkout', '-qb', 'review', self.head)
+        (self.repo / '.env.local').write_text('first parent fixture\n')
+        self.git('commit', '-qam', 'first parent')
+        since = self.git('rev-parse', 'HEAD')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git('merge', '--no-edit', 'side')
+        self.git('checkout', '--ours', '.env.local')
+        self.git('add', '.env.local')
+        self.git('commit', '-qm', 'resolve')
+        head = self.git('rev-parse', 'HEAD')
+
+        with self.assertRaisesRegex(ValueError, '읽기 제한 파일'):
+            review_bot.prepare_codex_diff(self.repo, self.base, head, since, self.run_dir / 'review.diff')
 
 
 class GitHubReviewTest(unittest.TestCase):
