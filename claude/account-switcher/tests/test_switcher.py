@@ -119,14 +119,14 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.addCleanup(self.quiet.__exit__, None, None, None)
 
     def test_claude_lock_left_by_a_dead_holder_does_not_block_the_poll(self):
-        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금이 남아 있어도, 주기는 그 잠금을 넘겨받아 막히지 않고 알림도 띄우지 않는다."""
+        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금이 남아 있어도, 주기는 깨어 있는 시간으로 STALE_LOCK_AWAKE_SECONDS(여기서는 0.2초) 동안 그대로인지 본 뒤 같은 주기 안에서 넘겨받아 막히지 않고 알림도 띄우지 않는다."""
         self.app.writer_daemon = True
         lock = self.app.live.home / '.oauth_refresh.lock'
         lock.mkdir()
         touched = time.time() - 120
         os.utime(lock, (touched, touched))
 
-        with patch('switcher.notify') as notify:
+        with patch('switcher.notify') as notify, patch('storage.STALE_LOCK_AWAKE_SECONDS', 0.2):
             report, _, _ = tick_once(self.app, True, None)
 
         self.assertTrue(report['switched'])

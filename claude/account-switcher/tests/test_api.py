@@ -11,7 +11,7 @@ from unittest.mock import patch
 from api import Anthropic, ApiError, parse_usage
 from switchcore.policy import PriorityPolicy
 from helpers import NOW, FakeConnection, FakeResponse
-from storage import RetryLater, SwitcherError, directory_lock
+from storage import STALE_LOCK_AWAKE_SECONDS, RetryLater, SwitcherError, directory_lock, directory_locks
 from pathlib import Path
 
 
@@ -181,21 +181,53 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual((path.stat().st_ino, path.stat().st_birthtime), (created.st_ino, created.st_birthtime))
 
-    def test_claude_lock_untouched_past_its_stale_time_is_taken_over_at_once(self):
-        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금은 기다리지 않고 Claude Code처럼 지운 뒤 새로 잡는다."""
+    def awake_clock(self, on_sleep=None):
+        """storage's awake time (time.monotonic) from 1000, moved on only by its sleeps; on_sleep(awake time) runs
+        after each, as a lock's holder would meanwhile."""
+        awake = [1000.0]
+
+        def sleep(seconds):
+            awake[0] += seconds
+            if on_sleep:
+                on_sleep(awake[0])
+        for name, fake in (('monotonic', lambda: awake[0]), ('sleep', sleep)):
+            patcher = patch(f'storage.time.{name}', fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return awake
+
+    def test_claude_lock_left_untouched_through_a_sleep_is_not_taken_from_its_live_holder(self):
+        """잠자기 뒤처럼 60초 넘게 만지지 않은 잠금도 첫 확인에서는 넘겨받지 않는다. 깬 뒤 주인의 5초 갱신이 돌아 다시 만지면 그대로 두고, 기다린 뒤 바쁘다고 알린다(12-01 2회차 리뷰 L1)."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / '.oauth_refresh.lock'
+            path.mkdir()
+            slept = time.time() - 120
+            os.utime(path, (slept, slept))
+            held = path.stat()
+            self.awake_clock(on_sleep=lambda awake: awake >= 1004 and os.utime(path))
+
+            with self.assertRaisesRegex(RetryLater, 'Claude is busy: lock=.oauth_refresh.lock'):
+                with directory_locks([path]):
+                    self.fail('must not enter')
+
+            self.assertEqual((path.stat().st_ino, path.stat().st_birthtime), (held.st_ino, held.st_birthtime))
+
+    def test_claude_lock_its_dead_holder_left_is_taken_over_once_it_stays_untouched_while_awake(self):
+        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금은, 깨어 있는 시간으로 15초 뒤 다시 봐도 그대로면 Claude Code처럼 지운 뒤 새로 잡는다. 그 두 번째 확인까지는 바쁜 잠금을 기다리는 5초를 넘겨서도 기다린다."""
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / '.oauth_refresh.lock'
             path.mkdir()
             old = time.time() - 3 * 3600
             os.utime(path, (old, old))
             dead = path.stat()
-            started = time.monotonic()
+            awake = self.awake_clock()
 
-            with directory_lock(path):
+            with directory_locks([path]):
                 inside = path.stat()
+                took = awake[0] - 1000
 
             self.assertNotEqual((inside.st_ino, inside.st_birthtime), (dead.st_ino, dead.st_birthtime))
-            self.assertLess(time.monotonic() - started, 1)
+            self.assertTrue(STALE_LOCK_AWAKE_SECONDS <= took < STALE_LOCK_AWAKE_SECONDS + 1, took)
             self.assertFalse(path.exists())
 
     def test_dead_switcher_lock_is_recovered_but_replacement_claude_lock_is_kept(self):
