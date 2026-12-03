@@ -67,8 +67,6 @@ QUOTA_LIMIT = 90
 READING_FRESH_SECONDS = 20
 READING_TIMEOUT_SECONDS = 20
 READING_POLL_SECONDS = 0.2
-UNKNOWN_NOTICE_SECONDS = 60 * 60
-POLL_FAILURES_TO_NOTIFY = 3
 COMMAND_TIMEOUT_SECONDS = 60
 # 처음 보는 큰 레포(앱 13개가 든 모노레포)의 클론과 오래 쉰 클론의 fetch도 끝나게 한다.
 GIT_TIMEOUT_SECONDS = 30 * 60
@@ -106,17 +104,6 @@ EVENTS = ('APPROVE', 'COMMENT')
 # 남이 쓴 PR을 읽은 모델의 초안이라, 토큰 꼴 문자열이 섞였으면 올리지 않는다.
 SECRET_PATTERN = re.compile(r'AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY-----'
                             r'|sk-ant-|xox[abpr]-')
-NOTICES = {
-    'draft': '{note}. 대시보드에서 「세션으로 가기」로 확인해 주세요.',
-    'posted': '{note} · {reviewUrl}',
-    'closed': '{note}이라 올리지 않았습니다.',
-    'failed': '리뷰 실패({attempts}/{max_attempts}): {note}. 기록 {runDir}',
-    'skipped': '{note}',
-}
-QUOTA_NOTICES = {
-    'full': 'Claude와 Codex에서 사용할 계정이 모두 한도 {limit}%에 도달해 리뷰를 미룹니다({detail}).',
-    'unknown': 'Claude와 Codex에서 리뷰할 여유를 1시간 넘게 확인하지 못했습니다({detail}).',
-}
 GIT_READ_VERBS = ('log', 'diff', 'show', 'rev-parse', 'merge-base', 'rev-list', 'ls-files', 'ls-tree', 'cat-file',
                   'blame', 'grep', 'status', 'describe')
 # ~/.claude/lib/review/diff.md의 증분 블록이 파이프에서 쓰는 명령.
@@ -281,8 +268,6 @@ def poll(args, state_dir):
         detail = failure_detail(error)
         state['poll_failures'] += 1
         log(state_dir, f'GitHub 조회 실패 {state["poll_failures"]}번째: {detail}')
-        if state['poll_failures'] == POLL_FAILURES_TO_NOTIFY:
-            notify(f'GitHub 조회가 {POLL_FAILURES_TO_NOTIFY}번 연속 실패했습니다: {detail[:200]}')
     else:
         state['poll_failures'] = 0
         if state['quota'] is not None and state['quota']['at'] < started:  # 이번 실행은 미룬 리뷰가 없다
@@ -466,17 +451,11 @@ def claude_used(reading, requested_at, max_age):
 
 
 def hold(state, state_dir, kind, detail):
-    """새 리뷰를 미룬다. 한도 대기는 처음 미룰 때, 한도 확인 안 됨은 1시간 넘게 이어지면 한 번 알린다."""
     quota = state['quota']
-    if quota is None or quota['kind'] != kind:
-        quota = {'kind': kind, 'since': now_utc(), 'notified': False}
-    quota = {**quota, 'detail': detail, 'at': now_utc()}
+    at = now_utc()
+    since = quota['since'] if quota and quota['kind'] == kind else at
+    state['quota'] = {'kind': kind, 'since': since, 'detail': detail, 'at': at}
     log(state_dir, f'리뷰를 미룸({kind}): {detail}')
-    waited = now() - parse_utc(quota['since'])
-    if not quota['notified'] and (kind == 'full' or waited >= datetime.timedelta(seconds=UNKNOWN_NOTICE_SECONDS)):
-        notify(QUOTA_NOTICES[kind].format(detail=detail, limit=QUOTA_LIMIT))
-        quota['notified'] = True
-    state['quota'] = quota
 
 
 def accepts_requester(requester, requesters):
@@ -586,7 +565,7 @@ def options(flag, values):
 
 
 def review(request, policy, attempt, since, state, state_dir, reviewer):
-    """PR 하나를 초안으로 리뷰하고 자동 게시 대상이면 이어서 올린 뒤 결과를 기록하고 알린다.
+    """PR 하나를 초안으로 리뷰하고 자동 게시 대상이면 이어서 올린 뒤 결과를 기록한다.
     since는 내가 마지막으로 리뷰한 커밋이고, 있으면 그 뒤의 커밋만 리뷰한다."""
     entry = draft_review(request, policy, attempt, since, state, state_dir, reviewer)
     if entry['mode'] == Mode.AUTO:
@@ -856,11 +835,6 @@ def finish(key, entry, state, state_dir):
             state['prs'][key] = completed
             save_state(state_dir, state)
     log(state_dir, f'{key} 끝 {entry["status"]} {entry["note"]}')
-    notify(f'{short_name(key)} {NOTICES[entry["status"]].format(**entry, max_attempts=MAX_ATTEMPTS)}')
-
-
-def short_name(key):
-    return key.split('/', 1)[1]
 
 
 def now():
@@ -1239,11 +1213,6 @@ def end_codex_session(worktree, session, state_dir):
         return
     if result.returncode:
         log(state_dir, f'Codex 정리 실패({worktree}): {result.stderr.strip()[:300]}')
-
-
-def notify(message):
-    script = 'on run argv\ndisplay notification (item 1 of argv) with title "리뷰 봇"\nend run'
-    subprocess.run(['osascript', '-e', script, message], capture_output=True, timeout=COMMAND_TIMEOUT_SECONDS)
 
 
 def register_launch_agent(plist):

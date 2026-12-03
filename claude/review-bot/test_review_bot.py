@@ -99,7 +99,9 @@ class ReviewBotTest(unittest.TestCase):
         self.run_claude = self.patch('run_claude', mock.Mock(side_effect=self.claude))
         self.codex_session = '12345678-1234-4567-89ab-123456789abc'
         self.run_codex = self.patch('run_codex', mock.Mock(side_effect=self.codex), create=True)
-        self.notify = self.patch('notify', mock.Mock())
+        process = mock.patch.object(subprocess, 'run')
+        self.run_process = process.start()
+        self.addCleanup(process.stop)
         self.register = self.patch('register_launch_agent', mock.Mock())
         self.codex_usage(100, 100)
 
@@ -202,7 +204,7 @@ class ReviewBotTest(unittest.TestCase):
                          ('draft', 'draft', HEAD, 'APPROVE', 0, 1))
         self.assertEqual(entry['session'], session)
         self.assertEqual(self.state()['running'], [])
-        self.assertIn('세션으로 가기', self.notify.call_args.args[0])
+        self.run_process.assert_not_called()
 
     def test_claude_at_limit_routes_the_waiting_review_to_codex_and_saves_its_session(self):
         self.weekly = [{'percent': 98}, {'percent': 95}]
@@ -284,6 +286,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual([review['commit_id'] for review in self.sent], [HEAD])
         self.assertEqual((entry['status'], entry['reviewUrl']), ('posted', REVIEW_URL))
         self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
+        self.run_process.assert_not_called()
 
     def test_installed_requester_policy_posts_chores_from_both_dashboard_senders(self):
         waiting = self.requests.pop(7)
@@ -553,7 +556,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertIn('unable to access', entry['note'])
 
     def test_reviews_wait_while_every_account_is_at_the_weekly_limit(self):
-        """두 계정을 새로 읽어 모두 주간 90% 이상이면 리뷰를 미루고 한도 대기를 적어 처음 한 번만 알린다."""
+        """두 계정이 모두 주간 90% 이상이면 리뷰를 미루고 대시보드에 한도 대기를 기록한다."""
         self.weekly = [{'percent': 90}, {'percent': 97}]
 
         self.run_bot()
@@ -561,8 +564,8 @@ class ReviewBotTest(unittest.TestCase):
 
         quota = self.state()['quota']
         self.run_claude.assert_not_called()
-        self.assertEqual((quota['kind'], quota['since'], quota['notified']), ('full', '2026-11-26T00:00:00Z', True))
-        self.notify.assert_called_once()
+        self.assertEqual((quota['kind'], quota['since']), ('full', '2026-11-26T00:00:00Z'))
+        self.run_process.assert_not_called()
         self.assertNotIn(f'{REPO}#7', self.state()['prs'])
 
     def test_fresh_readings_decide_whether_a_review_may_start(self):
@@ -597,21 +600,16 @@ class ReviewBotTest(unittest.TestCase):
         self.run_claude.assert_called_once()
 
     def test_switcher_that_does_not_answer_in_twenty_seconds_defers_the_review(self):
-        """전환기가 20초 안에 답하지 않으면 리뷰를 미루고, 1시간 넘게 이어질 때 한 번만 알린다."""
+        """전환기 응답이 늦어지면 첫 대기 시각을 대시보드에 유지한다."""
         self.switcher_answers = False
 
         self.run_bot()
-        self.now += datetime.timedelta(minutes=50)
-        self.run_bot()
-        notified_within_an_hour = self.notify.call_count
-        self.now += datetime.timedelta(minutes=20)
-        self.run_bot()
+        self.now += datetime.timedelta(hours=2)
         self.run_bot()
 
         quota = self.state()['quota']
         self.run_claude.assert_not_called()
-        self.assertEqual(notified_within_an_hour, 0)
-        self.notify.assert_called_once()
+        self.run_process.assert_not_called()
         self.assertEqual((quota['kind'], quota['since']), ('unknown', '2026-11-26T00:00:20Z'))
 
     def test_halted_switcher_is_not_asked_and_defers_the_review(self):
@@ -634,7 +632,7 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
 
         quota = self.state()['quota']
-        self.assertEqual((quota['kind'], quota['since'], quota['notified']), ('unknown', '2026-11-26T02:00:20Z', False))
+        self.assertEqual((quota['kind'], quota['since']), ('unknown', '2026-11-26T02:00:20Z'))
 
     def test_run_with_nothing_to_review_clears_the_wait(self):
         """미룰 리뷰가 없는 실행은 한도 기록을 지운다."""
@@ -722,17 +720,16 @@ class ReviewBotTest(unittest.TestCase):
         entry = self.entry()
         self.assertEqual(self.sent, [])
         self.assertEqual((entry['status'], entry['mode'], entry['sha']), ('draft', 'draft', NEW_HEAD))
-        self.assertIn('세션으로 가기', self.notify.call_args.args[0])
 
     def test_draft_with_a_secret_is_not_posted(self):
-        """초안에 토큰 꼴 문자열이 있으면 올리지 않고 실패로 알린다."""
+        """초안에 토큰 꼴 문자열이 있으면 게시 실패 사유를 기록한다."""
         self.draft['body'] = '키가 보입니다 AKIA' + 'A' * 16
 
         self.run_bot(auto=True)
 
         self.assertEqual(self.sent, [])
         self.assertEqual(self.entry()['status'], 'failed')
-        self.assertIn('비밀값', self.notify.call_args.args[0])
+        self.assertIn('비밀값', self.entry()['note'])
 
     def test_line_not_found_rejection_moves_line_comments_into_the_body(self):
         """줄을 찾지 못했다는 422면 줄 코멘트를 본문 끝으로 옮겨 한 번 더 보내 올린다."""
@@ -746,7 +743,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.entry()['status'], 'posted')
 
     def test_other_rejection_is_recorded_as_a_failure_with_its_message(self):
-        """그 밖의 게시 거절은 응답 메시지와 함께 실패로 적고 알린다."""
+        """그 밖의 게시 거절은 응답 메시지와 함께 실패로 기록한다."""
         self.send_failures = [review_bot.ReviewRejected(403, '{"message":"Resource not accessible"}')]
 
         self.run_bot(auto=True)
@@ -755,7 +752,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(entry['status'], 'failed')
         self.assertIn('Resource not accessible', entry['note'])
-        self.assertIn('리뷰 실패', self.notify.call_args.args[0])
+        self.run_process.assert_not_called()
 
     def test_review_fails_when_its_result_does_not_match_a_valid_draft(self):
         """결과 줄이 없거나, review.json이 없거나 꼴이 다르거나, 둘의 event가 다르면 그 리뷰는 실패다."""
@@ -800,17 +797,14 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(list(self.my_reviews), [(7, HEAD)])
         self.assertEqual(self.entry()['status'], 'posted')
 
-    def test_same_commit_request_after_my_review_notifies_once_without_reviewing_again(self):
-        """내 리뷰가 있는 커밋으로 다시 요청되면 다시 리뷰하지 않고, 몇 번을 돌아도 한 번만 알린다."""
+    def test_same_commit_request_after_my_review_is_recorded_as_skipped(self):
         self.run_bot(auto=True)
-        self.notify.reset_mock()
         self.requests[7]['requested_at'] = REQUESTED_AGAIN_AT
 
         self.run_bot(auto=True)
         self.run_bot(auto=True)
 
         self.assertEqual(self.run_claude.call_count, 1)
-        self.notify.assert_called_once()
         self.assertEqual(self.entry()['status'], 'skipped')
 
     def test_failed_review_is_retried_up_to_the_limit_and_again_on_a_new_request(self):
@@ -874,7 +868,7 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((entry['request'], entry['sha']), (REQUESTED_AGAIN_AT, NEW_HEAD))
 
     def test_fork_pull_request_is_left_for_a_manual_review(self):
-        """fork PR은 리뷰 worktree에 head를 받을 수 없어 리뷰하지 않고 손수 리뷰하라고 한 번 알린다."""
+        """fork PR은 리뷰 worktree에 head를 받을 수 없어 대시보드에 사유를 기록한다."""
         self.requests[7]['fork'] = True
 
         self.run_bot()
@@ -882,8 +876,7 @@ class ReviewBotTest(unittest.TestCase):
 
         self.run_claude.assert_not_called()
         self.assertEqual(self.entry()['status'], 'skipped')
-        self.notify.assert_called_once()
-        self.assertIn('fork', self.notify.call_args.args[0])
+        self.assertIn('fork', self.entry()['note'])
 
     def test_requests_on_every_search_page_are_handled(self):
         """검색 결과가 여러 페이지로 나뉘어도 모든 페이지의 요청을 처리한다."""
@@ -1156,14 +1149,14 @@ class ReviewBotTest(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.register.call_args.args[0]['ProgramArguments'][-2:], ['--draft-requester', 'alice'])
 
-    def test_notifies_once_when_github_lookups_keep_failing(self):
-        """GitHub 조회가 연속으로 실패하면 정한 횟수째에 한 번만 알린다."""
+    def test_consecutive_github_lookup_failures_are_recorded_without_a_desktop_notification(self):
         self.fetch_pages.side_effect = subprocess.CalledProcessError(1, ['gh'], stderr='HTTP 401: Bad credentials')
 
-        for _ in range(review_bot.POLL_FAILURES_TO_NOTIFY + 1):
+        for _ in range(4):
             self.run_bot()
 
-        self.notify.assert_called_once()
+        self.assertEqual(self.state()['poll_failures'], 4)
+        self.run_process.assert_not_called()
 
 
 class CodexReviewTest(unittest.TestCase):
