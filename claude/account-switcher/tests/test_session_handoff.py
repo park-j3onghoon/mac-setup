@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import refresh
 from test_refresh import (SESSION, SURFACE, SWITCHED_AT, FakeRunner, SessionFixture,
@@ -86,16 +86,15 @@ class HandoffTests(unittest.TestCase):
 
     def test_shell_free_task_and_old_incomplete_agent_remain_busy(self):
         session = {'pid':101,'sessionId':SESSION}
-        process = Mock(return_value=Mock(stdout='', returncode=0))
-        with patch('macos.process_arguments', return_value=['python3', '-m', 'http.server']):
+        with patch('macos.has_stream_stdio', return_value=False):
             self.assertTrue(refresh.background_work(session,{101:[(201,'python3')]},
-                                                   self.restart.projects, SWITCHED_AT, process))
+                                                   self.restart.projects, SWITCHED_AT))
         self.fixture.subagent({})
-        self.assertTrue(refresh.background_work(session,{},self.restart.projects, SWITCHED_AT, process))
+        self.assertTrue(refresh.background_work(session,{},self.restart.projects, SWITCHED_AT))
 
     def agent_busy(self, started_at=0):
         return refresh.background_work({'pid': 101, 'sessionId': SESSION, 'startedAt': started_at}, {},
-                                       self.restart.projects, SWITCHED_AT, Mock())
+                                       self.restart.projects, SWITCHED_AT)
 
     def test_agent_marked_finished_is_not_busy(self):
         self.fixture.subagent({'finished': True})
@@ -117,7 +116,7 @@ class HandoffTests(unittest.TestCase):
         session = {'pid': 101, 'sessionId': SESSION, 'startedAt': 0, 'cwd': '/Users/test'}
 
         with patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as reads:
-            busy = [refresh.background_work(session, {}, self.restart.projects, SWITCHED_AT, Mock()) for _ in range(2)]
+            busy = [refresh.background_work(session, {}, self.restart.projects, SWITCHED_AT) for _ in range(2)]
 
         self.assertEqual(busy, [False, False])
         self.assertEqual(len([call for call in reads.call_args_list if call.args[0].name.endswith('.meta.json')]), 1)
