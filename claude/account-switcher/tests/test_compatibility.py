@@ -12,6 +12,7 @@ from helpers import make_app
 from macos import KeychainError, NativeKeychain
 from service import Switcher
 from storage import SwitcherError
+from switcher import halts_keychain_work
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -77,7 +78,6 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_missing_executable_names_its_path_and_does_not_halt(self):
         """init이 기록한 실행 파일이 사라지면 원인 모를 호환성 실패(halt) 대신 그 경로와 고칠 명령을 알린다."""
-        from switcher import halts_keychain_work
         missing = Path(self.tmp.name) / 'gone' / 'claude'
 
         with self.assertRaises(SwitcherError) as raised:
@@ -91,6 +91,35 @@ class CompatibilityTests(unittest.TestCase):
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):
             check(str(self.binary), self.home, ('work@example.com',), runner=self.runner)
+
+    def test_failed_step_is_named_with_its_cause(self):
+        """12-03 09:42 실패는 일반 메시지 한 줄만 남겨 어느 단계가 왜 실패했는지 알 수 없었다. 실패한 단계와 예외 종류,
+        시간 초과면 그 제한, 끝난 명령이면 종료 코드를 메시지에 남긴다."""
+        version = Mock(stdout='2.1.335 (Claude Code)\n')
+        cases = ((Mock(side_effect=subprocess.TimeoutExpired('claude', 5)), b'\0'.join(MARKERS),
+                  'step=version error=TimeoutExpired timeout_seconds=5'),
+                 (Mock(return_value=version), b'', 'step=binary error=ValueError'),
+                 (Mock(side_effect=[version, subprocess.CalledProcessError(1, 'claude')]), b'\0'.join(MARKERS),
+                  'step=auth_status error=CalledProcessError status=1'))
+        for runner, binary, detail in cases:
+            with self.subTest(detail=detail):
+                self.binary.write_bytes(binary)
+
+                with self.assertRaises(SwitcherError) as raised:
+                    check(str(self.binary), self.home, ('personal@example.com',), runner=runner)
+
+                self.assertEqual(str(raised.exception),
+                                 f'Installed Claude credential compatibility check failed: {detail}')
+
+    def test_failed_step_halts_only_while_the_mac_is_fully_awake(self):
+        """Claude Code로 로그인을 읽는 검사가 깨어 있을 때 실패하면 승인창일 수 있어 멈추고, 뚜껑을 닫은 채 깬
+        다크 웨이크(그래픽 없음)에서는 승인창이 뜨지 않으니 다음 주기에 다시 검사한다."""
+        runner = Mock(side_effect=[Mock(stdout='2.1.335 (Claude Code)\n'), subprocess.CalledProcessError(1, 'claude')])
+        with self.assertRaises(SwitcherError) as raised:
+            check(str(self.binary), self.home, ('personal@example.com',), runner=runner)
+
+        self.assertEqual([halts_keychain_work(raised.exception, awake=lambda: True),
+                          halts_keychain_work(raised.exception, awake=lambda: False)], [True, False])
 
 
 class CompatibilityReuseTests(unittest.TestCase):

@@ -22,8 +22,7 @@ import threading
 from threading import Event
 import time
 
-from compatibility import FAILURE as COMPATIBILITY_FAILURE
-from compatibility import IncompatibleLayout
+from compatibility import CompatibilityStepFailed, IncompatibleLayout
 from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError, TransientKeychainError,
                    UnusableLoginError, Vault, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
@@ -274,7 +273,7 @@ def halts_keychain_work(exc, awake=system_awake):
         return False
     if isinstance(exc, IncompatibleLayout):
         return True
-    return (isinstance(exc, KeychainError) or str(exc) == COMPATIBILITY_FAILURE) and awake()
+    return isinstance(exc, (KeychainError, CompatibilityStepFailed)) and awake()
 
 
 def halt_on_writer_error(app, apply, exc):
