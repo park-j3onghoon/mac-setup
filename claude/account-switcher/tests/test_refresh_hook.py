@@ -1,6 +1,6 @@
 import io
 import itertools
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import json
 import os
 from pathlib import Path
@@ -696,6 +696,24 @@ class WatcherTests(unittest.TestCase):
                     refresh_hook.start_watcher_if_due(self.state)
 
                 self.assertEqual([call.args[0][2:] for call in popen.call_args_list], [['--sweep']] * launched)
+
+    def test_a_helper_leaves_its_wait_only_to_a_watcher_that_says_it_wakes_parked_waits(self):
+        """도우미는 감시를 쥔 프로세스가 맡긴 기다림을 깨운다고 알릴 때만 PARK_SECONDS 넘게 기다린 기다림을 맡긴다. 맡긴 기다림을 모르는 옛 감시(배포 뒤 다음 턴 끝이 바꿀 때까지 남는다)나, 감시가 끝나 기록만 남았을 때는 전처럼 스스로 기다린다(12-01 2회차 리뷰 W5)."""
+        home = self.state.root.parent / 'home'
+
+        def parks(waited):
+            with patch('refresh_hook.Path.home', return_value=home):
+                restart = refresh_hook.helper_restart(self.state, 'abc-123', 'S-1', '--helper', Mock(), {})
+            return restart.can_park(waited)
+        past = refresh.PARK_SECONDS + 1
+        with ExitStack() as watch:
+            refresh_hook.take_watch(self.state, watch)
+            under_new = (parks(refresh.PARK_SECONDS), parks(past))
+        after_it_ended = parks(past)
+        self.hold_watch({'pid': 1, 'started': time.time(), 'code': 0})
+        under_old = parks(past)
+
+        self.assertEqual((under_new, after_it_ended, under_old), ((False, True), False, False))
 
     def test_a_sweep_sweeps_once_when_the_watcher_keeps_the_watch(self):
         """자리를 청해도 놓지 않는 이전 코드의 감시 프로세스가 있으면 한 번 찾고 끝나며, 다음 턴 끝이 다시 청하게 한다."""

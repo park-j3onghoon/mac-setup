@@ -7,9 +7,9 @@ stopped at a usage limit or started before the latest switch, it launches a deta
 (`--helper`) that waits for the switch and does the restart through the session's own terminal
 pane (see refresh.py). When an interruption cut the turn, a `--resume` helper types the
 continue prompt once the Mac is awake. A helper whose wait outlasts PARK_SECONDS leaves it to the
-watcher (`--watch-switches`) in a parked- record and ends; the watcher makes the same check and starts
-a helper to go on from there once it is due. Set ACCOUNT_SWITCHER_STATE_DIR to use another state
-directory (tests).
+watcher (`--watch-switches`) in a parked- record and ends, while the watcher says it wakes parked waits; the
+watcher makes the same check and starts a helper to go on from there once it is due. Set
+ACCOUNT_SWITCHER_STATE_DIR to use another state directory (tests).
 """
 
 from contextlib import ExitStack, contextmanager, suppress
@@ -423,8 +423,9 @@ def reap_helpers(helpers, listener=None):
 
 def take_watch(state, watch):
     """Claim the watch, then hold its lock once the watcher before this one sees the claim and lets go;
-    LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS."""
-    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version()})
+    LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS. The claim tells helpers that this watcher wakes
+    parked waits."""
+    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version(), 'wakes_parked': True})
     deadline = time.monotonic() + WATCH_HANDOVER_SECONDS
     while True:
         try:
@@ -490,8 +491,8 @@ def sweep(state, *, switched_at=None):
 
 def helper(session_id, pane, mode='--helper'):
     """Handle the session in pane as mode says and log the outcome. A long wait goes on in the watcher once it
-    outlasts PARK_SECONDS here (a parked- record, no outcome yet); a helper the watcher starts for that record
-    takes it up where it was left."""
+    outlasts PARK_SECONDS here while the watcher wakes parked waits (a parked- record, no outcome yet); a helper
+    the watcher starts for that record takes it up where it was left."""
     state = State(state_dir())
     resume = mode == '--resume'
     try:
@@ -551,7 +552,7 @@ def helper_restart(state, session_id, pane, mode, terminal, context):
     """The SelfRestart a helper of mode runs for the session with the context its starter passed."""
     restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
     restart.require_foreground = mode == '--switch-helper'
-    restart.park_after = PARK_SECONDS
+    restart.can_park = lambda waited: waited > PARK_SECONDS and parked_waits_woken(state)
     chain = context.get('CLAUDE_SWITCHER_ANCESTORS')
     if chain is not None:
         restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
@@ -565,6 +566,13 @@ def helper_restart(state, session_id, pane, mode, terminal, context):
     if pid.isdecimal():
         restart.registry_hint = {'pid': int(pid)}
     return restart
+
+
+def parked_waits_woken(state):
+    """True while the watcher holding the watch says in its claim that it wakes parked waits. One on the code
+    before 2026-12-03 knows none, and stays after an update until a turn end replaces it: a wait parked under it
+    waited for nobody, and its sweep started a helper for the session every minute (12-01 round-2 review W5)."""
+    return state.lock_held('switch-watch') and state.load_record(WATCH).get('wakes_parked') is True
 
 
 def helper_environment(state, terminal_name, context):
