@@ -35,8 +35,7 @@ class CompatibilityStepFailed(SwitcherError):
         super().__init__(message)
         # A Keychain prompt holds Claude Code's login read: 2.1.335 gives up on it after 2 s and auth status then
         # exits 1 as logged out, and a slower run outlasts the check's timeout.
-        self.may_be_prompt = step == LOGIN_STEP and isinstance(
-            error, (subprocess.TimeoutExpired, subprocess.CalledProcessError))
+        self.may_be_prompt = step == LOGIN_STEP and isinstance(error, subprocess.SubprocessError)
 
 
 def binary_identity(executable):
