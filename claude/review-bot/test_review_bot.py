@@ -285,13 +285,17 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((entry['status'], entry['reviewUrl']), ('posted', REVIEW_URL))
         self.assertEqual(self.url_log.read_text(), REVIEW_URL + '\n')
 
-    def test_installed_requester_policy_keeps_both_senders_on_the_dashboard_and_posts_others(self):
+    def test_installed_requester_policy_posts_chores_from_both_dashboard_senders(self):
         waiting = self.requests.pop(7)
         self.bot('install', '--draft-requester', 'Alice', '--draft-requester', 'Bob')
         for number, sender, repo in ((7, 'ALICE', REPO), (8, 'bob', 'acme/tools'),
-                                     (9, 'charlie', 'acme/tools'), (10, None, REPO)):
+                                     (9, 'charlie', 'acme/tools'), (10, None, REPO),
+                                     (11, 'alice', REPO), (12, 'Bob', 'acme/tools')):
             self.pulls[number] = pull_request(number, repo=repo)
             self.requests[number] = {**waiting, 'requester': sender}
+        self.pulls[7]['title'] = 'fix: revert chore: update dependencies'
+        for number in (10, 11, 12):
+            self.pulls[number]['title'] = 'chore: update dependencies'
         args = self.register.call_args.args[0]['ProgramArguments'][2:]
 
         review_bot.main(args)
@@ -302,8 +306,69 @@ class ReviewBotTest(unittest.TestCase):
             self.assertEqual((entry['mode'], entry['status']), ('draft', 'draft'))
             self.assertEqual(review_bot.read_draft(Path(entry['runDir']))['comments'], self.draft['comments'])
             self.assertTrue(entry['session'])
-        self.assertEqual((self.entry(9)['mode'], self.entry(9)['status']), ('auto', 'posted'))
+        for number in (9, 11, 12):
+            self.assertEqual((self.entry(number)['mode'], self.entry(number)['status']), ('auto', 'posted'))
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}] * 3)
+
+    def test_posting_a_chore_keeps_the_critical_comment_verdict(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.draft.update(event='COMMENT', body='수정이 필요합니다.')
+        self.result_line = '초안 · COMMENT · CRITICAL 1 · INFO 0'
+
+        self.bot('run', '--draft-requester', 'alice')
+
         self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_chore_renamed_during_review_waits_even_if_the_head_also_changes(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.heads_after_review = [NEW_HEAD]
+
+        def rename_during_review(*args):
+            self.pulls[7]['title'] = 'feat: change defaults'
+            return self.claude(*args)
+
+        self.run_claude.side_effect = rename_during_review
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        entry = self.entry()
+        self.assertEqual((entry['mode'], entry['status'], entry['title'], entry['head']),
+                         ('draft', 'draft', 'feat: change defaults', NEW_HEAD))
+        self.assertFalse(self.sent)
+        self.run_claude.assert_called_once()
+
+    def test_existing_chore_draft_is_posted_once_after_reviewing_the_current_head(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.run_bot()
+        state = self.state()
+        state['prs'][f'{REPO}#7'].pop('postingPolicy', None)
+        review_bot.save_state(self.state_dir, state)
+        self.pulls[7]['headRefOid'] = NEW_HEAD
+
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual([review['commit_id'] for review in self.sent], [NEW_HEAD])
+        self.assertEqual(self.entry()['status'], 'posted')
+
+    def test_manual_chore_draft_stays_on_the_dashboard(self):
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.bot('review', '--repo', REPO, '7')
+
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual((self.entry()['mode'], self.entry()['status']), ('draft', 'draft'))
+        self.assertFalse(self.sent)
+
+    def test_renaming_a_dashboard_request_to_chore_posts_its_current_draft_once(self):
+        self.bot('run', '--draft-requester', 'alice')
+        self.pulls[7]['title'] = 'chore: refresh locks'
+
+        self.bot('run', '--draft-requester', 'alice')
+        self.bot('run', '--draft-requester', 'alice')
+
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+        self.run_claude.assert_called_once()
 
     def test_requester_policy_posts_a_critical_review_as_comments_only(self):
         self.draft.update(event='COMMENT', body='수정이 필요합니다.')
@@ -331,6 +396,8 @@ class ReviewBotTest(unittest.TestCase):
         with self.assertRaises(Crash):
             self.run_bot(auto=True)
 
+        self.bot('run', '--draft-requester', 'alice')
+        self.pulls[7]['title'] = 'chore: update dependencies'
         self.bot('run', '--draft-requester', 'alice')
 
         self.assertEqual(len(self.sent), 1)
@@ -649,6 +716,8 @@ class ReviewBotTest(unittest.TestCase):
         self.heads_after_review = [NEW_HEAD, 'c' * 40]
 
         self.run_bot(auto=True)
+        self.pulls[7]['title'] = 'chore: update dependencies'
+        self.bot('run', '--draft-requester', 'alice')
 
         entry = self.entry()
         self.assertEqual(self.sent, [])

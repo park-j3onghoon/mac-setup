@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """나에게 직접 온 리뷰 요청을 ai-review 스킬로 리뷰하는 봇. --draft-requester로 지정한 사람이 보낸 요청은
-대시보드에 초안으로 남기고 다른 사람이 보낸 요청은 코멘트를 포함해 GitHub에 올린다.
+PR 제목이 chore:로 시작하면 GitHub에 올리고 그 밖에는 대시보드에 초안으로 남긴다. 다른 요청자의 리뷰는 자동 게시한다.
 같은 요청은 한 번만 리뷰하고, 다시 요청이 와야 다시 리뷰한다. 리뷰 직전 Claude와 Codex의
 실행 가능한 계정 중 한도 여유가 가장 큰 계정을 고른다. 여유를 확인하지 못하면 다음 실행으로 미룬다.
 
@@ -146,6 +146,12 @@ class Status(str, enum.Enum):
 class Mode(str, enum.Enum):
     AUTO = 'auto'  # 봇이 확인 뒤 올린다.
     DRAFT = 'draft'  # 사람이 리뷰 세션을 이어 받아 올린다.
+    CHORE_ONLY = 'chore_only'
+
+    def for_title(self, title):
+        if self is Mode.CHORE_ONLY:
+            return Mode.AUTO if title.startswith('chore:') else Mode.DRAFT
+        return self
 
 
 @dataclass(frozen=True)
@@ -218,7 +224,7 @@ def parse_args(argv):
         command.add_argument('--requester', action='append', default=[], help='처리할 요청자의 GitHub login. 기본값은 모든 요청자')
         posting = command.add_mutually_exclusive_group()
         posting.add_argument('--draft-requester', action='append', default=[], metavar='LOGIN',
-                             help='모든 레포에서 이 요청자의 리뷰는 대시보드에 두고 나머지는 자동 게시한다')
+                             help='이 요청자는 PR 제목이 chore:로 시작할 때만 자동 게시한다. 다른 요청자는 모두 자동 게시한다')
         posting.add_argument('--auto-repo', action='append', default=[], help='확인 없이 리뷰를 올릴 레포')
     review = commands.add_parser('review')
     review.add_argument('--repo', required=True)
@@ -289,29 +295,36 @@ def poll(args, state_dir):
 def handle(request, args, state, state_dir, login):
     """같은 요청은 한 번만 리뷰하고, 그 요청에 새 커밋만 오면 head만 갱신한다."""
     key = request['key']
-    mode = mode_of(request, args)
+    policy = posting_policy(request, args)
+    mode = policy.for_title(request['title'])
     entry = state['prs'].get(key)
     if entry is not None and same_request(entry, request):
         with STATE_LOCK:
             entry['head'] = request['head']
-            if entry['status'] == Status.DRAFT and mode is Mode.DRAFT:
-                entry['mode'] = Mode.DRAFT.value
+            if entry['status'] == Status.DRAFT:
+                entry['title'] = request['title'][:300]
+                if mode is Mode.DRAFT:
+                    entry['mode'] = Mode.DRAFT.value
+                elif policy is Mode.CHORE_ONLY and entry['mode'] == Mode.DRAFT and can_publish_chore_draft(entry):
+                    entry['mode'] = Mode.AUTO.value
+                if entry['mode'] == Mode.AUTO:
+                    entry['postingPolicy'] = policy.value
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
             return ReviewJob(key, partial(resume_delivery, request, entry), needs_quota=False)
         elif entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
             since = last_review_commit(request['repo'], request['number'], login)
-            return ReviewJob(key, partial(review, request, mode, entry['attempts'] + 1, since))
+            return ReviewJob(key, partial(review, request, policy, entry['attempts'] + 1, since))
         return None
     if request['fork']:
-        finish(key, record(request, mode, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
+        finish(key, record(request, policy, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
         return None
     since = last_review_commit(request['repo'], request['number'], login)
     if since == request['head'] and args.draft_requester and mode is Mode.DRAFT:
         since = None  # 같은 커밋도 새 요청자가 확인할 수 있도록 전체 초안을 만든다.
     if since == request['head']:
-        finish(key, record(request, mode, note='같은 커밋으로 리뷰를 다시 요청받았습니다. 직접 확인해 주세요.'), state, state_dir)
+        finish(key, record(request, policy, note='같은 커밋으로 리뷰를 다시 요청받았습니다. 직접 확인해 주세요.'), state, state_dir)
         return None
-    return ReviewJob(key, partial(review, request, mode, 1, since))
+    return ReviewJob(key, partial(review, request, policy, 1, since))
 
 
 @dataclass(frozen=True)
@@ -470,13 +483,24 @@ def accepts_requester(requester, requesters):
     return not requesters or requester in requesters
 
 
-def mode_of(request, args):
+def posting_policy(request, args):
     if args.draft_requester:
         sender = (request['requester'] or '').casefold()
-        if not sender or any(sender == name.casefold() for name in args.draft_requester):
+        if not sender:
             return Mode.DRAFT
+        if any(sender == name.casefold() for name in args.draft_requester):
+            return Mode.CHORE_ONLY
         return Mode.AUTO
     return Mode.AUTO if request['repo'] in args.auto_repo else Mode.DRAFT
+
+
+def can_publish_chore_draft(entry):
+    if (Path(entry['runDir']) / 'submission.json').exists():
+        return False
+    if 'postingPolicy' in entry:
+        return entry['postingPolicy'] != Mode.DRAFT
+    # 이전 버전은 게시 정책을 저장하지 않았다. 검토를 마친 일반 초안만 이어서 게시한다.
+    return DRAFT_LINE.fullmatch(entry['note']) is not None
 
 
 def same_request(first, second):
@@ -539,7 +563,7 @@ def install(args, state_dir):
         state['prs'] = {key: entry for key, entry in state['prs'].items() if 'request' in entry}
         for request in parse_review_requests(fetch_review_request_pages(), current_login()):
             if request['request'] is not None and accepts_requester(request['requester'], args.requester):
-                waiting = record(request, mode_of(request, args), note='설치 전부터 대기')
+                waiting = record(request, posting_policy(request, args), note='설치 전부터 대기')
                 state['prs'].setdefault(request['key'], waiting)
         state['installedAt'] = now_utc()
         save_state(state_dir, state)
@@ -561,16 +585,16 @@ def options(flag, values):
     return [arg for value in values for arg in (flag, value)]
 
 
-def review(request, mode, attempt, since, state, state_dir, reviewer):
+def review(request, policy, attempt, since, state, state_dir, reviewer):
     """PR 하나를 초안으로 리뷰하고 자동 게시 대상이면 이어서 올린 뒤 결과를 기록하고 알린다.
     since는 내가 마지막으로 리뷰한 커밋이고, 있으면 그 뒤의 커밋만 리뷰한다."""
-    entry = draft_review(request, mode, attempt, since, state, state_dir, reviewer)
-    if mode is Mode.AUTO:
+    entry = draft_review(request, policy, attempt, since, state, state_dir, reviewer)
+    if entry['mode'] == Mode.AUTO:
         entry = deliver(request, entry, state, state_dir)
     finish(request['key'], entry, state, state_dir)
 
 
-def draft_review(request, mode, attempt, since, state, state_dir, reviewer):
+def draft_review(request, policy, attempt, since, state, state_dir, reviewer):
     """ai-review --draft로 초안을 만든다. 올리기 전에 죽어도 다음 실행이 맞출 수 있게 결과를 바로 기록한다."""
     key, repo, number, head = request['key'], request['repo'], request['number'], request['head']
     started = datetime.datetime.now()
@@ -600,7 +624,7 @@ def draft_review(request, mode, attempt, since, state, state_dir, reviewer):
             result, denied = judge(run, run_dir, head), run.denied
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result, denied = failure(f'{reviewer.provider} 리뷰 실패: {failure_detail(error)[:300]}'), ()
-    entry = record(request, mode, since=since, runDir=str(run_dir), session=session, attempts=attempt,
+    entry = record(request, policy, since=since, runDir=str(run_dir), session=session, attempts=attempt,
                    provider=reviewer.provider, account=reviewer.account, **result)
     log(state_dir, f'{key} {head[:8]} {entry["status"]} {entry["note"]} · 거부 {len(denied)}개 · {run_dir}')
     with STATE_LOCK:
@@ -628,10 +652,11 @@ def failure_detail(error):
     return error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
 
 
-def record(request, mode, **fields):
-    """state.json의 PR 기록 한 건. 칸은 대시보드가 읽는 상태 파일 계약 그대로다."""
+def record(request, policy, **fields):
+    """대시보드의 mode는 auto나 draft다. 제목이 바뀔 수 있어 게시 정책도 함께 저장한다."""
     return {'request': request['request'], 'requester': request['requester'], 'title': request['title'][:300],
-            'url': request['url'], 'mode': mode.value, 'sha': None, 'head': request['head'], 'since': None,
+            'url': request['url'], 'mode': policy.for_title(request['title']).value, 'postingPolicy': policy.value,
+            'sha': None, 'head': request['head'], 'since': None,
             'status': Status.SKIPPED.value, 'event': None, 'critical': None, 'info': None, 'runDir': None,
             'session': None, 'reviewUrl': None, 'attempts': 0, 'note': '', **fields, 'at': now_utc()}
 
@@ -689,15 +714,17 @@ def deliver(request, entry, state, state_dir):
         reviewer = select_reviewer(state, state_dir)
         if reviewer is None:
             return {**entry, 'note': '올리기 직전에 새 커밋이 왔고 한도 때문에 다시 리뷰를 다음 실행으로 미룸'}
-        moved = {**request, 'head': entry['head']}
-        entry = post(request, draft_review(moved, Mode.AUTO, entry['attempts'], entry['since'], state, state_dir, reviewer))
+        moved = {**request, 'head': entry['head'], 'title': entry['title']}
+        entry = draft_review(moved, Mode(entry['postingPolicy']), entry['attempts'], entry['since'], state, state_dir, reviewer)
+        entry = post(moved, entry)
     if is_moved(entry):
-        return {**entry, 'mode': Mode.DRAFT.value, 'note': '올리기 직전에 새 커밋이 또 와서 초안으로 둠'}
+        return {**entry, 'mode': Mode.DRAFT.value, 'postingPolicy': Mode.DRAFT.value,
+                'note': '올리기 직전에 새 커밋이 또 와서 초안으로 둠'}
     return entry
 
 
 def is_moved(entry):
-    return entry['status'] == Status.DRAFT and entry['head'] != entry['sha']
+    return entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO and entry['head'] != entry['sha']
 
 
 def post(request, entry):
@@ -709,8 +736,11 @@ def post(request, entry):
         return {**entry, 'status': Status.CLOSED.value, 'note': f'PR {pull["state"]}'}
     if not same_request(request, pull):
         return {**entry, 'status': Status.SKIPPED.value, 'note': '리뷰 중 직접 요청이 바뀌거나 철회됨'}
-    if pull['headRefOid'] != entry['sha']:
-        return {**entry, 'head': pull['headRefOid']}
+    entry = {**entry, 'title': pull['title'][:300], 'head': pull['headRefOid']}
+    if Mode(entry['postingPolicy']).for_title(pull['title']) is Mode.DRAFT:
+        return {**entry, 'mode': Mode.DRAFT.value}
+    if entry['head'] != entry['sha']:
+        return entry
     try:
         draft = read_draft(Path(entry['runDir']))
     except ValueError as error:
