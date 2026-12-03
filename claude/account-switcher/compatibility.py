@@ -15,6 +15,7 @@ MARKERS = (b'.oauth_refresh.lock', b'.storage-write', b'claudeAiOauth', b'mcpOAu
            b'/v1/oauth/token')
 # A pass stands only for the markers it was checked against, also when a process reuses it.
 CONTRACT = hashlib.sha256(b'\0'.join(MARKERS)).hexdigest()[:16]
+LOGIN_STEP = 'auth_status'  # the only step that reads the login, through Claude Code
 
 
 class IncompatibleLayout(SwitcherError):
@@ -32,6 +33,10 @@ class CompatibilityStepFailed(SwitcherError):
         elif isinstance(error, subprocess.CalledProcessError):
             message += f' status={error.returncode}'
         super().__init__(message)
+        # A Keychain prompt holds Claude Code's login read: 2.1.335 gives up on it after 2 s and auth status then
+        # exits 1 as logged out, and a slower run outlasts the check's timeout.
+        self.may_be_prompt = step == LOGIN_STEP and isinstance(
+            error, (subprocess.TimeoutExpired, subprocess.CalledProcessError))
 
 
 def binary_identity(executable):
@@ -68,7 +73,7 @@ def check(executable, config_home, accounts, previous=None, runner=None):
                 mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary:
             if not all(binary.find(marker) >= 0 for marker in MARKERS):
                 raise IncompatibleLayout('Claude credential storage or lock contract changed')
-        step = 'auth_status'
+        step = LOGIN_STEP
         status = json.loads(runner([executable, 'auth', 'status', '--json'], capture_output=True,
                                    text=True, timeout=5, check=True).stdout)
         if (status.get('loggedIn') is not True or status.get('authMethod') != 'claude.ai'

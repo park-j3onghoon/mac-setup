@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from helpers import FakeSecurity
 from macos import (Keychain, KeychainDenied, KeychainError, NativeKeychain, SavedCredentialDenied,
                    SavedCredentialError, Vault, has_stream_stdio, process_arguments, process_environment,
-                   system_awake)
+                   security_agent_running, system_awake)
 
 
 class ProcessArgumentsTests(unittest.TestCase):
@@ -66,20 +66,38 @@ class StreamStdioTests(unittest.TestCase):
         self.assertFalse(has_stream_stdio(gone.pid))
 
 
+class SecurityAgentTests(unittest.TestCase):
+    def test_security_agent_counts_as_running_unless_pgrep_finds_none(self):
+        """pgrep이 SecurityAgent를 찾으면(종료 코드 0) 떠 있고 못 찾으면(1) 없다. pgrep을 띄우지 못하거나 오류(3)로
+        끝나면 승인창이 떠 있을 수도 있으니 떠 있는 것으로 본다."""
+        cases = (('found', Mock(return_value=Mock(returncode=0)), True),
+                 ('none', Mock(return_value=Mock(returncode=1)), False),
+                 ('pgrep error', Mock(return_value=Mock(returncode=3)), True),
+                 ('pgrep did not start', Mock(side_effect=BlockingIOError('fork failed')), True))
+        for name, pgrep, expected in cases:
+            with self.subTest(name):
+                running = security_agent_running(pgrep)
+
+                self.assertEqual(running, expected)
+
+
 class ChildProcessTests(unittest.TestCase):
-    def test_security_and_pmset_are_spawned_without_forking_the_service(self):
-        """security와 pmset은 close_fds=False로 실행한다. 3.14 subprocess는 macOS에서 그래야 서비스를 fork하지 않고
-        posix_spawn하며, Python이 연 fd는 PEP 446에 따라 상속되지 않는다."""
+    def test_security_pmset_and_pgrep_are_spawned_without_forking_the_service(self):
+        """security, pmset과 pgrep은 close_fds=False로 실행한다. 3.14 subprocess는 macOS에서 그래야 서비스를 fork하지
+        않고 posix_spawn하며, Python이 연 fd는 PEP 446에 따라 상속되지 않는다."""
         security = FakeSecurity()
         native = NativeKeychain(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture', security)
         pmset = Mock(return_value=Mock(returncode=0, stdout='Current System Capabilities are: CPU Graphics'))
+        pgrep = Mock(return_value=Mock(returncode=1))
 
         native.write_item({'claudeAiOauth': {'accessToken': 'fixture-token'}})
         native.delete()
         system_awake(pmset)
+        security_agent_running(pgrep)
 
         self.assertEqual([kwargs.get('close_fds') for _, kwargs in security.calls], [False, False, False])
         self.assertIs(pmset.call_args.kwargs['close_fds'], False)
+        self.assertIs(pgrep.call_args.kwargs['close_fds'], False)
 
 
 class SavedLoginAccessTests(unittest.TestCase):
