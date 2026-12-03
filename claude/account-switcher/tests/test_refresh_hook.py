@@ -775,7 +775,7 @@ class WatcherTests(unittest.TestCase):
             for at in (0, 10, 30, 60):
                 self.clock = at
                 stand_ins['b'].changes += at == 10  # its session's registration changed
-                refresh_hook.wake_parked(self.state, waits)
+                refresh_hook.wake_parked(self.state, waits, set())
                 seen.append((snapshots.call_count, stand_ins['a'].checks, stand_ins['b'].checks, launch.call_count))
 
         self.assertEqual(seen, [(0, 0, 0, 0), (1, 0, 1, 0), (2, 1, 1, 1), (3, 2, 2, 2)])
@@ -791,13 +791,33 @@ class WatcherTests(unittest.TestCase):
         stand_in = Mock(signals=Mock(return_value=[1]), parked_due=Mock(return_value=True))
         with patch.object(refresh_hook, 'parked_restart', return_value=stand_in), \
                 patch.object(refresh_hook, 'launch') as launch, self.state.lock(held):
-            refresh_hook.wake_parked(self.state, waits)
+            refresh_hook.wake_parked(self.state, waits, set())
             self.clock = refresh.LIMIT_WAIT_STEP_SECONDS
-            refresh_hook.wake_parked(self.state, waits)
+            refresh_hook.wake_parked(self.state, waits, set())
 
         self.assertEqual((stand_in.parked_due.call_count, launch.call_count), (1, 0))
         self.assertEqual(sorted(path.stem for path in self.state.root.glob(f'{refresh.PARKED}*.json')),
                          [refresh.PARKED + held])
+
+    def test_a_parked_wait_whose_check_fails_holds_up_nothing_else_and_never_ends_the_watcher(self):
+        """맡긴 기다림 하나의 확인이 실패하면 그 기다림만 건너뛴다. 같은 라운드의 다른 기다림, 전환 분배와 1분 점검은 그대로 하고, 처음 보는 형의 오류에도 감시는 끝나지 않는다(끝나면 맡긴 기다림이 다음 턴 끝까지 멈춘다). 오류는 이어지는 동안 이름마다 한 번 남긴다(12-01 2회차 리뷰 W2)."""
+        self.park('a')
+        self.park('b')
+        failing = Mock(signals=Mock(side_effect=itertools.count()),
+                       parked_due=Mock(side_effect=[FileNotFoundError(2, 'replaced'), KeyError('site'), KeyError('site')]))
+        due = Mock(signals=Mock(side_effect=itertools.count()), parked_due=Mock(return_value=True))
+        stand_ins = {'a': failing, 'b': due}
+        with patch.object(refresh_hook, 'parked_restart', lambda state, record: stand_ins[record['session_id']]), \
+                patch.object(refresh_hook, 'SWEEP_SECONDS', refresh.WAIT_STEP_SECONDS), \
+                patch.object(refresh_hook, 'dispatch_switch', return_value=[]) as dispatch, \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[]) as sweeps, \
+                patch.object(refresh_hook, 'launch') as launch:
+            self.watch(4)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertEqual(log, ['watch_error:FileNotFoundError', 'watch_error:KeyError'])
+        self.assertEqual((dispatch.call_count, sweeps.call_count), (4, 4))
+        self.assertEqual([call.args[0] for call in launch.call_args_list], [['--switch-helper', 'b', 'S-b']] * 3)
 
     def test_waits_due_together_get_helpers_two_seconds_apart_before_a_switch_is_dispatched(self):
         """한꺼번에 깰 기다림은 전환 분배처럼 2초 간격으로 띄우고, 새 전환이 오면 분배보다 먼저 띄운다. 한도에 멈춰 전환을 기다리던 세션은 전에도 그 도우미가 몇 초 안에 이어 갔다."""
