@@ -14,8 +14,8 @@ from policy import DEFAULT_POLICY, account_usage, limit_buckets, limit_windows, 
 from switchcore.policy import LONGEST_POLL_SECONDS, poll_interval
 
 
-# 막힌 쉬는 계정은 이 간격으로 다시 읽는다. 관리자가 지출 한도 차단을 풀거나, 창이 리셋 쿠폰 같은 이유로 알려진 초기화보다
-# 먼저 초기화될 수 있다.
+# 막힌 쉬는 계정은 이 간격으로 다시 읽는다. 관리자가 지출 한도 차단을 풀 수 있고, 창은 알려진 초기화보다 먼저 초기화될
+# 수 있다.
 BLOCKED_RECHECK_SECONDS = 1800
 _cache = {}
 
@@ -176,8 +176,9 @@ def poll_delay(accounts, active=None, now=None, *, history=None, policy=DEFAULT_
 
 
 def accounts_to_read(names, accounts, errors, active, preferred, policy, now):
-    """The accounts a usage lookup reads: all of them without a known server account, otherwise the
-    server's account and each other account whose reading can still change the choice.
+    """The accounts whose new reading can change the choice: all of them without a known server
+    account, otherwise the server's account and each other account whose last reading would not
+    decide as well as a new one.
 
     An account blocked by a window or a spending block is read every BLOCKED_RECHECK_SECONDS, and one
     blocked by a window also just after its known reset (poll_delay looks again then). While the
@@ -207,7 +208,7 @@ def reading_waits(account, serving, policy, now):
 
 
 def blocked_by_window(account, policy, now):
-    """Whether windows at the threshold keep the account unavailable until their known future resets."""
+    """Whether some window is at the threshold and every such window has a known future reset."""
     blocking = [window for window in known_windows(account)
                 if not percent_available(window['used_percent'], policy, now)]
     return bool(blocking) and all(window.get('resets_at') and window['resets_at'] > now for window in blocking)

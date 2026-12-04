@@ -439,8 +439,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             unread = set(profiles) - lookup_names
-            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(reading_waits)만 그 값으로 판단한다. 그 밖에는
-            # 판단에 필요해지면 바로 다시 읽는다.
+            # 판단에 필요한데 지난 값을 쓸 수 없는 계정은 아래 repoll이 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
                            if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
