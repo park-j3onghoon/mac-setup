@@ -8,23 +8,27 @@ argument-hint: "[PR URL | 기준 ref] [--full]"
 
 PR 링크가 있으면 `~/.claude/lib/review/prepare.md`의 PR 링크와 클론 절을 수행하고 그 문서의 작업 디렉토리와 diff 파일 경로를 쓴다. 없으면 범위 모드 절에서 기준 ref와 경로를 정한다. 두 경우 모두 아래 순서로 worktree를 준비한다. 먼저 head가 체크아웃된 트리 `{T}`를 찾는다.
 
+`implement`에서 기준·대상 커밋을 받았으면 `{base_ref}`와 `{리뷰 대상}`을 각각 그 SHA로 고정한다. 직접 요청한 리뷰의 `{리뷰 대상}`은 `{head}`다.
+
 ```bash
 git -C {클론} worktree list --porcelain    # "branch refs/heads/{head}" 줄이 든 블록의 "worktree" 줄이 {T}다
 ```
 
 작업 디렉토리나 `teddy/review/{head}` 브랜치가 이미 있으면, `teddy/review/{head}`가 없거나 `git -C {클론} merge-base --is-ancestor teddy/review/{head} {head}`가 참일 때만 지우고 다시 만든다. 작업 디렉토리는 `git -C {클론} worktree remove {작업 디렉토리}`로 지우고, `{T}`가 있으면 `teddy/review/{head}`를 `git -C {T} branch -d teddy/review/{head}`로 지운다. 그 밖의 경우나 remove나 `branch -d`가 거절하면 사용자에게 묻는다.
 
-- `{T}`가 있으면: `git -C {T} status --short`에 나온 미커밋 변경과 untracked 파일은 리뷰에서 빼고 결과에 한 줄로 적는다(다른 세션의 미커밋이 섞일 수 있다). 그다음 `git -C {클론} worktree add -b teddy/review/{head} {작업 디렉토리} {head}`로 리뷰 브랜치를 올린다.
-- `{T}`가 없으면: `git -C {클론} worktree add {작업 디렉토리} {head}`로 head를 바로 올린다.
+- `{T}`가 있으면: `git -C {T} status --short`에 나온 미커밋 변경과 untracked 파일은 리뷰에서 빼고 결과에 한 줄로 적는다(다른 세션의 미커밋이 섞일 수 있다). 그다음 `git -C {클론} worktree add -b teddy/review/{head} {작업 디렉토리} {리뷰 대상}`로 리뷰 브랜치를 올린다.
+- `{T}`가 없으면 직접 요청은 `git -C {클론} worktree add {작업 디렉토리} {head}`, 구현이 넘긴 커밋은 `git -C {클론} worktree add -b teddy/review/{head} {작업 디렉토리} {리뷰 대상}`으로 연다.
 
-PR 모드에서는 worktree를 만든 뒤 받아 온 원격 head와 작업 디렉토리의 HEAD를 비교한다. 원격 head가 앞서 있으면 작업 디렉토리에서 `git merge --ff-only origin/{head}`로 갱신하고, 로컬이 앞서 있으면 로컬 구현 커밋을 보존한다. 서로 갈라졌거나 ff가 실패하면 대상 커밋을 사용자에게 확인한다. 이 확인을 마친 뒤 아래 증분 판정을 하고 diff를 생성한다.
+대상 SHA를 전달받지 않은 PR 리뷰에서는 worktree를 만든 뒤 받아 온 원격 head와 작업 디렉토리의 HEAD를 비교한다. 원격 head가 앞서 있으면 작업 디렉토리에서 `git merge --ff-only origin/{head}`로 갱신하고, 로컬이 앞서 있으면 로컬 구현 커밋을 보존한다. 서로 갈라졌거나 ff가 실패하면 대상 커밋을 사용자에게 확인한다. 이 확인을 마친 뒤 아래 증분 판정을 하고 diff를 생성한다.
 
 증분 판정: 인자에 `--full`이 있거나 사용자가 전체 리뷰를 요청했으면 리뷰 기록과 상관없이 전체 diff를 만든다. 그 밖에는 연결된 계획 파일(`~/.claude/lib/coding/load-rules.md` 5번이 찾는 `plan.md`)과 같은 디렉토리의 `review-log.md`에서 이 head의 마지막 리뷰 항목을 찾는다.
 
 - 끝 커밋이 HEAD의 조상이면 그 커밋을 증분의 시작점으로 넘긴다.
 - 항목이 없거나, 끝 커밋이 HEAD의 조상이 아니면 전체 diff를 만든다.
 
-`~/.claude/lib/review/diff.md`대로 diff를 생성한다. 변경 파일이 0개면 범위를 알리고 리뷰 worktree를 지운다. `{T}`가 있으면 `git -C {T} branch -d teddy/review/{head}`로 리뷰 브랜치도 지운다. 증분이면 전체 리뷰 옵션 `--full`을 안내하고 마친다.
+`implement`가 넘긴 범위에서는 직전 리뷰 끝 커밋이 기준 SHA와 같거나 그 후손이고 동시에 대상 SHA의 조상일 때만 증분 시작으로 쓴다. 그 밖에는 전달받은 기준부터 대상까지 본다.
+
+`~/.claude/lib/review/diff.md`대로 diff를 생성한다. 변경 파일이 0개면 범위를 알리고 리뷰 worktree와 이번에 만든 리뷰 브랜치를 정리한다. 증분이면 `--full`을 안내한다. 연속 작업이면 4단계의 계획 대조·기록·결과 보고로 이동한다. 직전 검증 결과와 미확인 항목을 인계하고 새로 수행한 검증을 구분한다.
 
 `/guard`가 활성화돼 있으면 리뷰 worktree와 이번 작업의 계획 문서 디렉토리를 편집 범위에 포함한다.
 
@@ -70,7 +74,7 @@ git -C {클론} worktree remove {작업 디렉토리}
 git -C {T} branch -d teddy/review/{head}
 ```
 
-커밋을 마쳤고 `{T}`가 없으면 head에서 커밋한 리뷰 worktree를 그대로 두고 그 경로를 알린다.
+`{T}`가 없고 구현이 넘긴 SHA로 리뷰 브랜치를 만들었으면, 수정 커밋이 있을 때 작업 디렉토리에서 `git switch {head}` 후 `git merge --ff-only teddy/review/{head}`로 반영한다. 브랜치가 다른 곳에서 사용 중이거나 ff가 실패하면 확인할 경로와 두 커밋을 알리고 보존한다. 수정을 반영했거나 수정이 없으면 이번에 만든 작업 디렉토리와 리뷰 브랜치를 정리한다. 직접 요청으로 head에서 커밋했으면 그 worktree의 경로를 알린다.
 
 리뷰 기록을 연결된 계획 파일과 같은 디렉토리의 `review-log.md` 끝에 더한다. 끝 커밋은 리뷰 수정 커밋을 head에 반영했으면 그 커밋, 아니면 대상 커밋이다. 계획 파일을 찾지 못했으면 기록할 곳이 없다고 알린다.
 
