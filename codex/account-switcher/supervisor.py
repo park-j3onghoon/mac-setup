@@ -412,8 +412,11 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
                                           f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
-            lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
-                                            runtime.active, state['preferred'], policy, now)
+            if manual > state.get('usage_request_at', 0):
+                lookup_names = set(profiles)
+            else:
+                lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
+                                                runtime.active, state['preferred'], policy, now)
             lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime, lookup_names), manual
             # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
             next_poll = math.inf
@@ -434,8 +437,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             unread = set(profiles) - lookup_names
-            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(막은 창의 초기화 전이거나 지출 한도를 다시 볼
-            # 때가 안 됨)만 그 값으로 판단한다. 그 밖에는 판단에 필요해지면 바로 다시 읽는다.
+            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(reading_waits)만 그 값으로 판단한다. 그 밖에는
+            # 판단에 필요해지면 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
                            if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
