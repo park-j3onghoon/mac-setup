@@ -257,6 +257,7 @@ def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
                       'last_observation': state.load('last_observation'),
+                      'last_plugin_hook': state.load_record('last_plugin_hook'),
                       'halt': state.halt(),
                       'service_settings': state.load('service_settings'),
                       'monitoring': state.load('monitoring')}, indent=2))

@@ -117,6 +117,10 @@ mkdir -p "$HOME/.claude/skills" "$HOME/.claude/lib"
 
 # 규칙 문서·설정·스크립트: 레포에 있는 것을 전부 링크 (파일 추가 시 install.sh 수정 불필요)
 link_file "$(pick_settings claude/settings.json)" "$HOME/.claude/settings.json"
+if [ -x /opt/homebrew/opt/python@3.14/bin/python3.14 ]; then
+  /opt/homebrew/opt/python@3.14/bin/python3.14 "$REPO_DIR/claude/account-switcher/plugin_recovery.py" --install-keybinding ||
+    warn "Claude plugin 자동 복구 키를 등록하지 못했습니다. 기존 keybindings.json을 확인하세요."
+fi
 
 for f in "$REPO_DIR"/claude/*.md "$REPO_DIR"/claude/*.sh; do
   [ -e "$f" ] || continue
