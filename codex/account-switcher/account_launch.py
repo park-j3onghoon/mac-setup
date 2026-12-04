@@ -45,6 +45,8 @@ SECRET_MARKS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
 
 def show_status(settings=DEFAULT_SETTINGS):
     from datetime import datetime
+    from base import read_record
+    from plugin_hooks import LAST_HOOK_REPORT
     from service import LABEL, running, source_revision
     state = load()
     is_running = running(state)
@@ -134,6 +136,14 @@ def show_status(settings=DEFAULT_SETTINGS):
         print(f"Profile registration: {state['registration_error']}")
     if state.get('release_error'):
         print(f"Subscription cleanup failed: {state['release_error']}")
+    hook = read_record(RUNTIME / LAST_HOOK_REPORT)
+    if hook.get('status') in ('missing', 'recovered'):
+        try:
+            observed = datetime.fromtimestamp(hook.get('observed_at')).astimezone().strftime('%m-%d %H:%M:%S %Z')
+        except (OSError, OverflowError, TypeError, ValueError):
+            observed = 'unknown time'
+        print(f"Last PreToolUse observation: {hook.get('plugin')} {hook.get('version')} "
+              f"{hook['status']} (thread {hook.get('thread_id')}, {observed})")
     if state.get('missing_methods'):
         print("Server no longer has these experimental methods; idle checks use thread status only: "
               + ", ".join(state['missing_methods']))

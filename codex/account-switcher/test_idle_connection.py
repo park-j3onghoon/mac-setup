@@ -115,6 +115,35 @@ class ProxyUpgradeTest(unittest.TestCase):
 
 
 class ProxyConnectionTest(unittest.TestCase):
+    def test_plugin_hook_recovery_follows_the_same_conversation_after_reconnect(self):
+        from test_plugin_hooks import hook_notification, install_hooks
+
+        package = self.upstream.parent / 'plugins/cache/fixture-market/fixture-plugin'
+        install_hooks(package / '2.0')
+        client, server = self.connect()
+        thread = {'thread': {'id': 'chat', 'ephemeral': False}}
+        self.exchange(client, server, {'id': 1, 'method': 'thread/start', 'params': {}}, thread)
+        failed = hook_notification(package / '1.0', 'blocked')
+        server.send(json.dumps(failed).encode())
+        self.assertEqual(json.loads(next(client.messages())), failed)
+        self.assertEqual(json.loads(next(client.messages()))['method'], 'warning')
+
+        closed = {'method': 'thread/closed', 'params': {'threadId': 'chat'}}
+        server.send(json.dumps(closed).encode())
+        self.assertEqual(json.loads(next(client.messages())), closed)
+        server.close()
+        self.assert_disconnected(client)
+        client, server = self.connect()
+        self.exchange(client, server, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'chat'}}, thread)
+        self.exchange(client, server, {'id': 3, 'method': 'turn/start', 'params': {
+            'threadId': 'chat', 'input': [{'type': 'text', 'text': 'continue'}]}}, {'turn': {'id': 'new-turn'}})
+        succeeded = hook_notification(package / '2.0', 'completed', turn='new-turn')
+        server.send(json.dumps(succeeded).encode())
+        self.assertEqual(json.loads(next(client.messages())), succeeded)
+        warning = json.loads(next(client.messages()))
+        self.assertEqual(warning['params']['threadId'], 'chat')
+        self.assertIn('2.0', warning['params']['message'])
+
     def test_malformed_handshake_rejects_only_that_connection(self):
         """필수 헤더가 빠진 연결 뒤에도 같은 중계기 주소로 정상 연결을 받는다."""
         with socket.socket(socket.AF_UNIX) as invalid:

@@ -23,6 +23,7 @@ import uuid
 
 from base import (DRAIN_REPORT, RUNTIME, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
                   peer_process, request_usage, save)
+from plugin_hooks import PluginHooks
 from unix_ws import SINGLE_WRITE, UnixWebSocket, prepare_stream, read_handshake, wait_ready
 
 
@@ -46,7 +47,7 @@ WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
 STATUS_TOUCH_SECONDS = 6 * 3600
 SOURCE_REVISION = hashlib.sha256(b''.join(
-    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py', 'base.py')
+    Path(__file__).with_name(name).read_bytes() for name in ('idle.py', 'unix_ws.py', 'base.py', 'plugin_hooks.py')
 )).hexdigest()
 DIFF_HEADER = re.compile(br'^\s*\{\s*"method"\s*:\s*"turn/diff/updated"\s*,\s*"params"\s*:\s*\{'
                          br'\s*"threadId"\s*:\s*"([\w.-]{1,128})"\s*,'
@@ -510,10 +511,11 @@ class Proxy:
     request_limit = 4096
     request_byte_limit = 256 << 20
 
-    def __init__(self, client, upstream, delay, gate, opened=lambda _thread_id: None):
+    def __init__(self, client, upstream, delay, gate, opened=lambda _thread_id: None, plugin_hooks=None):
         self.client, self.upstream = client, upstream
         self.gate = gate
         self.opened = opened
+        self.plugin_hooks = plugin_hooks if plugin_hooks is not None else PluginHooks(gate.parent)
         self.held = deque()
         self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
@@ -656,6 +658,14 @@ class Proxy:
                      params["status"]["type"] == "notLoaded")):
             return
         route = routing(message, side)
+        if side == 'server' and message.get('method') == 'hook/completed' and params.get('turnId'):
+            try:
+                hook = self.plugin_hooks.completion(params.get('run') or {})
+            except OSError:
+                hook = None  # A cache can be replaced again while inspecting the failure.
+            if hook is not None:
+                route['plugin_hook'] = hook
+                route['params']['turnId'] = params['turnId']
         if side == 'server' and 'error' in message:
             request = self.client_requests.get(request_id)
             if request and request[0] == 'thread/backgroundTerminals/list':
@@ -1066,6 +1076,7 @@ class Proxy:
             return
         if method in ('thread/archived', 'thread/deleted') and thread_id:
             self.cancel_thread_requests(thread_id, method)
+            self.plugin_hooks.forget(thread_id)
         if method in ('thread/archived', 'thread/deleted') or (method == 'thread/closed' and thread_id not in self.idle.sleeping):
             self.external_roots.pop(thread_id, None)
             self.explicit_resumes.pop(thread_id, None)
@@ -1185,6 +1196,14 @@ class Proxy:
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
+        if 'plugin_hook' in message and self.owns(thread_id):
+            try:
+                warning = self.plugin_hooks.notice(thread_id, params['turnId'], message['plugin_hook'])
+            except OSError:
+                return  # An unreadable declaration cannot confirm recovery.
+            if warning:
+                self.send('client', json.dumps({'method': 'warning',
+                                                'params': {'threadId': thread_id, 'message': warning}}).encode())
 
     def owns(self, thread_id):
         """이 터미널이 추적하거나 지금 다시 여는(thread/resume 응답 전) 대화다. 재접속 직후에는 부모의 resume 응답보다
@@ -1347,6 +1366,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
               'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0}
     status_kept = threading.Event()
+    plugin_hooks = PluginHooks(Path(upstream).parent)
     def record_status():
         try:
             save(status, endpoint.with_suffix('.json'))
@@ -1392,7 +1412,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
                               connected_at=time.time())
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
-                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE), record_thread).run(owner_exited)
+                Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE), record_thread,
+                      plugin_hooks).run(owner_exited)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass
