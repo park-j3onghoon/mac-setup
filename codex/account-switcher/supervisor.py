@@ -336,7 +336,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             continue
         requested = preference()
         manual = changed_file(RUNTIME / 'usage-request.json').get('requested_at', 0)
-        if manual > state.get('usage_request_at', 0):
+        usage_requested = manual > state.get('usage_request_at', 0)
+        if usage_requested:
             poll_now()
         legacy = changed_file(RUNTIME / 'profile-registration.json')
         for name, profile in profiles.items():
@@ -413,7 +414,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
                                           f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
-            if manual > state.get('usage_request_at', 0):
+            if usage_requested:
                 lookup_names = set(profiles)
             else:
                 lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
