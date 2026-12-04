@@ -247,6 +247,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     lookup, lookup_request, lookup_names = first_usage, 0, (set() if first_usage is None else set(profiles))
     # 한도로 멈춘 대화의 이어하기 점검은 시작 직후와 계정 전환, 초기화 확인, 한도 실패 감지 때만 한다.
     check_limited = True
+    scan_in_progress = False
     saved_content = None
     saved_at = 0
     previous_wall = 0
@@ -444,6 +445,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                         **fresh}
             if lookup_request > state.get('usage_request_at', 0):
                 state['usage_request_at'] = lookup_request
+                # A foreground failure can reach only the terminal proxy after we released the subscription.
+                check_limited = True
                 state['updated_at'] = time.time()
                 save(state)
             reauthentication = sorted({name for name, error in errors.items() if error in LOGIN_UNUSABLE}
@@ -519,8 +522,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     state["switch_count"] = state.get("switch_count", 0) + 1
                     check_limited = True
                 # 한도 실패 뒤의 점검은 그 실패로 시작한 조회가 끝나 지금 계정에 여유가 있는지 본 다음에 한다.
-                if changed and check_limited and lookup is None and usable(state["accounts"][runtime.active]):
-                    check_limited = continuing = runtime.continue_limited() is False
+                if (changed and (check_limited or scan_in_progress) and lookup is None
+                        and usable(state["accounts"][runtime.active])):
+                    more = runtime.continue_limited() is False
+                    # A failure reported mid-scan may belong to a thread already inspected.
+                    if not scan_in_progress:
+                        check_limited = False
+                    scan_in_progress = more
+                    continuing = more or check_limited
                 state["status"] = "ready" if changed else "waiting_for_idle"
                 if changed:
                     retry_switch_at, idle_retry_delay = 0, 2
