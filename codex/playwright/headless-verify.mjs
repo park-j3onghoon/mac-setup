@@ -25,6 +25,13 @@ site.listen(0, '127.0.0.1');
 await once(site, 'listening');
 const origin = 'http://127.0.0.1:' + site.address().port;
 
+async function quitChrome(userDataDir) {
+  const [port, browserPath] = (await fs.readFile(path.join(userDataDir, 'DevToolsActivePort'), 'utf8')).trim().split('\n');
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  await once(socket, 'open');
+  socket.send(JSON.stringify({id: 1, method: 'Browser.close'}));
+}
+
 async function run(check) {
   const server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url)),
     '--headless', '--browser', 'chrome', '--sandbox', '--shared-browser-context', '--user-data-dir', profile,
@@ -63,10 +70,16 @@ try {
   // Use native Chrome's profile and keychain defaults, as the manual login does.
   const signedIn = once(site, 'signed-in', {signal: AbortSignal.timeout(45000)});
   const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    ['--headless', '--no-first-run', '--no-default-browser-check', '--user-data-dir=' + profile, origin + '/sign-in'],
+    ['--headless', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
+      '--user-data-dir=' + profile, origin + '/sign-in'],
     {stdio: 'ignore'});
   const chromeExited = once(chrome, 'exit');
-  try { await signedIn; } finally { chrome.kill(); await chromeExited; }
+  try {
+    await signedIn;
+    // SIGTERM skips Chrome's cookie flush, losing cookies set in the last 30 s; quit as the user does.
+    await quitChrome(profile);
+    await chromeExited;
+  } finally { chrome.kill(); await chromeExited; }
   await run(async connect => {
     const first = await connect(), second = await connect();
     await first('browser_navigate', {url: origin + '/first'});
