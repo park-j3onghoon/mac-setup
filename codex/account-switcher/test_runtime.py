@@ -1601,9 +1601,9 @@ class MonitorTest(unittest.TestCase):
 
     def test_blocked_account_is_read_again_after_30_minutes_and_an_early_reset_moves_to_it(self):
         """창 사용률로 막힌 개인은 알려진 초기화 전이라도 읽은 지 30분이 지나면 다시 읽는다. 예정보다 먼저 초기화돼
-        0%면 100%인 회사에서 개인으로 옮긴다."""
+        0%가 되고 다음 초기화가 늦춰졌으면 100%인 회사에서 개인으로 옮긴다."""
         state = {'preferred': 'personal', 'accounts': {'company': usage(100, 9_999_999, 990),
-                                                       'personal': usage(95, 9_999_999, 1000 - 1800)}}
+                                                       'personal': usage(95, 500_000, 1000 - 1800)}}
 
         reads, switched = self.run_lookups(state, 'company', lambda name, _: 100 if name == 'company' else 0,
                                            until=1010)
