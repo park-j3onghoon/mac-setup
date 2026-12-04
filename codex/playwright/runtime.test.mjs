@@ -10,6 +10,21 @@ import heartbeat from './heartbeat.cjs';
 import {EventEmitter} from 'node:events';
 import {withPageFocus, releasePageFocus} from './focus.mjs';
 import {loadRuntime, installPerformanceAdapter} from './runtime.mjs';
+import {scopeHeadlessTabs} from './headless-tabs.mjs';
+
+test('disconnect closes a tab allocated after session cleanup starts', async () => {
+  const allocation = Promise.withResolvers();
+  let closed = false;
+  const context = {workPages: new Set(), _onPageCreated: () => assert.fail('Late tab exposed'),
+    ensureBrowserContext: async () => ({newPage: () => allocation.promise})};
+  const drain = scopeHeadlessTabs(context, () => assert.fail('Late tab tracked as active'));
+  const opening = context.newTab();
+  const closing = drain();
+  allocation.resolve({isClosed: () => false, close: async () => { closed = true; }});
+  await assert.rejects(opening, /closed/);
+  await closing;
+  assert(closed);
+});
 
 test('focus restoration waits for dialog dismissal without blocking its tool', async () => {
   const page = new EventEmitter();
