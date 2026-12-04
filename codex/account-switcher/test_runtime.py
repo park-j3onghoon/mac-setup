@@ -127,6 +127,8 @@ class StateTest(unittest.TestCase):
         now, later = 100_000, 900_000
         spend_blocked = snapshot({"rateLimits": {"spendControlReached": True, "primary": {
             "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
+        usage_blocked = snapshot({"ordinaryUsageAllowed": False, "rateLimits": {"primary": {
+            "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
         failed = {"company": "Timeout"}
         cases = (
             ("no server account", None, {"company": usage(85, later, now), "personal": usage(10, later, now - 100)}, {},
@@ -148,6 +150,8 @@ class StateTest(unittest.TestCase):
              {"company": usage(50, later, now - 100), "personal": usage(10, later, now)}, {}, {"company", "personal"}),
             ("spending block rechecked after 30 minutes", "personal",
              {"company": record(None, spend_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
+            ("ordinary usage block rechecked after 30 minutes", "personal",
+             {"company": record(None, usage_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
         )
         for name, active, accounts, errors, expected in cases:
             with self.subTest(name):
@@ -1608,7 +1612,7 @@ class MonitorTest(unittest.TestCase):
         reads, switched = self.run_lookups(state, 'company', lambda name, _: 100 if name == 'company' else 0,
                                            until=1010)
 
-        self.assertEqual(reads[0], (1000, ['company', 'personal']))
+        self.assertEqual(reads, [(1000, ['company', 'personal'])])
         self.assertEqual(switched, ['personal'])
 
     def test_usage_request_reads_every_account(self):
@@ -1619,7 +1623,7 @@ class MonitorTest(unittest.TestCase):
         reads, switched = self.run_lookups(state, 'company', lambda name, _: 100 if name == 'company' else 0,
                                            until=1010, requested_at=1004)
 
-        self.assertEqual(reads[:2], [(1000, ['company']), (1004, ['company', 'personal'])])
+        self.assertEqual(reads, [(1000, ['company']), (1004, ['company', 'personal'])])
         self.assertEqual(switched, ['personal'])
 
     def test_failed_candidate_check_backs_off_for_that_version(self):
