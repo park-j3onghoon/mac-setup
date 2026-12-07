@@ -6,6 +6,7 @@ import errno
 import hashlib
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -14,12 +15,9 @@ import select
 import signal
 import socket
 import struct
-import subprocess
 import sys
-import tempfile
 import threading
 import time
-import uuid
 
 from base import (DRAIN_REPORT, RUNTIME, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
                   needs_account_check, peer_process, request_usage, save)
@@ -43,6 +41,9 @@ MODEL_REQUESTS = {"turn/start", "review/start", "thread/queue/start", "thread/co
                   "thread/prediction/request", "thread/guardianReview", "thread/realtime/start"}
 # 감독의 전환 표시가 사라졌는지 붙잡은 메시지가 있는 동안 다시 보는 간격(초).
 SWITCH_CHECK_SECONDS = .05
+# 주 루프가 할 일이 남은 동안 다시 보는 간격(초): 깨울 대화가 남아 있는 동안과, 유휴 점검 한 번을 시작한 뒤 다음
+# 점검을 시작할 때까지. 쉼 기준이 0초여도 바쁜 대화를 쉬지 않고 다시 묻지 않는다.
+RECHECK_SECONDS = 1
 WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
 STATUS_TOUCH_SECONDS = 6 * 3600
@@ -219,6 +220,10 @@ class IdleThreads:
         if len(self.due) > 2 * len(self.scheduled) + 32:
             self.due = [(*entry, key) for key, entry in self.scheduled.items()]
             heapq.heapify(self.due)
+
+    def next_due(self):
+        """candidates()가 다음에 꺼낼 예약 시각. 지워진 예약일 수도 있어 그 시각에 꺼낼 대화가 없을 수 있다."""
+        return self.due[0][0] if self.due else math.inf
 
     def candidates(self, now):
         while self.due and self.due[0][0] <= now:
@@ -506,10 +511,16 @@ class Proxy:
         self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
         # 수신 스레드 둘과 주 루프는 프록시 상태(붙잡은 메시지, 응답 대기, 유휴 추적 등)를 이 잠금 아래에서만 읽고 쓴다.
-        # 수신 스레드는 메시지를 잠금 아래에서 바로 전달하고, 주 루프는 events로 깨어 1초 점검, 내부 응답, 붙잡은
-        # 메시지를 맡는다.
+        # 수신 스레드는 메시지를 잠금 아래에서 바로 전달하고, 주 루프는 maintenance_due()가 정한 시각까지 잠들었다가
+        # 그 시각이나 request_maintenance()에 깨어 내부 응답, 예약한 점검, 붙잡은 메시지를 맡는다.
         self.state_lock = threading.Lock()
-        self.events = queue.SimpleQueue()
+        # run()이 만드는 연결 한 쌍의 보내는 쪽. 한 바이트를 쓰면 주 루프가 깬다.
+        self.bell = None
+        # 주 루프가 다음에 깨기로 한 시각(time.monotonic).
+        self.planned_maintenance = 0
+        self.reader_ended = False
+        # 유휴 점검(inspect_threads)을 새로 시작해도 되는 가장 이른 시각.
+        self.next_inspection = 0
         self.failure = None
         self.pending = {}
         self.client_requests = {}
@@ -542,7 +553,7 @@ class Proxy:
         self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision, held_changed)
         self.initialized = False
         self.drain_reported = False
-        self.prefix = "idle-" + uuid.uuid4().hex + "-"
+        self.prefix = "idle-" + os.urandom(16).hex() + "-"
         self.serial = 0
         self.checks = None
         self.check_id = None
@@ -588,7 +599,8 @@ class Proxy:
         except (OSError, EOFError, ValueError):
             pass
         finally:
-            self.events.put(side)
+            self.reader_ended = True
+            self.request_maintenance()
 
     def receive(self, side, payload):
         if side == 'server' and len(payload) >= 65536:
@@ -628,7 +640,8 @@ class Proxy:
                 elif target is not None:
                     target.put_nowait(message)
                     self.next_wake_check = 0
-                    self.events.put('maintenance')
+                # 주 루프가 이 응답을 처리하거나, 끝난 unsubscribe 뒤에 미뤄 둔 입력을 보낸다.
+                self.request_maintenance()
                 return
             params = message.get("params") or {}
             thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
@@ -676,6 +689,8 @@ class Proxy:
                 self.forward_server(route, payload)
             if self.wakeups:
                 self.inspect_idle()
+            if self.maintenance_due() < self.planned_maintenance:
+                self.request_maintenance()
         except Exception as error:
             self.failure = error
             self.close()
@@ -704,10 +719,12 @@ class Proxy:
             route['result']['thread'] = {'id': reply[2].decode()}
         return route
 
-    def run(self, finished=None):
+    def run(self, stop=None):
+        """수신 스레드 하나가 끝나거나 stop(serve()의 kqueue)을 읽을 수 있게 될 때까지 두 연결을 중계한다."""
         writers, readers = [], []
-        next_check = time.monotonic() + 1
-        next_finish_check = 0
+        ringing, self.bell = socket.socketpair()
+        self.bell.setblocking(False)
+        watched = [ringing] if stop is None else [ringing, stop]
         try:
             try:
                 for side, transport in (('client', self.client), ('server', self.upstream)):
@@ -723,38 +740,32 @@ class Proxy:
             except RuntimeError as error:
                 raise OSError('Could not start proxy workers') from error
             while True:
-                if finished is not None and time.monotonic() >= next_finish_check:
-                    if finished():
-                        break
-                    next_finish_check = time.monotonic() + 1
                 with self.state_lock:
                     if self.held:
                         self.release_held()
-                    holding = bool(self.held)
-                    wake_at = min(next_check, self.next_wake_check or next_check)
-                timeout = max(0, wake_at - time.monotonic())
-                try:
-                    event = self.events.get(timeout=min(timeout, SWITCH_CHECK_SECONDS) if holding else timeout)
-                except queue.Empty:
-                    if time.monotonic() >= wake_at:
-                        with self.state_lock:
-                            self.inspect_idle()
-                        next_check = time.monotonic() + 1
-                    continue
-                if event == 'maintenance':
+                    due = self.maintenance_due()
+                    wake_at = min(due, time.monotonic() + SWITCH_CHECK_SECONDS) if self.held else due
+                    self.planned_maintenance = wake_at
+                timeout = None if wake_at == math.inf else max(0, wake_at - time.monotonic())
+                ready = wait_ready(watched, timeout=timeout)
+                if stop in ready:
+                    break
+                if ringing in ready:
+                    ringing.recv(4096)
+                if self.reader_ended:
+                    # A reader ended: the peer closed, or forwarding failed and closed both connections.
+                    if self.failure is not None:
+                        raise self.failure
+                    if not self.stopped.is_set():
+                        deadline = time.monotonic() + 2
+                        for outgoing in self.writers.values():
+                            with outgoing.all_tasks_done:
+                                outgoing.all_tasks_done.wait_for(lambda: not outgoing.unfinished_tasks,
+                                    timeout=max(0, deadline - time.monotonic()))
+                    break
+                if ringing in ready or time.monotonic() >= due:
                     with self.state_lock:
                         self.inspect_idle()
-                    continue
-                # A reader ended: the peer closed, or forwarding failed and closed both connections.
-                if self.failure is not None:
-                    raise self.failure
-                if not self.stopped.is_set():
-                    deadline = time.monotonic() + 2
-                    for outgoing in self.writers.values():
-                        with outgoing.all_tasks_done:
-                            outgoing.all_tasks_done.wait_for(lambda: not outgoing.unfinished_tasks,
-                                timeout=max(0, deadline - time.monotonic()))
-                break
         finally:
             try:
                 with self.state_lock:
@@ -767,6 +778,17 @@ class Proxy:
                 outgoing.put((None, None))
             for writer in writers:
                 writer.join(timeout=2)
+            ringing.close()
+            self.bell.close()
+
+    def request_maintenance(self):
+        """주 루프를 깨워 다음 점검 시각을 다시 정하고 inspect_idle()을 부르게 한다. run() 밖에서는 할 일이 없다."""
+        if self.bell is None:
+            return
+        try:
+            self.bell.send(b'\0')
+        except OSError:
+            pass  # 앞선 깨움이 아직 남아 버퍼가 찼거나(BlockingIOError) run()이 끝나 닫혔다.
 
     def send(self, side, payload):
         transport = self.upstream if side == 'server' else self.client
@@ -805,6 +827,23 @@ class Proxy:
         except (OSError, EOFError, ValueError):
             self.close()
 
+    def maintenance_due(self):
+        """inspect_idle()에 할 일이 생기는 가장 이른 time.monotonic() 시각. 정해진 일이 없으면 math.inf다."""
+        due = list(self.explicit_resumes.values())
+        for owner, deadline in self.unsubscribe_waiters.items():
+            due.append(deadline if self.unsubscribing(owner) else 0)
+        if self.wakeups or self.wake_requests:
+            # 깨울 대화는 다른 resume이나 unsubscribe가 끝나기를 기다릴 수 있어 남아 있는 동안 다시 본다.
+            due.append(0 if self.wake_dirty else time.monotonic() + RECHECK_SECONDS)
+            if self.next_wake_check:
+                due.append(self.next_wake_check)
+        if self.check_id is not None:
+            due.append(self.check_deadline)
+        elif self.checks is None and self.initialized:
+            discoveries = [0 if retry_at is None else retry_at for retry_at in self.discoveries.values()]
+            due.append(max(self.next_inspection, min([self.idle.next_due(), *discoveries])))
+        return min(due, default=math.inf)
+
     def inspect_idle(self):
         now = time.monotonic()
         # An explicit resume belongs to the TUI. Its real response resolves it; after a
@@ -825,6 +864,7 @@ class Proxy:
             if not self.initialized:
                 return
             self.checks = self.inspect_threads(now)
+            self.next_inspection = now + RECHECK_SECONDS
         result = None
         if self.check_id is not None:
             try:
@@ -1022,7 +1062,7 @@ class Proxy:
             self.held_since = time.monotonic()
             self.held.append((message, payload))
             # 주 루프가 표시를 SWITCH_CHECK_SECONDS마다 다시 보도록 깨운다.
-            self.events.put('maintenance')
+            self.request_maintenance()
         else:
             self.forward_client(message, payload)
 
@@ -1320,6 +1360,10 @@ def keep_status_file(path, stop):
 
 
 def start_proxy(upstream, delay):
+    # 실행기 쪽에서만 쓰는 두 모듈이다. 중계기 프로세스가 불러오면 tempfile이 끌어오는 shutil, random, bz2, lzma와 함께
+    # 중계기마다 RSS 1.2MiB를 더 차지한다(12-07 측정, 3.10).
+    import subprocess
+    import tempfile
     directory = Path(tempfile.mkdtemp(prefix="codex-idle-"))
     if len(os.fsencode(directory / 'tui.sock')) >= 104:
         directory.rmdir()
@@ -1331,9 +1375,11 @@ def start_proxy(upstream, delay):
     try:
         # macOS malloc otherwise keeps freed large blocks dirty for the proxy's whole life, 2 to 5 times
         # each large message it relayed (measured 2026-12-01).
+        # 모듈로 띄워 실행기가 idle을 import하며 만든 바이트코드로 시작한다. 스크립트로 띄우면 idle.py를 매번 컴파일하고
+        # 그 메모리(RSS 약 5MiB, 12-07 측정, 3.10)가 중계기가 사는 동안 남는다.
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), str(upstream), str(endpoint), str(delay),
-             str(os.getpid()), str(write_fd)], pass_fds=(write_fd,),
+            [sys.executable, '-m', 'idle', str(upstream), str(endpoint), str(delay), str(os.getpid()), str(write_fd)],
+            pass_fds=(write_fd,), cwd=Path(__file__).resolve().parent,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, env=dict(os.environ, MallocSpaceEfficient='1'),
         )
@@ -1363,17 +1409,18 @@ def start_proxy(upstream, delay):
             os.close(write_fd)
 
 
-def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=lambda: False):
+def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
     endpoint = Path(endpoint)
     listener = socket.socket(socket.AF_UNIX)
-    owner = select.kqueue()
-    owner_finished = False
+    # 터미널(owner_pid)이 끝나거나 SIGTERM, SIGHUP이 오면 읽을 수 있게 되고, 그러면 중계기가 끝난다.
+    stop = select.kqueue()
+    stopping = False
     identity = None
     def finished():
-        nonlocal owner_finished
-        if not owner_finished:
-            owner_finished = bool(owner.control([], 1, 0))
-        return owner_finished or stop_requested()
+        nonlocal stopping
+        if not stopping:
+            stopping = bool(stop.control([], 1, 0))
+        return stopping
     # held_threads는 이 터미널이 붙잡은 대화다. 처음부터 빈 목록으로 두어 목록을 알리지 않는 옛 중계기와 구별되게 하고,
     # 서버에 다시 붙는 동안에도 직전 목록을 둔다(비우면 그사이 실행 중인 턴이 터미널 없는 턴으로 보인다).
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
@@ -1395,9 +1442,11 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
             record_status()
     try:
         # Kernel registration follows this process incarnation, even after reparenting/PID reuse.
-        owner.control([select.kevent(owner_pid, filter=select.KQ_FILTER_PROC,
-                                     flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                     fflags=select.KQ_NOTE_EXIT)], 0, 0)
+        # 신호는 main()이 무시로 둬도 kqueue에 기록된다(kqueue(2) EVFILT_SIGNAL).
+        stop.control([select.kevent(owner_pid, filter=select.KQ_FILTER_PROC,
+                                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT),
+                      *(select.kevent(number, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)
+                        for number in (signal.SIGTERM, signal.SIGHUP))], 0, 0)
         listener.bind(str(endpoint))
         info = endpoint.stat()
         identity = (info.st_dev, info.st_ino)
@@ -1410,8 +1459,11 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
             os.write(ready_fd, b'1')
             os.close(ready_fd)
             ready_fd = None
+        # 연결이 기다린다고 알린 뒤에만 accept하므로 이 시간은 그사이 연결이 사라진 드문 경우의 상한이다.
         listener.settimeout(1)
         while not finished():
+            if listener not in wait_ready([listener, stop]):
+                continue
             try:
                 connection, _ = listener.accept()
             except socket.timeout:
@@ -1424,14 +1476,14 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
                 continue
             server = None
             try:
-                client = ClientSocket(connection, owner)
-                server = UnixWebSocket(upstream, owner_watch=owner)
+                client = ClientSocket(connection, stop)
+                server = UnixWebSocket(upstream, owner_watch=stop)
                 status.update(connected=True, connections=status['connections'] + 1,
                               connected_at=time.time())
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
                 Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE), record_thread,
-                      plugin_hooks, record_held_threads).run(finished)
+                      plugin_hooks, record_held_threads).run(stop)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass
@@ -1445,7 +1497,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
         status_kept.set()
         if ready_fd is not None:
             os.close(ready_fd)
-        owner.close()
+        stop.close()
         listener.close()
         if identity is not None:
             try:
@@ -1464,14 +1516,13 @@ def main(arguments):
     # drain 보고가 쓰는 ctypes(base.process_start)를 지금 불러 두지 않으면 그 뒤 첫 보고의 import가 실패해 중계기가
     # 끝나고 터미널 소켓이 지워진다. 중계기마다 0.3~0.6MiB와 3~4ms가 든다(12-01 측정, 3.10·3.14).
     import ctypes  # noqa: F401
-    # 로그아웃과 재시작은 SIGTERM이나 SIGHUP을 보낸다. 처리기는 요청만 남기고, serve()와 Proxy.run()이 1초마다 보는
-    # 점검에서 그 요청을 보고 소켓 폴더를 지우며 끝난다. 처리기가 예외를 내면 CPython이 처리기를 부르는 바이트코드
-    # 사이, 곧 queue의 Condition.__enter__가 잠금을 잡은 직후를 끊어 그 잠금이 잡힌 채 남고 중계기가 멈췄다.
-    requests = []
+    # 로그아웃과 재시작은 SIGTERM이나 SIGHUP을 보낸다. 두 신호는 무시로 두고 serve()의 kqueue가 받아 소켓 폴더를 지우며
+    # 끝난다. Python 처리기는 두지 않는다: 처리기가 예외를 내면 CPython이 처리기를 부르는 바이트코드 사이, 곧 queue의
+    # Condition.__enter__가 잠금을 잡은 직후를 끊어 그 잠금이 잡힌 채 남고 중계기가 멈췄다.
     for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda *_: requests.append(True))
+        signal.signal(number, signal.SIG_IGN)
     serve(arguments[0], arguments[1], float(arguments[2]), int(arguments[3]),
-          int(arguments[4]) if len(arguments) > 4 else None, stop_requested=lambda: bool(requests))
+          int(arguments[4]) if len(arguments) > 4 else None)
 
 
 if __name__ == "__main__":

@@ -164,6 +164,20 @@ class StateTest(unittest.TestCase):
                                           {}, "personal", "company", DEFAULT_POLICY, now + 1800),
                          {"company", "personal"})
 
+    def test_save_names_its_temporary_file_so_the_supervisor_can_remove_it(self):
+        """save()가 쓰는 도중 프로세스가 끝나 남은 임시 파일은 감독이 그 pid로 알아보고 지울 수 있는 이름이다."""
+        names = []
+        original = os.replace
+
+        def replace(source, target):
+            names.append(Path(source).name)
+            original(source, target)
+
+        with tempfile.TemporaryDirectory() as directory, patch('base.os.replace', side_effect=replace):
+            save({'pid': 1}, Path(directory) / 'tui.json')
+
+        self.assertEqual(supervisor.SAVE_TEMPORARY.fullmatch(names[0])['pid'], str(os.getpid()))
+
     def test_only_metadata_is_written_with_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
