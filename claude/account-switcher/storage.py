@@ -168,6 +168,10 @@ class State:
     def prune_handoffs(self, registry):
         active_ids, active_pids = None, set()
         cutoff = time.time() - 7 * 86400
+
+        def ended(receipt):
+            return ((not receipt.get('session_id') or receipt['session_id'] not in active_ids)
+                    and (not receipt.get('pid') or receipt['pid'] not in active_pids))
         for path in self.root.glob('handoff-*.json'):
             key = path.stem.removeprefix('handoff-')
             if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
@@ -186,11 +190,13 @@ class State:
                             return
                         active_ids.add(session.get('sessionId'))
                         active_pids.add(session.get('pid'))
+                # Its helpers' locks only for a receipt to remove: taking each makes and removes its file here,
+                # which wakes the watcher and the service, and a long-lived session's receipt was locked to be
+                # kept at every sweep (12-07 round-3 review W6).
+                if not ended(read_json(path)):
+                    continue
                 with self.lock('restart-' + key), self.lock('restart-resume-' + key):
-                    receipt = read_json(path)
-                    if ((not receipt.get('session_id') or receipt['session_id'] not in active_ids)
-                            and (not receipt.get('pid') or receipt['pid'] not in active_pids)
-                            and path.stat().st_mtime < cutoff):
+                    if ended(read_json(path)) and path.stat().st_mtime < cutoff:
                         path.unlink()
             except (OSError, ValueError, SwitcherError):
                 continue

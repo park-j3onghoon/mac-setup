@@ -301,7 +301,7 @@ def watch_switches(state):
     waits, also while every session idles and no turn ends, until a newer watcher claims the watch. A failed
     step or parked wait is logged once while it keeps failing and tried again on the next wake; it holds up none
     of the others, and no error ends the watcher, without which parked waits wait for the next turn end (12-01
-    round-2 review W2)."""
+    round-2 review W2). After a round where one failed, the watcher rests WAIT_STEP_SECONDS before the next."""
     with ExitStack() as watch:
         take_watch(state, watch)
         listener = watch.enter_context(reap_listener(state.root))
@@ -315,19 +315,31 @@ def watch_switches(state):
             # Parked waits first: a session stopped at a limit waits for a switch there, and its helper
             # noticed the switch within seconds while the dispatch of the others takes 2 seconds a session.
             helpers += wake_parked(state, waits, failed)
+            # The minute's sweep and the time of the next do not hang on the dispatch: while a dispatch kept
+            # failing, due stayed past, the wait below returned at once and no sweep ran (12-07 round-3
+            # review W6: 15600 rounds in 5 s).
+            sweeping = time.monotonic() >= due
+            if sweeping:
+                due = time.monotonic() + SWEEP_SECONDS
             try:
                 helpers += dispatch_switch(state)
-                if time.monotonic() >= due:
-                    due = time.monotonic() + SWEEP_SECONDS
-                    with state.lock('sweep'):
-                        helpers += sweep(state)
-            except LockBusy:
-                pass  # a sweep that could not take the watch runs now
             except Exception as error:
                 failed.add(type(error).__name__)
+            if sweeping:
+                try:
+                    with state.lock('sweep'):
+                        helpers += sweep(state)
+                except LockBusy:
+                    pass  # a sweep that could not take the watch runs now
+                except Exception as error:
+                    failed.add(type(error).__name__)
             for name in sorted(failed - logged):
                 record_outcome(state, 'watch', f'watch_error:{name}')
             logged = failed
+            if failed:
+                # Here even when the folder changed: a failed save makes and removes its temporary file in it,
+                # which alone would start the next round, and the step that failed, at once.
+                time.sleep(WAIT_STEP_SECONDS)
             wake = min(due, time.monotonic() + WAIT_STEP_SECONDS) if waits else due
             wait(max(0, wake - time.monotonic()))
 
