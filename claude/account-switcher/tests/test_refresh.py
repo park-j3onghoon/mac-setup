@@ -16,6 +16,7 @@ from refresh import (CONTINUE_PROMPT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECO
 import refresh
 from storage import State
 from switchcore.cmux import CmuxTerminal
+from switchcore.terminal import TerminalUnavailable
 
 RULE = '─' * 40
 SWITCHED_AT = 2_000_000_000.0
@@ -378,6 +379,43 @@ class FakeTerminal:
         self.shown = with_input(self.shown, keys)
 
 
+class DrawingTerminal:
+    """Claude Code's input box behind a terminal as the review of 12-01 round 2 modelled it: keys change box at once,
+    a look shows what render(terminal) draws (None: no input box), Enter is refused until refuse_until, and
+    user_keys[n] are keys the user types right after the n-th look."""
+
+    def __init__(self, clock, render=None, refuse_until=0, user_keys=None):
+        self.clock, self.box, self.submitted, self.looks = clock, '', [], 0
+        self.render = render or (lambda terminal: terminal.box)
+        self.refuse_until, self.user_keys = refuse_until, dict(user_keys or {})
+        self.changed_at = clock()
+
+    def pane_in(self, environment):
+        return None
+
+    def read_screen(self, pane, lines):
+        self.looks += 1
+        shown = self.render(self)
+        self.box += self.user_keys.pop(self.looks, '')
+        if shown is None:
+            return '⏺ 작업을 마쳤습니다.\n\n  /restart   Restart Claude Code and keep this session'
+        return screen(f'❯ {shown}' if shown else '❯')
+
+    def type_keys(self, pane, keys):
+        for key in keys:
+            self.box = self.box[:-1] if key == refresh.BACKSPACE else self.box + key
+        self.changed_at = self.clock()
+
+    def press_enter(self, pane):
+        if self.clock() < self.refuse_until:
+            raise TerminalUnavailable('cmux send-key failed: status=1')
+        self.submitted.append(self.box)
+        self.box = ''
+
+    def submit(self, pane, text):
+        raise AssertionError('a slash command is not pasted')
+
+
 def deferred_continue_fixture(root):
     """A session restarted in SURFACE for the switch at SWITCHED_AT whose helper could not type the continue
     of the tool turn the restart cut (tool_call() 't0') within two minutes, as its receipt records it."""
@@ -476,6 +514,86 @@ class InputReadyTests(unittest.TestCase):
 
                 self.assertEqual((result, refresh.input_text(runner.screen_text), runner.sent), (outcome, left, []))
                 self.assertEqual(fixture.started_at(), SWITCHED_AT - 600)
+
+    def typing(self, **options):
+        """A helper and the DrawingTerminal of its session, sharing one clock."""
+        clock = Clock(SWITCHED_AT)
+        terminal = DrawingTerminal(clock, **options)
+        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE, terminal, runner=None, sleep=clock.sleep,
+                              clock=clock)
+        return restart, terminal
+
+    def test_a_command_is_entered_once_claude_code_has_drawn_all_of_it(self):
+        """명령을 넣은 뒤 첫 화면이 입력창 없이 그려지거나(S1) 명령 앞부분만 그려져도(S4) 다 그려질 때까지 다시 보고 Enter를 누른다(12-01 2회차 리뷰 S1, S4: 그 화면 한 번에 Enter 없이 끝나 /restart가 입력창에 남았다)."""
+        for case, frame in (('S1', None), ('S4', '/res')):
+            with self.subTest(case):
+                first = []
+
+                def render(terminal):
+                    if terminal.box and not first:
+                        first.append(frame)
+                        return frame
+                    return terminal.box
+
+                restart, terminal = self.typing(render=render)
+
+                typed = restart.type('/restart')
+
+                self.assertEqual((typed, terminal.submitted, terminal.box), (True, ['/restart'], ''))
+
+    def test_a_command_claude_code_draws_too_late_is_taken_back(self):
+        """Claude Code가 DRAW_SECONDS(3초) 안에 명령을 그리지 못하면 Enter 없이 명령 길이만큼 지워, 늦게 그려질 명령까지 거둔다(12-01 2회차 리뷰 S2: 3.5초 뒤 그려진 /restart가 남았다)."""
+        restart, terminal = self.typing(render=lambda t: t.box if t.clock() - t.changed_at >= 3.5 else '')
+
+        typed = restart.type('/restart')
+
+        self.assertEqual((typed, restart.last_failure, terminal.box, terminal.submitted), (False, 'input_slow', '', []))
+
+    def test_a_command_whose_enter_the_terminal_keeps_refusing_is_taken_back(self):
+        """cmux가 Enter를 RETRY_SECONDS(30초) 넘게 거절하면 명령을 지운 뒤 거절 오류를 낸다(12-01 2회차 리뷰 S3: 오류로 끝난 helper가 /restart를 남겼다)."""
+        restart, terminal = self.typing(refuse_until=SWITCHED_AT + 40)
+
+        with self.assertRaises(TerminalUnavailable):
+            restart.type('/restart')
+
+        self.assertEqual((terminal.box, terminal.submitted), ('', []))
+
+    def test_enter_is_pressed_again_only_while_the_box_still_shows_exactly_the_command(self):
+        """Enter가 거절된 사이 사용자가 명령 뒤에 글자를 치면 다시 누르지 않는다. /restartx는 모델로 가지 않는 모르는 명령이라 그대로 두고 결과에 남긴다."""
+        restart, terminal = self.typing(refuse_until=SWITCHED_AT + 1, user_keys={2: 'x'})
+
+        typed = restart.type('/restart')
+
+        self.assertEqual((typed, restart.last_failure, terminal.box, terminal.submitted),
+                         (False, 'input_mixed', '/restartx', []))
+
+    def test_the_take_back_looks_again_right_before_deleting(self):
+        """명령 앞에 사용자 글자(ab)가 붙으면 명령만 지우는데, 지우기 직전에 다시 본다. 그 사이 명령 뒤에 친 글자(c)가 보이면 지우지 않고, 다시 본 뒤에 친 글자는 지우기가 대신 지울 수 있어 결과에 input_touched로 남긴다(12-01 2회차 리뷰 S5: c를 지우고 ab/를 남겼다)."""
+        for look, failure, left in ((2, 'input_mixed', 'ab/restartc'), (3, 'input_touched', 'ab/')):
+            with self.subTest(look=look):
+                def render(terminal):
+                    if terminal.box == '/restart':
+                        terminal.box = 'ab/restart'
+                    return terminal.box
+
+                restart, terminal = self.typing(render=render, user_keys={look: 'c'})
+
+                typed = restart.type('/restart')
+
+                self.assertEqual((typed, restart.last_failure, terminal.box), (False, failure, left))
+
+    def test_keys_cmux_holds_for_a_terminal_not_started_yet_are_taken_back_behind_them(self):
+        """cmux 0.64.22는 아직 시작하지 않은 터미널의 입력을 쌓아 두고(queued) 시작하면 순서대로 보낸다. 그 뒤에 같은 수의 지우기를 쌓아 명령을 거두고 Enter는 누르지 않는다."""
+        runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
+                                  Mock(returncode=0, stdout='{"queued":true}'),
+                                  Mock(returncode=0, stdout='{"queued":true}')])
+        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE,
+                              CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
+
+        typed = restart.type('/restart')
+
+        keys = [typed_keys(call.args[0]) for call in runner.call_args_list[1:]]
+        self.assertEqual((typed, restart.last_failure, keys), (False, 'input_queued', ['/restart', refresh.BACKSPACE * 8]))
 
     def test_draft_typed_after_the_ready_check_is_left_alone(self):
         """준비 확인 뒤에 사용자가 초안을 쓰기 시작하면 마지막 화면 확인에서 멈추고 아무것도 넣지 않는다."""

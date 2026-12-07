@@ -305,6 +305,16 @@ def input_text(screen):
     return None
 
 
+def before_command(box, command, drawn):
+    """What deleting command's keys leaves of the input box: the keys in front of the command when the box ends with
+    it, or nothing when, not drawn whole yet, it holds only its start. None when neither."""
+    if box is None:
+        return None
+    if box.endswith(command):
+        return box.removesuffix(command)
+    return '' if not drawn and command.startswith(box) else None
+
+
 def asks_about_background_work(screen):
     """True while the `/exit` question about background work ends the screen with its 「Enter to confirm」
     hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」. Its title
@@ -1635,39 +1645,91 @@ class SelfRestart:
     def enter_command(self, command):
         """Type a slash command without Enter, then press Enter only when the input box shows exactly the
         command (11-19 check 9: a draft typed after the last look went to the model with the command in
-        one paste). Keys the user typed meanwhile in front of the command are left with the command deleted
-        again; anything else stays as it is. A key typed after this look still joins the command, but
-        Claude Code 2.1.333 keeps an unknown command away from the model when its name matches
-        `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (`M7e`), and a space only adds arguments."""
-        unconfirmed = None
+        one paste). While Claude Code draws no input box or only the start of the command, look again for up to
+        DRAW_SECONDS. Every way out without Enter takes the command back (take_back()). A key typed after the
+        last look still joins the command, but Claude Code 2.1.333-2.1.337 keeps an unknown command away from the
+        model when its name matches `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (2.1.337 `m8e`), and a space only adds
+        arguments."""
         try:
-            self.terminal.type_keys(self.pane, command)
+            queued = self.terminal.type_keys(self.pane, command)
         except TerminalUnavailable:
             raise  # typed nothing: type() tries again
         except OSError as error:
-            unconfirmed = error  # the screen tells whether the keys went in
-        shown = self.drawn_input('')
-        if unconfirmed and not shown:
-            raise unconfirmed
-        if shown == command:
-            self.retry(lambda: self.terminal.press_enter(self.pane))
-            return True
-        self.last_failure = 'input_mixed'
-        if shown is not None and shown.endswith(command):
+            unconfirmed, queued = error, False  # the screen tells whether the keys went in
+        else:
+            unconfirmed = None
+        if queued:
+            # The terminal sends held keys in order once its pane starts, so backspaces held behind them cancel them.
             self.terminal.type_keys(self.pane, BACKSPACE * len(command))
-            if self.drawn_input(shown) == shown.removesuffix(command):
-                self.last_failure = 'input_changed'
+            self.last_failure = 'input_queued'
+            return False
+        shown = self.drawn_input('', command)
+        if shown != command:
+            self.take_back(command, shown, drawn=False)
+            if unconfirmed and not shown:
+                raise unconfirmed
+            return False
+        try:
+            shown = self.press_enter_on(command)
+        except OSError:
+            self.take_back(command, command, drawn=True)
+            raise
+        if shown is None:
+            return True
+        self.take_back(command, shown, drawn=True)
         return False
 
-    def drawn_input(self, before):
-        """The input box's text once Claude Code draws it differently from before, or as it stands after
-        DRAW_SECONDS; None when no input box shows."""
+    def press_enter_on(self, command):
+        """Press Enter on command, which the input box was just seen to show exactly; after a refusal press again, for
+        RETRY_SECONDS, once a new look finds the box still showing exactly command. None once a press went through,
+        else the box that look found."""
+        first = True
+
+        def press():
+            nonlocal first
+            shown = command if first else self.read_input()
+            first = False
+            if shown != command:
+                return shown
+            self.terminal.press_enter(self.pane)
+            return None
+
+        return self.retry(press)
+
+    def take_back(self, command, shown, *, drawn):
+        """Delete command's keys when one more look right before leaves the same keys in front of it as shown, the box
+        at the last look: a box that changed between the two has a key the user is typing, and stays as it is like a
+        box with keys after the command or no box. last_failure tells what is left: the keys from before the command
+        (input_changed), nothing after a draw too late (input_slow), the box as it was (input_mixed, input_hidden),
+        or less than the keys from before, a key typed after that look deleted in the command's place
+        (input_touched)."""
+        kept = before_command(shown, command, drawn)
+        if kept is None or before_command(self.retry(self.read_input), command, drawn) != kept:
+            self.last_failure = 'input_hidden' if shown is None else 'input_mixed'
+            return
+        self.terminal.type_keys(self.pane, BACKSPACE * len(command))
+        if self.drawn_input(kept + command, kept) != kept:
+            self.last_failure = 'input_touched'
+        elif kept:
+            self.last_failure = 'input_changed'
+        elif not drawn:
+            self.last_failure = 'input_slow'
+
+    def drawn_input(self, before, after):
+        """The input box's text once Claude Code has drawn its way from before to after, or as it stands after
+        DRAW_SECONDS; None when no input box shows. A look finding no box or a frame between the two (one of which
+        extends the other) looks again."""
+        shorter, longer = sorted((before, after), key=len)
         deadline = self.monotonic() + DRAW_SECONDS
         while True:
-            shown = input_text(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
-            if shown != before or self.monotonic() >= deadline:
+            shown = self.retry(self.read_input)
+            midway = shown is None or (shown != after and longer.startswith(shown) and shown.startswith(shorter))
+            if not midway or self.monotonic() >= deadline:
                 return shown
             self.sleep(DRAW_STEP_SECONDS)
+
+    def read_input(self):
+        return input_text(self.terminal.read_screen(self.pane, QUESTION_LINES))
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
