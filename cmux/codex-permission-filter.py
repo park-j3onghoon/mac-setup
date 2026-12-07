@@ -20,20 +20,21 @@ def main(cmux_hook):
 
 
 def approvals_reviewer(transcript):
-    reviewer = None
     try:
-        with open(transcript, 'rb') as stream:
-            for line in stream:
-                if b'"turn_context"' not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:  # Codex가 아직 쓰는 중인 마지막 줄
-                    continue
-                if event.get('type') == 'turn_context':
-                    reviewer = event['payload'].get('approvals_reviewer')
+        stream = open(transcript, 'rb')
     except OSError:
         return None
+    reviewer = None
+    with stream:
+        for line in stream:
+            if b'"turn_context"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:  # Codex가 아직 쓰는 중인 마지막 줄
+                continue
+            if event['type'] == 'turn_context':
+                reviewer = event['payload'].get('approvals_reviewer')
     return reviewer
 
 
