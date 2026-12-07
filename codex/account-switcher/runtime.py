@@ -1182,7 +1182,9 @@ class Runtime:
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
             except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
-                self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
+                # 목록을 받은 뒤 끝난 대화(서버가 thread/read를 「thread not found」로 거절)는 이어 갈 것이 없다.
+                if not getattr(error, 'thread_missing', False):
+                    self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
             self.continuation_ids.popleft()
         return False
 
