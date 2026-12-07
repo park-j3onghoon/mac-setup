@@ -853,13 +853,18 @@ class Proxy:
             self.close()
 
     def maintenance_due(self):
-        """inspect_idle()에 할 일이 생기는 가장 이른 time.monotonic() 시각. 정해진 일이 없으면 math.inf다."""
+        """inspect_idle()에 할 일이 생기는 가장 이른 time.monotonic() 시각. 정해진 일이 없으면 math.inf다.
+
+        주 루프는 이 시각이나 request_maintenance()로 깨운 때에만 inspect_idle()을 부른다. inspect_idle()과
+        advance_wakes()가 시각에 따라 하는 일을 더하거나 바꾸면 그 시각을 여기에도 넣는다. 빠지면 그 일은 다른 일로
+        깰 때까지 일어나지 않는다."""
         due = list(self.explicit_resumes.values())
         for owner, deadline in self.unsubscribe_waiters.items():
             due.append(deadline if self.unsubscribing(owner) else 0)
         if self.wakeups or self.wake_requests:
-            # 깨울 대화는 다른 resume이나 unsubscribe가 끝나기를 기다릴 수 있어 남아 있는 동안 다시 본다.
-            due.append(0 if self.wake_dirty else time.monotonic() + RECHECK_SECONDS)
+            # 깨울 대화는 다른 resume이나 unsubscribe가 끝나기를 기다릴 수 있어 남아 있는 동안 다시 본다. resume 응답은
+            # 주 루프를 깨우므로 따로 넣지 않는다.
+            due.append(time.monotonic() + RECHECK_SECONDS)
             if self.next_wake_check:
                 due.append(self.next_wake_check)
         if self.check_id is not None:
