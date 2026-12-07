@@ -577,6 +577,22 @@ class InputReadyTests(unittest.TestCase):
 
                 self.assertEqual((typed, terminal.submitted, terminal.box), (True, ['/restart'], ''))
 
+    def test_a_key_the_user_typed_right_before_the_command_stays_and_the_command_goes(self):
+        """마지막 확인과 명령 키 사이에 사용자가 친 x가 먼저 그려지고 명령은 몇 번 읽은 뒤에야 그려지면, 명령이 다 그려질 때까지 다시 보고 명령만 지운다(12-07 3회차 리뷰 S6: x만 보고 끝나 뒤에 그려진 명령이 x/restart로 남았다)."""
+        for lag in (1, 3):
+            with self.subTest(lag=lag):
+                stale = ['x'] * lag
+
+                def render(terminal):
+                    return stale.pop() if terminal.box == 'x/restart' and stale else terminal.box
+
+                restart, terminal = self.typing(render=render, user_keys={1: 'x'})
+
+                typed = restart.type('/restart')
+
+                self.assertEqual((typed, restart.last_failure, terminal.box, terminal.submitted),
+                                 (False, 'input_changed', 'x', []))
+
     def test_a_command_claude_code_draws_too_late_is_taken_back(self):
         """Claude Code가 DRAW_SECONDS(3초) 안에 명령을 그리지 못하면 Enter 없이 명령 길이만큼 지워, 늦게 그려질 명령까지 거둔다(12-01 2회차 리뷰 S2: 3.5초 뒤 그려진 /restart가 남았다)."""
         restart, terminal = self.typing(render=lambda t: t.box if t.clock() - t.changed_at >= 3.5 else '')

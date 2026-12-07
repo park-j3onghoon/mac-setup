@@ -1681,7 +1681,7 @@ class SelfRestart:
             self.terminal.type_keys(self.pane, BACKSPACE * len(command))
             self.last_failure = 'input_queued'
             return False
-        shown = self.drawn_input('', command)
+        shown = self.drawn_input(lambda text: command in text)
         if shown != command:
             self.take_back(command, shown, drawn=False)
             if unconfirmed and not shown:
@@ -1726,23 +1726,24 @@ class SelfRestart:
             self.last_failure = 'input_hidden' if shown is None else 'input_mixed'
             return
         self.terminal.type_keys(self.pane, BACKSPACE * len(command))
-        if self.drawn_input(kept + command, kept) != kept:
+        # A frame on the way still shows the keys in front with the start of the command.
+        left = self.drawn_input(lambda text: text == kept or not (
+            text.startswith(kept) and command.startswith(text[len(kept):])))
+        if left != kept:
             self.last_failure = 'input_touched'
         elif kept:
             self.last_failure = 'input_changed'
         elif not drawn:
             self.last_failure = 'input_slow'
 
-    def drawn_input(self, before, after):
-        """The input box's text once Claude Code has drawn its way from before to after, or as it stands after
-        DRAW_SECONDS; None when no input box shows. A look finding no box or a frame between the two (one of which
-        extends the other) looks again."""
-        shorter, longer = sorted((before, after), key=len)
+    def drawn_input(self, done):
+        """The input box's text once done(text) holds, or as it stands after DRAW_SECONDS; None when no input box
+        shows. Claude Code draws keys a frame or more after they arrive, keys the user typed just before them first
+        (12-07 round-3 review S6)."""
         deadline = self.monotonic() + DRAW_SECONDS
         while True:
             shown = self.retry(self.read_input)
-            midway = shown is None or (shown != after and longer.startswith(shown) and shown.startswith(shorter))
-            if not midway or self.monotonic() >= deadline:
+            if shown is not None and done(shown) or self.monotonic() >= deadline:
                 return shown
             self.sleep(DRAW_STEP_SECONDS)
 
