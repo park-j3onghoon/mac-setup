@@ -73,7 +73,7 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
     await takeTurn(target.hostname);
     const browser = await openBrowser(mcpUrl, flow.deadline);
     try {
-      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn});
+      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, lockDir, takeTurn});
     } finally {
       await browser.close();
     }
@@ -87,7 +87,7 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
   }
 }
 
-async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn}) {
+async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, lockDir, takeTurn}) {
   const attribute = `data-ai-login-${randomBytes(16).toString('hex')}`;
   const openSignIn = async () => {
     await browser.run('browser_navigate', {url: target.href});
@@ -116,12 +116,24 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   const logins = await readLogins(loginsPath);
   const op = onePassword(opPath, logins.account, flow.deadline);
   const item = await chooseItem(op, host, logins);
+  // Every try of a refused password counts toward the site's lockout, and runs from other AI sessions would make it
+  // again, so the refusal is kept, written before the host's lock is released, until the item changes.
+  const rejection = path.join(lockDir, `${item.id}.rejected`);
+  const rejectedAt = await fs.readFile(rejection, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (rejectedAt === item.updatedAt)
+    throw new SignInStopped(Outcome.notSignedIn,
+      `${host} refused the password of "${item.title}" on an earlier run; fix it in 1Password, or delete ${rejection} if it is right`);
   const filled = new Set();
   for (;;) {
     requireSupportedPage(page, allowLoopbackHttp);
     stayOnSignIn(page.url);
-    if (filled.has(page.form))
-      throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after submitting it once; not retried`);
+    if (filled.has(page.form)) {
+      if (page.form !== 'password')
+        throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after submitting it once; not retried`);
+      await fs.writeFile(rejection, item.updatedAt, {mode: 0o600});
+      throw new SignInStopped(Outcome.notSignedIn,
+        `still on the password step after submitting it once; runs with "${item.title}" stop until the item changes`);
+    }
     await fillStep({browser, page, item, op, flow, stayOnSignIn});
     filled.add(page.form);
     await submit(browser, page);
@@ -277,6 +289,8 @@ function parseItem(text) {
   const value = purpose => fields.find(field => field.purpose === purpose)?.value;
   return {
     id: item.id, title: item.title,
+    // op's documentation does not list this key; without it a refusal stays until its file is deleted.
+    updatedAt: item.updated_at ?? '',
     hosts: hostsOf(item),
     username: value('USERNAME'), password: value('PASSWORD'),
     hasOneTimeCode: fields.some(field => field.type === 'OTP'),
