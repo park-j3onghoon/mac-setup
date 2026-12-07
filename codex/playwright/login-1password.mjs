@@ -184,7 +184,8 @@ function requireSupportedPage(page, allowLoopbackHttp) {
 async function readPage(browser, attribute) {
   for (;;) {
     try {
-      const form = parseEvaluation(await browser.run('browser_evaluate', {function: `() => (${detectLoginForm})(${JSON.stringify(attribute)})`}));
+      const form = parseEvaluation(await browser.run('browser_evaluate',
+        {function: `async () => JSON.stringify(await (${detectLoginForm})(${JSON.stringify(attribute)}))`}));
       // The evaluation runs in the page and the page can forge it, so the URL and status come from the browser.
       const {url, httpStatus} = trustedPageState(await browser.run('browser_snapshot', {depth: 1}));
       return {...form, url, httpStatus, attribute};
@@ -194,9 +195,11 @@ async function readPage(browser, attribute) {
   }
 }
 
+// The page returns its state as a JSON string, which the server prints on one line; the server can add notes
+// after it, such as how many older events it omitted.
 function parseEvaluation(text) {
-  const result = text.match(/(?:^|\n)### Result\n([\s\S]*?)(?=\n### |$)/)?.[1];
-  try { return JSON.parse(result); } catch { throw new SafeError('the page did not return its sign-in state'); }
+  const line = text.match(/(?:^|\n)### Result\n(.*)/)?.[1];
+  try { return JSON.parse(JSON.parse(line)); } catch { throw new SafeError('the page did not return its sign-in state'); }
 }
 
 // The page section lists the URL first; the browser adds a status line only for a status outside 2xx.
