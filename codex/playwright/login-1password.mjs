@@ -92,17 +92,21 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   }
   requireSupportedPage(page, allowLoopbackHttp);
   const host = page.url.hostname;
+  const stayOnSignIn = url => {
+    if (!isSecure(url, allowLoopbackHttp)) throw new SignInStopped(Outcome.unsupported, `${url.origin} is not https; nothing was sent`);
+    if (url.hostname !== host)
+      throw new SignInStopped(Outcome.unsupported, `the sign-in moved from ${host} to ${url.hostname}; nothing was sent there`);
+  };
   const logins = await readLogins(loginsPath);
   const op = onePassword(opPath, logins.account, flow.deadline);
   const item = await chooseItem(op, host, logins.sites);
   const filled = new Set();
   for (;;) {
     requireSupportedPage(page, allowLoopbackHttp);
-    if (page.url.hostname !== host)
-      throw new SignInStopped(Outcome.unsupported, `the sign-in moved from ${host} to ${page.url.hostname}; nothing was sent there`);
+    stayOnSignIn(page.url);
     if (filled.has(page.form))
       throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after submitting it once; not retried`);
-    await fillStep(browser, page, item, op, flow);
+    await fillStep({browser, page, item, op, flow, stayOnSignIn});
     filled.add(page.form);
     await submit(browser, page);
     const step = page.form;
@@ -115,24 +119,24 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   }
 }
 
-async function fillStep(browser, page, item, op, flow) {
+async function fillStep({browser, page, item, op, flow, stayOnSignIn}) {
   // The page can rewrite the marks, so the selector itself keeps the password out of text fields.
-  const field = (name, type = '') => `input${type}[${page.attribute}="${name}"]`;
+  const typeInto = async (name, text, {secret = false, type = ''} = {}) => {
+    const ref = await browser.locate(`input${type}[${page.attribute}="${name}"]`, stayOnSignIn);
+    if (secret) flow.submittedSecret = true;
+    await browser.type(ref, text);
+  };
   if (page.form === 'code') {
     if (!item.hasOneTimeCode)
       throw new SignInStopped(Outcome.unsupported, `the site asks for a one-time code that "${item.title}" does not hold`);
-    flow.submittedSecret = true;
-    await browser.fill(field('code'), await readOneTimeCode(op, item.id, flow.deadline));
+    await typeInto('code', await readOneTimeCode(op, item.id, flow.deadline), {secret: true});
     return;
   }
   if (page.username) {
     if (!item.username) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no username`);
-    await browser.fill(field('username'), item.username);
+    await typeInto('username', item.username);
   }
-  if (page.form === 'password') {
-    flow.submittedSecret = true;
-    await browser.fill(field('password', '[type=password]'), item.password);
-  }
+  if (page.form === 'password') await typeInto('password', item.password, {secret: true, type: '[type=password]'});
 }
 
 async function submit(browser, page) {
@@ -176,6 +180,13 @@ function trustedPageState(text) {
   const url = section.match(/^- Page URL: (.+)/)?.[1];
   if (!url) throw new SafeError('the browser did not report the page URL');
   return {url: new URL(url), httpStatus: Number(section.match(/^- HTTP status: (\d+)/m)?.[1] ?? 200)};
+}
+
+// The element's own line comes last at the top level, after any listing the page adds in front of it.
+function snapshotRef(text) {
+  const yaml = text.match(/(?:^|\n)### Snapshot\n```yaml\n([\s\S]*?)\n```/)?.[1] ?? '';
+  const line = yaml.split('\n').findLast(line => line.startsWith('- ')) ?? '';
+  return [...line.matchAll(/\[ref=((?:f\d+)?e\d+)\]/g)].at(-1)?.[1];
 }
 
 const isNavigationRace = error => error instanceof SafeError && /Execution context was destroyed|frame was detached|navigation/i.test(error.message);
@@ -275,16 +286,26 @@ async function openBrowser(mcpUrl, deadline) {
     throw new SignInStopped(Outcome.browserUnavailable, `the shared browser does not answer at ${mcpUrl}`);
   }
   const call = (name, args) => client.callTool({name, arguments: args}, undefined, {timeout: timeLeft(deadline, CALL_TIMEOUT_MS)});
+  const run = async (name, args) => {
+    const result = await call(name, args).catch(error => { throw new SafeError(`${name} failed: ${error.message}`); });
+    const text = result.content.map(item => item.text).join('\n');
+    if (result.isError) throw new SafeError(describeToolError(text));
+    return text;
+  };
   return {
-    async run(name, args) {
-      const result = await call(name, args).catch(error => { throw new SafeError(`${name} failed: ${error.message}`); });
-      const text = result.content.map(item => item.text).join('\n');
-      if (result.isError) throw new SafeError(describeToolError(text));
-      return text;
+    run,
+    // A snapshot reference resolves only in the document the snapshot was taken in, and the page URL comes
+    // with the snapshot, so a document that replaces the checked one afterwards cannot receive the text.
+    async locate(selector, checkPage) {
+      const text = await run('browser_snapshot', {target: selector});
+      checkPage(trustedPageState(text).url);
+      const ref = snapshotRef(text);
+      if (!ref) throw new SafeError('the sign-in field is hidden or covered');
+      return ref;
     },
     // The browser_type response repeats the typed text, so drop it even when it reports an error.
-    async fill(target, text) {
-      const result = await call('browser_type', {element: 'sign-in field', target, text}).catch(() => ({isError: true}));
+    async type(ref, text) {
+      const result = await call('browser_type', {element: 'sign-in field', target: ref, text}).catch(() => ({isError: true}));
       if (result.isError) throw new SafeError('the sign-in page changed while its field was being filled');
     },
     async close() {
