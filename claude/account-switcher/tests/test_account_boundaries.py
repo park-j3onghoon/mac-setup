@@ -23,11 +23,6 @@ from test_measurement import active_plan, event, snapshot
 from test_refresh import FakeRunner, SESSION, SessionFixture, limit_error, task_notification
 
 
-def stdio(*pids, kind='PIPE'):
-    """`lsof -Fft` output for processes whose fds 0 and 1 are of the given kind."""
-    return ''.join(f'p{pid}\nf0\nt{kind}\nf1\nt{kind}\n' for pid in pids)
-
-
 class BoundaryTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -271,25 +266,22 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(delay, 60)
         self.assertFalse(self.state.load('halt'))
 
-    def test_stdio_mcp_shell_is_idle_but_task_output_or_unknown_pipe_stays_busy(self):
-        """MCP 래퍼의 양방향 파이프를 확인하고 작업 출력이나 불명확한 셸은 보호한다."""
-        tree = {101: [(102, 'sh')], 102: [(103, 'fixture-mcp-stdio')]}
-        session = {'pid': 101, 'sessionId': SESSION}
-        task = stdio(102) + 'p103\nf0\ntPIPE\nf1\ntREG\n'
-        for descriptors, expected in ((stdio(102, 103), False), (task, True), ('', True)):
-            with self.subTest(descriptors=descriptors):
-                result = refresh.background_work(session, tree, self.projects, NOW,
-                    runner=Mock(return_value=Mock(returncode=0, stdout=descriptors)))
-                self.assertEqual(result, expected)
+    def test_a_shell_child_is_judged_by_its_stdio_like_any_other_child(self):
+        """MCP 서버를 감싼 셸(`sh -c` 꼴 설정)은 fd 0과 1이 소켓이면 작업이 아니고, 작업 출력 파일을 쥔 Bash 작업 셸은 작업이다."""
+        tree = {101: [(102, 'sh')], 102: [(103, 'node')]}
+        for streams, expected in ((True, False), (False, True)):
+            with self.subTest(streams=streams), patch('macos.has_stream_stdio', return_value=streams):
+                busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree, self.projects, NOW)
+
+                self.assertEqual(busy, expected)
 
     def test_direct_stdio_mcp_servers_are_not_session_work(self):
-        """Claude가 바로 띄운 stdio MCP 서버(`uv run …/mcp_server.py`와 그 python)는 입출력이 유닉스 소켓이면 작업으로 보지 않는다."""
+        """Claude가 바로 띄운 stdio MCP 서버는 이름에 mcp가 없어도(플러그인의 `uv run …/example_broker.py`) fd 0과 1이
+        소켓이면 작업으로 보지 않는다. 서버가 띄운 자식은 입출력이 무엇이든 서버의 일이라 보지 않는다."""
         tree = {101: [(102, 'uv'), (103, 'caffeinate')], 102: [(104, 'python')]}
-        runner = Mock(side_effect=lambda command, **_: Mock(returncode=0, stdout=(
-            'python /fixture/mcp_server.py' if command[0] == '/bin/ps' else stdio(102, 104, kind='unix'))))
 
-        busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree, self.projects, NOW,
-                                       runner=runner)
+        with patch('macos.has_stream_stdio', side_effect=lambda pid: pid == 102):
+            busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree, self.projects, NOW)
 
         self.assertFalse(busy)
 
@@ -299,18 +291,6 @@ class BoundaryTests(unittest.TestCase):
         self.append(self.projects / 'new' / 'session.jsonl', {'type': 'system'}, NOW + 5)
 
         self.assertTrue(refresh.ended_with_limit_error(self.projects, 'session'))
-
-    def test_mcp_interpreter_is_identified_by_package_and_stdio(self):
-        """node로 실행한 MCP 서버의 셸 래퍼도 작업이 없는 동안 재시작을 막지 않는다."""
-        tree = {101: [(102, 'sh')], 102: [(103, 'node')]}
-        runner = Mock(side_effect=[
-            Mock(returncode=0, stdout='node /fixture/node_modules/example-mcp/server.js'),
-            Mock(returncode=0, stdout=stdio(102, 103))])
-
-        busy = refresh.background_work({'pid': 101, 'sessionId': SESSION}, tree,
-                                       self.projects, NOW, runner=runner)
-
-        self.assertFalse(busy)
 
     def test_optional_plan_read_failure_preserves_daemon_delay(self):
         """한 번 읽을 수 없는 측정 계획은 다음 전환 주기를 중단하지 않는다."""

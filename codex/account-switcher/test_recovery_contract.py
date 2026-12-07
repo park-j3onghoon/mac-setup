@@ -104,10 +104,11 @@ class RecoveryContract(unittest.TestCase):
                         'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': code}}}}
                 params = {'threadId': 'thread', 'turn': turn}
                 event = json.dumps({'method': 'turn/completed', 'params': params}, separators=(',', ':')).encode()
-                proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
+                client = Mock()
+                proxy = Proxy(client, Mock(), 60, NO_SWITCH)
                 with patch('idle.RUNTIME', Path(temp)):
                     proxy.receive('server', event)
-                self.assertEqual(proxy.events.get_nowait()[1], event)
+                client.send.assert_called_once_with(event)
                 self.assertEqual((Path(temp) / 'usage-request.json').exists(), expected)
                 runtime = Runtime({}, temp)
                 runtime.activity('turn/completed', params)
@@ -196,11 +197,13 @@ class RecoveryContract(unittest.TestCase):
         payload = json.dumps({'method': 'turn/diff/updated',
                               'params': {'threadId': 'one', 'diff': 'x"y\\z' * 20000}}).encode()
         proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)
-        with patch('idle.json.loads', side_effect=AssertionError('decoded large diff')):
+        with patch('idle.json.loads', side_effect=AssertionError('decoded large diff')), \
+                patch.object(proxy, 'forward_server', wraps=proxy.forward_server) as forward:
             proxy.receive('server', payload)
-        side, forwarded, tag = proxy.events.get_nowait()
-        self.assertEqual((side, tag['params']), ('server', {'threadId': 'one'}))
+        tag, forwarded = forward.call_args.args
+        self.assertEqual(tag['params'], {'threadId': 'one'})
         self.assertIs(forwarded, payload)
+        self.assertIs(proxy.client.send.call_args.args[0], payload)
         self.assertIsNone(diff_route(payload[:-1] + b',"id":1}'))
 
     def test_lockfile_diff_full_of_escaped_quotes_routes_without_walking_it(self):
@@ -228,10 +231,7 @@ class RecoveryContract(unittest.TestCase):
 
         with patch('idle.json.loads', side_effect=AssertionError('decoded a large reply')):
             proxy.receive('server', payload)
-        side, forwarded, route = proxy.events.get_nowait()
-        proxy.forward_server(route, forwarded)
 
-        self.assertIs(forwarded, payload)
         self.assertIs(proxy.client.send.call_args.args[0], payload)
         self.assertTrue(proxy.idle.threads['long']['blocked'])
 
@@ -241,12 +241,14 @@ class RecoveryContract(unittest.TestCase):
         payload = json.dumps({'method': 'item/completed', 'params': {'threadId': 'one', 'turnId': 't', 'item': {
             'type': 'commandExecution', 'aggregatedOutput': 'line\n' * 50000}}}, separators=(',', ':')).encode()
 
-        with patch('idle.json.loads', side_effect=AssertionError('decoded a large event')):
+        with patch('idle.json.loads', side_effect=AssertionError('decoded a large event')), \
+                patch.object(proxy, 'forward_server', wraps=proxy.forward_server) as forward:
             proxy.receive('server', payload)
-        side, forwarded, route = proxy.events.get_nowait()
+        route, forwarded = forward.call_args.args
 
         self.assertEqual(route, {'method': 'item/completed', 'params': {'threadId': 'one'}})
         self.assertIs(forwarded, payload)
+        self.assertIs(proxy.client.send.call_args.args[0], payload)
 
     def test_explicit_empty_environment_and_late_resume(self):
         proxy = Proxy(Mock(), Mock(), 60, NO_SWITCH)

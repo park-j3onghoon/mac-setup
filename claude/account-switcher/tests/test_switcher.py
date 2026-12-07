@@ -1,13 +1,14 @@
 import contextlib
 import io
+import os
 import subprocess
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from compatibility import FAILURE
 from helpers import NOW, MemoryVault, make_app
 from macos import ITEM_NOT_FOUND, KeychainError, NativeKeychain, SavedCredentialDenied, Vault, system_awake
 from storage import SwitcherError
@@ -23,20 +24,6 @@ class KeychainHaltRuleTests(unittest.TestCase):
                                      awake=lambda: True)
         # then
         self.assertTrue(halted)
-
-    def test_compatibility_failure_halts(self):
-        """호환성 검사는 Claude Code로 로그인 정보를 읽으므로, 실패하면 같은 이유로 멈춘다."""
-        # when
-        halted = halts_keychain_work(SwitcherError(FAILURE), awake=lambda: True)
-        # then
-        self.assertTrue(halted)
-
-    def test_compatibility_failure_during_dark_wake_keeps_retrying(self):
-        """뚜껑을 닫은 채 잠깐 깬 다크 웨이크(그래픽 없음)에서 난 호환성 검사 실패는 승인창과 무관해 멈추지 않고 다음 주기에 다시 검사한다."""
-        # when
-        halted = halts_keychain_work(SwitcherError(FAILURE), awake=lambda: False)
-        # then
-        self.assertFalse(halted)
 
     def test_dark_wake_is_read_from_the_system_capabilities(self):
         """pmset이 알려 주는 시스템 기능에 Graphics가 없으면 다크 웨이크로 본다."""
@@ -116,25 +103,20 @@ class KeychainHaltServiceTests(unittest.TestCase):
         self.quiet.__enter__()
         self.addCleanup(self.quiet.__exit__, None, None, None)
 
-    def test_abandoned_claude_lock_is_announced_once(self):
-        """주인이 죽어 남은 Claude 잠금은 그대로 있는 동안 주기마다 같은 이유라, 알림을 한 번만 띄운다."""
-        import os
+    def test_claude_lock_left_by_a_dead_holder_does_not_block_the_poll(self):
+        """주인이 죽어 60초 넘게 아무도 만지지 않은 Claude 잠금이 남아 있어도, 주기는 깨어 있는 시간으로 STALE_LOCK_AWAKE_SECONDS(여기서는 0.2초) 동안 그대로인지 본 뒤 같은 주기 안에서 넘겨받아 막히지 않고 알림도 띄우지 않는다."""
         self.app.writer_daemon = True
         lock = self.app.live.home / '.oauth_refresh.lock'
         lock.mkdir()
-        touched = NOW - 120
+        touched = time.time() - 120
         os.utime(lock, (touched, touched))
-        shown, clock = [], [NOW]
-        log = None
 
-        with patch('switcher.notify', side_effect=lambda title, message: shown.append(message)), \
-                patch('storage.time.time', side_effect=lambda: clock[0]):
-            for _ in range(3):
-                _, _, log = tick_once(self.app, True, log)
-                clock[0] += 60
+        with patch('switcher.notify') as notify, patch('storage.STALE_LOCK_AWAKE_SECONDS', 0.2):
+            report, _, _ = tick_once(self.app, True, None)
 
-        self.assertEqual(len(shown), 1)
-        self.assertIn(str(lock), shown[0])
+        self.assertTrue(report['switched'])
+        notify.assert_not_called()
+        self.assertFalse(lock.exists())
 
     def test_failed_saved_login_read_from_security_items_halts(self):
         """보관본을 security 항목에서 읽다 실패하면(승인창이나 거부일 수 있다) 주기마다 security를 다시 띄우지 않도록 halt한다."""

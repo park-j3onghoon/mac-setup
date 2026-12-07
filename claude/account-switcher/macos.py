@@ -21,7 +21,9 @@ SECURITY = '/usr/bin/security'
 SECURITY_STDIN_LIMIT = 4032
 MAX_CREDENTIAL_BYTES = 262144
 CTL_KERN, KERN_PROCARGS2 = 1, 49  # <sys/sysctl.h>
+PROC_PIDLISTFDS, PROX_FDTYPE_SOCKET, PROX_FDTYPE_PIPE = 1, 2, 6  # <sys/proc_info.h>
 ITEM_NOT_FOUND = 44  # security's exit status for errSecItemNotFound (-25300)
+NO_PROCESS_MATCHED = 1  # pgrep's exit status when no process matched
 # errSecAuthFailed and errSecInteractionNotAllowed: the item's access list wants a prompt this process
 # may not show. A locked keychain answers the same, so its unlock state tells the two apart.
 ACCESS_DENIED = (-25293, -25308)
@@ -85,6 +87,31 @@ def process_strings(pid):
     words = [os.fsdecode(word) for word in raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')]
     argc = int.from_bytes(raw[:4], sys.byteorder)
     return words[:argc], list(itertools.takewhile(bool, words[argc:]))
+
+
+class ProcFdInfo(C.Structure):
+    _fields_ = [('proc_fd', C.c_int32), ('proc_fdtype', C.c_uint32)]
+
+
+def has_stream_stdio(pid):
+    """True when another process's fds 0 and 1 are both sockets or pipes, read with libproc rather than lsof;
+    False also once it exited or when it cannot be read."""
+    # libproc lists the open descriptors from fd 0 up, so two entries hold fds 0 and 1 while both are open.
+    entries = (ProcFdInfo * 2)()
+    size = libsystem().proc_pidinfo(pid, PROC_PIDLISTFDS, C.c_uint64(0), entries, C.sizeof(entries))
+    types = {entry.proc_fd: entry.proc_fdtype for entry in entries[:size // C.sizeof(ProcFdInfo)]}
+    return all(types.get(fd) in (PROX_FDTYPE_SOCKET, PROX_FDTYPE_PIPE) for fd in (0, 1))
+
+
+def security_agent_running(runner=subprocess.run):
+    """Whether SecurityAgent, the process that draws Keychain prompts, is running; launchd starts it on demand
+    and keeps it while a prompt is open. When pgrep cannot tell, True: a prompt must not be retried on a timer."""
+    try:
+        result = runner(['/usr/bin/pgrep', '-x', 'SecurityAgent'], capture_output=True, timeout=5, check=False,
+                        close_fds=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != NO_PROCESS_MATCHED
 
 
 class DictionaryKeyCallbacks(C.Structure):

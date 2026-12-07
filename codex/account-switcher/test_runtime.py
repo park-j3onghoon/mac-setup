@@ -1,5 +1,7 @@
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import resource
@@ -14,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import account_launch
 from base import SWITCH_GATE, SWITCH_HOLD_SECONDS
 from policy import DEFAULT_POLICY, UsageUnavailable
 from profiles import DEFAULT_SETTINGS
@@ -163,6 +166,20 @@ class StateTest(unittest.TestCase):
                                                                      "personal": usage(10, later, now)},
                                           {}, "personal", "company", DEFAULT_POLICY, now + 1800),
                          {"company", "personal"})
+
+    def test_save_names_its_temporary_file_so_the_supervisor_can_remove_it(self):
+        """save()가 쓰는 도중 프로세스가 끝나 남은 임시 파일은 감독이 그 pid로 알아보고 지울 수 있는 이름이다."""
+        names = []
+        original = os.replace
+
+        def replace(source, target):
+            names.append(Path(source).name)
+            original(source, target)
+
+        with tempfile.TemporaryDirectory() as directory, patch('base.os.replace', side_effect=replace):
+            save({'pid': 1}, Path(directory) / 'tui.json')
+
+        self.assertEqual(supervisor.SAVE_TEMPORARY.fullmatch(names[0])['pid'], str(os.getpid()))
 
     def test_only_metadata_is_written_with_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -614,12 +631,22 @@ with socket.socket(socket.AF_UNIX) as server:
         return runtime
 
     def call_tool(self, runtime):
-        with socket.socket(socket.AF_UNIX) as client:
-            # This fixture execs another Python interpreter for its first reply.
-            client.settimeout(20)
-            client.connect(str(runtime.socket))
-            with client.makefile() as response:
-                return response.readline().strip()
+        # Rpc를 가짜로 바꿔 start()는 소켓 파일만 보고 돌아온다. 가짜 서버가 아직 listen()하기 전이면 연결이 거부되므로
+        # 제품의 start()처럼 다시 시도한다.
+        deadline = time.monotonic() + 20
+        while True:
+            with socket.socket(socket.AF_UNIX) as client:
+                # This fixture execs another Python interpreter for its first reply.
+                client.settimeout(20)
+                try:
+                    client.connect(str(runtime.socket))
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+                    continue
+                with client.makefile() as response:
+                    return response.readline().strip()
 
     def test_resumed_client_can_call_the_original_tool_after_cask_cleanup(self):
         """공유 서버는 원본 Cask가 지워진 뒤에도 같은 릴리스의 host와 리소스를 사용한다."""
@@ -888,6 +915,64 @@ class ContinueTest(unittest.TestCase):
     def started(self):
         return [call.args[1] for call in self.runtime.client.request.call_args_list
                 if call.args[0] == "turn/start"]
+
+    def test_an_ephemeral_conversation_is_neither_continued_nor_a_failed_continuation(self):
+        """임시(ephemeral) 대화는 서버가 턴 목록을 주지 않아(「ephemeral threads do not support thread/turns/list」,
+        0.169.0과 0.174.0 app-server에서 확인) 한도로 멈췄는지 알 수 없다. 이어 가지 않고 실패로도 세지 않는다.
+        조용한 최상위 임시 대화 하나가 불러와 있는 동안 모든 이어하기 점검이 실패해 감독이 degraded가 되던 결함이다
+        (12-07 17:23 감독 재시작 직후)."""
+        self.answer({'ok': ('idle', LIMITED), 'side': ('idle', LIMITED)})
+        answer = self.runtime.client.request.side_effect
+
+        def request(method, params=None, **kwargs):
+            if (params or {}).get('threadId') == 'side':
+                if method == 'thread/read':
+                    return {'thread': {'status': {'type': 'idle'}, 'parentThreadId': None, 'ephemeral': True}}
+                if method in ('thread/turns/list', 'thread/goal/get', 'thread/queue/list', 'turn/start'):
+                    raise RpcRejected(f'Codex {method} failed')
+            return answer(method, params, **kwargs)
+
+        self.runtime.client.request.side_effect = request
+        deadline = time.monotonic() + 5
+        while not self.runtime.continue_limited() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual([started['threadId'] for started in self.started()], ['ok'])
+
+    def test_a_conversation_that_ended_during_the_check_is_not_a_failed_continuation(self):
+        """대화 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없어 실패로 치지 않는다. 서버는 지워진 대화를 「thread not found」로,
+        끝난 임시 대화를 「thread not loaded」로 거절한다(12-07 17:16에 3~5초만 산 임시 대화를 실제 서버에 읽어 확인).
+        승인 검토처럼 금방 생겼다 사라지는 대화 때문에 감독이 degraded가 되지 않는다."""
+        for flag in ('thread_missing', 'thread_unloaded'):
+            with self.subTest(flag=flag):
+                self.runtime.client.request.reset_mock()
+                self.runtime.continued.clear()
+                self.answer({'ok': ('idle', LIMITED), 'gone': ('idle', LIMITED)})
+                answer = self.runtime.client.request.side_effect
+
+                def request(method, params=None, answer=answer, flag=flag, **kwargs):
+                    if method == 'thread/read' and params['threadId'] == 'gone':
+                        error = RpcRejected('Codex thread/read failed')
+                        setattr(error, flag, True)
+                        raise error
+                    return answer(method, params, **kwargs)
+
+                self.runtime.client.request.side_effect = request
+                deadline = time.monotonic() + 5
+                while not self.runtime.continue_limited() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual([started['threadId'] for started in self.started()], ['ok'])
+
+    def test_a_failed_continuation_names_the_conversation_and_why(self):
+        """이어하기에 실패한 대화와 그 이유를 오류에 남긴다. 감독은 이 오류를 runtime_error로 두어 상태 명령의
+        switcher 줄에 보인다(12-07 재시작 직후 이유 없이 degraded가 된 일)."""
+        self.answer({'ok': ('idle', LIMITED), 'broken': ('idle', UsageUnavailable('Codex thread/turns/list failed'))})
+        with self.assertRaises(UsageUnavailable) as raised:
+            deadline = time.monotonic() + 5
+            while not self.runtime.continue_limited() and time.monotonic() < deadline:
+                time.sleep(.01)
+        self.assertEqual(str(raised.exception), 'Some limited threads could not be continued (1): '
+                         'broken: UsageUnavailable: Codex thread/turns/list failed')
+        self.assertEqual(len(self.started()), 1)
 
     def test_completed_thread_is_not_read_again_until_the_account_or_quota_period_changes(self):
         """마지막 턴이 끝난 대화는 5분이 지나도 다시 읽지 않고, 지금 계정의 사용 주기가 바뀌면 다시 읽는다."""
@@ -1258,6 +1343,38 @@ class SwitchingTest(unittest.TestCase):
         self.assertEqual(seen, [('thread/loaded/list', None), ('account/read', None), ('thread/loaded/list', held),
                                 ('account/login/start', held), ('account/rateLimits/read', held)])
         self.assertFalse(gate.exists())
+
+    def test_final_idle_check_rereads_every_loaded_thread_within_ten_seconds(self):
+        """로그인 직전 재확인은 전환 표시로 터미널의 새 턴을 붙잡은 채 loaded 대화를 모두 다시 읽으므로 그 예산(10초)이
+        새 턴이 기다리는 상한이다. 대화 19개를 하나에 0.2초씩(전체 4초) 읽는 서버도 모두 쉬면 전환하고(예산이 2초일 때는
+        끝까지 쉬어도 전환하지 못했다), 다시 읽는 데 10초를 넘기는 서버(60개, 12초)는 로그인하지 않고 표시를 지운다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        for count, switched in ((19, True), (60, False)):
+            with self.subTest(count=count):
+                clock, logins = [1000.0], []
+                def request(method, params=None, **kwargs):
+                    clock[0] += .2
+                    if method == 'thread/loaded/list':
+                        return {'data': [f'idle-{index}' for index in range(count)]}
+                    if method == 'thread/read':
+                        return {'thread': {'status': {'type': 'idle'}}}
+                    if method == 'account/read':
+                        return {'account': {'type': 'chatgpt'},
+                                'workspaceRouting': {'chatgptAccountId': logins[-1] if logins else 'company'}}
+                    if method == 'account/login/start':
+                        logins.append(params['chatgptAccountId'])
+                    if method == 'account/rateLimits/read':
+                        return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+                    return {}
+                self.runtime.active, self.runtime.observed_account_id = 'company', None
+                self.runtime.client.request.side_effect = request
+
+                with patch('runtime.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(self.runtime, 'worker_pool', return_value=SynchronousExecutor()):
+                    changed = self.runtime.select('personal')
+
+                self.assertEqual((changed, logins), (switched, ['personal'] if switched else []))
+                self.assertFalse(gate.exists())
 
     def test_a_failed_login_removes_the_switch_mark(self):
         """로그인 요청이 실패해도 감독은 전환 표시를 지워 터미널 중계기가 붙잡은 턴을 바로 보내게 한다."""
@@ -2011,6 +2128,57 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn("account_error", state)
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
+    def test_status_names_why_the_server_account_check_or_the_switch_failed(self):
+        """감독이 공유 서버의 계정을 확인하지 못하거나 전환이 실패하면 상태 명령이 계정별 조회 실패처럼 그 원인을 보인다.
+        「Some checks failed」 한 줄만으로는 다시 등록할 일인지 기다리면 되는 일인지 알 수 없었다."""
+        cases = (('observe_account', 'Existing runtime account is outside the saved profiles',
+                  'shared server account: UsageUnavailable: Existing runtime account is outside the saved profiles'),
+                 ('select', 'Target account no longer has available quota',
+                  'switcher: UsageUnavailable: Target account no longer has available quota'))
+        for method, reason, line in cases:
+            with self.subTest(method):
+                runtime = Mock(active='company', policy=DEFAULT_POLICY)
+                getattr(runtime, method).side_effect = UsageUnavailable(reason)
+                stop = Mock()
+                stop.is_set.side_effect = [False, True]
+                fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+                state = {}
+                with patch('supervisor.time.time', return_value=1000), \
+                        patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+                        patch('supervisor.preference', return_value={}):
+                    monitor(runtime, {}, stop, state)
+                output = StringIO()
+
+                with patch('service.running', return_value=True), \
+                        patch.object(account_launch, 'load', return_value=state), \
+                        patch.object(account_launch, 'RUNTIME', supervisor.RUNTIME), \
+                        patch('service.service_plist', return_value=supervisor.RUNTIME / 'local.codex-account-switcher.plist'), \
+                        redirect_stdout(output):
+                    account_launch.show_status()
+
+                self.assertIn(line, output.getvalue().splitlines())
+
+    def test_switcher_errors_are_logged_once_per_reason_and_when_they_clear(self):
+        """전환 단계가 실패해 degraded가 되면 그 이유를 supervisor.log(stderr)에 한 번만 남기고, 풀리면 풀렸다고 남긴다.
+        상태 파일의 runtime_error는 다음 성공에서 지워져, 지나간 실패를 나중에 로그로 확인할 수 없었다(12-07 17:23)."""
+        reason = 'Some limited threads could not be continued (1): gone: RpcRejected: Codex thread/read failed'
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+        state, log = {}, StringIO()
+        for outcome in (UsageUnavailable(reason), UsageUnavailable(reason), None):
+            runtime.select.side_effect = outcome
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            with patch('supervisor.time.time', return_value=1000), \
+                    patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+                    patch('supervisor.preference', return_value={}), redirect_stderr(log):
+                monitor(runtime, {}, stop, state)
+
+        lines = [line.split(' ', 2)[2] for line in log.getvalue().splitlines() if 'Switcher check' in line]
+        self.assertEqual(lines, [f'Switcher check failed: UsageUnavailable: {reason}',
+                                 f'Switcher checks recovered after: UsageUnavailable: {reason}'])
+        self.assertNotIn('runtime_error', state)
+
     def test_unregistered_external_account_is_not_overwritten(self):
         """등록되지 않은 계정이면 이전 계정으로 표시하거나 자동 로그인을 덮어쓰지 않는다."""
         response = {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "other"}}
@@ -2020,7 +2188,8 @@ class MonitorTest(unittest.TestCase):
 
         self.assertIsNone(state["active"])
         self.assertEqual(state["status"], "degraded")
-        self.assertEqual(state["account_error"], "UsageUnavailable")
+        self.assertEqual(state["account_error"],
+                         "UsageUnavailable: Existing runtime account is outside the saved profiles")
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
     def test_failed_identity_read_does_not_report_the_previous_account_as_current(self):
@@ -2221,6 +2390,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1])
         self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
                          ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
+        self.assertEqual(state['runtime_error'], 'UsageUnavailable: Cannot read checkpoint profile-bindings.json')
         self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
 
     def test_supervisor_records_the_code_it_runs(self):

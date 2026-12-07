@@ -378,22 +378,24 @@ class ManagedSessionTests(unittest.TestCase):
             self.assertEqual(target.call_count, 2)
 
     def test_a_failed_exit_send_is_tried_again(self):
-        """/exit 전송이 cmux 오류로 끝나면 다음 확인에서 다시 보내 그 전환의 인계를 마친다."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            state = State(root / 'state')
-            self.register(root, status='idle')
-            since = time.time()
-            switch = lambda: state.save('session_refresh', {'since': since})
-            ui = Mock()
-            ui.ready.return_value = {'pid': 4242}
-            ui.type.side_effect = [OSError('cmux accepted the paste without confirming submission'), True]
-            handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
+        """/exit 전송이 cmux 오류로 끝나거나, 사용자가 친 글자가 섞여 프롬프트 훅이 막아 들어가지 않았으면(12-03 사용자 결정: 입력 경합 훅) 다음 확인에서 다시 보내 그 전환의 인계를 마친다."""
+        for case, first in (('error', OSError('cmux accepted the paste without confirming submission')),
+                            ('blocked', False)):
+            with self.subTest(case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state = State(root / 'state')
+                self.register(root, status='idle')
+                since = time.time()
+                switch = lambda: state.save('session_refresh', {'since': since})
+                ui = Mock()
+                ui.ready.return_value = {'pid': 4242}
+                ui.type.side_effect = [first, True]
+                handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
 
-            self.run_handoff(root, state, [switch, Mock(), Mock(), Mock()], sys.executable,
-                             switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
+                self.run_handoff(root, state, [switch, Mock(), Mock(), Mock()], sys.executable,
+                                 switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
 
-            self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
+                self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
 
     def test_a_switch_record_torn_before_the_exit_still_reopens_the_conversation(self):
         """전환을 알아챈 뒤 /exit 전에 전환 기록 파일이 깨져도 인계한 대화를 다시 연다."""
@@ -516,10 +518,15 @@ class ManagedSessionTests(unittest.TestCase):
                     self.assertFalse(target.unfinished)
 
     def test_only_unfinished_work_gets_the_recovery_prompt(self):
-        cases = [('busy', None, False, True), ('idle', None, False, False), ('busy', 'end_turn', False, False),
-                 ('idle', 'tool_use', False, True), ('busy', 'end_turn', True, True)]
+        """background는 전환 때와 종료 뒤 판정에서 background_work가 본 작업이다. 새 메시지 없이 사용자가 직접 /exit한
+        대화는 전환 때 본 작업으로 복구 지시를 보낸다. 종료 뒤에는 거둔 Claude 프로세스의 작업을 프로세스로 볼 수 없고,
+        그사이 온 작업 알림은 아직 답하지 않은 결과이기 때문이다."""
+        cases = [('busy', None, (False, False), True), ('idle', None, (False, False), False),
+                 ('busy', 'end_turn', (False, False), False), ('idle', 'tool_use', (False, False), True),
+                 ('busy', 'end_turn', (True, True), True), ('idle', None, (True, False), True)]
         for status, final_reason, background, recovery in cases:
-            with self.subTest(status=status, final_reason=final_reason), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(status=status, final_reason=final_reason, background=background), \
+                    tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 state = State(root / 'state')
                 home = root / 'config'
@@ -552,7 +559,8 @@ signal.signal(signal.SIGTERM, lambda *_: (root / 'unexpected-termination').touch
 session = {{"pid": os.getpid(), "kind": "interactive", "sessionId": {sid!r}, "status": {status!r},
            "startedAt": time.time()*1000, "cwd": {directory!r}}}
 (root / "config/sessions" / (str(os.getpid()) + ".json")).write_text(json.dumps(session))
-for _ in range(400):
+# 시험 틀이 바쁘면 전환까지 몇 초가 걸린다. 신호가 오면 바로 끝나므로 기한만 넉넉히 둔다.
+for _ in range(3000):
     if (root / 'voluntary-exit').exists():
         exit_on_switch()
     time.sleep(.01)
@@ -561,7 +569,7 @@ sys.exit(77)
                 fixture.chmod(0o700)
 
                 def switch():
-                    for _ in range(200):
+                    for _ in range(2000):  # 세션 파일이 생기면 바로 끝난다. 기계가 바쁠 때를 위해 30초까지 기다린다.
                         if list((home / 'sessions').glob('*.json')):
                             state.save('session_refresh', {'since': time.time()})
                             return
@@ -573,13 +581,13 @@ sys.exit(77)
                     def on_notice(message):
                         if '/exit' in message:
                             (root / 'voluntary-exit').touch()
-                    with patch('managed_session.background_work', return_value=background), \
+                    with patch('managed_session.background_work', side_effect=background), \
                          patch('managed_session.process_children', return_value={}), \
                          patch('managed_session.notice', side_effect=on_notice):
                         rc = run_session(str(fixture), ['--effort', 'max', 'old task'],
                                          ['--effort', 'max'], state, CmuxTerminal(), home, interval=.03)
                 finally:
-                    change.join(4)
+                    change.join(30)
                 self.assertEqual(rc, 0)
                 self.assertFalse((root / 'unexpected-termination').exists())
                 first, resumed = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]

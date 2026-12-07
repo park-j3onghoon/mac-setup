@@ -18,7 +18,7 @@ import threading
 import time
 
 from base import (SWITCH_GATE, SWITCH_HOLD_SECONDS, missing_responses_auth, needs_account_check,
-                  peer_process, process_start)
+                  peer_process, process_start, remote_terminals)
 from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
@@ -38,6 +38,9 @@ SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages",
 RECENT_READING_SECONDS = 10
 # 전환 표시를 남긴 뒤 중계기가 표시를 보기 전에 보낸 요청이 서버에 닿을 때까지 마지막 유휴 확인을 미루는 시간(초).
 SWITCH_SETTLE_SECONDS = .2
+# 전환 직전 재확인(is_still_idle)이 loaded 대화를 모두 다시 읽는 예산(초). 그동안 전환 표시가 터미널의 새 턴을 붙잡으므로
+# 전환 때문에 새 턴이 늦게 시작하는 시간의 상한이다. 다시 읽는 데 이보다 오래 걸리는 서버에서는 전환하지 않는다.
+SWITCH_RECHECK_SECONDS = 10
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
@@ -300,6 +303,36 @@ def newest_turn(client, thread_id):
     return turns[0] if turns else None
 
 
+def read_held_threads(shared_socket):
+    """살아 있는 터미널들의 중계기가 붙잡았다고 알린 대화 ID를 모은다.
+
+    중계기 없이 공유 서버에 바로 붙은 터미널과 붙잡은 대화를 알리지 않는 중계기(held_threads를 적기 전 코드, 상태
+    파일을 잃은 중계기)가 있으면 어느 대화가 터미널 없는지 몰라 UsageUnavailable을 낸다.
+    """
+    held = set()
+    for pid, _tty, _stat, _command, endpoint, relay in remote_terminals():
+        if endpoint == shared_socket:
+            raise UsageUnavailable(f'A terminal is connected to the shared server without a relay: pid={pid}')
+        if relay is not None:
+            threads = relay.get('held_threads')
+            if not isinstance(threads, list):
+                raise UsageUnavailable(f'A terminal relay does not report its conversations: pid={pid}')
+            held.update(threads)
+    return held
+
+
+def parent_of(thread):
+    """하위 대화의 부모(parentThreadId)나 곁 대화가 붙은 대화(attachedToThreadId). 최상위 대화면 None이다."""
+    return thread.get('parentThreadId') or thread.get('attachedToThreadId')
+
+
+def orphaned_subagent(thread):
+    """출처(source)가 하위 에이전트라는 구조값인데 부모를 알려 주지 않는 대화다. 서버가 만드는 승인 검토 대화의
+    출처는 {"subagent": {"other": "guardian"}}이고 부모 대화 ID를 담지 않는다(12-07 공유 서버 상태 DB의 819개).
+    어느 터미널의 대화에 딸렸는지 알 수 없으므로 터미널 없는 턴으로 멈추지 않는다."""
+    return parent_of(thread) is None and isinstance(thread.get('source'), dict)
+
+
 class Runtime:
     def __init__(self, profiles, home=RUNTIME, binary=BINARY, policy=DEFAULT_POLICY,
                  server_config=DEFAULT_SETTINGS.server_config):
@@ -333,16 +366,18 @@ class Runtime:
         self.package_cleanup_error = None
         self.server_binary = None
         self.socket_connected = False
-        self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
         self.interrupted_turns = {}
+        self.detached_errors = {}
+        self.detached_interrupts = {}
         self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
         self.continuation_cursor = None
         self.continuation_started = False
-        self.continuation_failed = False
+        # 이번 이어하기 한 바퀴에서 실패한 대화와 이유. 한 바퀴가 끝나면 오류 문구에 넣고 비운다.
+        self.continuation_failures = {}
         self.release_ids = deque()
         self.release_cursor = None
         self.idle_pool = None
@@ -464,14 +499,9 @@ class Runtime:
         return Rpc(self.binary, self.home, self.socket, {'account/chatgptAuthTokens/refresh': self.refresh},
                    notification=self.activity)
 
-    def recover_missing_socket(self):
-        if not self.socket_connected or self.socket.exists() or self.recovering_socket:
-            return self.recovering_socket
-        if not self.pid_start or process_start(self.pid) != self.pid_start:
-            raise UsageUnavailable('Missing socket belongs to an unverified runtime')
-        os.kill(self.pid, signal.SIGHUP)
-        self.recovering_socket = True
-        return True
+    def has_lost_socket(self):
+        """연결했던 공유 소켓 경로가 사라졌다. 새 터미널은 이 서버에 붙지 못한다."""
+        return self.socket_connected and not self.socket.exists()
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.
@@ -663,11 +693,7 @@ class Runtime:
         app-server/src/lib.rs ShutdownState::update, turn_admission.rs begin_drain (0.170.0).
         그래서 interrupt를 보낸 뒤에는 그 대화들만 다시 보고, 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다.
         """
-        if self.client.closed:
-            self.observe_account()
-        if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
-            raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
-        interrupted = []
+        self.verify_own_server()
         self.drain_errors = {}
         if self.interrupted_turns:
             threads = []
@@ -679,26 +705,76 @@ class Runtime:
                     self.drain_errors[thread_id] = type(error).__name__
         else:
             threads = loaded_threads(self.client, errors=self.drain_errors)
+        return self.interrupt_turns(threads, self.interrupted_turns, self.drain_errors)
+
+    def interrupt_detached_turns(self):
+        """어느 터미널도 붙잡지 않은 대화의 실행 중인 턴(터미널 없는 턴)에 turn/interrupt를 보내고
+        [[대화 ID, 턴 ID], ...]를 돌려준다.
+
+        하위 대화와 곁 대화는 자신이나 상위 대화(parent_of) 하나를 터미널이 붙잡았으면 붙은 것으로 본다. 터미널 목록은
+        서버의 대화를 다 읽은 뒤에 읽는다. 그사이 터미널이 연 대화는 붙잡은 것으로 보인다.
+        """
+        self.verify_own_server()
+        self.detached_errors = {}
+        threads = list(loaded_threads(self.client, errors=self.detached_errors))
+        held = read_held_threads(self.socket)
+        parents = {thread_id: parent_of(thread) for thread_id, thread in threads}
+
+        def is_held(thread_id):
+            seen = set()
+            while thread_id is not None and thread_id not in held:
+                if thread_id in seen:
+                    raise UsageUnavailable(f'Conversation ancestry loops: id={thread_id}')
+                seen.add(thread_id)
+                if thread_id not in parents:
+                    # 서버가 내린 상위 대화는 읽어서 parents에 둔다. 같은 상위 대화를 둔 다른 대화는 다시 읽지 않는다.
+                    parents[thread_id] = parent_of(self.client.request('thread/read', {
+                        'threadId': thread_id, 'includeTurns': False})['thread'])
+                thread_id = parents[thread_id]
+            return thread_id is not None
+
+        detached = []
+        for thread_id, thread in threads:
+            try:
+                if not quiet(thread) and not orphaned_subagent(thread) and not is_held(thread_id):
+                    detached.append((thread_id, thread))
+            except (UsageUnavailable, OSError) as error:
+                self.detached_errors[thread_id] = type(error).__name__
+        return self.interrupt_turns(detached, self.detached_interrupts, self.detached_errors)
+
+    def verify_own_server(self):
+        if self.client.closed:
+            self.observe_account()
+        if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
+            raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
+
+    def interrupt_turns(self, threads, sent, errors):
+        """(대화 ID, 대화) 가운데 최신 턴이 실행 중인 대화에 turn/interrupt를 보내고 [[대화 ID, 턴 ID], ...]를 돌려준다.
+
+        sent는 대화마다 interrupt를 보낸 턴 ID다. 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다. 대화 하나의 실패는
+        errors에 남기고 다음 대화를 본다.
+        """
+        interrupted = []
         for thread_id, thread in threads:
             try:
                 if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
                     raise UsageUnavailable('Invalid thread status')
                 if quiet(thread):
-                    self.interrupted_turns.pop(thread_id, None)
+                    sent.pop(thread_id, None)
                     continue
                 turn = newest_turn(self.client, thread_id)
                 if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
                     raise UsageUnavailable('Invalid turn status')
                 if not turn or turn["status"] != "inProgress":
-                    self.interrupted_turns.pop(thread_id, None)
+                    sent.pop(thread_id, None)
                     continue
-                if self.interrupted_turns.get(thread_id) == turn["id"]:
+                if sent.get(thread_id) == turn["id"]:
                     continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
-                self.interrupted_turns[thread_id] = turn["id"]
+                sent[thread_id] = turn["id"]
             except (UsageUnavailable, OSError) as error:
                 if not getattr(error, 'no_active_turn', False):
-                    self.drain_errors[thread_id] = type(error).__name__
+                    errors[thread_id] = type(error).__name__
                 continue
             interrupted.append([thread_id, turn["id"]])
         return interrupted
@@ -921,7 +997,7 @@ class Runtime:
         if self.active != old or old_id is not None and self.observed_account_id != old_id:
             return False
         with self.hold_new_turns():
-            if not force and not self.is_still_idle():
+            if not force and not self.is_still_idle(SWITCH_RECHECK_SECONDS):
                 return False
             with self.activity_lock:
                 if not force and serial != self.activity_serial:
@@ -976,7 +1052,7 @@ class Runtime:
         """
         tokens = self.profiles[old].tokens()
         with self.hold_new_turns():
-            if not force and not self.is_still_idle():
+            if not force and not self.is_still_idle(SWITCH_RECHECK_SECONDS):
                 return
             self.observe_account()
             if self.active != name:
@@ -1008,14 +1084,15 @@ class Runtime:
         finally:
             gate.unlink(missing_ok=True)
 
-    def is_still_idle(self):
-        """로그인 직전에 loaded 대화가 모두 쉬는지 2초 예산으로 다시 읽는다.
+    def is_still_idle(self, seconds=2):
+        """로그인이나 SIGHUP 직전에 loaded 대화가 모두 쉬는지 seconds 예산으로 다시 읽는다.
 
         감독 연결은 TUI가 연 대화를 구독하지 않아 그 대화의 turn/started를 받지 못한다. 백그라운드
-        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다.
+        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다. 업데이트 교체는 전환 표시 없이
+        부르므로 다시 읽는 사이 이미 읽은 대화에서 시작한 턴을 보지 못한다. 그 구간을 늘리지 않게 기본 예산은 2초다.
         """
         try:
-            return all_idle(self.client, deadline=time.monotonic() + 2)
+            return all_idle(self.client, deadline=time.monotonic() + seconds)
         except UsageUnavailable:
             return False
 
@@ -1046,7 +1123,7 @@ class Runtime:
         while time.monotonic() < deadline:
             if not self.continuation_ids:
                 if self.continuation_started and not self.continuation_cursor:
-                    failed = self.continuation_failed
+                    failed = self.continuation_failures
                     if self.continuation_missing is None:
                         self.continuation_missing = deque()
                         for gone in self.continued.keys() - self.continuation_seen - self.uncertain_continuations.keys():
@@ -1085,10 +1162,12 @@ class Runtime:
                         self.unloaded_periods[gone] = dict(self.quota_periods)
                         continue
                     self.continuation_missing = None
-                    self.continuation_started = self.continuation_failed = False
+                    self.continuation_started = False
+                    self.continuation_failures = {}
                     self.continuation_seen.clear()
                     if failed:
-                        raise UsageUnavailable('Some limited threads could not be continued')
+                        details = '; '.join(f'{thread}: {reason}' for thread, reason in list(failed.items())[:3])
+                        raise UsageUnavailable(f'Some limited threads could not be continued ({len(failed)}): {details}')
                     return True
                 page = scan_request(client, 'thread/loaded/list',
                                     {'cursor': self.continuation_cursor}, deadline)
@@ -1102,8 +1181,12 @@ class Runtime:
                 # Finish one thread with the per-RPC timeout; restarting its metadata phases
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
-            except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError):
-                self.continuation_failed = True
+            except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
+                # 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없다. 저장되지 않은 채 끝난 임시 대화는 「thread not loaded」로
+                # 거절된다(12-07 실제 공유 서버에서 확인). 저장된 기록이 없어 다시 올라오지 않는다. 지워진 대화(「thread not
+                # found」)도 같다.
+                if not (getattr(error, 'thread_missing', False) or getattr(error, 'thread_unloaded', False)):
+                    self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
             self.continuation_ids.popleft()
         return False
 
@@ -1128,7 +1211,9 @@ class Runtime:
             'threadId': thread_id, 'includeTurns': False,
         }).get('thread', {})
         # A parent drives its sub-agents; direct turn/start on a child is rejected.
-        if thread.get('parentThreadId') or not quiet(thread):
+        # 임시(ephemeral) 대화는 서버가 턴 목록, goal, 대기열을 주지 않아(0.169.0과 0.174.0 app-server에서 확인) 한도로
+        # 멈췄는지 알 수 없다. 터미널 중계(idle.py)처럼 읽지 않고 넘긴다.
+        if thread.get('parentThreadId') or thread.get('ephemeral') or not quiet(thread):
             return
         turn = newest_turn(client, thread_id)
         period = self.continuation_period()

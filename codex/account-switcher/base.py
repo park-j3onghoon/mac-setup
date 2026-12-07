@@ -9,9 +9,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import struct
-import tempfile
 import time
 
 
@@ -23,13 +23,15 @@ DRAIN_REPORT = RUNTIME / "runtime-draining.json"
 # 공유 소켓과 같은 폴더에 두고 {"pid": 쓴 감독, "expires_at": 만료 시각(epoch 초)}을 담는다.
 SWITCH_GATE = "switch-gate.json"
 # 전환 하나가 터미널의 새 모델 호출을 붙잡는 가장 긴 시간(초). 전환은 보통 1초 안에 끝나고 감독이 표시를 지우면
-# 바로 풀린다. 이 값은 감독이 답 없는 서버를 기다리는 전환 전체를 덮는다: 유휴 재확인 2초, 로그인과 사용량·계정 확인
-# 각 30초, 실패하면 되돌리기의 계정 읽기 세 번과 로그인 각 30초, 이전 계정 토큰(다른 조회가 쥔 잠금 최대 40초와
-# 갱신 8초)까지 약 262초다(12-01 계산).
+# 바로 풀린다. 이 값은 감독이 답 없는 서버를 기다리는 전환 전체를 덮는다: 전환과 되돌리기의 유휴 재확인 각 10초,
+# 로그인과 사용량·계정 확인 각 30초, 실패하면 되돌리기의 계정 읽기 세 번과 로그인 각 30초, 이전 계정 토큰(다른 조회가
+# 쥔 잠금 최대 40초와 갱신 8초)까지 약 278초다(12-07 계산).
 SWITCH_HOLD_SECONDS = 300
 # macOS sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID. struct kinfo_proc는 648바이트이고 첫 필드가
 # p_starttime(struct timeval)이다.
 KERN_PROC_PID = (1, 14, 1)
+# 자동 세션 터미널은 `codex --remote unix://<공유 서버나 중계기 주소>`로 붙는다(account_launch.launch_automatic).
+REMOTE_ENDPOINT = re.compile(r'\s--remote[= ]unix://(\S+)')
 
 
 class UsageUnavailable(ValueError):
@@ -54,7 +56,10 @@ def needs_account_check(turn):
 def save(value, path=STATE_FILE, *, durable=False):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-{os.getpid()}-", dir=path.parent)
+    # 감독은 끝난 프로세스가 이 이름(.<대상>-<pid>-<임의 문자>)으로 남긴 임시 파일을 지운다(supervisor.SAVE_TEMPORARY).
+    # tempfile.mkstemp와 같게 연다. tempfile은 중계기가 쓰지 않는 모듈을 함께 불러온다(idle.start_proxy).
+    temporary = path.parent / f".{path.name}-{os.getpid()}-{os.urandom(8).hex()}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
@@ -163,3 +168,33 @@ def process_start(pid):
     if sysctl((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
         return None
     return time.asctime(time.gmtime(struct.unpack_from('q', info.raw)[0]))
+
+
+def remote_terminals():
+    """이 사용자의 codex 프로세스 가운데 `--remote unix://`로 붙은 터미널마다 (pid, tty, stat, 명령줄, 접속 주소, 중계기
+    상태)를 돌려준다. 중계기 상태는 접속 주소가 중계기(idle.start_proxy의 codex-idle-*/tui.sock)이면 옆 tui.json의
+    내용이고(없거나 읽지 못하면 {}) 다른 주소면 None이다.
+    """
+    # subprocess는 import에 약 5ms가 들어(12-07 측정) 이 함수를 쓰는 감독과 실행기 쪽 프로세스만 불러온다.
+    import subprocess
+    found = subprocess.run(['/usr/bin/pgrep', '-U', str(os.getuid()), '-x', 'codex'],
+                           capture_output=True, text=True, timeout=5)
+    if found.returncode == 1:
+        return []
+    found.check_returncode()
+    rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()), '-o', 'pid=,tty=,stat=,command='],
+                          capture_output=True, text=True, timeout=5)
+    # pgrep 뒤에 그 codex가 모두 끝났을 때도 macOS ps는 1로 끝난다(12-03 실측). 그때는 부른 쪽이 다음에 다시 본다.
+    rows.check_returncode()
+    terminals = []
+    for row in rows.stdout.splitlines():
+        pid, tty, stat, command = row.split(None, 3)
+        match = REMOTE_ENDPOINT.search(command)
+        if not match:
+            continue
+        endpoint = Path(match[1])
+        relay = None
+        if endpoint.name == 'tui.sock' and endpoint.parent.name.startswith('codex-idle-'):
+            relay = read_record(endpoint.with_suffix('.json'))
+        terminals.append((int(pid), tty, stat, command, endpoint, relay))
+    return terminals

@@ -47,7 +47,7 @@ def show_status(settings=DEFAULT_SETTINGS):
     from datetime import datetime
     from base import read_record
     from plugin_hooks import LAST_HOOK_REPORT
-    from service import LABEL, running, source_revision
+    from service import LABEL, running, service_plist, source_revision
     state = load()
     is_running = running(state)
     if is_running:
@@ -108,6 +108,14 @@ def show_status(settings=DEFAULT_SETTINGS):
     if not is_running and status not in ('failed', 'not started'):
         status = 'stopped'
     print(f"selected: {selected}; service: {status}")
+    try:
+        registration = service_plist().with_suffix('.reload-pending').read_text().strip()
+    except FileNotFoundError:
+        pass
+    else:
+        # 재등록 감시가 남긴 마지막 거부 이유다. 비어 있으면 실행 중인 감독이 끝나기를 기다린다.
+        print('service registration: ' + (f'refused ({registration}); the next codex run registers it again'
+                                          if registration else 'waits for the running supervisor to exit'))
     if is_running and state.get('source_revision') not in (None, source_revision(state.get('source_files', []))):
         print('The supervisor runs code older than this checkout; the shared server keeps running if you restart it: '
               f'launchctl kickstart -k gui/{os.getuid()}/{LABEL}')
@@ -121,6 +129,10 @@ def show_status(settings=DEFAULT_SETTINGS):
         print("Some checks failed; recorded usage may be stale.")
     for name, reason in state.get('errors', {}).items():
         print(f"{name}: {reason}")
+    if state.get('account_error'):
+        print(f"shared server account: {state['account_error']}")
+    if state.get('runtime_error'):
+        print(f"switcher: {state['runtime_error']}")
     if is_running:
         for name in state.get('reauthentication_required', []):
             print(f"{name}: sign in again with CODEX_ACCOUNT={name} codex login")

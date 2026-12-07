@@ -35,6 +35,8 @@ from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_wi
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
 IMMEDIATE_REQUEST_SECONDS = 120
+# 계정 전환이 쉬지 않는 대화 때문에 이만큼 미뤄지면 그 가운데 터미널 없는 턴을 멈춘다(12-03 사용자 결정).
+DETACHED_TURN_WAIT_SECONDS = 600
 # 바뀐 것이 없어도 이 간격으로 상태를 다시 저장한다. service.running()이 updated_at을 300초까지 믿는다.
 STATE_REFRESH_SECONDS = 240
 # 새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 이 간격까지 늘려 다시 본다.
@@ -198,6 +200,23 @@ def check_upgrade(runtime, state):
         state.pop("upgrade_status", None)
 
 
+def drain_lost_runtime(state, path):
+    """공유 소켓 경로를 잃어 새 터미널이 붙지 못하는 서버(상태에 기록한 PID와 시작 시각이 같은 프로세스)에 drain(SIGHUP)을
+    한 번만 보낸다. 서버는 실행 중인 턴을 마치고 끝나고 감독은 그 뒤 새 서버를 띄운다.
+
+    Codex는 두 번째 신호를 실행 중인 턴을 끊는 강제 재시작으로 받는다(0.174.0 「received second shutdown signal;
+    forcing restart」). 그래서 보낸다는 기록을 신호보다 먼저 durable로 남겨 그사이 감독이 다시 떠도 다시 보내지 않는다.
+    """
+    if state.get('socket_recovery'):
+        return
+    pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
+    if not started or process_start(pid) != started:
+        raise UsageUnavailable('Missing socket belongs to an unverified runtime')
+    state['socket_recovery'] = True
+    save(state, path, durable=True)
+    os.kill(pid, signal.SIGHUP)
+
+
 def monitor(runtime, profiles, stop, state, first_usage=None):
     """first_usage는 공유 서버를 띄우는 동안 미리 시작한 첫 collect(profiles)다. 첫 조회로 이어받는다."""
     policy = runtime.policy
@@ -220,7 +239,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 }
                 check_limited = True
         except Exception as error:
-            state["account_error"] = type(error).__name__
+            state["account_error"] = f'{type(error).__name__}: {error}'
 
     def poll_now():
         """다음 반복에서 새로 조회한다. 미리 시작한 첫 조회는 그 뒤에 온 직접 조회 요청, 프로필 재등록, 한도 실패
@@ -229,6 +248,29 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
         if lookup is first_usage:
             lookup = None
         next_poll, first_usage = 0, None
+
+    def stop_detached_turns(waited):
+        """터미널 없는 턴을 멈추고, 멈춘 턴이나 멈추지 못한 이유를 상태와 감독 로그(stderr)에 남긴다."""
+        now = time.time()
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+        try:
+            interrupted = runtime.interrupt_detached_turns()
+        except Exception as error:
+            reason = f'{type(error).__name__}: {error}'
+            if state.get('detached_interrupt_error') != reason:
+                print(f'{stamp} Turns without a terminal were not interrupted: {reason}', file=sys.stderr)
+            state['detached_interrupt_error'] = reason
+            return
+        state.pop('detached_interrupt_error', None)
+        if runtime.detached_errors:
+            state['detached_thread_errors'] = runtime.detached_errors
+        else:
+            state.pop('detached_thread_errors', None)
+        if interrupted:
+            state['last_detached_interrupt'] = {'at': now, 'turns': interrupted}
+            turns = ', '.join(f'{thread_id}/{turn_id}' for thread_id, turn_id in interrupted)
+            print(f'{stamp} Interrupted turns without a terminal after the switch to {desired} waited '
+                  f'{waited:.0f}s: {turns}', file=sys.stderr)
 
     state.setdefault("preferred", "company")
     power = Wakefulness()
@@ -241,6 +283,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     drain_deadline = None
     retry_switch_at = 0
     idle_retry_delay = 2
+    # 전환이 필요한데 대화가 쉬지 않아 처음 미룬 때(단조 시계). 잠든 시간은 세지 않는다.
+    switch_waiting_since = None
     desired = None
     # 진행 중인 조회, 그 조회가 답하는 직접 조회 요청 시각, 조회한 계정. 미리 시작한 첫 조회는 모든 계정을 읽고
     # 어느 직접 조회 요청에도 답하지 않는다.
@@ -261,9 +305,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()
-        if runtime.recover_missing_socket() is True:
-            state.update(socket_recovery=True, restore_account=runtime.active, active=None,
-                         status='waiting_for_socket', updated_at=now)
+        if state.get('socket_recovery') or runtime.has_lost_socket() is True:
+            state.update(restore_account=runtime.active, active=None, status='waiting_for_socket', updated_at=now)
+            drain_lost_runtime(state, runtime.home / STATE_FILE.name)
             if now - saved_at >= 30 or not saved_at:
                 save(state, runtime.home / STATE_FILE.name, durable=True)
                 saved_at = now
@@ -537,14 +581,33 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     retry_switch_at = time.time() + idle_retry_delay
                     idle_retry_delay = (2 if runtime.idle_pending is True
                                         else min(idle_retry_delay * 2, 30))
-                state.pop("runtime_error", None)
+                    if switch_waiting_since is None:
+                        switch_waiting_since = time.monotonic()
+                    waited = time.monotonic() - switch_waiting_since
+                    # 유휴 검사가 끝나 바쁜 대화를 확인한 재시도에서만 본다.
+                    if (waited >= DETACHED_TURN_WAIT_SECONDS and runtime.idle_pending is False
+                            and desired != runtime.active):
+                        stop_detached_turns(waited)
+                cleared = state.pop("runtime_error", None)
+                if cleared:
+                    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+                    print(f'{stamp} Switcher checks recovered after: {cleared}', file=sys.stderr)
             except Exception as error:
                 state["status"] = "degraded"
-                state["runtime_error"] = type(error).__name__
+                reason = f'{type(error).__name__}: {error}'
+                # 상태 파일의 이유는 다음 성공에서 지워지므로, 지나간 실패를 나중에 볼 수 있게 이유가 바뀔 때 로그에 남긴다.
+                if state.get("runtime_error") != reason:
+                    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+                    print(f'{stamp} Switcher check failed: {reason}', file=sys.stderr)
+                state["runtime_error"] = reason
                 retry_switch_at = time.time() + 60
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
         state['active'] = runtime.active
+        if desired in (None, runtime.active):
+            switch_waiting_since = None
+            state.pop('detached_interrupt_error', None)
+            state.pop('detached_thread_errors', None)
         if state.get('upgrade_status') == 'drain_timeout' and runtime.active is not None:
             state['restore_account'] = runtime.active
         if isinstance(runtime.continuation_error, str):
@@ -617,6 +680,7 @@ def run_runtimes(profiles, stop, state, settings):
         pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
         if started and not runtime.socket.exists() and process_start(pid) == started:
             state.update(status='waiting_for_socket', active=None, updated_at=time.time())
+            drain_lost_runtime(state, runtime.home / STATE_FILE.name)
             save(state, runtime.home / STATE_FILE.name)
             stop.wait(2)
             continue
@@ -672,7 +736,7 @@ def main():
         try:
             settings = load_settings()
         except UsageUnavailable as error:
-            state.update(status="failed", runtime_error=type(error).__name__, settings_error=str(error),
+            state.update(status="failed", runtime_error=f'{type(error).__name__}: {error}', settings_error=str(error),
                          updated_at=time.time())
             save(state)
             return 0
@@ -711,7 +775,7 @@ def main():
             repeated = (state.get('last_failure') == failure
                         and 0 <= time.time() - state.get('last_failure_at', 0) < FAILURE_STREAK_SECONDS)
             count = state.get('failure_count', 0) + 1 if repeated else 1
-            state.update(status="failed", runtime_error=type(error).__name__, last_failure=failure,
+            state.update(status="failed", runtime_error=failure, last_failure=failure,
                          last_failure_at=time.time(), failure_count=count, updated_at=time.time())
             save(state)
             # launchd는 ThrottleInterval 10초 뒤 다시 띄운다. 같은 이유가 거듭되면 그 간격을 늘린다.

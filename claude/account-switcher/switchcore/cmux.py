@@ -46,7 +46,10 @@ class CmuxTerminal:
         self._send('send-key', '--surface', pane, 'enter')
 
     def type_keys(self, pane, keys):
-        self._send('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
+        # 0.64.22 answers {"queued": true} when it holds the keys for a surface whose terminal has not started
+        # (pendingSocketInputQueue) and sends them in order with later input once it starts.
+        result = self._send('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
+        return json.loads(result.stdout).get('queued') is True
 
     def _send(self, *args):
         """Run a command that types into a pane. A command cmux ends with an error status typed

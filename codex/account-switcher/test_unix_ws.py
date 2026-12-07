@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from idle import ClientSocket
-from unix_ws import UnixWebSocket, prepare_stream, write_all
+from unix_ws import FRAME_OVERHEAD, SEND_LOW_WATER, UnixWebSocket, prepare_stream, write_all
 
 
 class Socket:
@@ -68,6 +68,66 @@ class WebSocketTest(unittest.TestCase):
         writer.join(10)
 
         self.assertLess(reads, 64)
+
+    def test_small_message_is_written_at_once_while_the_peer_has_room(self):
+        """받는 쪽 버퍼에 자리가 있으면 send_now는 작은 메시지를 기다리지 않고 바로 쓴다(12-01 점검 P-089)."""
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        prepare_stream(left)
+        sender, receiver = connection(kind=ClientSocket), connection()
+        sender.socket, receiver.socket = left, right
+
+        with patch('unix_ws.wait_ready', side_effect=AssertionError('waited for room')):
+            sender.send_now(b'{"method":"item/agentMessage/delta"}')
+
+        self.assertEqual(next(receiver.messages()), b'{"method":"item/agentMessage/delta"}')
+
+    def test_message_is_left_to_the_writer_when_the_peer_buffer_is_short_of_room(self):
+        """받는 쪽이 읽지 않아 자리가 SEND_LOW_WATER보다 적으면 send_now는 쓸 수 있는 만큼도 쓰지 않고, SO_SNDTIMEO만큼
+        기다리지도 않은 채 BlockingIOError를 낸다. 그 메시지는 중계기의 송신 스레드가 맡는다."""
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        prepare_stream(left)
+        left.setblocking(False)
+        queued = 0
+        with self.assertRaises(BlockingIOError):
+            while True:
+                queued += left.send(b'x' * 4096)
+        left.setblocking(True)
+        received = len(right.recv(1000))
+        sender = connection()
+        sender.socket = left
+
+        started = time.monotonic()
+        with self.assertRaises(BlockingIOError):
+            sender.send_now(b'{}')
+        elapsed = time.monotonic() - started
+
+        right.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                received += len(right.recv(1 << 20))
+        self.assertEqual(received, queued)
+        self.assertLess(elapsed, .05)
+
+    def test_message_past_the_low_water_mark_is_left_to_the_writer(self):
+        """머리를 더해 SEND_LOW_WATER를 넘는 메시지는 버퍼가 비어 있어도 send_now가 쓰지 않는다. 한 번에 다 들어간다는
+        보장이 없어서다."""
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        prepare_stream(left)
+        sender = connection()
+        sender.socket = left
+
+        with self.assertRaises(BlockingIOError):
+            sender.send_now(b'x' * (SEND_LOW_WATER - FRAME_OVERHEAD + 1))
+
+        right.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            right.recv(1)
 
     def test_empty_fragment_flood_is_rejected(self):
         """내용이 없는 fragment도 개수 상한을 넘으면 중단해 byte 상한 우회를 막는다."""

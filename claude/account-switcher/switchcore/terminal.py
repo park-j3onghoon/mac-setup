@@ -27,17 +27,19 @@ if TYPE_CHECKING:
         def submit(self, pane: str, text: str) -> None:
             """Type text and Enter in one request, so nothing the user types can fall between them.
             TerminalUnavailable when the terminal refused the request; another OSError when it does not
-            confirm the submit: the text may have been typed. Only code constants go in, and a session's
-            own quoted command line once its shell holds the pane; never text from settings or
-            transcripts, since a Claude Code prompt runs a line that starts with ! as a shell command."""
+            confirm the submit: the text may have been typed. Only code constants go in; never text from
+            settings or transcripts, since a Claude Code prompt runs a line that starts with ! as a shell
+            command."""
 
         def press_enter(self, pane: str) -> None:
-            """Press Enter alone, to take the choice a Claude Code question has selected.
-            TerminalUnavailable when the terminal refused the key; another OSError when it may have
-            taken it unconfirmed."""
+            """Press Enter alone: to take the choice a Claude Code question has selected, or to send a slash
+            command typed before once the input box shows it. TerminalUnavailable when the terminal refused
+            the key; another OSError when it may have taken it unconfirmed."""
 
-        def type_keys(self, pane: str, keys: str) -> None:
+        def type_keys(self, pane: str, keys: str) -> bool:
             """Send keys as typed, control characters included and without bracketed paste, in one
-            request, so a shell's line editor reads them. TerminalUnavailable when the terminal refused
-            them; another OSError when it may have taken them unconfirmed. Only code constants and a
-            session's own quoted command line go in."""
+            request: a shell's line editor reads them, and Claude Code's input box takes a slash command
+            or backspaces without Enter. True when the terminal holds them until the pane's program starts,
+            to send them then in order with keys sent after them; False when they went to it now.
+            TerminalUnavailable when the terminal refused them; another OSError when it may have taken them
+            unconfirmed. Only code constants and a session's own quoted command line go in."""

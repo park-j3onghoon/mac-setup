@@ -7,7 +7,7 @@ import re
 import sys
 import time
 
-from refresh import compact_record, process_state, receipt_name, SessionEnded, switch_pending, terminal_input_lock
+from refresh import compact_record, receipt_name, SessionEnded, switch_pending
 from storage import LockBusy, read_json, SwitcherError, write_json
 
 
@@ -248,6 +248,7 @@ def pin_stamp(marker):
 
 def reload_session(restart):
     state, sid = restart.state, restart.session_id
+    restart.require_foreground = True
     name = record_name(sid, restart.pane)
     try:
         with state.lock('restart-' + name, blocking=True):
@@ -313,30 +314,34 @@ def reload_session(restart):
                 changed = (restart.config_home / 'keybindings.json').stat().st_mtime
                 if changed * 1000 >= session['startedAt'] and time.time() - changed < 5:
                     return False
-                with terminal_input_lock(state, restart.pane):
+                def due():
                     session = same_owner()
                     switching = switch_pending(state, time.time())
                     if switching is not None and session['startedAt'] < switching * 1000:
                         return False
-                    if (session.get('status') != 'idle' or '+' not in process_state(session['pid'], restart.runner)[0]
-                            or not restart.input_empty()):
-                        return False
+                    return session.get('status') == 'idle'
+
+                def send():
+                    nonlocal incident
                     history = restart.transcript_path()
                     offset = history.stat().st_size
                     before_pin = pin_stamp(marker)
                     versions = [incident[k] for k in ('plugin', 'before', 'after')]
                     if versions in incident.get('attempts', []):
                         status('unconfirmed')
-                        return True
+                        return 'unconfirmed'
                     incident = status('submitted', offset=offset, previous_pin=list(before_pin) if before_pin else None,
                                       attempts=[*incident.get('attempts', []), versions])
                     try:
                         restart.terminal.type_keys(restart.pane, COMMAND_KEYS)
                     except OSError:
                         pass  # cmux may have delivered the key before losing its reply. Only observe the receipt.
+                    return 'submitted'
 
-                confirm()
-                return True
+                sent = restart.send_when_ready(due, send)
+                if sent == 'submitted':
+                    confirm()
+                return bool(sent)
 
             restart.wait(submit, float('inf'))
     except (LockBusy, SessionEnded):

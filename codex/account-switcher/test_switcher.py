@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -170,6 +171,33 @@ class LauncherTest(unittest.TestCase):
 
         self.assertIn("company: sign in again with CODEX_ACCOUNT=company codex login", output.getvalue())
 
+    def test_status_shows_a_pending_or_refused_service_registration(self):
+        """재등록이 거부돼 감독이 등록 없이 남으면 상태 명령이 그 이유를 보인다(11-27 점검 047). 실행 중인 감독이
+        끝나기를 기다리는 동안은 기다린다고 보이고, 대기 표시가 없으면 아무것도 보이지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            plist = Path(directory) / "local.codex-account-switcher.plist"
+            pending = plist.with_suffix(".reload-pending")
+            for content, expected in (
+                    (None, None),
+                    ("", "service registration: waits for the running supervisor to exit"),
+                    ("UsageUnavailable: Bootstrap failed: 5: Input/output error\n",
+                     "service registration: refused (UsageUnavailable: Bootstrap failed: 5: Input/output error); "
+                     "the next codex run registers it again")):
+                with self.subTest(content=content):
+                    if content is None:
+                        pending.unlink(missing_ok=True)
+                    else:
+                        pending.write_text(content)
+                    output = StringIO()
+                    # 감독이 돌 때 상태 명령은 계정 로그인 파일을 읽지 않는다(돌지 않으면 다음 선택을 직접 계산한다).
+                    with patch("service.running", return_value=True), \
+                         patch("service.service_plist", return_value=plist), \
+                         patch.object(account_launch, "load", return_value={"active": "company", "status": "ready"}), \
+                         redirect_stdout(output):
+                        account_launch.show_status()
+                    shown = [line for line in output.getvalue().splitlines() if line.startswith("service registration")]
+                    self.assertEqual(shown, [] if expected is None else [expected])
+
     def setUp(self):
         proxy_patch = patch.object(account_launch, "start_proxy", return_value=SOCKET)
         self.proxy = proxy_patch.start()
@@ -186,7 +214,9 @@ class LauncherTest(unittest.TestCase):
         self.addCleanup(runtime.cleanup)
         for module, name, value in ((launcher, "RUNTIME", Path(runtime.name)),
                                     (account_launch, "RUNTIME", Path(runtime.name)),
-                                    (account_launch, "load", lambda *_: {})):
+                                    (account_launch, "load", lambda *_: {}),
+                                    (service, "service_plist",
+                                     lambda: Path(runtime.name) / "local.codex-account-switcher.plist")):
             isolation = patch.object(module, name, value)
             isolation.start()
             self.addCleanup(isolation.stop)
@@ -283,8 +313,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("personal: 10% used", output.getvalue())
 
     CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
-                  "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',
-                  "-c", 'hooks.Stop=[{hooks=[{type="command",command="cmux-hook"}]}]']
+                  "-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command='''/h/start.sh''',timeout=120000}]}]",
+                  "-c", "hooks.Stop=[{hooks=[{type=\"command\",command='''/h/stop.sh''',timeout=120000}]}]"]
 
     def test_status_through_the_cmux_wrapper_shows_status(self):
         """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""
@@ -307,6 +337,50 @@ class LauncherTest(unittest.TestCase):
 
         self.assertEqual(saved["account_id"], "workspace")
         automatic.assert_not_called()
+
+    def test_cmux_permission_hook_skips_auto_review_turns(self):
+        """cmux 래퍼가 붙인 PermissionRequest 훅 명령만 검토자 필터 뒤로 옮겨, auto_review 대화의 승인 요청은 cmux 훅에 가지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            permission, launched = self.launch_with_cmux_permission_hook(directory)
+            routed = launched.pop(len(self.CMUX_HOOKS) + 1)
+
+            reached = [self.cmux_hook_reached(directory, routed, reviewer) for reviewer in ("auto_review", "user")]
+
+            self.assertEqual(routed.replace(routed.split("'''")[1], str(Path(directory, "cmux-hook.sh"))), permission)
+        self.assertEqual(reached, [False, True])
+        self.assertEqual(launched, [*self.CMUX_HOOKS, "-c", "exec", "hi"])
+
+    def test_cmux_permission_hook_runs_without_the_filter_file(self):
+        """실행 중인 세션의 필터 파일을 열 수 없으면, Codex가 승인 거절로 읽는 종료 코드 2 대신 cmux 훅을 바로 부른다."""
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(launcher, "__file__", str(Path(directory, "moved", "codex", "account-switcher", "launcher.py"))):
+            _, launched = self.launch_with_cmux_permission_hook(directory)
+
+            reached = self.cmux_hook_reached(directory, launched[len(self.CMUX_HOOKS) + 1], "auto_review")
+
+        self.assertTrue(reached)
+
+    def launch_with_cmux_permission_hook(self, directory):
+        """입력을 received.json에 적는 cmux 훅을 PermissionRequest 옵션으로 붙여 실행기를 돌리고, 그 옵션과 실행기가 넘긴 인자를 돌려준다."""
+        hook = Path(directory, "cmux-hook.sh")
+        hook.write_text(f'#!/bin/sh\ncat > "{Path(directory, "received.json")}"\n')
+        hook.chmod(0o755)
+        permission = f"hooks.PermissionRequest=[{{hooks=[{{type=\"command\",command='''{hook}''',timeout=120000}}]}}]"
+        with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
+             patch.object(launcher.os, "execv", side_effect=SystemExit) as run:
+            with self.assertRaises(SystemExit):
+                launcher.main([*self.CMUX_HOOKS, "-c", permission, "exec", "hi"])
+        return permission, run.call_args.args[1][1:]
+
+    @staticmethod
+    def cmux_hook_reached(directory, routed, reviewer):
+        """바뀐 PermissionRequest 명령을 셸로 실행해, 마지막 turn_context 검토자가 reviewer인 대화에서 cmux 훅이 입력을 받았는지 돌려준다."""
+        received, transcript = Path(directory, "received.json"), Path(directory, "rollout.jsonl")
+        received.unlink(missing_ok=True)
+        transcript.write_text(json.dumps({"type": "turn_context", "payload": {"approvals_reviewer": reviewer}}))
+        subprocess.run(["sh", "-c", routed.split("'''")[1]], input=json.dumps({"transcript_path": str(transcript)}).encode(),
+                       check=True, timeout=10)
+        return received.exists()
 
     def test_explicit_home_is_preserved(self):
         with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
@@ -738,7 +812,8 @@ for line in sys.stdin:
 ''')
             fake.chmod(0o700)
             with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture', 'accessToken': 'fixture'}):
-                self.assertEqual(read_usage(fake, root, timeout=2), 42)
+                # 실제 하위 프로세스라 기계가 잠깐 바쁘면 2초 안에 뜨지 않는다. 제품과 같은 기본 제한 시간(20초)을 쓴다.
+                self.assertEqual(read_usage(fake, root), 42)
 
     def fake_server(self, root, on_usage):
         login(root, 'fixture')
@@ -773,7 +848,8 @@ for line in sys.stdin:
         print(json.dumps({"id": message["id"], "result": {"account": {"type": "chatgpt"},
               "workspaceRouting": {"chatgptAccountId": "fixture"}}}), flush=True)
 ''')
-            self.assertEqual(read_usage(fake, root, timeout=2), 42)
+            # 실제 하위 프로세스라 기계가 잠깐 바쁘면 2초 안에 뜨지 않는다. 제품과 같은 기본 제한 시간(20초)을 쓴다.
+            self.assertEqual(read_usage(fake, root), 42)
 
     def test_direct_lookup_stops_waiting_once_the_server_saves_a_refreshed_login(self):
         """답을 기다리는 동안 서버가 새 로그인을 저장하면 더 기다리지 않고 정리한다."""

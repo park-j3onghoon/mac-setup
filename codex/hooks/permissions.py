@@ -106,6 +106,20 @@ def denied_rule(tool, arguments, cwd, rules):
         blocked = mcp_key(rule)
         if key and blocked and key[0] == blocked[0] and fnmatch.fnmatchcase(key[1], blocked[1]):
             return rule
+    if tool == "Bash":
+        patterns = [r[5:-1] for r in rules if isinstance(r, str) and r.startswith("Bash(") and r.endswith(")")]
+        # Check each command separately, including a client invoked by its absolute path.
+        segment = []
+        for token in [*shell_tokens(arguments.get("command", "")), ";"]:
+            if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+                segment.append(token)
+                continue
+            if segment:
+                command = " ".join([Path(segment[0]).name, *segment[1:]])
+                for pattern in patterns:
+                    if fnmatch.fnmatchcase(command, pattern):
+                        return f"Bash({pattern})"
+                segment = []
     paths = input_paths(tool, arguments)
     for path in paths:
         expanded = os.path.expandvars(os.path.expanduser(path))
