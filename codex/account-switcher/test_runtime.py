@@ -1273,6 +1273,38 @@ class SwitchingTest(unittest.TestCase):
                                 ('account/login/start', held), ('account/rateLimits/read', held)])
         self.assertFalse(gate.exists())
 
+    def test_final_idle_check_rereads_every_loaded_thread_within_ten_seconds(self):
+        """로그인 직전 재확인은 전환 표시로 터미널의 새 턴을 붙잡은 채 loaded 대화를 모두 다시 읽으므로 그 예산(10초)이
+        새 턴이 기다리는 상한이다. 대화 19개를 하나에 0.2초씩(전체 4초) 읽는 서버도 모두 쉬면 전환하고(예산이 2초일 때는
+        끝까지 쉬어도 전환하지 못했다), 다시 읽는 데 10초를 넘기는 서버(60개, 12초)는 로그인하지 않고 표시를 지운다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        for count, switched in ((19, True), (60, False)):
+            with self.subTest(count=count):
+                clock, logins = [1000.0], []
+                def request(method, params=None, **kwargs):
+                    clock[0] += .2
+                    if method == 'thread/loaded/list':
+                        return {'data': [f'idle-{index}' for index in range(count)]}
+                    if method == 'thread/read':
+                        return {'thread': {'status': {'type': 'idle'}}}
+                    if method == 'account/read':
+                        return {'account': {'type': 'chatgpt'},
+                                'workspaceRouting': {'chatgptAccountId': logins[-1] if logins else 'company'}}
+                    if method == 'account/login/start':
+                        logins.append(params['chatgptAccountId'])
+                    if method == 'account/rateLimits/read':
+                        return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+                    return {}
+                self.runtime.active, self.runtime.observed_account_id = 'company', None
+                self.runtime.client.request.side_effect = request
+
+                with patch('runtime.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(self.runtime, 'worker_pool', return_value=SynchronousExecutor()):
+                    changed = self.runtime.select('personal')
+
+                self.assertEqual((changed, logins), (switched, ['personal'] if switched else []))
+                self.assertFalse(gate.exists())
+
     def test_a_failed_login_removes_the_switch_mark(self):
         """로그인 요청이 실패해도 감독은 전환 표시를 지워 터미널 중계기가 붙잡은 턴을 바로 보내게 한다."""
         gate = self.runtime.socket.with_name(SWITCH_GATE)
