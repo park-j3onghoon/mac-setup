@@ -73,7 +73,7 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
     await takeTurn(target.hostname);
     const browser = await openBrowser(mcpUrl, flow.deadline);
     try {
-      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn});
+      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, lockDir, takeTurn});
     } finally {
       await browser.close();
     }
@@ -87,7 +87,7 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
   }
 }
 
-async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn}) {
+async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, lockDir, takeTurn}) {
   const attribute = `data-ai-login-${randomBytes(16).toString('hex')}`;
   const openSignIn = async () => {
     await browser.run('browser_navigate', {url: target.href});
@@ -116,16 +116,34 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   const logins = await readLogins(loginsPath);
   const op = onePassword(opPath, logins.account, flow.deadline);
   const item = await chooseItem(op, host, logins);
+  // Every try of a refused password counts toward the site's lockout, and runs from other AI sessions would make it
+  // again, so the refusal is kept until the item changes. An item can serve several hosts, so its runs also take turns.
+  await takeTurn(`item-${item.id}`);
+  const rejection = path.join(lockDir, `${item.id}.rejected`);
+  const rejectedAt = await fs.readFile(rejection, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
+  const askUser = `ask the user to fix the password of "${item.title}" in 1Password`;
+  if (rejectedAt === item.updatedAt)
+    throw new SignInStopped(Outcome.notSignedIn,
+      `the password was refused on an earlier run; ${askUser}, and delete ${rejection} only if they say it is right`);
   const filled = new Set();
+  let step;
   for (;;) {
     requireSupportedPage(page, allowLoopbackHttp);
     stayOnSignIn(page.url);
-    if (filled.has(page.form))
-      throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after submitting it once; not retried`);
+    if (filled.has(page.form)) {
+      // A sign-in form right after the password refuses it, unless the server failed (5xx) and judged nothing.
+      if (step !== 'password' || page.httpStatus >= 500) {
+        const status = page.httpStatus >= 400 ? ` (HTTP ${page.httpStatus})` : '';
+        throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after the ${step} step${status}; not retried`);
+      }
+      await fs.writeFile(rejection, item.updatedAt, {mode: 0o600});
+      throw new SignInStopped(Outcome.notSignedIn,
+        `${host} showed its sign-in form again after the password; ${askUser}, since runs with it stop until the item changes`);
+    }
     await fillStep({browser, page, item, op, flow, stayOnSignIn});
     filled.add(page.form);
     await submit(browser, page);
-    const step = page.form;
+    step = page.form;
     page = await readPage(browser, attribute);
     if (page.form === 'none') {
       // A page that fails to load shows as chrome-error://chromewebdata/.
@@ -277,6 +295,8 @@ function parseItem(text) {
   const value = purpose => fields.find(field => field.purpose === purpose)?.value;
   return {
     id: item.id, title: item.title,
+    // op's documentation does not list this key; without it a refusal stays until its file is deleted.
+    updatedAt: item.updated_at ?? '',
     hosts: hostsOf(item),
     username: value('USERNAME'), password: value('PASSWORD'),
     hasOneTimeCode: fields.some(field => field.type === 'OTP'),
