@@ -222,6 +222,9 @@ const site = http.createServer(async (req, res) => {
         '<input type="password" name="smtp_password"><button type="submit">Save</button></form>'));
     case '/lessons':
       return html(page('Authors', '<form action="/lessons/search"><input name="user" placeholder="Find a user"><button type="submit">Find</button></form>'));
+    case '/neterror':
+      if (req.method === 'GET') return html(form(`http://127.0.0.1:${url.searchParams.get('port')}/session`, SIGN_IN_FIELDS));
+      return res.end();
     case '/hop':
       // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
       return redirect(`${origin}/hop/login`);
@@ -650,6 +653,19 @@ test('reads sign-in words only as whole words in the path and title', async () =
   assert.equal(result.code, 0, result.stdout);
   assert.equal(result.stdout, `already signed in: ${origin}/lessons`);
   assert.deepEqual(await onePasswordCalls(), []);
+});
+
+test('reports a page that fails to load after the password step as not signed in', async () => {
+  await configureOnePassword();
+  const closed = net.createServer().listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const {port} = closed.address();
+  closed.close();
+
+  const result = await signIn(`/neterror?port=${port}`);
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.equal(result.stdout, 'not signed in: the page did not load after the password step');
 });
 
 test('refuses a mapped item whose URLs do not include the host', async () => {

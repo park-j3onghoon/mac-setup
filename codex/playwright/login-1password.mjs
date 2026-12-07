@@ -128,6 +128,9 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
     const step = page.form;
     page = await readPage(browser, attribute);
     if (page.form === 'none') {
+      // A page that fails to load shows as chrome-error://chromewebdata/.
+      if (!['http:', 'https:'].includes(page.url.protocol))
+        throw new SignInStopped(Outcome.notSignedIn, `the page did not load after the ${step} step`);
       if (page.httpStatus >= 400)
         throw new SignInStopped(Outcome.notSignedIn, `${printable(page.url)} answered HTTP ${page.httpStatus} after the ${step} step`);
       return {status: 'signed in', url: printable(page.url), title: item.title};
