@@ -2048,7 +2048,7 @@ class ParkingTests(unittest.TestCase):
 
     def park(self, restart, run):
         """What helper() keeps of the wait restart leaves to the watcher while run() goes on."""
-        restart.park_after = refresh.PARK_SECONDS
+        restart.can_park = lambda waited: waited > refresh.PARK_SECONDS
         with self.assertRaises(refresh.Parked) as left:
             run()
         wait = left.exception
@@ -2058,7 +2058,7 @@ class ParkingTests(unittest.TestCase):
     def take_up(self, fixture, runner, record):
         """A helper the watcher woke for record, or the watcher's stand-in that checks it."""
         restart = fixture.restart(runner)
-        restart.park_after = refresh.PARK_SECONDS
+        restart.can_park = lambda waited: waited > refresh.PARK_SECONDS
         restart.parked, restart.last_session, restart.last_resumed = record, record['last_session'], record['last_resumed']
         return restart
 
@@ -2082,6 +2082,22 @@ class ParkingTests(unittest.TestCase):
         self.assertEqual((record['site'], left_after, while_busy, once_idle), ('ready', 75, False, True))
         self.assertEqual(record['deadline'], started + READY_TIMEOUT_SECONDS)
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_wait_the_watcher_cannot_take_goes_on_here_until_it_can(self):
+        """감시가 맡긴 기다림을 받지 못하는 동안(옛 감시이거나 감시가 없다) 도우미는 PARK_SECONDS를 넘겨도 스스로 30초마다 보며 기다리고, 받을 수 있게 된 뒤 다음 확인을 마치고 같은 기한으로 맡긴다(12-01 2회차 리뷰 W5)."""
+        fixture = SessionFixture(self.tmp.name, status='busy')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'))
+        runner = FakeRunner(fixture)
+        started = fixture.clock()
+        helper = fixture.restart(runner)
+        helper.can_park = lambda waited: waited > refresh.PARK_SECONDS and fixture.clock() - started >= 200
+
+        with self.assertRaises(refresh.Parked) as left:
+            helper.run()
+
+        self.assertEqual((left.exception.site, fixture.clock() - started, left.exception.deadline),
+                         ('ready', 225, started + READY_TIMEOUT_SECONDS))
 
     def test_a_parked_wait_ends_with_the_outcome_its_helper_would_have_logged(self):
         """맡긴 기다림도 끝나는 때와 결과는 그대로다. 전환을 기다리던 한도 멈춤은 사용자가 이어 가면 session_ended:user_continued, 기한(8시간)이 지나면 no_switch로 끝나고, 감시는 그 둘에서 깨운다."""

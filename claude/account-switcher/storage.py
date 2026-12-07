@@ -19,6 +19,13 @@ import time
 # .storage-write.lock and the library default 10 s for ~/.claude.json.lock. The longest of them takes
 # over no lock that a Claude session would not take over itself.
 STALE_LOCK_SECONDS = 60
+# No holder touches its lock while the Mac sleeps, yet the wall clock runs on: the first look after a long sleep
+# finds every lock held through it untouched. So a lock is taken over only once it also kept its look this long,
+# twice the longest update period, by the awake clock (time.monotonic, mach_absolute_time) (12-01 round-2
+# review L1).
+STALE_LOCK_AWAKE_SECONDS = 15
+# Each Claude lock directory's look when this process first saw it so, and the awake time then.
+_first_seen = {}
 # Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
 # against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
 # open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
@@ -232,11 +239,29 @@ class State:
             finally:
                 os.close(fd)
 
+    def lock_held(self, name):
+        """True while another process holds the lock name. Unlike lock() it creates and removes no file: the
+        watcher and the service sleep until a file in this folder changes, and the watcher looking at the lock
+        of its parked waits every round kept waking both (12-01 round-2 review W1)."""
+        try:
+            fd = os.open(self.root / f'{name}.lock', os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False  # its holder creates it before taking it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
 
 @contextmanager
 def directory_locks(paths, timeout=5):
     """Claude's directory locks in this order. While a later one is busy the earlier ones are let go, so a
-    Claude session waiting for them is not held up meanwhile; tries start 5 ms apart and double to 0.1 s."""
+    Claude session waiting for them is not held up meanwhile; tries start 5 ms apart and double to 0.1 s. One
+    untouched past STALE_LOCK_SECONDS is waited on past timeout until it may be taken over or is touched: the
+    lock a dead holder left delays a call by up to STALE_LOCK_AWAKE_SECONDS and fails none."""
     deadline, pause = time.monotonic() + timeout, 0.005
     while True:
         stack = ExitStack()
@@ -245,7 +270,8 @@ def directory_locks(paths, timeout=5):
                 stack.enter_context(directory_lock(path, timeout=0))
         except RetryLater:
             stack.close()
-            if time.monotonic() >= deadline:
+            takeovers = [at for at in map(takeover_at, paths) if at is not None]
+            if time.monotonic() >= max([deadline, *takeovers]):
                 raise
             time.sleep(pause)
             pause = min(pause * 2, 0.1)
@@ -257,8 +283,8 @@ def directory_locks(paths, timeout=5):
 
 @contextmanager
 def directory_lock(path, timeout=5):
-    """Reclaim our recorded directory once its kernel-held owner lock is released, and any directory untouched
-    for STALE_LOCK_SECONDS."""
+    """Reclaim our recorded directory once its kernel-held owner lock is released, and any directory once
+    takeover_at allows it."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
     held = _owner_records.__dict__.setdefault('held', set())
@@ -315,12 +341,21 @@ def renamex_np():
     return ctypes.CDLL(None, use_errno=True).renamex_np
 
 
-def touched_at(path):
-    """When the lock directory was last modified; now when it was just released."""
+def takeover_at(path):
+    """The awake time from which the lock directory at path may be taken over, by its look now; None while it
+    was touched within STALE_LOCK_SECONDS by the wall clock, or is gone. That is STALE_LOCK_AWAKE_SECONDS after
+    this process first saw the look: a live holder touches it again before then, also after a wake."""
     try:
-        return path.stat().st_mtime
+        info = path.stat()
     except FileNotFoundError:
-        return time.time()
+        return None
+    look = (info.st_ino, info.st_birthtime, info.st_mtime_ns)
+    seen = _first_seen.get(path)
+    if seen is None or seen[0] != look:
+        seen = _first_seen[path] = (look, time.monotonic())
+    if time.time() - info.st_mtime <= STALE_LOCK_SECONDS:
+        return None
+    return seen[1] + STALE_LOCK_AWAKE_SECONDS
 
 
 def directory_identity(path):
@@ -350,7 +385,8 @@ def owned_directory_lock(path, timeout, owner_fd):
             error = ctypes.get_errno()
             if error != errno.EEXIST:
                 raise OSError(error, os.strerror(error))
-            if time.time() - touched_at(path) > STALE_LOCK_SECONDS:
+            takeover = takeover_at(path)
+            if takeover is not None and time.monotonic() >= takeover:
                 try:
                     path.rmdir()
                 except FileNotFoundError:
