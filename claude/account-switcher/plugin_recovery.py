@@ -248,6 +248,7 @@ def pin_stamp(marker):
 
 def reload_session(restart):
     state, sid = restart.state, restart.session_id
+    restart.require_foreground = True
     name = record_name(sid, restart.pane)
     try:
         with state.lock('restart-' + name, blocking=True):
@@ -337,7 +338,7 @@ def reload_session(restart):
                         pass  # cmux may have delivered the key before losing its reply. Only observe the receipt.
                     return 'submitted'
 
-                sent = restart.send_when_ready(due, send, foreground=True)
+                sent = restart.send_when_ready(due, send)
                 if sent == 'submitted':
                     confirm()
                 return bool(sent)

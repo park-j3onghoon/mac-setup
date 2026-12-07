@@ -1031,6 +1031,9 @@ class SelfRestart:
         self.cut_read = {}  # the cut turn's last entry and resume counts, by transcript stamp
         self.can_park = lambda waited: False  # whether a long wait that went on here so many seconds raises Parked
         self.parked = None  # the parked wait this helper takes up
+        # Type only while the session's process holds its terminal's foreground: a switch helper, which the watcher
+        # starts for a session that did not end a turn, and a plugin reload.
+        self.require_foreground = False
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -1551,7 +1554,7 @@ class SelfRestart:
         try:
             if not self.resuming(('window', args)):
                 session = self.wait_or_park('ready', args, min(READY_TIMEOUT_SECONDS, max(0, expires - self.clock())))
-                if session or not (getattr(self, 'require_foreground', False) or self.limited()):
+                if session or not (self.require_foreground or self.limited()):
                     return session
             return self.wait_or_park('window', args, max(0, expires - self.clock()), LIMIT_WAIT_STEP_SECONDS)
         except WindowPassed:
@@ -1613,14 +1616,14 @@ class SelfRestart:
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
             return self.retry(lambda: self.send_when_ready(due, lambda: self.type_now(text, key, once_for)))
 
-    def send_when_ready(self, due, send, *, foreground=False):
+    def send_when_ready(self, due, send):
         """send()'s result when, while this helper holds the pane's input lock, due() still holds, the session's process
-        holds its terminal's foreground (when foreground, or for a switch helper) and a last look finds the input box
-        empty; else False. Every input a helper makes into a session goes through this look."""
+        holds its terminal's foreground when require_foreground, and a last look finds the input box empty; else False.
+        Every input a helper makes into a session goes through this look."""
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
             if not due():
                 return False
-            if foreground or getattr(self, 'require_foreground', False):
+            if self.require_foreground:
                 session = self.session()
                 if not session or '+' not in process_state(session['pid'], self.runner)[0]:
                     return False
