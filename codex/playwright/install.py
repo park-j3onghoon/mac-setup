@@ -12,11 +12,11 @@ import sys
 import tempfile
 
 
-LABEL = 'local.codex-playwright-performance'
-PORT = 8932
+RUNTIME = Path.home() / '.local/share/codex-playwright'
+HEADLESS_PROFILE = RUNTIME / 'headless' / 'profile'
 
 
-def install(profile, token):
+def install(profile=None, token=None):
     directory = Path(__file__).resolve().parent
     cli = directory / 'server.mjs'
     if not (directory / 'node_modules/@playwright/mcp/cli.js').is_file():
@@ -24,28 +24,33 @@ def install(profile, token):
     node = shutil.which('node')
     if node is None:
         raise FileNotFoundError('Node.js is not installed')
-    chrome_profile = Path.home() / 'Library/Application Support/Google/Chrome' / profile
-    extension = chrome_profile / 'Extensions/mmlmfjhmonkocbjadbfplnigmagldckm'
-    if not extension.is_dir():
-        raise FileNotFoundError(f'Playwright Extension is not installed in Chrome profile {profile}')
-    runtime = Path.home() / '.local/share/codex-playwright'
+    if profile:
+        extension = Path.home() / 'Library/Application Support/Google/Chrome' / profile / 'Extensions/mmlmfjhmonkocbjadbfplnigmagldckm'
+        if not extension.is_dir():
+            raise FileNotFoundError(f'Playwright Extension is not installed in Chrome profile {profile}')
+        label, port, runtime = 'local.codex-playwright-performance', 8932, RUNTIME
+        options = ['--extension', '--background', '--profile-dir-name', profile]
+    else:
+        label, port, runtime = 'local.codex-playwright-headless', 8933, HEADLESS_PROFILE.parent
+        options = ['--headless', '--browser', 'chrome', '--sandbox', '--user-data-dir', str(HEADLESS_PROFILE),
+                   '--shared-browser-context', '--idle-timeout', '0']
     domain = f'gui/{os.getuid()}'
-    if subprocess.run(['/bin/launchctl', 'print', f'{domain}/{LABEL}'], capture_output=True, timeout=10).returncode == 0:
+    if subprocess.run(['/bin/launchctl', 'print', f'{domain}/{label}'], capture_output=True, timeout=10).returncode == 0:
         raise RuntimeError('Service is already loaded. Drain active sessions before replacing it.')
     runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
     runtime.chmod(0o700)
+    if not profile:
+        HEADLESS_PROFILE.mkdir(mode=0o700, exist_ok=True)
     log = runtime / 'performance-server.log'
     descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.fchmod(descriptor, 0o600)
     os.close(descriptor)
-    destination = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
+    destination = Path.home() / f'Library/LaunchAgents/{label}.plist'
     destination.parent.mkdir(parents=True, exist_ok=True)
     configuration = {
-        'Label': LABEL,
-        'ProgramArguments': [node, str(cli), '--extension', '--background',
-                             '--profile-dir-name', profile, '--host', '127.0.0.1', '--port', str(PORT)],
-        'EnvironmentVariables': {'PLAYWRIGHT_MCP_EXTENSION_TOKEN': token,
-                                 'SHARED_PLAYWRIGHT_LOG': str(log),
+        'Label': label,
+        'ProgramArguments': [node, str(cli), *options, '--host', '127.0.0.1', '--port', str(port)],
+        'EnvironmentVariables': {'SHARED_PLAYWRIGHT_LOG': str(log),
                                  'PATH': '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'},
         'WorkingDirectory': str(runtime),
         'RunAtLoad': True,
@@ -55,7 +60,9 @@ def install(profile, token):
         'StandardOutPath': str(log),
         'StandardErrorPath': str(log),
     }
-    descriptor, temporary = tempfile.mkstemp(prefix=f'.{LABEL}-', dir=destination.parent)
+    if token:
+        configuration['EnvironmentVariables']['PLAYWRIGHT_MCP_EXTENSION_TOKEN'] = token
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{label}-', dir=destination.parent)
     try:
         with os.fdopen(descriptor, 'wb') as output:
             plistlib.dump(configuration, output)
@@ -64,13 +71,18 @@ def install(profile, token):
     finally:
         Path(temporary).unlink(missing_ok=True)
     subprocess.run(['/bin/launchctl', 'bootstrap', domain, str(destination)], check=True, timeout=10)
-    print(f'Shared Playwright installed: http://127.0.0.1:{PORT}/mcp (profile={profile})')
+    print(f'Shared Playwright installed: http://127.0.0.1:{port}/mcp')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--profile', required=True, help='Chrome profile directory, for example Default')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--profile', help='Extension mode Chrome profile directory, for example Default')
+    mode.add_argument('--headless', action='store_true', help='Install using a separate persistent browser profile')
     arguments = parser.parse_args()
+    if arguments.headless:
+        install()
+        sys.exit(0)
     token = getpass.getpass('Playwright extension token: ') if sys.stdin.isatty() else sys.stdin.read().strip()
     if not token or any(character.isspace() for character in token):
         parser.error('Provide the extension token without whitespace')

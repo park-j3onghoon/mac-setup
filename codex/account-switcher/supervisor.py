@@ -247,6 +247,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     lookup, lookup_request, lookup_names = first_usage, 0, (set() if first_usage is None else set(profiles))
     # 한도로 멈춘 대화의 이어하기 점검은 시작 직후와 계정 전환, 초기화 확인, 한도 실패 감지 때만 한다.
     check_limited = True
+    scan_in_progress = False
     saved_content = None
     saved_at = 0
     previous_wall = 0
@@ -335,7 +336,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             continue
         requested = preference()
         manual = changed_file(RUNTIME / 'usage-request.json').get('requested_at', 0)
-        if manual > state.get('usage_request_at', 0):
+        usage_requested = manual > state.get('usage_request_at', 0)
+        if usage_requested:
             poll_now()
         legacy = changed_file(RUNTIME / 'profile-registration.json')
         for name, profile in profiles.items():
@@ -412,8 +414,11 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
                                           f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
-            lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
-                                            runtime.active, state['preferred'], policy, now)
+            if usage_requested:
+                lookup_names = set(profiles)
+            else:
+                lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
+                                                runtime.active, state['preferred'], policy, now)
             lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime, lookup_names), manual
             # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
             next_poll = math.inf
@@ -434,13 +439,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
             unread = set(profiles) - lookup_names
-            # 읽지 않은 계정은 마지막 값이 새 값만큼 판단할 수 있을 때(막은 창의 초기화 전이거나 지출 한도를 다시 볼
-            # 때가 안 됨)만 그 값으로 판단한다. 그 밖에는 판단에 필요해지면 바로 다시 읽는다.
+            # 판단에 필요한데 지난 값을 쓸 수 없는 계정은 아래 repoll이 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
                            if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
             if lookup_request > state.get('usage_request_at', 0):
                 state['usage_request_at'] = lookup_request
+                # A foreground failure can reach only the terminal proxy after we released the subscription.
+                check_limited = True
                 state['updated_at'] = time.time()
                 save(state)
             reauthentication = sorted({name for name, error in errors.items() if error in LOGIN_UNUSABLE}
@@ -516,8 +522,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     state["switch_count"] = state.get("switch_count", 0) + 1
                     check_limited = True
                 # 한도 실패 뒤의 점검은 그 실패로 시작한 조회가 끝나 지금 계정에 여유가 있는지 본 다음에 한다.
-                if changed and check_limited and lookup is None and usable(state["accounts"][runtime.active]):
-                    check_limited = continuing = runtime.continue_limited() is False
+                if (changed and (check_limited or scan_in_progress) and lookup is None
+                        and usable(state["accounts"][runtime.active])):
+                    more = runtime.continue_limited() is False
+                    # A failure reported mid-scan may belong to a thread already inspected.
+                    if not scan_in_progress:
+                        check_limited = False
+                    scan_in_progress = more
+                    continuing = more or check_limited
                 state["status"] = "ready" if changed else "waiting_for_idle"
                 if changed:
                     retry_switch_at, idle_retry_delay = 0, 2

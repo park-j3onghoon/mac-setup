@@ -1,8 +1,22 @@
 # 공유 Playwright 브라우저 연결
 
-여러 AI 세션이 Node 서버 하나를 공유한다. Chrome의 기존 로그인은 유지하고 각 AI가 제어하는 탭은 확장 프로그램이 분리한다.
+Codex의 기본 연결은 창 없이 실행되는 Chrome 전용 프로필을 사용한다. 여러 세션이 로그인 상태를 공유하며 각 세션은 자신이 연 탭과 팝업을 관리한다.
 
-## 설치
+## 세션 사용 규칙
+
+- 등록된 `playwright` MCP의 주소는 `http://127.0.0.1:8933/mcp`다. 개인 Chrome 확장에 연결된 옛 세션은 새 설정으로 연결한 뒤 브라우저 작업을 시작한다.
+- 첫 페이지는 `browser_navigate`로 세션의 시작 탭에 연다. 동시에 두 페이지가 필요할 때만 새 탭을 연다. 자기 작업 탭만 조작한다. 로그인 쿠키가 공유되므로 로그아웃과 계정 전환은 다른 세션에도 영향을 준다.
+- 작업을 마치거나 오류로 중단하면 마지막 도구로 `browser_close`를 호출한다. 결과는 링크나 파일로 전달한다. 닫힌 뒤 탭 목록을 조회하면 새 연결이 생긴다. 브라우저를 쓰지 않은 작업은 이 단계를 건너뛴다.
+- 로그인이 필요한 사이트는 먼저 전용 프로필에서 로그인 여부를 확인한다. 인증이 필요하면 `browser_close` 후 이 디렉토리에서 `python3 login.py <사이트의 HTTPS 주소>`로 전용 로그인 창을 연다. 사용자가 그 창에서 직접 로그인하고 전용 Chrome을 종료하면 headless 연결로 돌아가 같은 사이트에서 로그인 여부를 확인한다. 다른 세션이 프로필을 사용하는 중이면 그 세션의 브라우저 작업이 끝난 뒤 로그인한다.
+- 로컬 HTML은 해당 파일의 디렉토리만 loopback HTTP로 제공하고 검증 뒤 서버를 닫는다. `file://` 제한과 `~/.claude/lib/codex.md`의 화면·포커스 조건을 지킨다.
+
+## 창 없는 기본 연결 설치
+
+이 디렉토리에서 `npm ci --ignore-scripts` 후 `python3 install.py --headless`를 실행한다. 사용자 launchd 서비스 `local.codex-playwright-headless`가 8933 포트로 수신한다. 실제 브라우저는 첫 도구 호출 때 시작한다. 전용 프로필은 `~/.local/share/codex-playwright/headless/profile`에 보관하며 사이트의 로그인 유효기간 동안 다음 작업에서도 사용한다. `node headless-verify.mjs`로 별도 임시 프로필에서 로그인 유지, 동시 세션의 탭 분리와 종료를 검증할 수 있다.
+
+## 기존 개인 Chrome 확장 연결 (8932)
+
+아래 내용은 이전 연결을 사용하는 세션의 유지보수용이다.
 
 1. 사용할 Chrome 프로필에 [Microsoft Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)을 설치한다. 백그라운드 연결에는 확장 0.5.0 이상과 Chrome 158.0.8127.2 이상이 필요하다.
 2. 이 디렉토리에서 `npm ci --ignore-scripts`를 실행한다. 버전과 의존성 무결성은 `package-lock.json`으로 고정한다.

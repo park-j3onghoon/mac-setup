@@ -125,6 +125,20 @@ def start_helpers(payload, state):
     config_home = Path.home() / '.claude'
     restart = SelfRestart(state, config_home, session_id, pane, terminal)
     hint = transcript_hint(session_id, payload.get('transcript_path'))
+    if registration and hint and payload.get('prompt_id'):
+        # The hook is invoked again on each turn, including in an already-open interactive session.
+        from plugin_recovery import current_failure, schedule
+        try:
+            failure = current_failure(hint, payload['prompt_id'], registration, config_home)
+            wanted, fresh = schedule(state, registration, pane, failure, config_home)
+            if wanted:
+                launch(['--reload-plugin', session_id, pane], os.environ.copy())
+            if fresh:
+                print(json.dumps({'systemMessage': f"[계정 자동변환기] {failure['plugin']} {failure['before']}의 "
+                                  "PreToolUse 파일이 사라졌습니다. 입력창이 비면 /reload-plugins를 실행합니다."},
+                                 ensure_ascii=False))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, SwitcherError, subprocess.SubprocessError):
+            pass  # The existing account-switch and interruption checks still run.
     # The transcript first: needed() runs ps, which timed out when many sessions stopped at a
     # limit at once (2026-11-16 11:08).
     # StopFailure runs before Claude Code writes the error entry (2026-11-24 11:17: the
@@ -576,4 +590,10 @@ if __name__ == '__main__':
         sys.exit(run_sweep())
     if len(sys.argv) == 4 and sys.argv[1] in ('--helper', '--switch-helper', '--resume'):
         sys.exit(helper(sys.argv[2], sys.argv[3], sys.argv[1]))
+    if len(sys.argv) == 4 and sys.argv[1] == '--reload-plugin':
+        from plugin_recovery import reload_session
+        state = State(state_dir())
+        terminal = pick('terminal', configured_terminal(state), TERMINALS)()
+        reload_session(SelfRestart(state, Path.home() / '.claude', sys.argv[2], sys.argv[3], terminal))
+        sys.exit(0)
     sys.exit(hook())
