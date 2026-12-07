@@ -331,7 +331,9 @@ supervisor.log에 남고, 마지막 확인에서 대화 하나를 읽지 못한 
 이유를 보인다(`Some limited threads could not be continued (<수>): <대화 ID>: <예외>: <이유>`). 다음 바퀴가
 모두 성공하면 지워진다. 목록을 받은 뒤 끝난 대화(승인 검토처럼 금방 사라지는 대화를 서버가 `thread not found`로
 거절)는 이어 갈 것이 없어 실패로 세지 않는다. 감독은 시작 직후 고를 계정이 정해지기 전 몇 초 동안 원인 줄 없이
-`degraded`로 보인다.
+`degraded`로 보인다. 감독이 전환 단계에서 실패해 `degraded`가 되면 그 이유가 바뀔 때마다, 그리고 풀릴 때
+`~/.codex-auto/supervisor.log`에 `Switcher check failed: <이유>`, `Switcher checks recovered after: <이유>`를 시각과
+함께 한 줄씩 남긴다. 상태 파일의 이유는 다음 성공에서 지워지므로 지나간 실패는 이 로그로 확인한다.
 
 이 인증 방식은 공식 문서의 실험적 app-server 인터페이스다. 설치된 0.167.2의
 스키마에는 내부용이라는 표시도 있으므로 안정적인 호환성 계약으로 간주하지 않는다.

@@ -1,6 +1,6 @@
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -2130,6 +2130,27 @@ class MonitorTest(unittest.TestCase):
                     account_launch.show_status()
 
                 self.assertIn(line, output.getvalue().splitlines())
+
+    def test_switcher_errors_are_logged_once_per_reason_and_when_they_clear(self):
+        """전환 단계가 실패해 degraded가 되면 그 이유를 supervisor.log(stderr)에 한 번만 남기고, 풀리면 풀렸다고 남긴다.
+        상태 파일의 runtime_error는 다음 성공에서 지워져, 지나간 실패를 나중에 로그로 확인할 수 없었다(12-07 17:16)."""
+        reason = 'Some limited threads could not be continued (1): gone: RpcRejected: Codex thread/read failed'
+        runtime = Mock(active='company', policy=DEFAULT_POLICY)
+        fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+        state, log = {}, StringIO()
+        for outcome in (UsageUnavailable(reason), UsageUnavailable(reason), None):
+            runtime.select.side_effect = outcome
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            with patch('supervisor.time.time', return_value=1000), \
+                    patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+                    patch('supervisor.preference', return_value={}), redirect_stderr(log):
+                monitor(runtime, {}, stop, state)
+
+        lines = [line.split(' ', 2)[2] for line in log.getvalue().splitlines() if 'Switcher check' in line]
+        self.assertEqual(lines, [f'Switcher check failed: UsageUnavailable: {reason}',
+                                 f'Switcher checks recovered after: UsageUnavailable: {reason}'])
+        self.assertNotIn('runtime_error', state)
 
     def test_unregistered_external_account_is_not_overwritten(self):
         """등록되지 않은 계정이면 이전 계정으로 표시하거나 자동 로그인을 덮어쓰지 않는다."""

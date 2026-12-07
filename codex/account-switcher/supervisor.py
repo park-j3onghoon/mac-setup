@@ -588,10 +588,18 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     if (waited >= DETACHED_TURN_WAIT_SECONDS and runtime.idle_pending is False
                             and desired != runtime.active):
                         stop_detached_turns(waited)
-                state.pop("runtime_error", None)
+                cleared = state.pop("runtime_error", None)
+                if cleared:
+                    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+                    print(f'{stamp} Switcher checks recovered after: {cleared}', file=sys.stderr)
             except Exception as error:
                 state["status"] = "degraded"
-                state["runtime_error"] = f'{type(error).__name__}: {error}'
+                reason = f'{type(error).__name__}: {error}'
+                # 상태 파일의 이유는 다음 성공에서 지워지므로, 지나간 실패를 나중에 볼 수 있게 이유가 바뀔 때 로그에 남긴다.
+                if state.get("runtime_error") != reason:
+                    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+                    print(f'{stamp} Switcher check failed: {reason}', file=sys.stderr)
+                state["runtime_error"] = reason
                 retry_switch_at = time.time() + 60
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
