@@ -42,8 +42,8 @@ MODEL_REQUESTS = {"turn/start", "review/start", "thread/queue/start", "thread/co
                   "thread/prediction/request", "thread/guardianReview", "thread/realtime/start"}
 # 감독의 전환 표시가 사라졌는지 붙잡은 메시지가 있는 동안 다시 보는 간격(초).
 SWITCH_CHECK_SECONDS = .05
-# 주 루프가 할 일이 남은 동안 다시 보는 간격(초): 깨울 대화가 남아 있는 동안과, 유휴 점검 한 번을 시작한 뒤 다음
-# 점검을 시작할 때까지. 쉼 기준이 0초여도 바쁜 대화를 쉬지 않고 다시 묻지 않는다.
+# 주 루프가 할 일이 남은 동안 다시 보는 간격(초): 깨울 대화가 남아 있거나 그 대화의 resume 응답을 기다리는 동안과,
+# 유휴 점검 한 번을 시작한 뒤 다음 점검을 시작할 때까지. 쉼 기준이 0초여도 바쁜 대화를 쉬지 않고 다시 묻지 않는다.
 RECHECK_SECONDS = 1
 WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
