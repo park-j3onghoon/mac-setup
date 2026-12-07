@@ -12,7 +12,18 @@ import {fileURLToPath} from 'node:url';
 const {Client, StreamableHTTPClientTransport} = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'headless-profile-test-'));
 const profile = path.join(directory, 'profile');
+const baggageSeen = [];
 const site = http.createServer((req, res) => {
+  if (req.url.startsWith('/baggage')) {
+    baggageSeen.push(`${req.url} ${req.headers.baggage ?? '-'}`);
+    const run = new URL(req.url, origin).searchParams.get('run');
+    if (req.url.startsWith('/baggage?')) {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`<script src="/baggage-script.js?run=${run}"></script>` +
+        `<iframe src="http://localhost:${site.address().port}/baggage-frame?run=${run}"></iframe>`);
+    } else res.end('');
+    return;
+  }
   if (req.url === '/sign-in') res.setHeader('Set-Cookie', 'test_login=yes; HttpOnly; Max-Age=3600; Path=/');
   if (req.url === '/sign-in') {
     res.writeHead(302, {Location: '/signed-in'}).end();
@@ -101,7 +112,27 @@ try {
     assert.match(await next('browser_evaluate', {function: '() => document.body.textContent'}), /Signed in/);
     await next('browser_close');
   });
-  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups and cleanup.');
+  await run(async connect => {
+    const first = await connect(), second = await connect();
+    const open = async (call, url) => {
+      await call('browser_navigate', {url});
+      await call('browser_evaluate', {function: '() => document.readyState === "complete" || new Promise(resolve => addEventListener("load", () => resolve(true)))'});
+    };
+    await first('browser_set_baggage', {baggage: 'env=a'});
+    await open(first, origin + '/baggage?run=a1');
+    await open(second, origin + '/baggage?run=b1');
+    await first('browser_tabs', {action: 'new', url: origin + '/baggage?run=a2'});
+    await open(first, origin + '/baggage?run=a2-again');
+    await first('browser_set_baggage', {baggage: ''});
+    await open(first, origin + '/baggage?run=a3');
+    const requests = (run, baggage) => ['/baggage?', '/baggage-script.js?', '/baggage-frame?'].map(prefix => `${prefix}run=${run} ${baggage}`);
+    assert.deepEqual(baggageSeen.filter(line => !line.includes('run=a2 ')).sort(), [...requests('a1', 'env=a'), ...requests('b1', '-'),
+      ...requests('a2-again', 'env=a'), ...requests('a3', '-')].sort());
+    assert(baggageSeen.includes('/baggage?run=a2 env=a'), baggageSeen.join('\n'));
+    await first('browser_close');
+    await second('browser_close');
+  });
+  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups, cleanup and baggage headers.');
 } finally {
   site.close();
   await fs.rm(directory, {recursive: true, force: true});
