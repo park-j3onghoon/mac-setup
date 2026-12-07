@@ -196,7 +196,8 @@ async function findItemId(op, host) {
   const matches = items.filter(item => (item.urls ?? []).some(url => hostOf(url.href) === host));
   if (!matches.length) throw new SignInStopped(Outcome.noItem, `no Login item has a URL for ${host}`);
   if (matches.length > 1)
-    throw new SignInStopped(Outcome.ambiguousItem, `${host}: ${matches.map(item => item.title).join(', ')}; add the one to use to logins.json`);
+    throw new SignInStopped(Outcome.ambiguousItem,
+      `${host}: ${matches.map(item => `${item.title} (${item.id})`).join(', ')}; add the chosen id to logins.json`);
   return matches[0].id;
 }
 
