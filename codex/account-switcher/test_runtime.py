@@ -916,6 +916,18 @@ class ContinueTest(unittest.TestCase):
         return [call.args[1] for call in self.runtime.client.request.call_args_list
                 if call.args[0] == "turn/start"]
 
+    def test_a_failed_continuation_names_the_conversation_and_why(self):
+        """이어하기에 실패한 대화와 그 이유를 오류에 남긴다. 감독은 이 오류를 runtime_error로 두어 상태 명령의
+        switcher 줄에 보인다(12-07 재시작 직후 이유 없이 degraded가 된 일)."""
+        self.answer({'ok': ('idle', LIMITED), 'broken': ('idle', UsageUnavailable('Codex thread/turns/list failed'))})
+        with self.assertRaises(UsageUnavailable) as raised:
+            deadline = time.monotonic() + 5
+            while not self.runtime.continue_limited() and time.monotonic() < deadline:
+                time.sleep(.01)
+        self.assertEqual(str(raised.exception), 'Some limited threads could not be continued (1): '
+                         'broken: UsageUnavailable: Codex thread/turns/list failed')
+        self.assertEqual(len(self.started()), 1)
+
     def test_completed_thread_is_not_read_again_until_the_account_or_quota_period_changes(self):
         """마지막 턴이 끝난 대화는 5분이 지나도 다시 읽지 않고, 지금 계정의 사용 주기가 바뀌면 다시 읽는다."""
         clock = [1000]

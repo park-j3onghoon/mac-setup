@@ -376,7 +376,8 @@ class Runtime:
         self.continuation_ids = deque()
         self.continuation_cursor = None
         self.continuation_started = False
-        self.continuation_failed = False
+        # 이번 이어하기 한 바퀴에서 실패한 대화와 이유. 한 바퀴가 끝나면 오류 문구에 넣고 비운다.
+        self.continuation_failures = {}
         self.release_ids = deque()
         self.release_cursor = None
         self.idle_pool = None
@@ -1122,7 +1123,7 @@ class Runtime:
         while time.monotonic() < deadline:
             if not self.continuation_ids:
                 if self.continuation_started and not self.continuation_cursor:
-                    failed = self.continuation_failed
+                    failed = self.continuation_failures
                     if self.continuation_missing is None:
                         self.continuation_missing = deque()
                         for gone in self.continued.keys() - self.continuation_seen - self.uncertain_continuations.keys():
@@ -1161,10 +1162,12 @@ class Runtime:
                         self.unloaded_periods[gone] = dict(self.quota_periods)
                         continue
                     self.continuation_missing = None
-                    self.continuation_started = self.continuation_failed = False
+                    self.continuation_started = False
+                    self.continuation_failures = {}
                     self.continuation_seen.clear()
                     if failed:
-                        raise UsageUnavailable('Some limited threads could not be continued')
+                        details = '; '.join(f'{thread}: {reason}' for thread, reason in list(failed.items())[:3])
+                        raise UsageUnavailable(f'Some limited threads could not be continued ({len(failed)}): {details}')
                     return True
                 page = scan_request(client, 'thread/loaded/list',
                                     {'cursor': self.continuation_cursor}, deadline)
@@ -1178,8 +1181,8 @@ class Runtime:
                 # Finish one thread with the per-RPC timeout; restarting its metadata phases
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
-            except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError):
-                self.continuation_failed = True
+            except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
+                self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
             self.continuation_ids.popleft()
         return False
 
