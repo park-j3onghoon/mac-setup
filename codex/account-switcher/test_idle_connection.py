@@ -353,6 +353,37 @@ class ProxyConnectionTest(unittest.TestCase):
         self.assertEqual((before, with_helper, released), ([], ["helper", "root"], ["root"]))
         self.assertEqual((reopened.st_ino, reopened.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
 
+    def test_status_file_lists_a_conversation_the_terminal_is_reopening_before_the_server_answers(self):
+        """터미널이 다시 여는 대화(thread/resume 응답 전)도 붙잡은 대화다. 그사이 감독이 그 대화의 실행 중인 턴을 터미널
+        없는 턴으로 보고 멈추지 않게 한다. 서버가 거절하면 목록에서 뺀다."""
+        status = self.endpoint.with_suffix('.json')
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        resume = {"id": 2, "method": "thread/resume", "params": {"threadId": "busy"}}
+        client.send(json.dumps(resume).encode())
+        self.assertEqual(json.loads(next(server.messages())), resume)
+        reopening = json.loads(status.read_text())['held_threads']
+        refusal = {"id": 2, "error": {"code": -32600, "message": "no rollout found for thread id busy"}}
+        server.send(json.dumps(refusal).encode())
+        self.assertEqual(json.loads(next(client.messages())), refusal)
+        refused = json.loads(status.read_text())['held_threads']
+
+        self.assertEqual((reopening, refused), (["busy"], []))
+
+    def test_status_file_lists_the_review_thread_the_terminal_started(self):
+        """터미널이 시작한 리뷰를 서버가 다른 대화(reviewThreadId)에서 돌리면 그 대화도 이 터미널이 붙잡은 대화다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        self.exchange(client, server, {"id": 2, "method": "thread/start", "params": {}},
+                      {"thread": {"id": "chat", "ephemeral": False, "parentThreadId": None}})
+        self.exchange(client, server, {"id": 3, "method": "review/start", "params": {
+            "threadId": "chat", "target": {"type": "uncommittedChanges"}}},
+                      {"turn": {"id": "review-turn"}, "reviewThreadId": "review"})
+
+        held = json.loads(self.endpoint.with_suffix('.json').read_text())['held_threads']
+
+        self.assertEqual(held, ["chat", "review"])
+
     def test_status_file_keeps_the_held_conversations_while_the_relay_reconnects(self):
         """서버 연결이 끊겨 다시 붙는 동안에도 터미널은 대화를 놓지 않았다. 그사이 목록을 비우면 그 대화에서 아직 도는
         턴이 터미널 없는 턴으로 보인다."""

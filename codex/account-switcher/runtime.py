@@ -317,6 +317,12 @@ def read_held_threads(shared_socket):
             held.update(threads)
     return held
 
+
+def parent_of(thread):
+    """하위 대화의 부모(parentThreadId)나 곁 대화가 붙은 대화(attachedToThreadId). 최상위 대화면 None이다."""
+    return thread.get('parentThreadId') or thread.get('attachedToThreadId')
+
+
 class Runtime:
     def __init__(self, profiles, home=RUNTIME, binary=BINARY, policy=DEFAULT_POLICY,
                  server_config=DEFAULT_SETTINGS.server_config):
@@ -700,36 +706,36 @@ class Runtime:
         """어느 터미널도 붙잡지 않은 대화의 실행 중인 턴(터미널 없는 턴)에 turn/interrupt를 보내고
         [[대화 ID, 턴 ID], ...]를 돌려준다.
 
-        하위 대화는 자신이나 조상 하나를 터미널이 붙잡았으면 붙은 것으로 본다. 터미널 목록은 서버의 대화를 다 읽은 뒤에
-        읽는다. 그사이 터미널이 연 대화는 붙잡은 것으로 보인다.
+        하위 대화와 곁 대화는 자신이나 상위 대화(parent_of) 하나를 터미널이 붙잡았으면 붙은 것으로 본다. 터미널 목록은
+        서버의 대화를 다 읽은 뒤에 읽는다. 그사이 터미널이 연 대화는 붙잡은 것으로 보인다.
         """
         self.verify_own_server()
         self.detached_errors = {}
         threads = list(loaded_threads(self.client, errors=self.detached_errors))
         held = read_held_threads(self.socket)
-        parents = {thread_id: thread.get('parentThreadId') for thread_id, thread in threads}
+        parents = {thread_id: parent_of(thread) for thread_id, thread in threads}
+
+        def is_held(thread_id):
+            seen = set()
+            while thread_id is not None and thread_id not in held:
+                if thread_id in seen:
+                    raise UsageUnavailable(f'Conversation ancestry loops: id={thread_id}')
+                seen.add(thread_id)
+                if thread_id not in parents:
+                    # 서버가 내린 상위 대화는 읽어서 parents에 둔다. 같은 상위 대화를 둔 다른 대화는 다시 읽지 않는다.
+                    parents[thread_id] = parent_of(self.client.request('thread/read', {
+                        'threadId': thread_id, 'includeTurns': False})['thread'])
+                thread_id = parents[thread_id]
+            return thread_id is not None
+
         detached = []
         for thread_id, thread in threads:
             try:
-                if not quiet(thread) and not self.is_held(thread_id, parents, held):
+                if not quiet(thread) and not is_held(thread_id):
                     detached.append((thread_id, thread))
             except (UsageUnavailable, OSError) as error:
                 self.detached_errors[thread_id] = type(error).__name__
         return self.interrupt_turns(detached, self.detached_interrupts, self.detached_errors)
-
-    def is_held(self, thread_id, parents, held):
-        """대화나 그 조상 하나를 터미널이 붙잡았으면 참이다. parents에 없는 조상(서버가 내린 대화)은 서버에서 읽는다."""
-        seen = set()
-        while thread_id is not None and thread_id not in held:
-            if thread_id in seen:
-                raise UsageUnavailable(f'Conversation ancestry loops: id={thread_id}')
-            seen.add(thread_id)
-            if thread_id in parents:
-                thread_id = parents[thread_id]
-            else:
-                thread_id = self.client.request('thread/read', {
-                    'threadId': thread_id, 'includeTurns': False})['thread'].get('parentThreadId')
-        return thread_id is not None
 
     def verify_own_server(self):
         if self.client.closed:
