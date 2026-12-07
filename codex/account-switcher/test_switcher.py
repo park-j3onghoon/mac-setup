@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -307,6 +308,33 @@ class LauncherTest(unittest.TestCase):
 
         self.assertEqual(saved["account_id"], "workspace")
         automatic.assert_not_called()
+
+    def test_cmux_permission_hook_skips_auto_review_turns(self):
+        """cmux 래퍼가 붙인 PermissionRequest 훅 명령만 검토자 필터 뒤로 옮겨, auto_review 대화의 승인 요청은 cmux 훅에 가지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            hook, received = Path(directory, "cmux-hook.sh"), Path(directory, "received.json")
+            transcript = Path(directory, "rollout.jsonl")
+            hook.write_text(f'#!/bin/sh\ncat > "{received}"\n')
+            hook.chmod(0o755)
+            permission = f"hooks.PermissionRequest=[{{hooks=[{{type=\"command\",command='''{hook}''',timeout=120000}}]}}]"
+            with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
+                 patch.object(launcher.os, "execv", side_effect=SystemExit) as run:
+                with self.assertRaises(SystemExit):
+                    launcher.main([*self.CMUX_HOOKS, "-c", permission, "exec", "hi"])
+            launched = run.call_args.args[1][1:]
+            routed = launched.pop(len(self.CMUX_HOOKS) + 1)
+            command = routed.split("'''")[1]
+
+            def reaches_cmux(reviewer):
+                received.unlink(missing_ok=True)
+                transcript.write_text(json.dumps({"type": "turn_context", "payload": {"approvals_reviewer": reviewer}}))
+                subprocess.run(["sh", "-c", command], input=json.dumps({"transcript_path": str(transcript)}).encode(),
+                               check=True, timeout=10)
+                return received.exists()
+
+            self.assertEqual((reaches_cmux("auto_review"), reaches_cmux("user")), (False, True))
+        self.assertEqual(routed.replace(command, str(hook)), permission)
+        self.assertEqual(launched, [*self.CMUX_HOOKS, "-c", "exec", "hi"])
 
     def test_explicit_home_is_preserved(self):
         with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \

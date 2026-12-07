@@ -8,6 +8,7 @@
 import fcntl
 import os
 from pathlib import Path
+import shlex
 import sys
 
 from base import BINARY, RUNTIME, UsageUnavailable
@@ -17,6 +18,7 @@ from filelimit import raise_file_limit
 def main(arguments):
     raise_file_limit()
     own = without_cmux_hooks(arguments)
+    arguments = [*with_permission_filter(arguments[:len(arguments) - len(own)]), *own]
     if own == ["update"]:
         from account_launch import update_clis
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
@@ -71,6 +73,15 @@ def without_cmux_hooks(arguments):
         else:
             break
     return rest
+
+
+def with_permission_filter(cmux_options):
+    # cmux 0.64.22는 PermissionRequest 훅을 받으면 자동 검토(auto_review)가 판단할 요청도 "Codex needs input"으로 띄우므로
+    # 그 훅 명령을 검토자 필터 뒤로 옮긴다. cmux는 훅 명령을 TOML 리터럴 문자열 command='''<스크립트 경로>'''로 쓴다.
+    permission_filter = Path(__file__).resolve().parents[2] / "cmux" / "codex-permission-filter.py"
+    command = f"command='''/usr/bin/python3 {shlex.quote(str(permission_filter))} "
+    return [option.replace("command='''", command, 1) if option.startswith("hooks.PermissionRequest=") else option
+            for option in cmux_options]
 
 
 if __name__ == "__main__":
