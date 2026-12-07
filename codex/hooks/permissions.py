@@ -16,12 +16,6 @@ HOME_DIR = Path.home()
 SECRET_NAME_SCOPES = HOME_DIR / "git/mac-setup/private/codex/hooks/secret-name-scopes.json"
 READ_COMMANDS = {"cat", "head", "tail", "sed", "tee", "cp", "mv", "awk", "grep", "rg", "less", "more"}
 PATH_KEYS = {"path", "file_path", "file", "filename", "paths", "files"}
-PUSH_OR_PR_CREATE = re.compile(r"\bgit\s+(?:-[^\n]*?\s+)?push\b|\bgh\s+pr\s+create\b")
-PUSH_REMINDER = (
-    "구현 뒤 첫 push·PR 생성이면 implement-review를 마쳤는지 확인하세요. "
-    "리뷰 대응 커밋은 사람 리뷰 요청 전에 implement-review로 다시 봅니다. "
-    "인증·권한·시크릿·결제 변경이면 cso도 확인하세요."
-)
 
 
 def settings_files(cwd):
@@ -188,8 +182,6 @@ def decision(payload):
         return slack_decision(payload, key[1])
     if event == "PermissionRequest" and tool == "Bash" and dev_secret_names(arguments.get("command", "")):
         return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "allow"}}}
-    if event == "PreToolUse" and tool == "Bash" and PUSH_OR_PR_CREATE.search(arguments.get("command", "")):
-        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": PUSH_REMINDER}}
     return None
 
 

@@ -17,6 +17,103 @@ from test_rpc import connect
 
 
 class RecoveryContract(unittest.TestCase):
+    def test_switcher_recovers_its_missing_bearer_followup_after_login(self):
+        missing_auth = {
+            'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 401}},
+            'message': 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, '
+                       'url: https://api.openai.com/v1/responses, request id: fixture',
+        }
+        turns = [{'id': 'original', 'status': 'failed', 'error': {'codexErrorInfo': 'usageLimitExceeded'}}]
+        account = {'accountId': 'personal-id', 'rateLimits': {'primary': {'usedPercent': 5}}}
+        server = Mock()
+        starts = []
+
+        def request(method, params=None, **kwargs):
+            if method == 'thread/read':
+                return {'thread': {'status': {'type': 'systemError'}}}
+            if method == 'thread/turns/list':
+                return {'data': turns[:params['limit']]}
+            if method == 'thread/queue/list':
+                return {'data': []}
+            if method == 'thread/goal/get':
+                return {'goal': None}
+            if method == 'account/rateLimits/read':
+                return account
+            self.assertEqual(method, 'turn/start')
+            starts.append(params['threadId'])
+            turn = {'id': f'followup-{len(starts)}', 'status': 'failed', 'error': missing_auth}
+            turns.insert(0, turn)
+            return {'turn': turn}
+
+        server.request.side_effect = request
+        with tempfile.TemporaryDirectory() as temp:
+            profiles = {'personal': Mock(account_id='personal-id')}
+
+            def supervisor():
+                runtime = Runtime(profiles, temp)
+                runtime.active = 'personal'
+                runtime.continuation_path = Path(temp) / 'continuation-receipts.json'
+                runtime.load_continuations()
+                return runtime
+
+            supervisor().continue_thread('thread', server)
+            self.assertEqual(starts, ['thread'])
+            runtime = supervisor()
+            # Power loss after saving the acknowledgement but before clearing the original send receipt.
+            runtime.uncertain_continuations['thread'] = 'original'
+            runtime.store_continuations()
+            runtime = supervisor()
+            account['accountId'] = 'different-id'
+            runtime.continue_thread('thread', server)
+            account.update(accountId='personal-id', ordinaryUsageAllowed=False)
+            runtime.continue_thread('thread', server)
+            self.assertEqual(starts, ['thread'])
+            account['ordinaryUsageAllowed'] = True
+
+            def login_changed(method, params=None, **kwargs):
+                result = request(method, params, **kwargs)
+                if method == 'account/rateLimits/read':
+                    runtime.activity('account/updated', {})
+                return result
+
+            server.request.side_effect = login_changed
+            runtime.continue_thread('thread', server)
+            self.assertEqual(starts, ['thread'])
+            self.assertTrue(runtime.take_limit_failure())
+            server.request.side_effect = request
+            runtime.continue_thread('thread', server)
+            self.assertEqual(starts, ['thread', 'thread'])
+            supervisor().continue_thread('thread', server)
+            self.assertEqual(starts, ['thread', 'thread'])
+            turns[:] = [dict(turns[0], id='user-turn'), turns[-1]]
+            runtime = supervisor()
+            runtime.uncertain_continuations['thread'] = 'original'
+            runtime.store_continuations()
+            for _ in range(2):
+                supervisor().continue_thread('thread', server)
+            self.assertEqual(starts, ['thread', 'thread'])
+
+    def test_missing_bearer_in_foreground_requests_recheck_and_forwards_original_error(self):
+        detail = ('unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, '
+                  'url: https://api.openai.com/v1/responses')
+        for message, code, size, expected in ((detail, 401, 0, True), (detail, 401, 65536, True),
+                                              (detail + '-other', 401, 0, False), (detail, 403, 0, False),
+                                              ('Invalid API key', 401, 0, False)):
+            with self.subTest(message=message, code=code, size=size), tempfile.TemporaryDirectory() as temp:
+                turn = {'items': ['x' * size], 'status': 'failed', 'error': {'message': message,
+                        'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': code}}}}
+                params = {'threadId': 'thread', 'turn': turn}
+                event = json.dumps({'method': 'turn/completed', 'params': params}, separators=(',', ':')).encode()
+                client = Mock()
+                proxy = Proxy(client, Mock(), 60, NO_SWITCH)
+                with patch('idle.RUNTIME', Path(temp)):
+                    proxy.receive('server', event)
+                client.send.assert_called_once_with(event)
+                self.assertEqual((Path(temp) / 'usage-request.json').exists(), expected)
+                runtime = Runtime({}, temp)
+                runtime.activity('turn/completed', params)
+                self.assertEqual(runtime.take_limit_failure(), expected)
+
     def test_stale_pct_is_not_used_for_retry_but_known_reset_is(self):
         old = {'company': {'used_percent': 7, 'windows': {'primary': {'resets_at': 105}}}}
         self.assertEqual(poll_delay({}, 'company', now=100, history=old), 6)

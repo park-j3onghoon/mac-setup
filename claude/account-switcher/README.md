@@ -625,6 +625,21 @@ Claude Code 2.1.333 기준이다.
 이미 실패한 요청을 자동으로 재시도하지 않는다. 기본 서비스 로그는 상태 디렉터리에
 저장한다. 서비스 제거는 현재 Claude 계정이나 저장된 인증을 삭제하지 않는다.
 
+### plugin 업데이트 후 PreToolUse 파일이 사라졌을 때
+
+Claude Code는 실행 중인 프로세스가 사용하는 plugin 버전을 캐시에 보관한다. 계정 자동변환기의
+`Stop` 훅은 현재 턴에 실제로 기록된 `PreToolUse` 오류, 사라진 경로와 해당 marketplace plugin의
+새 설치 경로를 대조한다. 세 가지가 일치하면 그 대화에 한 번 알린다.
+
+cmux 도우미는 같은 Claude 프로세스가 포그라운드에서 작업을 마치고 입력창이 빌 때까지 기다린다.
+그때 Claude의 `Chat` 키 바인딩으로 기본 명령 `/reload-plugins`를 직접 실행한다. 초안과 승인 대기는
+사용자가 계속 처리한다. `install.sh`는 `Ctrl+Q`가 비어 있을 때 이 바인딩을 등록한다.
+
+`switcher.py status`의 `last_plugin_hook`에 마지막 대화 ID, plugin, 이전·새 버전과 상태가 남는다.
+`reloaded`는 해당 명령의 성공 응답과 새 버전에 남은 같은 PID의 사용 표시를 함께 확인한 상태다.
+Claude가 적용을 보류했거나 제출 결과가 불분명하면 `unconfirmed`, 이미 사용 중인 키 때문에
+전송할 수 없으면 `binding_unavailable`로 표시한다. [Claude Code의 plugin 캐시](https://code.claude.com/docs/en/plugins/loading#cleanup-of-previous-versions)
+
 ## 검증
 
 ```sh

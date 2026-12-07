@@ -9,6 +9,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import {Admission} from './admission.mjs';
 import {withPageFocus, releasePageFocus} from './focus.mjs';
+import {scopeHeadlessTabs} from './headless-tabs.mjs';
 
 const require = createRequire(import.meta.url);
 async function withDeadline(promise, milliseconds) {
@@ -47,7 +48,7 @@ export function loadRuntime({maxSessions = 16} = {}) {
   return loaded.exports;
 }
 
-export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000} = {}) {
+export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, headlessProfile = false} = {}) {
   if (!Number.isInteger(idleMs) || idleMs < 1000 || idleMs > 30 * 60 * 1000) throw new Error('Idle timeout must be 1000..1800000 ms.');
   const {z} = require('playwright-core/lib/utilsBundle');
   const unsafeIndex = tools.browserTools.findIndex(tool => tool.schema.name === 'browser_run_code_unsafe');
@@ -154,6 +155,10 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000} = {
       context.workPages.add(page);
       page.once('close', () => { context.workPages.delete(page); context.keptPages.delete(page); });
     };
+    if (headlessProfile) {
+      this._drainHeadlessTabs = scopeHeadlessTabs(context, track);
+      return;
+    }
     const isStarter = page => page.url() === 'about:blank' || page.url().startsWith('chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html');
     this._browserContext.pages().filter(isStarter).forEach(track);
     const ensureTab = context.ensureTab.bind(context);
@@ -183,10 +188,12 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000} = {
     if (this._cleanupPromise) return this._cleanupPromise;
     clearTimeout(this._performanceIdleTimer);
     this._cleanupPromise = (async () => {
+      await this._drainHeadlessTabs?.();
       if (this._trackPopup) this._browserContext.off('page', this._trackPopup);
       const context = this._context;
       const pages = [...(context?.workPages || [])].filter(page => !page.isClosed() && !context.keptPages.has(page));
       await Promise.allSettled(pages.map(page => page.close({runBeforeUnload: false})));
+      await this._drainHeadlessTabs?.();
       for (const page of context?.workPages || []) releasePageFocus(page);
       await dispose.call(this);
       context?.workPages.clear();
@@ -194,7 +201,13 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000} = {
     })();
     return this._cleanupPromise;
   };
-  tools.browserTools.push({
+  if (headlessProfile) {
+    const close = tools.browserTools.find(tool => tool.schema.name === 'browser_close');
+    close.handle = async (_context, _params, response) => {
+      response.setClose();
+      response.addTextResult('Closed this session’s work tabs.');
+    };
+  } else tools.browserTools.push({
     capability: 'core-tabs',
     schema: {
       name: 'browser_keep_tab', title: 'Keep a report tab', type: 'action',
@@ -267,6 +280,7 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000} = {
     }
   };
   async function callWithFocus(...args) {
+    if (headlessProfile) return callTool.apply(this, args);
     const page = this._context?.currentTab()?.page;
     // Extension mode omits default focus emulation. Use its already authorized
     // page session; attaching to the browser target is intentionally forbidden.

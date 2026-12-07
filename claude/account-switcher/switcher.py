@@ -22,10 +22,9 @@ import threading
 from threading import Event
 import time
 
-from compatibility import FAILURE as COMPATIBILITY_FAILURE
-from compatibility import IncompatibleLayout
+from compatibility import CompatibilityStepFailed, IncompatibleLayout
 from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError, TransientKeychainError,
-                   UnusableLoginError, Vault, system_awake)
+                   UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
                      fingerprint, read_json)
 
@@ -257,29 +256,37 @@ def show_status(state):
     print(json.dumps({'config': state.load('config'), 'accounts': state.load('roster'),
                       'runtime': state.load('runtime'),
                       'last_observation': state.load('last_observation'),
+                      'last_plugin_hook': state.load_record('last_plugin_hook'),
                       'halt': state.halt(),
                       'service_settings': state.load('service_settings'),
                       'monitoring': state.load('monitoring')}, indent=2))
 
 
-def halts_keychain_work(exc, awake=system_awake):
+def halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running):
     """A failed Keychain read can mean a prompt in every Claude session; never retry it on a timer.
 
     A dark wake shows no prompt: on 2026-11-14 14:37 the first compatibility check of a freshly
     updated Claude Code ran one second into a lid-closed wake, with no prompt (no SecurityAgent),
     and halted the service for a day. Failures there retry on the next poll instead, as do a
     missing or unparsable login item, which `security` reports without a prompt.
+
+    Even awake, a compatibility check halts only when its login read failed as a prompt makes it fail and
+    SecurityAgent runs: on 2026-12-03 09:42, right after a reboot, the first check of a freshly updated Claude
+    Code failed with no SecurityAgent and stopped the switching for five hours. Its other failures retry on the
+    next poll.
     """
     if isinstance(exc, (SavedCredentialError, TransientKeychainError, UnusableLoginError)):
         return False
     if isinstance(exc, IncompatibleLayout):
         return True
-    return (isinstance(exc, KeychainError) or str(exc) == COMPATIBILITY_FAILURE) and awake()
+    if isinstance(exc, CompatibilityStepFailed):
+        return exc.may_be_prompt and awake() and prompting()
+    return isinstance(exc, KeychainError) and awake()
 
 
 def halt_on_writer_error(app, apply, exc):
     """Whether this error halted the writer."""
-    if not (apply and halts_keychain_work(exc, awake=system_awake)):
+    if not (apply and halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running)):
         return False
     app.state.save('halt', {'observed_at': time.time(),
                             'error_type': type(exc).__name__, 'reason': str(exc)})

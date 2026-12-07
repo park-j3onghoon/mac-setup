@@ -83,7 +83,7 @@ STOP_PROMPTS = {'resume': RESUME_PROMPT, 'continue': CONTINUE_PROMPT}
 STOP_COUNTS = 'stop_counts'
 # State files kept per session under session_key(): the once-per-stop record and its lock, the stop a
 # helper gave up on, and the background work reported at the turn end.
-SESSION_RECORDS = ('continue-', 'stop-', 'tasks-')
+SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-')
 RECORD_DAYS = 7
 STATE = 'session_refresh'
 # Access tokens last 8 hours (2026-11-16: refreshed at 04:50 and 08:27, expiring at 12:50 and
@@ -224,6 +224,10 @@ def lock_held(state, name):
             return False
     except LockBusy:
         return True
+
+
+def terminal_input_lock(state, pane):
+    return state.lock('restart-input-' + session_key(pane), blocking=True) if state is not None else contextlib.nullcontext()
 
 
 def session_key(session_id):
@@ -767,6 +771,8 @@ def prune_session_records(state, registered, now):
         for path in state.root.glob(f'{prefix}*.json'):
             try:
                 if path.stem.removeprefix(prefix) in active or now - path.stat().st_mtime < RECORD_DAYS * 86400:
+                    continue
+                if prefix == 'plugin-reload-' and session_key(state.load_record(path.stem).get('session_id', '')) in active:
                     continue
                 with state.lock(path.stem):
                     path.unlink()
@@ -1595,8 +1601,11 @@ class SelfRestart:
         input box changed under the helper."""
         self.last_failure = None
         key = 'continue-' + session_key(self.session_id) if once_for else None
+        def submit():
+            with terminal_input_lock(self.state, self.pane):
+                return self.type_once(text, only_if, key, once_for)
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            return self.retry(lambda: self.type_once(text, only_if, key, once_for))
+            return self.retry(submit)
 
     def type_once(self, text, only_if, key, once_for):
         typed = self.state.load_record(key) if key else {}

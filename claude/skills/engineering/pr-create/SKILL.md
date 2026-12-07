@@ -17,7 +17,7 @@ effort: xhigh
 
 PR을 만들기 전에 CodeRabbit 리뷰와 사내 AI 리뷰 봇 리뷰를 받을지 고르게 한다.
 
-- CodeRabbit: 레포의 최근 대화 코멘트 100개 가운데 `coderabbitai[bot]`이 단 것을 센다. 0이면 CodeRabbit 질문을 빼고 이 레포에는 CodeRabbit이 없다고 알린다. 1 이상이면 받기를 추천하고, `git -C {작업 디렉토리} diff origin/{base}...HEAD --shortstat`에 insertions가 없는 PR(삭제만 있는 PR)이면 안 받기를 추천한다.
+- CodeRabbit: 레포의 최근 대화 코멘트 100개 가운데 `coderabbitai[bot]`이 단 것을 센다. 조회에 성공해 0개면 CodeRabbit 질문을 빼고 조사한 코멘트에서 활동을 찾지 못했다고 알린다. 조회에 실패하면 오류를 확인해 재시도하고 끝내 수를 확인하지 못하면 미확인으로 알린다. 1개 이상이면 받기를 추천하고, `git -C {작업 디렉토리} diff origin/{base}...HEAD --shortstat`에 insertions가 없는 PR(삭제만 있는 PR)이면 안 받기를 추천한다.
 
   ```bash
   gh api "repos/{owner}/{repo}/issues/comments?sort=created&direction=desc&per_page=100" \
