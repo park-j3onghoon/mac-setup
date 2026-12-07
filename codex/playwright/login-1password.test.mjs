@@ -217,6 +217,11 @@ const site = http.createServer(async (req, res) => {
       if (req.method === 'GET') return html(form('/readonly', '<input name="username" autocomplete="username">' +
         `<input type="password" name="password" readonly onfocus="this.removeAttribute('readonly')">`));
       return valid ? signIn('/readonly/home') : html(form('/readonly', SIGN_IN_FIELDS));
+    case '/smtp':
+      return html(page('Settings', '<form method="post" action="/smtp"><input name="smtp_user">' +
+        '<input type="password" name="smtp_password"><button type="submit">Save</button></form>'));
+    case '/lessons':
+      return html(page('Authors', '<form action="/lessons/search"><input name="user" placeholder="Find a user"><button type="submit">Find</button></form>'));
     case '/hop':
       // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
       return redirect(`${origin}/hop/login`);
@@ -624,6 +629,27 @@ test('types the password into a field that stays read-only until it has focus', 
 
   assert.equal(result.code, 0, result.stdout);
   assert.deepEqual(postsTo('/readonly'), [{username: USERNAME, password: PASSWORD}]);
+});
+
+test('leaves a password field on a signed-in settings page alone', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/smtp');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `already signed in: ${origin}/smtp`);
+  assert.deepEqual(await onePasswordCalls(), []);
+  assert.deepEqual(postsTo('/smtp'), []);
+});
+
+test('reads sign-in words only as whole words in the path and title', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/lessons');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `already signed in: ${origin}/lessons`);
+  assert.deepEqual(await onePasswordCalls(), []);
 });
 
 test('refuses a mapped item whose URLs do not include the host', async () => {

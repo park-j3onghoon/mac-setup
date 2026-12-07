@@ -414,11 +414,12 @@ function isRunning(pid) {
 // fields this run marked before submitting mean the response has not replaced them yet.
 async function detectLoginForm(attribute) {
   const submittedFields = [...document.querySelectorAll(`input[${attribute}]`)];
-  const signInWords = /log ?in|sign ?in|signin|auth|sso|로그인/i;
+  // Whole words, so that paths and titles like /lessons or Authors do not count.
+  const signInWords = /\b(?:log ?in|sign ?in|auth(?:entic\w*)?|sso)\b|로그인/i;
   const continueWords = /next|continue|submit|verify|다음|계속|확인/i;
   const usernameWords = /user|e-?mail|login|account|아이디|이메일/i;
   const codeWords = /otp|totp|mfa|2fa|one.?time|verif|passcode|code|token|인증/i;
-  const verifyWords = /otp|mfa|2fa|two.?(?:factor|step)|one.?time|verif|인증/i;
+  const verifyWords = /\b(?:otp|mfa|2fa|two.?(?:factor|step)|one.?time|verif\w*)\b|인증/i;
   const started = Date.now();
   let changedAt = Date.now();
   const observer = new MutationObserver(records => {
@@ -472,12 +473,15 @@ async function detectLoginForm(attribute) {
       const [password] = passwords;
       const root = password.form ?? document;
       const submit = findSubmit(root);
+      const signInPage = signInWords.test(`${location.pathname} ${document.title} ${submit ? label(submit) : ''}`);
       // Some sign-in forms call their password new to keep browsers from filling it; without sign-in words it is a new one.
-      if (hasToken(password, 'new-password') && !signInWords.test(`${location.pathname} ${document.title} ${submit ? label(submit) : ''}`))
-        return unsupported('new-password');
-      // Some forms ask for the one-time code together with the password.
-      const code = password.form && textInputs(password.form).find(isCode);
-      return mark('password', {username: findUsername(root, password), password, code, submit});
+      if (hasToken(password, 'new-password') && !signInPage) return unsupported('new-password');
+      // A password field on a signed-in settings page, such as a mail server's, is not a sign-in step.
+      if (signInPage || hasToken(password, 'current-password')) {
+        // Some forms ask for the one-time code together with the password.
+        const code = password.form && textInputs(password.form).find(isCode);
+        return mark('password', {username: findUsername(root, password), password, code, submit});
+      }
     }
     const code = textInputs(document).find(isCode);
     if (code) {
