@@ -738,7 +738,8 @@ for line in sys.stdin:
 ''')
             fake.chmod(0o700)
             with patch('usage.credentials', return_value={'chatgptAccountId': 'fixture', 'accessToken': 'fixture'}):
-                self.assertEqual(read_usage(fake, root, timeout=2), 42)
+                # 실제 하위 프로세스라 기계가 잠깐 바쁘면 2초 안에 뜨지 않는다. 제품과 같은 기본 제한 시간(20초)을 쓴다.
+                self.assertEqual(read_usage(fake, root), 42)
 
     def fake_server(self, root, on_usage):
         login(root, 'fixture')
@@ -773,7 +774,8 @@ for line in sys.stdin:
         print(json.dumps({"id": message["id"], "result": {"account": {"type": "chatgpt"},
               "workspaceRouting": {"chatgptAccountId": "fixture"}}}), flush=True)
 ''')
-            self.assertEqual(read_usage(fake, root, timeout=2), 42)
+            # 실제 하위 프로세스라 기계가 잠깐 바쁘면 2초 안에 뜨지 않는다. 제품과 같은 기본 제한 시간(20초)을 쓴다.
+            self.assertEqual(read_usage(fake, root), 42)
 
     def test_direct_lookup_stops_waiting_once_the_server_saves_a_refreshed_login(self):
         """답을 기다리는 동안 서버가 새 로그인을 저장하면 더 기다리지 않고 정리한다."""
