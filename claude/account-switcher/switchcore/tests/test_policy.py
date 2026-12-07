@@ -200,6 +200,21 @@ class PolicyTests(unittest.TestCase):
         # then
         self.assertEqual(decisions, [Decision('work', 'all_at_threshold'), Decision('personal', 'all_at_threshold')])
 
+    def test_windows_that_do_not_bind_change_no_rule(self):
+        """binding이 거짓인 창은 잠겼거나 100%이거나 사용률을 모르거나 초기화 시각이 지나도 어느 규칙의 답도 바꾸지 않는다.
+        Claude 서비스는 기본 모델이 아닌 모델의 전용 주간 한도를 이렇게 표시한다."""
+        ignored = (Window('fable', 100, NOW + 300, blocked=True, binding=False),
+                   Window('sonnet', None, NOW - 1, binding=False))
+        reading = Usage(NOW, usage(20).windows + ignored)
+        policy = PriorityPolicy(95, 60)
+
+        order, strict = ('personal', 'work'), StrictPriorityPolicy(95, 60)
+        results = [policy.available(reading, NOW), policy.poll_seconds(reading),
+                   policy.settled(order, 'work', {'personal': reading, 'work': usage(96)}, NOW),
+                   strict.choose(order, 'work', {'personal': reading}, NOW)]
+
+        self.assertEqual(results, [True, 540, False, Decision('personal', 'available')])
+
 
 class ChoicesTests(unittest.TestCase):
     def test_a_setting_names_only_a_built_in_implementation(self):

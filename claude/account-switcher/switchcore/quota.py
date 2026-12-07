@@ -10,6 +10,7 @@ class Window:
     percent: float | None
     resets_at: float | None
     blocked: bool = False
+    binding: bool = True
 
     def __post_init__(self):
         if self.percent is not None and (
@@ -32,3 +33,8 @@ class Window:
 class Usage:
     checked_at: float
     windows: tuple[Window, ...]
+
+    @property
+    def binding_windows(self):
+        """The windows the rules decide on: all but those with binding False."""
+        return tuple(w for w in self.windows if w.binding)
