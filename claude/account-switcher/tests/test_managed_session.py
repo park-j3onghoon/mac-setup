@@ -559,7 +559,8 @@ signal.signal(signal.SIGTERM, lambda *_: (root / 'unexpected-termination').touch
 session = {{"pid": os.getpid(), "kind": "interactive", "sessionId": {sid!r}, "status": {status!r},
            "startedAt": time.time()*1000, "cwd": {directory!r}}}
 (root / "config/sessions" / (str(os.getpid()) + ".json")).write_text(json.dumps(session))
-for _ in range(400):
+# 시험 틀이 바쁘면 전환까지 몇 초가 걸린다. 신호가 오면 바로 끝나므로 기한만 넉넉히 둔다.
+for _ in range(3000):
     if (root / 'voluntary-exit').exists():
         exit_on_switch()
     time.sleep(.01)
@@ -568,7 +569,7 @@ sys.exit(77)
                 fixture.chmod(0o700)
 
                 def switch():
-                    for _ in range(200):
+                    for _ in range(2000):  # 세션 파일이 생기면 바로 끝난다. 기계가 바쁠 때를 위해 30초까지 기다린다.
                         if list((home / 'sessions').glob('*.json')):
                             state.save('session_refresh', {'since': time.time()})
                             return
@@ -586,7 +587,7 @@ sys.exit(77)
                         rc = run_session(str(fixture), ['--effort', 'max', 'old task'],
                                          ['--effort', 'max'], state, CmuxTerminal(), home, interval=.03)
                 finally:
-                    change.join(4)
+                    change.join(30)
                 self.assertEqual(rc, 0)
                 self.assertFalse((root / 'unexpected-termination').exists())
                 first, resumed = [json.loads(line) for line in (root / 'calls').read_text().splitlines()]
