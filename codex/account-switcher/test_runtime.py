@@ -1,5 +1,7 @@
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import resource
@@ -14,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import account_launch
 from base import SWITCH_GATE, SWITCH_HOLD_SECONDS
 from policy import DEFAULT_POLICY, UsageUnavailable
 from profiles import DEFAULT_SETTINGS
@@ -2057,6 +2060,34 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn("account_error", state)
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
+    def test_status_names_why_the_server_account_check_or_the_switch_failed(self):
+        """감독이 공유 서버의 계정을 확인하지 못하거나 전환이 실패하면 상태 명령이 계정별 조회 실패처럼 그 원인을 보인다.
+        「Some checks failed」 한 줄만으로는 다시 등록할 일인지 기다리면 되는 일인지 알 수 없었다."""
+        cases = (('observe_account', 'Existing runtime account is outside the saved profiles',
+                  'shared server account: UsageUnavailable: Existing runtime account is outside the saved profiles'),
+                 ('select', 'Target account no longer has available quota',
+                  'switcher: UsageUnavailable: Target account no longer has available quota'))
+        for method, reason, line in cases:
+            with self.subTest(method):
+                runtime = Mock(active='company', policy=DEFAULT_POLICY)
+                getattr(runtime, method).side_effect = UsageUnavailable(reason)
+                stop = Mock()
+                stop.is_set.side_effect = [False, True]
+                fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+                state = {}
+                with patch('supervisor.time.time', return_value=1000), \
+                        patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+                        patch('supervisor.preference', return_value={}):
+                    monitor(runtime, {}, stop, state)
+                output = StringIO()
+
+                with patch('service.running', return_value=True), \
+                        patch.object(account_launch, 'load', return_value=state), \
+                        patch.object(account_launch, 'RUNTIME', supervisor.RUNTIME), redirect_stdout(output):
+                    account_launch.show_status()
+
+                self.assertIn(line, output.getvalue().splitlines())
+
     def test_unregistered_external_account_is_not_overwritten(self):
         """등록되지 않은 계정이면 이전 계정으로 표시하거나 자동 로그인을 덮어쓰지 않는다."""
         response = {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "other"}}
@@ -2066,7 +2097,8 @@ class MonitorTest(unittest.TestCase):
 
         self.assertIsNone(state["active"])
         self.assertEqual(state["status"], "degraded")
-        self.assertEqual(state["account_error"], "UsageUnavailable")
+        self.assertEqual(state["account_error"],
+                         "UsageUnavailable: Existing runtime account is outside the saved profiles")
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
     def test_failed_identity_read_does_not_report_the_previous_account_as_current(self):
@@ -2267,6 +2299,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1])
         self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
                          ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
+        self.assertEqual(state['runtime_error'], 'UsageUnavailable: Cannot read checkpoint profile-bindings.json')
         self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
 
     def test_supervisor_records_the_code_it_runs(self):

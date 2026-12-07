@@ -222,7 +222,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 }
                 check_limited = True
         except Exception as error:
-            state["account_error"] = type(error).__name__
+            state["account_error"] = f'{type(error).__name__}: {error}'
 
     def poll_now():
         """다음 반복에서 새로 조회한다. 미리 시작한 첫 조회는 그 뒤에 온 직접 조회 요청, 프로필 재등록, 한도 실패
@@ -574,7 +574,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 state.pop("runtime_error", None)
             except Exception as error:
                 state["status"] = "degraded"
-                state["runtime_error"] = type(error).__name__
+                state["runtime_error"] = f'{type(error).__name__}: {error}'
                 retry_switch_at = time.time() + 60
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
@@ -710,7 +710,7 @@ def main():
         try:
             settings = load_settings()
         except UsageUnavailable as error:
-            state.update(status="failed", runtime_error=type(error).__name__, settings_error=str(error),
+            state.update(status="failed", runtime_error=f'{type(error).__name__}: {error}', settings_error=str(error),
                          updated_at=time.time())
             save(state)
             return 0
@@ -749,7 +749,7 @@ def main():
             repeated = (state.get('last_failure') == failure
                         and 0 <= time.time() - state.get('last_failure_at', 0) < FAILURE_STREAK_SECONDS)
             count = state.get('failure_count', 0) + 1 if repeated else 1
-            state.update(status="failed", runtime_error=type(error).__name__, last_failure=failure,
+            state.update(status="failed", runtime_error=failure, last_failure=failure,
                          last_failure_at=time.time(), failure_count=count, updated_at=time.time())
             save(state)
             # launchd는 ThrottleInterval 10초 뒤 다시 띄운다. 같은 이유가 거듭되면 그 간격을 늘린다.

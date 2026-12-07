@@ -121,6 +121,10 @@ def show_status(settings=DEFAULT_SETTINGS):
         print("Some checks failed; recorded usage may be stale.")
     for name, reason in state.get('errors', {}).items():
         print(f"{name}: {reason}")
+    if state.get('account_error'):
+        print(f"shared server account: {state['account_error']}")
+    if state.get('runtime_error'):
+        print(f"switcher: {state['runtime_error']}")
     if is_running:
         for name in state.get('reauthentication_required', []):
             print(f"{name}: sign in again with CODEX_ACCOUNT={name} codex login")
