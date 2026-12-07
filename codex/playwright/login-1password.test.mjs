@@ -185,6 +185,30 @@ const site = http.createServer(async (req, res) => {
       if (req.method === 'POST') return valid ? signIn('/chatty/home') : html(form('/chatty', SIGN_IN_FIELDS));
       return html(form('/chatty', SIGN_IN_FIELDS) + `<script>document.querySelector('form').addEventListener('submit', event =>
         console.log('sending', event.target.username.value, event.target.password.value));</script>`);
+    case '/dashnext':
+      // Like a sign-in page whose submit button stays disabled until both fields hold text, next to a show-password toggle.
+      if (req.method === 'POST')
+        return body.get('email') === USERNAME && body.get('password') === PASSWORD ? signIn('/dashnext/home') : html(page('Sign in', 'failed'));
+      return html(page('Dash', `<form method="post" action="/dashnext"><input name="email" type="email" autocomplete="email">
+        <input name="password" type="password" autocomplete="current-password"><button type="button" aria-label="Show password">visibility</button>
+        <button type="submit" disabled>로그인</button></form><script>
+        const form = document.querySelector('form');
+        form.addEventListener('input', () => { form.querySelector('[type=submit]').disabled = !(form.email.value && form.password.value); });
+        form.querySelector('[type=button]').onclick = () => fetch('/dashnext/revealed', {method: 'POST'});</script>`));
+    case '/dashnext/revealed':
+      return res.end();
+    case '/providers':
+      if (req.method === 'POST') return valid ? signIn('/providers/home') : res.writeHead(401).end();
+      return html(page('Sign in', `${SIGN_IN_FIELDS}<button id="google">Continue with Google</button><button id="sign-in">Sign in</button><script>
+        document.querySelector('#google').onclick = () => fetch('/providers/google', {method: 'POST'});
+        document.querySelector('#sign-in').onclick = async () => {
+          const body = new URLSearchParams({username: document.querySelector('[name=username]').value,
+            password: document.querySelector('[name=password]').value});
+          const response = await fetch('/providers', {method: 'POST', body, redirect: 'manual'});
+          if (response.type === 'opaqueredirect') location.href = '/providers/home';
+        };</script>`));
+    case '/providers/google':
+      return res.end();
     case '/hop':
       // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
       return redirect(`${origin}/hop/login`);
@@ -543,6 +567,27 @@ test('signs in on a page that logs the values it sends', async () => {
 
   assert.equal(result.code, 0, result.stdout);
   assert.deepEqual(postsTo('/chatty'), [{username: USERNAME, password: PASSWORD}]);
+});
+
+test('submits a form whose sign-in button turns on only after typing, without touching its other buttons', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/dashnext');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `signed in: ${origin}/dashnext/home (Test site)`);
+  assert.deepEqual(postsTo('/dashnext'), [{email: USERNAME, password: PASSWORD}]);
+  assert.deepEqual(postsTo('/dashnext/revealed'), []);
+});
+
+test('clicks the sign-in button rather than a button that signs in with another provider', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/providers');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/providers'), [{username: USERNAME, password: PASSWORD}]);
+  assert.deepEqual(postsTo('/providers/google'), []);
 });
 
 test('refuses a mapped item whose URLs do not include the host', async () => {

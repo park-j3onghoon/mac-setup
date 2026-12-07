@@ -417,11 +417,11 @@ async function detectLoginForm(attribute) {
     if (records.some(record => record.attributeName !== attribute)) changedAt = Date.now();
   });
   observer.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
-  const visible = element => {
+  const shown = element => {
     const box = element.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden' &&
-      !element.disabled && !element.readOnly;
+    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden';
   };
+  const visible = element => shown(element) && !element.disabled && !element.readOnly;
   const describe = input => [input.name, input.id, input.placeholder, input.getAttribute('aria-label')].join(' ');
   // Autocomplete holds space-separated tokens, such as "username webauthn".
   const hasToken = (input, ...tokens) => (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/)
@@ -436,9 +436,15 @@ async function detectLoginForm(attribute) {
       (before && inputs.filter(input => input.compareDocumentPosition(before) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1));
   };
   const label = button => `${button.textContent} ${button.value ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
+  const buttonWords = /^(?:log ?in|sign ?in|next|continue|submit|verify|로그인|다음|계속|확인)$/i;
+  // A sign-in button can stay disabled until the fields hold text. A button of another form submits that form,
+  // and a button named only by a sign-in word comes before one that also names a provider, like "Continue with Google".
   const findSubmit = root => {
-    const buttons = [...root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')].filter(visible);
-    return buttons.find(button => button.form === root && button.type === 'submit') ??
+    const owner = root instanceof HTMLFormElement ? root : null;
+    const buttons = [...root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')]
+      .filter(button => shown(button) && ('form' in button ? button.form : button.closest('form')) === owner);
+    return buttons.find(button => owner && button.type === 'submit') ??
+      buttons.find(button => buttonWords.test(label(button).trim())) ??
       buttons.find(button => signInWords.test(label(button)) || continueWords.test(label(button))) ??
       (buttons.length === 1 ? buttons[0] : undefined);
   };
