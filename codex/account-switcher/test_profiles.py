@@ -255,6 +255,30 @@ class ProfileTest(unittest.TestCase):
             with self.assertRaisesRegex(UsageUnavailable, 'rejected credential'):
                 profile.tokens(force=True)
 
+    def test_refused_proactive_refresh_keeps_the_unexpired_login_until_it_expires(self):
+        """만료 200초 전의 선제 갱신을 서버가 오류로 거절해도 전송 실패나 시간 초과처럼 지금 로그인을 쓰고 60초 동안 다시
+        갱신하지 않는다. 그동안 그 계정의 조회와 전환이 막히지 않는다. 강제 갱신의 거절은 지금처럼 오류다."""
+        credential = {'accessToken': 'fixture', 'chatgptAccountId': 'company',
+                      'chatgptPlanType': 'fixture', 'expires': 300}
+        clock = [1000.0]
+        client = Mock(closed=False)
+        client.request.side_effect = RpcRejected('Codex account/read failed')
+        with patch('profiles.credentials', side_effect=lambda _: dict(credential)), \
+                patch('profiles.time.time', return_value=100), \
+                patch('profiles.time.monotonic', side_effect=lambda: clock[0]):
+            profile = Profile('company', Path('/unused'))
+            profile.client = client
+
+            within_a_minute = [profile.tokens()['accessToken'] for _ in range(2)]
+            refreshes_within_a_minute = client.request.call_count
+            clock[0] += 60
+            after_a_minute = profile.tokens()['accessToken']
+
+            self.assertEqual((within_a_minute, refreshes_within_a_minute), (['fixture', 'fixture'], 1))
+            self.assertEqual((after_a_minute, client.request.call_count), ('fixture', 2))
+            with self.assertRaises(RpcRejected):
+                profile.tokens(force=True)
+
     def test_refused_refresh_of_an_expired_login_needs_a_new_sign_in(self):
         """만료된 로그인의 갱신을 서버가 거부하면 일시 오류가 아니라 다시 로그인해야 하는 로그인으로 알린다."""
         credential = {'accessToken': 'synthetic', 'chatgptAccountId': 'company',
