@@ -138,6 +138,16 @@ def routing(message, side):
     return route
 
 
+def invokes_mastery_tutor(item):
+    if not isinstance(item, dict):
+        return False
+    if item.get('type') == 'skill':
+        return item.get('name') == 'mastery-tutor'
+    text = item.get('text')
+    return (item.get('type') == 'text' and isinstance(text, str)
+            and re.match(r'\s*\$mastery-tutor(?:\s|$)', text) is not None)
+
+
 class IdleThreads:
     def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0,
                  held_changed=lambda _threads: None):
@@ -644,6 +654,15 @@ class Proxy:
                 self.request_maintenance()
                 return
             params = message.get("params") or {}
+            if (side == 'client' and message.get('method') == 'turn/start'
+                    and any(invokes_mastery_tutor(item) for item in params.get('input') or ())):
+                model, effort = 'gpt-6.2-sol', 'low'
+                params.update(model=model, effort=effort)
+                # Codex gives the active collaboration mode precedence over the turn-level fields.
+                settings = (params.get('collaborationMode') or {}).get('settings')
+                if isinstance(settings, dict):
+                    settings.update(model=model, reasoning_effort=effort)
+                payload = json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode()
             thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
             if side == 'server' and message.get('method') == 'thread/closed' and thread_id in self.idle.sleeping:
                 if (getattr(self, 'check_method', None) == 'thread/unsubscribe'
