@@ -226,10 +226,6 @@ def lock_held(state, name):
         return True
 
 
-def terminal_input_lock(state, pane):
-    return state.lock('restart-input-' + session_key(pane), blocking=True) if state is not None else contextlib.nullcontext()
-
-
 def session_key(session_id):
     """The part of a session's state file names that stands for it, whichever pane it is in."""
     return sha256(session_id.encode()).hexdigest()[:32]
@@ -1601,26 +1597,30 @@ class SelfRestart:
         input box changed under the helper."""
         self.last_failure = None
         key = 'continue-' + session_key(self.session_id) if once_for else None
-        def submit():
-            with terminal_input_lock(self.state, self.pane):
-                return self.type_once(text, only_if, key, once_for)
-        with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            return self.retry(submit)
 
-    def type_once(self, text, only_if, key, once_for):
-        typed = self.state.load_record(key) if key else {}
-        if key and typed.get('entry') == once_for:
-            return False
-        if only_if and not only_if():
-            return False
-        if getattr(self, 'require_foreground', False):
-            session = self.session()
-            if not session or '+' not in process_state(session['pid'], self.runner)[0]:
+        def due():
+            return not (key and self.state.load_record(key).get('entry') == once_for) and (not only_if or only_if())
+
+        with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
+            return self.retry(lambda: self.send_when_ready(due, lambda: self.type_now(text, key, once_for)))
+
+    def send_when_ready(self, due, send, *, foreground=False):
+        """send()'s result when, while this helper holds the pane's input lock, due() still holds, the session's process
+        holds its terminal's foreground (when foreground, or for a switch helper) and a last look finds the input box
+        empty; else False. Every input a helper makes into a session goes through this look."""
+        with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
+            if not due():
                 return False
-        if not self.input_empty():
-            return False
+            if foreground or getattr(self, 'require_foreground', False):
+                session = self.session()
+                if not session or '+' not in process_state(session['pid'], self.runner)[0]:
+                    return False
+            return self.input_empty() and send()
+
+    def type_now(self, text, key, once_for):
         if text.startswith('/'):
             return self.enter_command(text)
+        typed = self.state.load_record(key) if key else {}
         if key:
             # A terminal submission may succeed before its reply or transcript is visible.
             self.state.save(key, {'entry': once_for})

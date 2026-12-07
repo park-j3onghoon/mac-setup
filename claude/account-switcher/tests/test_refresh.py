@@ -398,6 +398,11 @@ def found_by_sweep(fixture):
 
 
 class InputReadyTests(unittest.TestCase):
+    def state(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return State(Path(tmp.name) / 'state')
+
     def test_an_error_hint_in_the_prompt_is_not_a_draft(self):
         """API 오류 뒤 빈 입력창에 흐리게 뜨는 안내는 초안이 아니다. 실제 화면은 ❯ 뒤에 줄바꿈 없는 공백이 온다."""
         self.assertTrue(input_ready(screen('❯\u00a0Resend your message to try again')))
@@ -407,7 +412,7 @@ class InputReadyTests(unittest.TestCase):
         """이어하기 지시 같은 문장은 문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다."""
         runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout='{"submitted":true}')])
-        restart = SelfRestart(None, '/fixture', SESSION, SURFACE,
+        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE,
                               CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
 
         typed = restart.type(CONTINUE_PROMPT)
@@ -423,7 +428,7 @@ class InputReadyTests(unittest.TestCase):
         """붙여넣기만 수락되고 제출이 확인되지 않으면 문장이나 Enter를 다시 보내지 않는다."""
         runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout='{"submitted":false}')])
-        restart = SelfRestart(None, '/fixture', SESSION, SURFACE, CmuxTerminal(runner=runner, path='/fixture'),
+        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE, CmuxTerminal(runner=runner, path='/fixture'),
                               runner=runner)
 
         with self.assertRaises(OSError):
@@ -438,7 +443,7 @@ class InputReadyTests(unittest.TestCase):
                                   Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout=screen('❯ /restart')),
                                   Mock(returncode=0, stdout='OK\n')])
-        restart = SelfRestart(None, '/fixture', SESSION, SURFACE,
+        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE,
                               CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
 
         typed = restart.type('/restart')
