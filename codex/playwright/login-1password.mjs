@@ -84,7 +84,11 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   const attribute = `data-ai-login-${randomBytes(16).toString('hex')}`;
   await browser.run('browser_navigate', {url: target.href});
   let page = await readPage(browser, attribute);
-  if (page.form === 'none') return {status: 'already signed in', url: printable(page.url)};
+  if (page.form === 'none') {
+    if (page.httpStatus >= 400)
+      throw new SignInStopped(Outcome.unsupported, `${printable(page.url)} answered HTTP ${page.httpStatus} without a sign-in form`);
+    return {status: 'already signed in', url: printable(page.url)};
+  }
   requireSupportedPage(page, allowLoopbackHttp);
   const host = page.url.hostname;
   const logins = await readLogins(loginsPath);
@@ -100,8 +104,13 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
     await fillStep(browser, page, item, op, flow);
     filled.add(page.form);
     await submit(browser, page);
+    const step = page.form;
     page = await readPage(browser, attribute);
-    if (page.form === 'none') return {status: 'signed in', url: printable(page.url), title: item.title};
+    if (page.form === 'none') {
+      if (page.httpStatus >= 400)
+        throw new SignInStopped(Outcome.notSignedIn, `${printable(page.url)} answered HTTP ${page.httpStatus} after the ${step} step`);
+      return {status: 'signed in', url: printable(page.url), title: item.title};
+    }
   }
 }
 
@@ -143,9 +152,9 @@ async function readPage(browser, attribute) {
   for (;;) {
     try {
       const form = parseEvaluation(await browser.run('browser_evaluate', {function: `() => (${detectLoginForm})(${JSON.stringify(attribute)})`}));
-      // The evaluation runs in the page and the page can forge it, so the URL comes from the browser.
-      const url = trustedPageUrl(await browser.run('browser_snapshot', {depth: 1}));
-      return {...form, url, attribute};
+      // The evaluation runs in the page and the page can forge it, so the URL and status come from the browser.
+      const {url, httpStatus} = trustedPageState(await browser.run('browser_snapshot', {depth: 1}));
+      return {...form, url, httpStatus, attribute};
     } catch (error) {
       if (!isNavigationRace(error)) throw error;
     }
@@ -157,10 +166,12 @@ function parseEvaluation(text) {
   try { return JSON.parse(result); } catch { throw new SafeError('the page did not return its sign-in state'); }
 }
 
-function trustedPageUrl(text) {
-  const url = text.match(/(?:^|\n)### Page\n- Page URL: (.+)/)?.[1];
+// The page section lists the URL first; the browser adds a status line only for a status outside 2xx.
+function trustedPageState(text) {
+  const section = text.match(/(?:^|\n)### Page\n((?:- .*(?:\n|$))*)/)?.[1] ?? '';
+  const url = section.match(/^- Page URL: (.+)/)?.[1];
   if (!url) throw new SafeError('the browser did not report the page URL');
-  return new URL(url);
+  return {url: new URL(url), httpStatus: Number(section.match(/^- HTTP status: (\d+)/m)?.[1] ?? 200)};
 }
 
 const isNavigationRace = error => error instanceof SafeError && /Execution context was destroyed|frame was detached|navigation/i.test(error.message);
@@ -331,6 +342,7 @@ async function detectLoginForm(attribute) {
   const continueWords = /next|continue|submit|verify|다음|계속|확인/i;
   const usernameWords = /user|e-?mail|login|account|아이디|이메일/i;
   const codeWords = /otp|totp|mfa|2fa|one.?time|verif|passcode|code|token|인증/i;
+  const verifyWords = /otp|mfa|2fa|two.?(?:factor|step)|one.?time|verif|인증/i;
   const started = Date.now();
   let changedAt = Date.now();
   const observer = new MutationObserver(records => {
@@ -355,7 +367,7 @@ async function detectLoginForm(attribute) {
   const findSubmit = root => {
     const buttons = [...root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')].filter(visible);
     const label = button => `${button.textContent} ${button.value ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
-    return buttons.find(button => button.form && button.type === 'submit') ??
+    return buttons.find(button => button.form === root && button.type === 'submit') ??
       buttons.find(button => signInWords.test(label(button)) || continueWords.test(label(button))) ??
       (buttons.length === 1 ? buttons[0] : undefined);
   };
@@ -373,7 +385,12 @@ async function detectLoginForm(attribute) {
     }
     if (passwords.length) return {state: {form: 'none'}, inputs: []};
     const code = textInputs(document).find(isCode);
-    if (code) return mark('code', {code, submit: findSubmit(code.form ?? document)});
+    if (code) {
+      // A promo or search code field on a signed-in page is not a sign-in step.
+      const submit = findSubmit(code.form ?? document);
+      const hints = `${location.pathname} ${document.title} ${code.form?.innerText ?? ''} ${submit?.textContent ?? ''}`;
+      if (code.autocomplete === 'one-time-code' || signInWords.test(hints) || verifyWords.test(hints)) return mark('code', {code, submit});
+    }
     const username = findUsername(document);
     const submit = username && findSubmit(username.form ?? document);
     const hints = `${location.pathname} ${document.title} ${submit?.textContent ?? ''}`;

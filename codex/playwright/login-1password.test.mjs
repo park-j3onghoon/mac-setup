@@ -24,6 +24,7 @@ const PROFILE_PREFERENCES = {
 };
 const SIGN_IN_FIELDS = '<input name="username" autocomplete="username">' +
   '<input type="password" name="password" autocomplete="current-password">';
+const SEARCH_FORM = '<form action="/header/search"><input name="q" placeholder="Search"><button type="submit">Search</button></form>';
 
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'login-1password-test-'));
 const profile = path.join(directory, 'profile');
@@ -90,15 +91,34 @@ const site = http.createServer(async (req, res) => {
     case '/otp/code': case '/nootp/code': case '/stall/code':
       if (req.method === 'GET') return html(form(url.pathname, '<input name="code" autocomplete="one-time-code">'));
       return body.get('code') === ONE_TIME_CODE ? signIn(`/${scenario}/home`) : html(form(url.pathname, '<input name="code">'));
-    case '/button':
-      if (req.method === 'POST') return valid ? signIn('/button/home') : res.writeHead(401).end();
-      return html(page('Sign in', `${SIGN_IN_FIELDS}<button>Sign in</button><script>
-        document.querySelector('button').onclick = async () => {
+    case '/button': case '/header':
+      if (req.method === 'POST') return valid ? signIn(`/${scenario}/home`) : res.writeHead(401).end();
+      return html(page('Sign in', `${scenario === 'header' ? SEARCH_FORM : ''}${SIGN_IN_FIELDS}<button id="sign-in">Sign in</button><script>
+        document.querySelector('#sign-in').onclick = async () => {
           const body = new URLSearchParams({username: document.querySelector('[name=username]').value,
             password: document.querySelector('[name=password]').value});
-          const response = await fetch('/button', {method: 'POST', body, redirect: 'manual'});
-          if (response.type === 'opaqueredirect') location.href = '/button/home';
+          const response = await fetch(location.pathname, {method: 'POST', body, redirect: 'manual'});
+          if (response.type === 'opaqueredirect') location.href = location.pathname + '/home';
         };</script>`));
+    case '/header/search':
+      return html(page('Search', '<p>No results</p>'));
+    case '/apps':
+      if (req.method === 'GET') return html(form('/apps', SIGN_IN_FIELDS));
+      return valid ? redirect('/apps/overview') : html(form('/apps', SIGN_IN_FIELDS));
+    case '/apps/overview':
+      // Like an app that draws its verification step at the address it was asked for.
+      if (req.method === 'POST' && body.get('value') === ONE_TIME_CODE) return signIn('/apps/home');
+      return html(page('Dashboard', '<form method="post" action="/apps/overview"><h2>Authentication code required</h2>' +
+        '<input type="text" name="value" placeholder="6-digit code"><button type="button">Cancel</button><button type="submit">Continue</button></form>'));
+    case '/promo':
+      return html(page('Dashboard', '<form method="post" action="/promo/apply"><input name="promo_code"><button type="submit">Apply</button></form>'));
+    case '/promo/apply':
+      return html(page('Dashboard', '<p>Applied</p>'));
+    case '/limited':
+      if (req.method === 'GET') return html(form('/limited', SIGN_IN_FIELDS));
+      return res.writeHead(429, {'Content-Type': 'text/html'}).end(page('Too many requests', '<p>Try again later.</p>'));
+    case '/blocked':
+      return res.writeHead(403, {'Content-Type': 'text/html'}).end(page('Forbidden', '<p>Access denied.</p>'));
     case '/mismatch': case '/ambiguous': case '/denied':
       return html(form(url.pathname, SIGN_IN_FIELDS));
     default:
@@ -260,6 +280,56 @@ test('enters the one-time code from the 1Password item', async () => {
 
   assert.equal(result.code, 0, result.stdout);
   assert.deepEqual(postsTo('/otp/code'), [{code: ONE_TIME_CODE}]);
+});
+
+test('enters the one-time code on a verification form that keeps the page address', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/apps');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/apps/overview'), [{value: ONE_TIME_CODE}]);
+});
+
+test('leaves a code field on a signed-in page alone', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/promo');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `already signed in: ${origin}/promo`);
+  assert.deepEqual(await onePasswordCalls(), []);
+  assert.deepEqual(postsTo('/promo/apply'), []);
+});
+
+test('reports an error response to the submitted password as not signed in', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/limited');
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.equal(result.stdout, `not signed in: ${origin}/limited answered HTTP 429 after the password step`);
+  assert.equal(postsTo('/limited').length, 1);
+});
+
+test('stops at an error page that shows no sign-in form', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/blocked');
+
+  assert.equal(result.code, 6, result.stdout);
+  assert.equal(result.stdout, `unsupported sign-in: ${origin}/blocked answered HTTP 403 without a sign-in form`);
+  assert.deepEqual(await onePasswordCalls(), []);
+});
+
+test('clicks the sign-in button rather than the submit button of another form', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/header');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `signed in: ${origin}/header/home (Test site)`);
+  assert.deepEqual(postsTo('/header'), [{username: USERNAME, password: PASSWORD}]);
 });
 
 test('stops at a code step that the 1Password item cannot fill', async () => {
