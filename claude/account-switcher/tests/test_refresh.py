@@ -515,8 +515,10 @@ class InputReadyTests(unittest.TestCase):
                                   Mock(returncode=0, stdout=screen()),
                                   Mock(returncode=0, stdout=screen('❯ /restart')),
                                   Mock(returncode=0, stdout='OK\n')])
+        clock = Clock(SWITCHED_AT)
         restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE,
-                              CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
+                              CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=clock.sleep,
+                              clock=clock)
 
         typed = restart.type('/restart')
 
