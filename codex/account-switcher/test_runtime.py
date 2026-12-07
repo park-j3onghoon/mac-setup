@@ -1,5 +1,7 @@
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import resource
@@ -14,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import account_launch
 from base import SWITCH_GATE, SWITCH_HOLD_SECONDS
 from policy import DEFAULT_POLICY, UsageUnavailable
 from profiles import DEFAULT_SETTINGS
@@ -1273,6 +1276,38 @@ class SwitchingTest(unittest.TestCase):
                                 ('account/login/start', held), ('account/rateLimits/read', held)])
         self.assertFalse(gate.exists())
 
+    def test_final_idle_check_rereads_every_loaded_thread_within_ten_seconds(self):
+        """로그인 직전 재확인은 전환 표시로 터미널의 새 턴을 붙잡은 채 loaded 대화를 모두 다시 읽으므로 그 예산(10초)이
+        새 턴이 기다리는 상한이다. 대화 19개를 하나에 0.2초씩(전체 4초) 읽는 서버도 모두 쉬면 전환하고(예산이 2초일 때는
+        끝까지 쉬어도 전환하지 못했다), 다시 읽는 데 10초를 넘기는 서버(60개, 12초)는 로그인하지 않고 표시를 지운다."""
+        gate = self.runtime.socket.with_name(SWITCH_GATE)
+        for count, switched in ((19, True), (60, False)):
+            with self.subTest(count=count):
+                clock, logins = [1000.0], []
+                def request(method, params=None, **kwargs):
+                    clock[0] += .2
+                    if method == 'thread/loaded/list':
+                        return {'data': [f'idle-{index}' for index in range(count)]}
+                    if method == 'thread/read':
+                        return {'thread': {'status': {'type': 'idle'}}}
+                    if method == 'account/read':
+                        return {'account': {'type': 'chatgpt'},
+                                'workspaceRouting': {'chatgptAccountId': logins[-1] if logins else 'company'}}
+                    if method == 'account/login/start':
+                        logins.append(params['chatgptAccountId'])
+                    if method == 'account/rateLimits/read':
+                        return {'accountId': 'personal', 'rateLimits': {'primary': {'usedPercent': 10}}}
+                    return {}
+                self.runtime.active, self.runtime.observed_account_id = 'company', None
+                self.runtime.client.request.side_effect = request
+
+                with patch('runtime.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(self.runtime, 'worker_pool', return_value=SynchronousExecutor()):
+                    changed = self.runtime.select('personal')
+
+                self.assertEqual((changed, logins), (switched, ['personal'] if switched else []))
+                self.assertFalse(gate.exists())
+
     def test_a_failed_login_removes_the_switch_mark(self):
         """로그인 요청이 실패해도 감독은 전환 표시를 지워 터미널 중계기가 붙잡은 턴을 바로 보내게 한다."""
         gate = self.runtime.socket.with_name(SWITCH_GATE)
@@ -2025,6 +2060,34 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn("account_error", state)
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
+    def test_status_names_why_the_server_account_check_or_the_switch_failed(self):
+        """감독이 공유 서버의 계정을 확인하지 못하거나 전환이 실패하면 상태 명령이 계정별 조회 실패처럼 그 원인을 보인다.
+        「Some checks failed」 한 줄만으로는 다시 등록할 일인지 기다리면 되는 일인지 알 수 없었다."""
+        cases = (('observe_account', 'Existing runtime account is outside the saved profiles',
+                  'shared server account: UsageUnavailable: Existing runtime account is outside the saved profiles'),
+                 ('select', 'Target account no longer has available quota',
+                  'switcher: UsageUnavailable: Target account no longer has available quota'))
+        for method, reason, line in cases:
+            with self.subTest(method):
+                runtime = Mock(active='company', policy=DEFAULT_POLICY)
+                getattr(runtime, method).side_effect = UsageUnavailable(reason)
+                stop = Mock()
+                stop.is_set.side_effect = [False, True]
+                fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}
+                state = {}
+                with patch('supervisor.time.time', return_value=1000), \
+                        patch('supervisor.collect', return_value=(fresh, {})), patch('supervisor.save'), \
+                        patch('supervisor.preference', return_value={}):
+                    monitor(runtime, {}, stop, state)
+                output = StringIO()
+
+                with patch('service.running', return_value=True), \
+                        patch.object(account_launch, 'load', return_value=state), \
+                        patch.object(account_launch, 'RUNTIME', supervisor.RUNTIME), redirect_stdout(output):
+                    account_launch.show_status()
+
+                self.assertIn(line, output.getvalue().splitlines())
+
     def test_unregistered_external_account_is_not_overwritten(self):
         """등록되지 않은 계정이면 이전 계정으로 표시하거나 자동 로그인을 덮어쓰지 않는다."""
         response = {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "other"}}
@@ -2034,7 +2097,8 @@ class MonitorTest(unittest.TestCase):
 
         self.assertIsNone(state["active"])
         self.assertEqual(state["status"], "degraded")
-        self.assertEqual(state["account_error"], "UsageUnavailable")
+        self.assertEqual(state["account_error"],
+                         "UsageUnavailable: Existing runtime account is outside the saved profiles")
         self.assertEqual([call.args[0] for call in client.request.call_args_list], ["account/read"])
 
     def test_failed_identity_read_does_not_report_the_previous_account_as_current(self):
@@ -2235,6 +2299,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(codes, [1, 1, 1])
         self.assertEqual((state['status'], state['last_failure'], state['failure_count']),
                          ('failed', 'UsageUnavailable: Cannot read checkpoint profile-bindings.json', 3))
+        self.assertEqual(state['runtime_error'], 'UsageUnavailable: Cannot read checkpoint profile-bindings.json')
         self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
 
     def test_supervisor_records_the_code_it_runs(self):

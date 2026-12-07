@@ -253,7 +253,6 @@ class UpdateTest(unittest.TestCase):
         old, new = Mock(pid=101, pid_start="old", process=None), Mock(pid=202, pid_start="new")
         old.client.version, new.client.version = "0.169.0", "0.170.0"
         old.running.return_value = False
-        old.recover_missing_socket.return_value = False
         state = {"runtime_pid": 101, "runtime_pid_start": "old", "upgrade_status": "draining",
                  "restore_account": "personal", "runtime_version": "0.169.0"}
         started, watch = [], supervisor.monitor

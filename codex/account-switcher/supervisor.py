@@ -200,6 +200,23 @@ def check_upgrade(runtime, state):
         state.pop("upgrade_status", None)
 
 
+def drain_lost_runtime(state, path):
+    """공유 소켓 경로를 잃어 새 터미널이 붙지 못하는 서버(상태에 기록한 PID와 시작 시각이 같은 프로세스)에 drain(SIGHUP)을
+    한 번만 보낸다. 서버는 실행 중인 턴을 마치고 끝나고 감독은 그 뒤 새 서버를 띄운다.
+
+    Codex는 두 번째 신호를 실행 중인 턴을 끊는 강제 재시작으로 받는다(0.174.0 「received second shutdown signal;
+    forcing restart」). 그래서 보낸다는 기록을 신호보다 먼저 durable로 남겨 그사이 감독이 다시 떠도 다시 보내지 않는다.
+    """
+    if state.get('socket_recovery'):
+        return
+    pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
+    if not started or process_start(pid) != started:
+        raise UsageUnavailable('Missing socket belongs to an unverified runtime')
+    state['socket_recovery'] = True
+    save(state, path, durable=True)
+    os.kill(pid, signal.SIGHUP)
+
+
 def monitor(runtime, profiles, stop, state, first_usage=None):
     """first_usage는 공유 서버를 띄우는 동안 미리 시작한 첫 collect(profiles)다. 첫 조회로 이어받는다."""
     policy = runtime.policy
@@ -222,7 +239,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 }
                 check_limited = True
         except Exception as error:
-            state["account_error"] = type(error).__name__
+            state["account_error"] = f'{type(error).__name__}: {error}'
 
     def poll_now():
         """다음 반복에서 새로 조회한다. 미리 시작한 첫 조회는 그 뒤에 온 직접 조회 요청, 프로필 재등록, 한도 실패
@@ -288,9 +305,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 return True
             raise UsageUnavailable("Automatic runtime exited")
         now = time.time()
-        if runtime.recover_missing_socket() is True:
-            state.update(socket_recovery=True, restore_account=runtime.active, active=None,
-                         status='waiting_for_socket', updated_at=now)
+        if state.get('socket_recovery') or runtime.has_lost_socket() is True:
+            state.update(restore_account=runtime.active, active=None, status='waiting_for_socket', updated_at=now)
+            drain_lost_runtime(state, runtime.home / STATE_FILE.name)
             if now - saved_at >= 30 or not saved_at:
                 save(state, runtime.home / STATE_FILE.name, durable=True)
                 saved_at = now
@@ -574,7 +591,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 state.pop("runtime_error", None)
             except Exception as error:
                 state["status"] = "degraded"
-                state["runtime_error"] = type(error).__name__
+                state["runtime_error"] = f'{type(error).__name__}: {error}'
                 retry_switch_at = time.time() + 60
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
@@ -655,6 +672,7 @@ def run_runtimes(profiles, stop, state, settings):
         pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
         if started and not runtime.socket.exists() and process_start(pid) == started:
             state.update(status='waiting_for_socket', active=None, updated_at=time.time())
+            drain_lost_runtime(state, runtime.home / STATE_FILE.name)
             save(state, runtime.home / STATE_FILE.name)
             stop.wait(2)
             continue
@@ -710,7 +728,7 @@ def main():
         try:
             settings = load_settings()
         except UsageUnavailable as error:
-            state.update(status="failed", runtime_error=type(error).__name__, settings_error=str(error),
+            state.update(status="failed", runtime_error=f'{type(error).__name__}: {error}', settings_error=str(error),
                          updated_at=time.time())
             save(state)
             return 0
@@ -749,7 +767,7 @@ def main():
             repeated = (state.get('last_failure') == failure
                         and 0 <= time.time() - state.get('last_failure_at', 0) < FAILURE_STREAK_SECONDS)
             count = state.get('failure_count', 0) + 1 if repeated else 1
-            state.update(status="failed", runtime_error=type(error).__name__, last_failure=failure,
+            state.update(status="failed", runtime_error=failure, last_failure=failure,
                          last_failure_at=time.time(), failure_count=count, updated_at=time.time())
             save(state)
             # launchd는 ThrottleInterval 10초 뒤 다시 띄운다. 같은 이유가 거듭되면 그 간격을 늘린다.

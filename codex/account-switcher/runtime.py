@@ -38,6 +38,9 @@ SHARED_ITEMS = ("AGENTS.md", "skills", "agents", "rules", "plugins", "packages",
 RECENT_READING_SECONDS = 10
 # 전환 표시를 남긴 뒤 중계기가 표시를 보기 전에 보낸 요청이 서버에 닿을 때까지 마지막 유휴 확인을 미루는 시간(초).
 SWITCH_SETTLE_SECONDS = .2
+# 전환 직전 재확인(is_still_idle)이 loaded 대화를 모두 다시 읽는 예산(초). 그동안 전환 표시가 터미널의 새 턴을 붙잡으므로
+# 전환 때문에 새 턴이 늦게 시작하는 시간의 상한이다. 다시 읽는 데 이보다 오래 걸리는 서버에서는 전환하지 않는다.
+SWITCH_RECHECK_SECONDS = 10
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
 
@@ -363,7 +366,6 @@ class Runtime:
         self.package_cleanup_error = None
         self.server_binary = None
         self.socket_connected = False
-        self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
         self.interrupted_turns = {}
@@ -496,14 +498,9 @@ class Runtime:
         return Rpc(self.binary, self.home, self.socket, {'account/chatgptAuthTokens/refresh': self.refresh},
                    notification=self.activity)
 
-    def recover_missing_socket(self):
-        if not self.socket_connected or self.socket.exists() or self.recovering_socket:
-            return self.recovering_socket
-        if not self.pid_start or process_start(self.pid) != self.pid_start:
-            raise UsageUnavailable('Missing socket belongs to an unverified runtime')
-        os.kill(self.pid, signal.SIGHUP)
-        self.recovering_socket = True
-        return True
+    def has_lost_socket(self):
+        """연결했던 공유 소켓 경로가 사라졌다. 새 터미널은 이 서버에 붙지 못한다."""
+        return self.socket_connected and not self.socket.exists()
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.
@@ -999,7 +996,7 @@ class Runtime:
         if self.active != old or old_id is not None and self.observed_account_id != old_id:
             return False
         with self.hold_new_turns():
-            if not force and not self.is_still_idle():
+            if not force and not self.is_still_idle(SWITCH_RECHECK_SECONDS):
                 return False
             with self.activity_lock:
                 if not force and serial != self.activity_serial:
@@ -1054,7 +1051,7 @@ class Runtime:
         """
         tokens = self.profiles[old].tokens()
         with self.hold_new_turns():
-            if not force and not self.is_still_idle():
+            if not force and not self.is_still_idle(SWITCH_RECHECK_SECONDS):
                 return
             self.observe_account()
             if self.active != name:
@@ -1086,14 +1083,15 @@ class Runtime:
         finally:
             gate.unlink(missing_ok=True)
 
-    def is_still_idle(self):
-        """로그인 직전에 loaded 대화가 모두 쉬는지 2초 예산으로 다시 읽는다.
+    def is_still_idle(self, seconds=2):
+        """로그인이나 SIGHUP 직전에 loaded 대화가 모두 쉬는지 seconds 예산으로 다시 읽는다.
 
         감독 연결은 TUI가 연 대화를 구독하지 않아 그 대화의 turn/started를 받지 못한다. 백그라운드
-        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다.
+        유휴 검사 뒤 대상 계정 사용량 조회(네트워크) 동안 시작된 턴은 여기서만 보인다. 업데이트 교체는 전환 표시 없이
+        부르므로 다시 읽는 사이 이미 읽은 대화에서 시작한 턴을 보지 못한다. 그 구간을 늘리지 않게 기본 예산은 2초다.
         """
         try:
-            return all_idle(self.client, deadline=time.monotonic() + 2)
+            return all_idle(self.client, deadline=time.monotonic() + seconds)
         except UsageUnavailable:
             return False
 
