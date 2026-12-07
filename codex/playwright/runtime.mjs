@@ -224,8 +224,14 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       capability: 'core',
       schema: {
         name: 'browser_set_baggage', title: 'Set the baggage header', type: 'action',
-        description: 'Send this W3C baggage header with every request from this session’s tabs, including tabs opened later. Other sessions are unaffected. An empty value removes it.',
-        inputSchema: z.object({baggage: z.string().max(8192).describe('Header value such as key=value; empty to remove')}),
+        description: 'Send this W3C baggage header with every request from this session’s tabs, including tabs and popups ' +
+          'opened later; a popup’s first request can go out without it. Other sessions’ tabs do not send it, but all sessions ' +
+          'share one HTTP cache that does not key on it: a cacheable response fetched with it can reach other sessions, and ' +
+          'this session can get one fetched without it. A cross-origin fetch or XHR with it needs the server to allow the ' +
+          'header in a CORS preflight. An empty value removes it.',
+        inputSchema: z.object({baggage: z.string().max(8192)
+          .regex(/^[\t\x20-\x7e]*$/, 'Use printable ASCII; W3C baggage percent-encodes other characters.')
+          .describe('Header value such as key=value; empty to remove')}),
       },
       handle: async (context, {baggage}, response) => {
         context.baggage = baggage;
