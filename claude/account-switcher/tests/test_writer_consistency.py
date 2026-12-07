@@ -1,5 +1,6 @@
 import hashlib
 import socket
+import ssl
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -109,12 +110,23 @@ class WriterConsistencyTests(unittest.TestCase):
                 self.assertTrue(app.tick(True, NOW)['switched'])
                 self.assertEqual(app.api.refreshes, expected_refreshes)
 
-    def test_definite_connect_failure_releases_rotation_reservation(self):
-        api = Anthropic()
-        with patch.object(api, 'connect', return_value=FakeConnection(connect_error=socket.gaierror())), \
-                patch.object(self.app.api, 'refresh', api.refresh), self.assertRaises(ApiError):
-            self.app.refresh_inactive(self.standby, self.app.vault.read(self.standby), NOW)
-        self.assertNotIn('rotation_pending', self.app.vault.read(self.standby))
+    def test_only_a_refresh_that_failed_before_sending_releases_its_rotation_reservation(self):
+        """연결 단계(이름 해석, 연결 시간 초과, TLS 핸드셰이크)에서 실패한 토큰 갱신은 요청 본문을 보내지 않았으므로 예약을 풀어
+        재로그인 없이 다시 갱신하게 한다. 요청을 보낸 뒤 응답을 기다리다 끊긴 갱신은 서버가 토큰을 바꿨을 수 있어 예약을 남긴다."""
+        cases = [(FakeConnection(connect_error=socket.gaierror()), False),
+                 (FakeConnection(connect_error=TimeoutError('timed out')), False),
+                 (FakeConnection(connect_error=ssl.SSLError('handshake failure')), False),
+                 (FakeConnection(TimeoutError('timed out')), True)]
+        for connection, reserved in cases:
+            with self.subTest(connect_error=connection.connect_error, reserved=reserved), \
+                    tempfile.TemporaryDirectory() as root:
+                app = make_app(root)
+                api = Anthropic()
+                with patch.object(api, 'connect', return_value=connection), \
+                        patch.object(app.api, 'refresh', api.refresh), self.assertRaises(ApiError):
+                    app.refresh_inactive(self.standby, app.vault.read(self.standby), NOW)
+
+                self.assertEqual('rotation_pending' in app.vault.read(self.standby), reserved)
 
     def test_once_apply_records_native_keychain_halt(self):
         args = SimpleNamespace(command='once', apply=True)
