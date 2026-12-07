@@ -138,21 +138,19 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
 async function fillStep({browser, page, item, op, flow, stayOnSignIn}) {
   // The page can rewrite the marks, so the selector itself keeps the password out of text fields.
   const typeInto = async (name, text, {secret = false, type = ''} = {}) => {
-    const ref = await browser.locate(`input${type}[${page.attribute}="${name}"]`, stayOnSignIn);
+    const ref = await browser.focus(`input${type}[${page.attribute}="${name}"]`, stayOnSignIn);
     if (secret) flow.submittedSecret = true;
     await browser.type(ref, text);
   };
-  if (page.form === 'code') {
-    if (!item.hasOneTimeCode)
-      throw new SignInStopped(Outcome.unsupported, `the site asks for a one-time code that "${item.title}" does not hold`);
-    await typeInto('code', await readOneTimeCode(op, item.id, flow.deadline), {secret: true});
-    return;
-  }
+  // Checked before anything is typed, so a form the item cannot complete is not submitted.
+  if (page.code && !item.hasOneTimeCode)
+    throw new SignInStopped(Outcome.unsupported, `the site asks for a one-time code that "${item.title}" does not hold`);
   if (page.username) {
     if (!item.username) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no username`);
     await typeInto('username', item.username);
   }
   if (page.form === 'password') await typeInto('password', item.password, {secret: true, type: '[type=password]'});
+  if (page.code) await typeInto('code', await readOneTimeCode(op, item.id, flow.deadline), {secret: true});
 }
 
 async function submit(browser, page) {
@@ -321,11 +319,21 @@ async function openBrowser(mcpUrl, deadline) {
     run,
     // A snapshot reference resolves only in the document the snapshot was taken in, and the page URL comes
     // with the snapshot, so a document that replaces the checked one afterwards cannot receive the text.
-    async locate(selector, checkPage) {
+    // Some forms keep a field read-only until it has focus, to stop browsers from filling it. The field is found
+    // by its mark in the page: a server still running an older runtime.mjs returns no value for an evaluate given
+    // a target.
+    async focus(selector, checkPage) {
       const text = await run('browser_snapshot', {target: selector});
       checkPage(trustedPageState(text).url);
       const ref = snapshotRef(text);
       if (!ref) throw new SafeError('the sign-in field is hidden or covered');
+      const editable = await run('browser_evaluate', {function: `() => {
+        const field = document.querySelector(${JSON.stringify(selector)});
+        field?.focus();
+        return Boolean(field && !field.readOnly);
+      }`});
+      if (!/(?:^|\n)### Result\ntrue(?:\n|$)/.test(editable))
+        throw new SignInStopped(Outcome.unsupported, 'the sign-in field stays read-only after it gets focus');
       return ref;
     },
     // The browser_type response repeats the typed text, so drop it even when it reports an error.
@@ -421,13 +429,14 @@ async function detectLoginForm(attribute) {
     const box = element.getBoundingClientRect();
     return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden';
   };
-  const visible = element => shown(element) && !element.disabled && !element.readOnly;
+  // A read-only field that is empty becomes editable on focus; one that shows a value only displays it.
+  const fillable = input => shown(input) && !input.disabled && !(input.readOnly && input.value);
   const describe = input => [input.name, input.id, input.placeholder, input.getAttribute('aria-label')].join(' ');
   // Autocomplete holds space-separated tokens, such as "username webauthn".
   const hasToken = (input, ...tokens) => (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/)
     .some(token => tokens.includes(token));
   const textInputs = root => [...root.querySelectorAll('input')]
-    .filter(input => ['text', 'email', 'tel', 'number'].includes(input.type) && visible(input));
+    .filter(input => ['text', 'email', 'tel', 'number'].includes(input.type) && fillable(input));
   const isCode = input => hasToken(input, 'one-time-code') || codeWords.test(describe(input));
   const findUsername = (root, before) => {
     const inputs = textInputs(root).filter(input => !isCode(input));
@@ -450,11 +459,11 @@ async function detectLoginForm(attribute) {
   };
   const inspect = () => {
     for (const element of document.querySelectorAll(`[${attribute}]`)) element.removeAttribute(attribute);
-    const passwords = [...document.querySelectorAll('input[type=password]')].filter(visible);
+    const passwords = [...document.querySelectorAll('input[type=password]')].filter(fillable);
     const mark = (form, fields) => {
       for (const [name, element] of Object.entries(fields)) element?.setAttribute(attribute, name);
       const inputs = [fields.username, fields.password, fields.code].filter(Boolean);
-      return {state: {form, username: Boolean(fields.username), submit: Boolean(fields.submit)}, inputs};
+      return {state: {form, username: Boolean(fields.username), code: Boolean(fields.code), submit: Boolean(fields.submit)}, inputs};
     };
     const unsupported = form => ({state: {form}, inputs: []});
     // Sign-up and password change forms ask for the password twice.
@@ -466,7 +475,9 @@ async function detectLoginForm(attribute) {
       // Some sign-in forms call their password new to keep browsers from filling it; without sign-in words it is a new one.
       if (hasToken(password, 'new-password') && !signInWords.test(`${location.pathname} ${document.title} ${submit ? label(submit) : ''}`))
         return unsupported('new-password');
-      return mark('password', {username: findUsername(root, password), password, submit});
+      // Some forms ask for the one-time code together with the password.
+      const code = password.form && textInputs(password.form).find(isCode);
+      return mark('password', {username: findUsername(root, password), password, code, submit});
     }
     const code = textInputs(document).find(isCode);
     if (code) {
@@ -480,7 +491,7 @@ async function detectLoginForm(attribute) {
     const hints = `${location.pathname} ${document.title} ${submit?.textContent ?? ''}`;
     if (username && signInWords.test(hints)) return mark('username', {username, submit});
     // The helper fills only the top document. A frame from another origin cannot be read, so it stays unseen.
-    const asksToSignIn = root => [...root.querySelectorAll('input[type=password]')].some(visible) ||
+    const asksToSignIn = root => [...root.querySelectorAll('input[type=password]')].some(fillable) ||
       Boolean(root.location && findUsername(root) && signInWords.test(`${root.location.pathname} ${root.title}`));
     if ([...document.querySelectorAll('iframe')].some(frame => frame.contentDocument && asksToSignIn(frame.contentDocument)))
       return unsupported('iframe');

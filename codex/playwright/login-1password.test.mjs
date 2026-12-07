@@ -209,6 +209,14 @@ const site = http.createServer(async (req, res) => {
         };</script>`));
     case '/providers/google':
       return res.end();
+    case '/combo':
+    case '/combo-again':
+      if (req.method === 'GET') return html(form(url.pathname, `${SIGN_IN_FIELDS}<input name="otp" autocomplete="one-time-code">`));
+      return valid && body.get('otp') === ONE_TIME_CODE ? signIn(`${url.pathname}/home`) : html(form(url.pathname, SIGN_IN_FIELDS));
+    case '/readonly':
+      if (req.method === 'GET') return html(form('/readonly', '<input name="username" autocomplete="username">' +
+        `<input type="password" name="password" readonly onfocus="this.removeAttribute('readonly')">`));
+      return valid ? signIn('/readonly/home') : html(form('/readonly', SIGN_IN_FIELDS));
     case '/hop':
       // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
       return redirect(`${origin}/hop/login`);
@@ -588,6 +596,34 @@ test('clicks the sign-in button rather than a button that signs in with another 
   assert.equal(result.code, 0, result.stdout);
   assert.deepEqual(postsTo('/providers'), [{username: USERNAME, password: PASSWORD}]);
   assert.deepEqual(postsTo('/providers/google'), []);
+});
+
+test('enters the one-time code with the password when one form asks for both', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/combo');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/combo'), [{username: USERNAME, password: PASSWORD, otp: ONE_TIME_CODE}]);
+});
+
+test('stops before typing when one form asks for a one-time code that the item does not hold', async () => {
+  await configureOnePassword({items: [item({oneTimeCode: false})]});
+
+  const result = await signIn('/combo-again');
+
+  assert.equal(result.code, 6, result.stdout);
+  assert.equal(result.stdout, 'unsupported sign-in: the site asks for a one-time code that "Test site" does not hold');
+  assert.deepEqual(postsTo('/combo-again'), []);
+});
+
+test('types the password into a field that stays read-only until it has focus', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/readonly');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/readonly'), [{username: USERNAME, password: PASSWORD}]);
 });
 
 test('refuses a mapped item whose URLs do not include the host', async () => {
