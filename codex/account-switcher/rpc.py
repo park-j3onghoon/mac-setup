@@ -69,6 +69,8 @@ class RpcRejected(UsageUnavailable):
     no_history = False
     no_active_turn = False
     thread_missing = False
+    # 서버에 올라와 있지 않아 읽을 수 없는 대화. 끝난 임시 대화가 이렇게 거절된다(지워진 대화와 달리 다시 올라올 수도 있다).
+    thread_unloaded = False
     method_missing = False
 
 
@@ -241,6 +243,7 @@ class Rpc:
                     thread_id = (params or {}).get('threadId')
                     detail = message['error'].get('message')
                     rejected.thread_missing = detail == f'thread not found: {thread_id}'
+                    rejected.thread_unloaded = detail == f'thread not loaded: {thread_id}'
                 if method == 'thread/turns/list':
                     thread_id = (params or {}).get('threadId')
                     rejected.no_history = message['error'].get('message') == (

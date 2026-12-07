@@ -206,6 +206,7 @@ class RuntimeStabilityTest(unittest.TestCase):
     def test_unloaded_and_deleted_threads_have_distinct_rpc_results(self):
         client, wire = connect()
         self.addCleanup(client.close)
+        # 끝난 임시 대화는 「thread not loaded」로 거절된다(12-07 실제 공유 서버에서 17:16의 임시 대화로 확인).
         for text, deleted in [('thread not loaded: work', False), ('thread not found: work', True)]:
             def send(message, deadline=None):
                 wire.incoming.put(json.dumps({'id': json.loads(message)['id'], 'error': {'message': text}}))
@@ -213,6 +214,7 @@ class RuntimeStabilityTest(unittest.TestCase):
             with self.assertRaises(rpc.RpcRejected) as error:
                 client.request('thread/read', {'threadId': 'work', 'includeTurns': False})
             self.assertEqual(error.exception.thread_missing, deleted)
+            self.assertEqual(error.exception.thread_unloaded, not deleted)
 
     def limited_client(self, turn='failed', goal=None, started_at=200):
         client = Mock()

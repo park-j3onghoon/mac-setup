@@ -1182,8 +1182,9 @@ class Runtime:
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
             except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
-                # 목록을 받은 뒤 끝난 대화(서버가 thread/read를 「thread not found」로 거절)는 이어 갈 것이 없다.
-                if not getattr(error, 'thread_missing', False):
+                # 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없다. 지워진 대화는 「thread not found」, 끝난 임시 대화는
+                # 「thread not loaded」로 거절된다(12-07 실제 공유 서버에서 확인). 다시 올라오면 다음 점검이 다시 본다.
+                if not (getattr(error, 'thread_missing', False) or getattr(error, 'thread_unloaded', False)):
                     self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
             self.continuation_ids.popleft()
         return False

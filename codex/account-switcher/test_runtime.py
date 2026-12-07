@@ -917,23 +917,28 @@ class ContinueTest(unittest.TestCase):
                 if call.args[0] == "turn/start"]
 
     def test_a_conversation_that_ended_during_the_check_is_not_a_failed_continuation(self):
-        """대화 목록을 받은 뒤 끝난 대화(서버가 thread/read를 「thread not found」로 거절)는 이어 갈 것이 없어 실패로
-        치지 않는다. 승인 검토처럼 금방 생겼다 사라지는 대화 때문에 감독이 degraded가 되지 않는다(12-07 17:16)."""
-        self.answer({'ok': ('idle', LIMITED), 'gone': ('idle', LIMITED)})
-        answer = self.runtime.client.request.side_effect
+        """대화 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없어 실패로 치지 않는다. 서버는 지워진 대화를 「thread not found」로,
+        끝난 임시 대화를 「thread not loaded」로 거절한다(12-07 17:16에 3~5초만 산 임시 대화를 실제 서버에 읽어 확인).
+        승인 검토처럼 금방 생겼다 사라지는 대화 때문에 감독이 degraded가 되지 않는다."""
+        for flag in ('thread_missing', 'thread_unloaded'):
+            with self.subTest(flag=flag):
+                self.runtime.client.request.reset_mock()
+                self.runtime.continued.clear()
+                self.answer({'ok': ('idle', LIMITED), 'gone': ('idle', LIMITED)})
+                answer = self.runtime.client.request.side_effect
 
-        def request(method, params=None, **kwargs):
-            if method == 'thread/read' and params['threadId'] == 'gone':
-                error = RpcRejected('Codex thread/read failed')
-                error.thread_missing = True
-                raise error
-            return answer(method, params, **kwargs)
+                def request(method, params=None, answer=answer, flag=flag, **kwargs):
+                    if method == 'thread/read' and params['threadId'] == 'gone':
+                        error = RpcRejected('Codex thread/read failed')
+                        setattr(error, flag, True)
+                        raise error
+                    return answer(method, params, **kwargs)
 
-        self.runtime.client.request.side_effect = request
-        deadline = time.monotonic() + 5
-        while not self.runtime.continue_limited() and time.monotonic() < deadline:
-            time.sleep(.01)
-        self.assertEqual([started['threadId'] for started in self.started()], ['ok'])
+                self.runtime.client.request.side_effect = request
+                deadline = time.monotonic() + 5
+                while not self.runtime.continue_limited() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual([started['threadId'] for started in self.started()], ['ok'])
 
     def test_a_failed_continuation_names_the_conversation_and_why(self):
         """이어하기에 실패한 대화와 그 이유를 오류에 남긴다. 감독은 이 오류를 runtime_error로 두어 상태 명령의
