@@ -916,6 +916,28 @@ class ContinueTest(unittest.TestCase):
         return [call.args[1] for call in self.runtime.client.request.call_args_list
                 if call.args[0] == "turn/start"]
 
+    def test_an_ephemeral_conversation_is_neither_continued_nor_a_failed_continuation(self):
+        """임시(ephemeral) 대화는 서버가 턴 목록을 주지 않아(「ephemeral threads do not support thread/turns/list」,
+        0.169.0과 0.174.0 app-server에서 확인) 한도로 멈췄는지 알 수 없다. 이어 가지 않고 실패로도 세지 않는다.
+        조용한 최상위 임시 대화 하나가 불러와 있는 동안 모든 이어하기 점검이 실패해 감독이 degraded가 되던 결함이다
+        (12-07 17:23 감독 재시작 직후)."""
+        self.answer({'ok': ('idle', LIMITED), 'side': ('idle', LIMITED)})
+        answer = self.runtime.client.request.side_effect
+
+        def request(method, params=None, **kwargs):
+            if (params or {}).get('threadId') == 'side':
+                if method == 'thread/read':
+                    return {'thread': {'status': {'type': 'idle'}, 'parentThreadId': None, 'ephemeral': True}}
+                if method in ('thread/turns/list', 'thread/goal/get', 'thread/queue/list', 'turn/start'):
+                    raise RpcRejected(f'Codex {method} failed')
+            return answer(method, params, **kwargs)
+
+        self.runtime.client.request.side_effect = request
+        deadline = time.monotonic() + 5
+        while not self.runtime.continue_limited() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual([started['threadId'] for started in self.started()], ['ok'])
+
     def test_a_conversation_that_ended_during_the_check_is_not_a_failed_continuation(self):
         """대화 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없어 실패로 치지 않는다. 서버는 지워진 대화를 「thread not found」로,
         끝난 임시 대화를 「thread not loaded」로 거절한다(12-07 17:16에 3~5초만 산 임시 대화를 실제 서버에 읽어 확인).
@@ -2138,7 +2160,7 @@ class MonitorTest(unittest.TestCase):
 
     def test_switcher_errors_are_logged_once_per_reason_and_when_they_clear(self):
         """전환 단계가 실패해 degraded가 되면 그 이유를 supervisor.log(stderr)에 한 번만 남기고, 풀리면 풀렸다고 남긴다.
-        상태 파일의 runtime_error는 다음 성공에서 지워져, 지나간 실패를 나중에 로그로 확인할 수 없었다(12-07 17:16)."""
+        상태 파일의 runtime_error는 다음 성공에서 지워져, 지나간 실패를 나중에 로그로 확인할 수 없었다(12-07 17:23)."""
         reason = 'Some limited threads could not be continued (1): gone: RpcRejected: Codex thread/read failed'
         runtime = Mock(active='company', policy=DEFAULT_POLICY)
         fresh = {'company': usage(95, 9999, 1000), 'personal': usage(10, 9999, 1000)}

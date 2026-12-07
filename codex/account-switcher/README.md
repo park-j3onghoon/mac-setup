@@ -330,7 +330,9 @@ supervisor.log에 남고, 마지막 확인에서 대화 하나를 읽지 못한 
 감독은 그 바퀴 동안 `degraded`이고, 상태 명령의 `switcher:` 줄에 실패한 대화 수와 앞의 세 대화 ID, 예외 이름과
 이유를 보인다(`Some limited threads could not be continued (<수>): <대화 ID>: <예외>: <이유>`). 다음 바퀴가
 모두 성공하면 지워진다. 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없어 실패로 세지 않는다. 서버는 지워진 대화를 `thread not found`로,
-승인 검토 턴마다 생겼다 몇 초 만에 끝나는 임시 대화를 `thread not loaded`로 거절한다(2026-12-07 실제 서버에서 확인). 감독은 시작 직후 고를 계정이 정해지기 전 몇 초 동안 원인 줄 없이
+승인 검토 턴마다 생겼다 몇 초 만에 끝나는 임시 대화를 `thread not loaded`로 거절한다(2026-12-07 실제 서버에서 확인).
+불러와 있는 임시(ephemeral) 대화는 서버가 턴 목록을 주지 않아(`ephemeral threads do not support thread/turns/list`)
+한도로 멈췄는지 알 수 없으므로 이어 가지 않고 실패로도 세지 않는다. 감독은 시작 직후 고를 계정이 정해지기 전 몇 초 동안 원인 줄 없이
 `degraded`로 보인다. 감독이 전환 단계에서 실패해 `degraded`가 되면 그 이유가 바뀔 때마다, 그리고 풀릴 때
 `~/.codex-auto/supervisor.log`에 `Switcher check failed: <이유>`, `Switcher checks recovered after: <이유>`를 시각과
 함께 한 줄씩 남긴다. 상태 파일의 이유는 다음 성공에서 지워지므로 지나간 실패는 이 로그로 확인한다.

@@ -1182,8 +1182,9 @@ class Runtime:
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
             except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
-                # 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없다. 지워진 대화는 「thread not found」, 끝난 임시 대화는
-                # 「thread not loaded」로 거절된다(12-07 실제 공유 서버에서 확인). 다시 올라오면 다음 점검이 다시 본다.
+                # 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없다. 저장되지 않은 채 끝난 임시 대화는 「thread not loaded」로
+                # 거절된다(12-07 실제 공유 서버에서 확인). 저장된 기록이 없어 다시 올라오지 않는다. 지워진 대화(「thread not
+                # found」)도 같다.
                 if not (getattr(error, 'thread_missing', False) or getattr(error, 'thread_unloaded', False)):
                     self.continuation_failures[thread_id] = f'{type(error).__name__}: {error}'
             self.continuation_ids.popleft()
@@ -1210,7 +1211,9 @@ class Runtime:
             'threadId': thread_id, 'includeTurns': False,
         }).get('thread', {})
         # A parent drives its sub-agents; direct turn/start on a child is rejected.
-        if thread.get('parentThreadId') or not quiet(thread):
+        # 임시(ephemeral) 대화는 서버가 턴 목록, goal, 대기열을 주지 않아(0.169.0과 0.174.0 app-server에서 확인) 한도로
+        # 멈췄는지 알 수 없다. 터미널 중계(idle.py)처럼 읽지 않고 넘긴다.
+        if thread.get('parentThreadId') or thread.get('ephemeral') or not quiet(thread):
             return
         turn = newest_turn(client, thread_id)
         period = self.continuation_period()

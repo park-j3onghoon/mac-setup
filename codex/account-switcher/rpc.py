@@ -69,7 +69,8 @@ class RpcRejected(UsageUnavailable):
     no_history = False
     no_active_turn = False
     thread_missing = False
-    # 서버에 올라와 있지 않아 읽을 수 없는 대화. 끝난 임시 대화가 이렇게 거절된다(지워진 대화와 달리 다시 올라올 수도 있다).
+    # 메모리에도 없고 저장된 기록도 없어 읽을 수 없는 대화(끝난 임시 대화, 처음 보는 ID). 저장된 대화는 내려가 있어도
+    # thread/read가 notLoaded 상태로 읽힌다(12-07 실제 공유 서버에서 확인).
     thread_unloaded = False
     method_missing = False
 
