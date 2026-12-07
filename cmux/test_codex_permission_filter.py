@@ -14,7 +14,7 @@ class PermissionFilterTests(unittest.TestCase):
         self.transcript = self.root / 'rollout.jsonl'
         self.received = self.root / 'received.json'
         self.hook = self.root / 'cmux-hook.sh'
-        self.hook.write_text(f'#!/bin/sh\ncat > "{self.received}"\necho "{{}}"\n')
+        self.hook.write_text(f'#!/bin/sh\ncat > "{self.received}"\necho cmux-output\nexit 3\n')
         self.hook.chmod(0o755)
 
     def tearDown(self):
@@ -43,15 +43,16 @@ class PermissionFilterTests(unittest.TestCase):
         self.assertFalse(self.received.exists())
 
     def test_user_reviewed_turn_reaches_cmux_unchanged(self):
+        """cmux 훅은 같은 입력 바이트를 받고, 필터는 cmux 훅의 표준 출력과 종료 코드를 그대로 돌려준다."""
         self.write('auto_review', 'user')
 
         payload, result = self.request(str(self.transcript))
 
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, b'{}'))
+        self.assertEqual((result.returncode, result.stdout.strip()), (3, b'cmux-output'))
         self.assertEqual(self.received.read_bytes(), payload)
 
     def test_unknown_reviewer_reaches_cmux(self):
-        """경로가 null이거나, 기록 파일이 없거나, 첫 turn_context 전이면 검토자를 모르므로 지금처럼 넘긴다."""
+        """경로가 null이거나, 기록 파일이 없거나, 첫 turn_context 전이면 검토자를 모르므로 cmux 훅에 넘긴다."""
         self.write()
         for transcript in (None, str(self.root / 'missing.jsonl'), str(self.transcript)):
             with self.subTest(transcript=transcript):
@@ -59,7 +60,7 @@ class PermissionFilterTests(unittest.TestCase):
 
                 payload, result = self.request(transcript)
 
-                self.assertEqual((result.returncode, self.received.read_bytes()), (0, payload))
+                self.assertEqual((result.returncode, self.received.read_bytes()), (3, payload))
 
     def test_other_lines_and_a_partial_last_line_keep_the_previous_reviewer(self):
         """turn_context 글자가 든 다른 종류의 줄과 Codex가 아직 쓰는 중인 마지막 줄은 검토자를 바꾸지 않는다."""

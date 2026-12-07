@@ -284,8 +284,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("personal: 10% used", output.getvalue())
 
     CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
-                  "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',
-                  "-c", 'hooks.Stop=[{hooks=[{type="command",command="cmux-hook"}]}]']
+                  "-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command='''/h/start.sh''',timeout=120000}]}]",
+                  "-c", "hooks.Stop=[{hooks=[{type=\"command\",command='''/h/stop.sh''',timeout=120000}]}]"]
 
     def test_status_through_the_cmux_wrapper_shows_status(self):
         """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""

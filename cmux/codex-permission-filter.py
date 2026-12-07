@@ -2,7 +2,7 @@
 """Codex PermissionRequest 훅 입력을 대화의 승인 검토자가 auto_review가 아닐 때만 인자로 받은 cmux 훅 명령에 넘긴다.
 
 Codex 0.174.0은 자동 검토가 사람 대신 판단할 요청에도 이 훅을 먼저 부르고, 훅 입력에는 검토자가 없다. 검토자는 대화
-기록(transcript_path)의 turn_context마다 approvals_reviewer로 남는다. 검토자를 모르면 지금처럼 cmux에 넘긴다.
+기록(transcript_path)의 turn_context마다 approvals_reviewer로 남는다. 검토자를 모르면 cmux에 넘긴다.
 """
 
 import json
