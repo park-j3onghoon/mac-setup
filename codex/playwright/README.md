@@ -1,19 +1,19 @@
 # 공유 Playwright 브라우저 연결
 
-Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 프로필(AI 전용 Chrome)을 사용한다. 여러 세션이 로그인 상태를 공유하며 각 세션은 자신이 연 탭과 팝업을 관리한다. 사용자의 개인 Chrome은 사용자가 Claude Code 세션에서 `/chrome`으로 켰을 때만 쓴다.
+Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 프로필(AI 전용 Chrome)을 사용한다. 여러 세션이 로그인 상태를 공유하며 각 세션은 자신이 연 탭과 팝업을 관리한다.
 
 ## 세션 사용 규칙
 
 - 등록된 `playwright` MCP의 주소는 `http://127.0.0.1:8933/mcp`다. 개인 Chrome 확장에 연결된 옛 세션은 새 설정으로 연결한 뒤 브라우저 작업을 시작한다.
 - 첫 페이지는 `browser_navigate`로 세션의 시작 탭에 연다. 동시에 두 페이지가 필요할 때만 새 탭을 연다. 자기 작업 탭만 조작한다. 로그인 쿠키가 공유되므로 로그아웃과 계정 전환은 다른 세션에도 영향을 준다.
 - 작업을 마치거나 오류로 중단하면 마지막 도구로 `browser_close`를 호출한다. 결과는 링크나 파일로 전달한다. 닫힌 뒤 탭 목록을 조회하면 새 연결이 생긴다. 브라우저를 쓰지 않은 작업은 이 단계를 건너뛴다.
-- 로그인 화면이 나오면 `node ~/git/mac-setup/codex/playwright/login-1password.mjs <사이트의 HTTPS 주소>`를 실행한다. 도우미는 1Password에서 그 호스트의 로그인 항목을 찾아 공유 프로필에 로그인하고 결과를 한 줄로 출력한다. 비밀번호와 일회용 코드는 출력하지 않는다. 110초 안에 끝나므로 기본 시간 제한으로 부른다. Codex에서는 1Password 앱과 통신하도록 권한 확장으로 실행한다. 끝나면 자기 탭을 다시 열어 로그인됐는지 본다. 종료 코드별로 아래처럼 하고, 1과 항목을 등록한 뒤의 3 말고는 다시 실행하지 않는다.
+- 로그인 화면이 나오면 `node ~/git/mac-setup/codex/playwright/login-1password.mjs <사이트의 HTTPS 주소>`를 실행한다. 도우미는 1Password에서 그 호스트의 로그인 항목을 찾아 공유 프로필에 로그인하고 결과를 한 줄로 출력한다. 비밀번호와 일회용 코드는 출력하지 않는다. 110초 안에 끝나므로 기본 시간 제한으로 부른다. Codex에서는 1Password 앱과 통신하도록 권한 확장으로 실행한다. 자기 탭을 연 채로 실행한다. 공유 Chrome이 닫히면 세션 쿠키로 유지되는 로그인이 사라진다. 종료 코드별로 아래처럼 하고, 표에 적힌 경우 말고는 다시 실행하지 않는다.
 
   | 코드 | 뜻 | 할 일 |
   |---|---|---|
   | 0 | `signed in` 또는 `already signed in`(1Password 호출 없음) | 자기 탭을 다시 열어 확인한다 |
   | 1 | 제출 전에 멈춤: 브라우저를 못 씀(8933 꺼짐, 프로필 잠금, 세션 16개, 사용 중) 또는 시간 초과 | 사유를 사용자에게 알린다. 사유가 풀리면 한 번 다시 실행할 수 있다(제출이 없었다) |
-  | 2 | 그 호스트에 맞는 항목이 여럿(제목과 항목 ID 출력) | 사용자에게 고르게 하고 고른 항목 ID를 `~/git/mac-setup/private/codex/playwright/logins.json`에 적는다 |
+  | 2 | 그 호스트에 맞는 항목이 여럿(제목과 항목 ID 출력) | 사용자에게 고르게 하고 고른 항목 ID를 `~/git/mac-setup/private/codex/playwright/logins.json`에 적은 뒤 한 번 다시 실행한다 |
   | 3 | 맞는 항목이 없거나 항목 URL에 그 호스트가 없음 | 그 호스트의 1Password 항목을 등록해 달라고 사용자에게 알린다. 등록되면 한 번 다시 실행한다 |
   | 4 | 제출했지만 로그인을 확인하지 못함 | 다시 실행하지 않고 보고한다(계정 잠금 방지) |
   | 5 | 1Password 승인 실패, 잠김, 시간 초과 | 사용자에게 잠금 해제나 Touch ID 승인을 요청한다 |
@@ -21,7 +21,7 @@ Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 �
 
   `logins.json`은 같은 호스트의 항목이 여럿일 때 고르는 데만 쓴다(`{"sites": [{"host": "…", "item": "<항목 ID>", "title": "…"}]}`, 선택 키 `account`). 입력은 항목 자체의 URL 호스트가 페이지 호스트와 정확히 같을 때만 한다.
 
-  도우미는 실행마다 1Password Touch ID를 한 번 요청한다. 승인은 그 실행에만 걸리고 다른 명령과 세션으로 번지지 않는다. 1Password는 이 도우미로만 읽고 `op`를 직접 실행하지 않는다. 직접 실행해도 도우미와 같은 Touch ID 창이 떠서 사용자가 구별하지 못하기 때문이다. Claude Code `permissions.deny`의 `Bash(op *)`, `Bash(/opt/homebrew/bin/op *)`가 막고, Codex는 같은 목록을 `codex/hooks/permissions.py` 훅으로 적용한다.
+  도우미는 실행마다 1Password Touch ID를 한 번 요청한다. 승인은 그 실행에만 걸리고 다른 명령과 세션으로 번지지 않는다. 1Password는 이 도우미로만 읽고 `op`를 직접 실행하지 않는다. 직접 실행해도 도우미와 같은 Touch ID 창이 떠서 사용자가 구별하지 못하기 때문이다. `claude/settings.json`의 `permissions.deny`가 Claude Code에서 막고, Codex는 같은 목록을 `codex/hooks/permissions.py` 훅으로 적용한다.
 - 요청 헤더 `baggage`가 있어야 열리는 화면은 `browser_set_baggage`로 값을 건 뒤 연다. 그 세션의 탭(나중에 연 탭과 팝업 포함)이 보내는 요청에만 붙고 다른 세션에는 붙지 않는다. 팝업의 첫 요청에는 빠질 수 있다. 모든 호스트로 가므로 비밀 값을 넣지 않는다. 확인을 마치면 빈 값으로 지운다.
 - 로컬 HTML은 해당 파일의 디렉토리만 loopback HTTP로 제공하고 검증 뒤 서버를 닫는다. `file://` 제한과 `~/.claude/lib/codex.md`의 화면·포커스 조건을 지킨다.
 
