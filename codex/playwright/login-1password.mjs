@@ -304,6 +304,7 @@ function onePassword(opPath, account, deadline) {
 
 async function openBrowser(mcpUrl, deadline) {
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
+  // runtime.mjs keeps no console file for sessions with this name.
   const client = new Client({name: 'login-1password', version: '1'});
   const connectTimeout = timeLeft(deadline, CALL_TIMEOUT_MS);
   try { await client.connect(transport, {timeout: connectTimeout}); } catch {

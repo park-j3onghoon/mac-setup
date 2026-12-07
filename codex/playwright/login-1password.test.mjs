@@ -180,6 +180,11 @@ const site = http.createServer(async (req, res) => {
             this.attachShadow({mode: 'open'}).innerHTML = '<form method="post" action="/shadow">${SIGN_IN_FIELDS}<button type="submit">Sign in</button></form>';
           }
         });</script>`));
+    case '/chatty':
+      // Like a development build that logs what its form sends.
+      if (req.method === 'POST') return valid ? signIn('/chatty/home') : html(form('/chatty', SIGN_IN_FIELDS));
+      return html(form('/chatty', SIGN_IN_FIELDS) + `<script>document.querySelector('form').addEventListener('submit', event =>
+        console.log('sending', event.target.username.value, event.target.password.value));</script>`);
     case '/hop':
       // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
       return redirect(`${origin}/hop/login`);
@@ -531,6 +536,15 @@ test('lets runs that start on different hosts take turns at their shared sign-in
   assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 1);
 });
 
+test('signs in on a page that logs the values it sends', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/chatty');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/chatty'), [{username: USERNAME, password: PASSWORD}]);
+});
+
 test('refuses a mapped item whose URLs do not include the host', async () => {
   await configureOnePassword({items: [item({id: 'other', title: 'Other site', href: 'https://example.com/'})]});
   const loginsPath = path.join(directory, 'logins.json');
@@ -687,7 +701,10 @@ test('leaves no copy of the password in outputs, artifacts or the browser profil
   const encodings = [PASSWORD, JSON.stringify(PASSWORD).slice(1, -1), PASSWORD.replaceAll('\\', '\\\\').replaceAll("'", "\\'"),
     encodeURIComponent(PASSWORD), new URLSearchParams({p: PASSWORD}).toString().slice(2), Buffer.from(PASSWORD).toString('base64')];
   const files = [...await filesUnder(path.join(directory, 'artifacts')), ...await filesUnder(profile), ...await filesUnder(lockDir)];
-  const texts = [...outputs, serverErrors.join('\n'), ...await Promise.all(files.map(file => fs.readFile(file, 'latin1')))];
+  const buffers = await Promise.all(files.map(file => fs.readFile(file)));
+  // Chrome stores some text as UTF-16, at either byte alignment.
+  const texts = [...outputs, serverErrors.join('\n'), ...buffers.flatMap(buffer =>
+    [buffer.toString('latin1'), buffer.toString('utf16le'), buffer.subarray(1).toString('utf16le')])];
 
   const copies = encodings.filter(encoding => texts.some(text => text.includes(encoding)));
 

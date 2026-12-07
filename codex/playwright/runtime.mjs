@@ -146,8 +146,11 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
   tools.BrowserBackend.prototype.initialize = async function (...args) {
     await initialize.apply(this, args);
     const context = this._context;
+    // The sign-in helper (login-1password.mjs) types credentials and a page may log what it sends, so its
+    // session writes no console file: a threshold outside the known levels matches no message.
+    const consoleConfig = args[0]?.clientName === 'login-1password' ? {...context.config.console, level: 'none'} : context.config.console;
     // Config is shared by the upstream factory; each session gets its own copy.
-    context.config = {...context.config, snapshot: {...context.config.snapshot, mode: 'none'}, webmcp: false,
+    context.config = {...context.config, snapshot: {...context.config.snapshot, mode: 'none'}, webmcp: false, console: consoleConfig,
       timeouts: {...context.config.timeouts, navigation: 45000},
       outputDir: path.join(context.config.outputDir || path.resolve('artifacts'), randomUUID())};
     context.options = {...context.options, config: context.config};
