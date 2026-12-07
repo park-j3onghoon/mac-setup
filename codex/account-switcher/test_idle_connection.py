@@ -14,7 +14,7 @@ import textwrap
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from idle import ClientSocket, serve, start_proxy
 from runtime import Runtime
@@ -608,19 +608,51 @@ class ProxyConnectionTest(unittest.TestCase):
             owner.stdin.close()
             owner.wait(timeout=5)
 
-    def test_temporary_descriptor_exhaustion_retries_accept(self):
-        endpoint = Path(self.directory.name) / 'recover' / 'tui.sock'
+    def test_descriptor_shortage_while_waiting_keeps_the_proxy_listening(self):
+        """시스템의 파일 기술자나 커널 메모리가 잠깐 모자라 accept가 실패해도 연결을 기다리는 프록시는 끝나지 않고, 부족이
+        끝나면 터미널이 다시 붙는다. 기다릴 때마다 kqueue를 새로 만들면 그 기다림이 실패해 프록시가 끝나고 소켓 폴더가
+        사라졌다(12-07 3회차 리뷰 M1)."""
+        endpoint = Path(self.directory.name) / 'shortage' / 'tui.sock'
         endpoint.parent.mkdir()
-        listener, stop, connection = Mock(), Mock(), Mock()
-        listener.bind.side_effect = lambda name: Path(name).touch()
-        listener.accept.side_effect = [OSError(errno.ENFILE, 'temporary'), (connection, None)]
-        stop.control.side_effect = [[], [], [], [object()]]
-        with (patch('idle.socket.socket', return_value=listener), patch('idle.select.kqueue', return_value=stop),
-              patch('idle.wait_ready', return_value=[listener]), patch('idle.time.sleep'), patch('idle.ClientSocket'),
-              patch('idle.UnixWebSocket'), patch('idle.Proxy') as proxy):
-            serve(self.upstream, endpoint, 900, os.getpid())
-        self.assertEqual(listener.accept.call_count, 2)
-        proxy.return_value.run.assert_called_once()
+        short = threading.Event()
+        real_kqueue, real_accept = select.kqueue, socket.socket.accept
+
+        def kqueue():
+            if short.is_set():
+                raise OSError(errno.ENFILE, 'Too many open files in system')
+            return real_kqueue()
+
+        def accept(listener):
+            if short.is_set():
+                raise OSError(errno.ENFILE, 'Too many open files in system')
+            return real_accept(listener)
+
+        with patch('select.kqueue', side_effect=kqueue), patch.object(socket.socket, 'accept', accept):
+            worker = threading.Thread(target=serve, args=(self.upstream, endpoint, 900, self.owner.pid), daemon=True)
+            worker.start()
+            deadline = time.monotonic() + 5
+            while not endpoint.with_suffix('.json').exists() and time.monotonic() < deadline:
+                threading.Event().wait(.01)
+            short.set()
+            with socket.socket(socket.AF_UNIX) as early:
+                early.settimeout(3)
+                early.connect(str(endpoint))
+                threading.Event().wait(.5)
+                short.clear()
+                early.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                self.assertEqual(early.recv(1), b'')
+            client = UnixWebSocket(endpoint)
+            self.addCleanup(client.close)
+            client.socket.settimeout(3)
+            server = ClientSocket(self.listener.accept()[0])
+            self.addCleanup(server.close)
+            server.socket.settimeout(3)
+
+            self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+
+        self.assertTrue(worker.is_alive())
+        self.stop_owner()
+        worker.join(timeout=5)
 
     def test_replacement_follows_existing_terminal_instead_of_its_spawner(self):
         """별도 프로세스에서 띄운 교체용 proxy도 지정한 terminal의 생존 기간을 따른다."""

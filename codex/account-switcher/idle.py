@@ -12,6 +12,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import selectors
 import signal
 import socket
 import struct
@@ -41,8 +42,8 @@ MODEL_REQUESTS = {"turn/start", "review/start", "thread/queue/start", "thread/co
                   "thread/prediction/request", "thread/guardianReview", "thread/realtime/start"}
 # 감독의 전환 표시가 사라졌는지 붙잡은 메시지가 있는 동안 다시 보는 간격(초).
 SWITCH_CHECK_SECONDS = .05
-# 주 루프가 할 일이 남은 동안 다시 보는 간격(초): 깨울 대화가 남아 있는 동안과, 유휴 점검 한 번을 시작한 뒤 다음
-# 점검을 시작할 때까지. 쉼 기준이 0초여도 바쁜 대화를 쉬지 않고 다시 묻지 않는다.
+# 주 루프가 할 일이 남은 동안 다시 보는 간격(초): 깨울 대화가 남아 있거나 그 대화의 resume 응답을 기다리는 동안과,
+# 유휴 점검 한 번을 시작한 뒤 다음 점검을 시작할 때까지. 쉼 기준이 0초여도 바쁜 대화를 쉬지 않고 다시 묻지 않는다.
 RECHECK_SECONDS = 1
 WAKE_RETRY_SECONDS = 30
 # macOS deletes $TMPDIR files nobody accessed for three days, while a terminal can stay open longer.
@@ -747,7 +748,11 @@ class Proxy:
         writers, readers = [], []
         ringing, self.bell = socket.socketpair()
         self.bell.setblocking(False)
-        watched = [ringing] if stop is None else [ringing, stop]
+        # 깰 때마다 kqueue를 새로 만들지 않도록 기다릴 selector를 한 번만 만든다(serve() 참고).
+        waiting = selectors.DefaultSelector()
+        waiting.register(ringing, selectors.EVENT_READ)
+        if stop is not None:
+            waiting.register(stop, selectors.EVENT_READ)
         try:
             try:
                 for side, transport in (('client', self.client), ('server', self.upstream)):
@@ -770,7 +775,7 @@ class Proxy:
                     wake_at = min(due, time.monotonic() + SWITCH_CHECK_SECONDS) if self.held else due
                     self.planned_maintenance = wake_at
                 timeout = None if wake_at == math.inf else max(0, wake_at - time.monotonic())
-                ready = wait_ready(watched, timeout=timeout)
+                ready = [key.fileobj for key, _ in waiting.select(timeout)]
                 if stop in ready:
                     break
                 if ringing in ready:
@@ -801,6 +806,7 @@ class Proxy:
                 outgoing.put((None, None))
             for writer in writers:
                 writer.join(timeout=2)
+            waiting.close()
             ringing.close()
             self.bell.close()
 
@@ -851,13 +857,18 @@ class Proxy:
             self.close()
 
     def maintenance_due(self):
-        """inspect_idle()에 할 일이 생기는 가장 이른 time.monotonic() 시각. 정해진 일이 없으면 math.inf다."""
+        """inspect_idle()에 할 일이 생기는 가장 이른 time.monotonic() 시각. 정해진 일이 없으면 math.inf다.
+
+        주 루프는 이 시각이나 request_maintenance()로 깨운 때에만 inspect_idle()을 부른다. inspect_idle()과
+        advance_wakes()가 시각에 따라 하는 일을 더하거나 바꾸면 그 시각을 여기에도 넣는다. 빠지면 그 일은 다른 일로
+        깰 때까지 일어나지 않는다."""
         due = list(self.explicit_resumes.values())
         for owner, deadline in self.unsubscribe_waiters.items():
             due.append(deadline if self.unsubscribing(owner) else 0)
         if self.wakeups or self.wake_requests:
-            # 깨울 대화는 다른 resume이나 unsubscribe가 끝나기를 기다릴 수 있어 남아 있는 동안 다시 본다.
-            due.append(0 if self.wake_dirty else time.monotonic() + RECHECK_SECONDS)
+            # 깨울 대화는 다른 resume이나 unsubscribe가 끝나기를 기다릴 수 있어 남아 있는 동안 다시 본다. resume 응답은
+            # 주 루프를 깨우므로 따로 넣지 않는다.
+            due.append(time.monotonic() + RECHECK_SECONDS)
             if self.next_wake_check:
                 due.append(self.next_wake_check)
         if self.check_id is not None:
@@ -1452,6 +1463,9 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
     listener = socket.socket(socket.AF_UNIX)
     # 터미널(owner_pid)이 끝나거나 SIGTERM, SIGHUP이 오면 읽을 수 있게 되고, 그러면 중계기가 끝난다.
     stop = select.kqueue()
+    # 연결과 stop을 함께 기다릴 selector는 한 번만 만든다. 기다릴 때마다 kqueue를 새로 만들면 기술자나 커널 메모리가
+    # 잠깐 모자랄 때 그 기다림이 아래 accept 재시도 밖에서 실패해 중계기가 끝나고 소켓이 사라진다.
+    waiting = selectors.DefaultSelector()
     stopping = False
     identity = None
     def finished():
@@ -1490,6 +1504,8 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         identity = (info.st_dev, info.st_ino)
         os.chmod(endpoint, 0o600)
         listener.listen(1)
+        waiting.register(listener, selectors.EVENT_READ)
+        waiting.register(stop, selectors.EVENT_READ)
         record_status()
         threading.Thread(target=keep_status_file, args=(endpoint.with_suffix('.json'), status_kept),
                          daemon=True).start()
@@ -1500,7 +1516,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         # 연결이 기다린다고 알린 뒤에만 accept하므로 이 시간은 그사이 연결이 사라진 드문 경우의 상한이다.
         listener.settimeout(1)
         while not finished():
-            if listener not in wait_ready([listener, stop]):
+            if not any(key.fileobj is listener for key, _ in waiting.select()):
                 continue
             try:
                 connection, _ = listener.accept()
@@ -1535,6 +1551,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         status_kept.set()
         if ready_fd is not None:
             os.close(ready_fd)
+        waiting.close()
         stop.close()
         listener.close()
         if identity is not None:

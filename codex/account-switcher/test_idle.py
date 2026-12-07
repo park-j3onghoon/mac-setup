@@ -1,7 +1,11 @@
+import errno
 import json
+import math
 import os
 from pathlib import Path
 import queue
+import select
+import selectors
 import subprocess
 import tempfile
 import threading
@@ -10,10 +14,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 import base
-from idle import WAKE_RETRY_SECONDS, ForwardQueue, IdleThreads, Proxy
+from idle import RECHECK_SECONDS, WAKE_RETRY_SECONDS, ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 from runtime import Runtime
-from unix_ws import wait_ready
 
 
 # 계정 전환과 무관한 시험의 중계기가 보는 전환 표시. 이 경로에는 파일이 생기지 않는다.
@@ -470,12 +473,14 @@ class ProxyTest(unittest.TestCase):
         proxy = Proxy(client, server, 900, NO_SWITCH)
         busy, finish = threading.Event(), threading.Event()
 
-        def wait_slowly(objects, timeout=None):
+        real_select = selectors.DefaultSelector.select
+
+        def select_slowly(selector, timeout=None):
             busy.set()
             finish.wait(5)
-            return wait_ready(objects, timeout=timeout)
+            return real_select(selector, timeout)
 
-        with patch('idle.wait_ready', side_effect=wait_slowly):
+        with patch.object(selectors.DefaultSelector, 'select', select_slowly):
             worker = threading.Thread(target=proxy.run, daemon=True)
             worker.start()
             try:
@@ -491,6 +496,47 @@ class ProxyTest(unittest.TestCase):
                 self.assertEqual((forwarded, answered), (request, reply))
             finally:
                 finish.set()
+                proxy.close()
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+
+    def test_descriptor_shortage_while_relaying_keeps_the_connection(self):
+        """시스템의 파일 기술자가 잠깐 모자란 동안 주 루프가 깨어도 연결을 끊지 않는다. 깰 때마다 kqueue를 새로 만들면 그
+        기다림이 실패해 연결을 닫았다(12-07 3회차 리뷰 M1)."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900, NO_SWITCH)
+        proxy.initialized = True
+        short, woke = threading.Event(), threading.Event()
+        real_kqueue, inspect_idle = select.kqueue, proxy.inspect_idle
+
+        def kqueue():
+            if short.is_set():
+                raise OSError(errno.ENFILE, 'Too many open files in system')
+            return real_kqueue()
+
+        def inspect_while_short():
+            woke.set()
+            inspect_idle()
+
+        with patch('select.kqueue', side_effect=kqueue), \
+                patch.object(proxy, 'inspect_idle', side_effect=inspect_while_short):
+            worker = threading.Thread(target=proxy.run, daemon=True)
+            worker.start()
+            try:
+                self.wait_until(lambda: proxy.planned_maintenance == math.inf)
+                client.incoming.put(b'{"id":1,"method":"thread/start","params":{}}')
+                server.outgoing.get(timeout=2)
+                short.set()
+                server.incoming.put(b'{"id":1,"result":{"thread":{"id":"thread","ephemeral":false}}}')
+                client.outgoing.get(timeout=2)
+                self.assertTrue(woke.wait(2))
+                threading.Event().wait(.2)
+                short.clear()
+                payload = b'{"id":2,"method":"thread/read","params":{"threadId":"thread"}}'
+                client.incoming.put(payload)
+
+                self.assertEqual(server.outgoing.get(timeout=2), payload)
+            finally:
                 proxy.close()
                 worker.join(timeout=3)
                 self.assertFalse(worker.is_alive())
@@ -1155,6 +1201,132 @@ class ProxyTest(unittest.TestCase):
         self.proxy.read("server", self.server)
 
         self.client.send.assert_not_called()
+
+
+class MaintenanceScheduleTest(unittest.TestCase):
+    """주 루프는 1초 점검 없이 maintenance_due()가 정한 시각이나 응답 같은 깨움이 왔을 때만 inspect_idle()을 부른다. 그래서
+    inspect_idle()과 advance_wakes()가 시각에 따라 하는 일은 maintenance_due()에도 그 시각이 있어야 일어난다. 가짜 시계로
+    주 루프를 흉내 내 할 일마다 그 시각에 일어나는지 본다(12-07 3회차 리뷰 SD1)."""
+
+    def setUp(self):
+        self.now = 1000.0
+        clock = patch('idle.time.monotonic', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.client, self.server = Mock(), Mock()
+        self.proxy = Proxy(self.client, self.server, 10, NO_SWITCH)
+        self.proxy.initialized = True
+
+    def requests(self, method):
+        sent = [json.loads(call.args[0]) for call in self.server.send.call_args_list]
+        return [message for message in sent if message.get('method') == method]
+
+    def run_main_loop(self, until, answer=lambda: False, limit=100):
+        """응답을 넣었으면(answer()가 참) 바로, 아니면 maintenance_due()의 시각으로 시계를 옮겨 inspect_idle()을 부른다."""
+        for _ in range(limit):
+            if until():
+                return
+            if not answer():
+                due = self.proxy.maintenance_due()
+                self.assertLess(due, math.inf, 'the main loop would sleep with work left')
+                self.now = max(self.now, due)
+            self.proxy.inspect_idle()
+        self.fail('the main loop did not reach the expected state')
+
+    def test_unanswered_terminal_resume_ends_the_connection_at_its_deadline(self):
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, self.now)
+        self.proxy.idle.sleeping.add('thread')
+        self.proxy.receive('client', b'{"id":5,"method":"thread/resume","params":{"threadId":"thread"}}')
+
+        with self.assertRaisesRegex(OSError, 'No response to the terminal resume request'):
+            self.run_main_loop(lambda: False)
+
+        self.assertEqual(self.now, 1120)
+
+    def test_unanswered_idle_check_gives_up_at_its_deadline_and_checks_again_later(self):
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, self.now)
+
+        self.run_main_loop(lambda: len(self.requests('thread/read')) == 2)
+
+        self.assertEqual(self.now, 1000 + 10 + 30 + 10)
+
+    def test_input_behind_an_unanswered_unsubscribe_ends_the_connection_at_its_deadline(self):
+        self.run_until_unsubscribe()
+        self.now += 10
+        self.proxy.receive('client', b'{"id":7,"method":"turn/start","params":{"threadId":"thread"}}')
+
+        with self.assertRaisesRegex(OSError, 'Subscription order is unknown'):
+            self.run_main_loop(lambda: False)
+
+        self.assertEqual(self.now, 1040)
+
+    def test_wake_held_by_an_unsubscribe_is_sent_a_second_after_the_unsubscribe_ends(self):
+        unsubscribe = self.run_until_unsubscribe()
+        self.proxy.receive('server', json.dumps({'method': 'thread/status/changed', 'params': {
+            'threadId': 'thread', 'status': {'type': 'active'}}}).encode())
+        self.proxy.pending[unsubscribe['id']].put({'result': {}})
+        self.proxy.inspect_idle()
+
+        self.run_main_loop(lambda: self.requests('thread/resume'))
+
+        self.assertEqual(self.now, 1000 + RECHECK_SECONDS)
+
+    def run_until_unsubscribe(self):
+        """오래 쉰 대화 하나를 유휴 반환(thread/unsubscribe) 요청까지 진행하고 그 요청을 돌려준다."""
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, self.now - 10)
+        answers = Server()
+
+        def answer():
+            if (self.proxy.check_id is None or self.proxy.check_method == 'thread/unsubscribe'
+                    or self.proxy.pending[self.proxy.check_id].qsize()):
+                return False
+            result = answers.request(self.proxy.check_method, self.proxy.check_params)
+            self.proxy.pending[self.proxy.check_id].put({'result': result})
+            return True
+
+        self.run_main_loop(lambda: self.requests('thread/unsubscribe'), answer)
+        return self.requests('thread/unsubscribe')[0]
+
+    def test_busy_thread_is_checked_again_a_second_later_even_with_no_rest_time(self):
+        """쉼 기준이 0초여도 바쁜 대화는 쉬지 않고 다시 묻지 않는다. 앞 점검을 시작하고 1초 뒤에 다시 본다."""
+        self.proxy = Proxy(self.client, self.server, 0, NO_SWITCH)
+        self.proxy.initialized = True
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, self.now)
+
+        def answer():
+            if self.proxy.check_id is None or self.proxy.pending[self.proxy.check_id].qsize():
+                return False
+            busy = {'thread': {'status': {'type': 'active'}, 'ephemeral': False}}
+            self.proxy.pending[self.proxy.check_id].put({'result': busy})
+            return True
+
+        self.run_main_loop(lambda: len(self.requests('thread/read')) == 2, answer)
+
+        self.assertEqual(self.now, 1000 + RECHECK_SECONDS)
+
+    def test_unanswered_wake_resume_is_sent_again_after_its_deadline(self):
+        self.proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, self.now)
+        self.proxy.idle.preserve('thread')
+        self.proxy.idle.sleeping.add('thread')
+        self.proxy.receive('client', b'{"id":7,"method":"turn/start","params":{"threadId":"thread"}}')
+
+        self.run_main_loop(lambda: len(self.requests('thread/resume')) == 2)
+
+        self.assertEqual(self.now, 1000 + WAKE_RETRY_SECONDS + 5)
+
+    def test_failed_lookup_of_a_new_thread_is_retried_five_seconds_later(self):
+        self.proxy.receive('server', json.dumps({'method': 'thread/status/changed', 'params': {
+            'threadId': 'other', 'status': {'type': 'active'}}}).encode())
+
+        def answer():
+            if len(self.requests('thread/read')) != 1 or self.proxy.check_id is None:
+                return False
+            self.proxy.pending[self.proxy.check_id].put({'error': {'message': 'unavailable'}})
+            return True
+
+        self.run_main_loop(lambda: len(self.requests('thread/read')) == 2, answer)
+
+        self.assertEqual(self.now, 1005)
 
 
 class SwitchGateTest(unittest.TestCase):
