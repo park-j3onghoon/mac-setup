@@ -1,3 +1,4 @@
+import errno
 import io
 import itertools
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -460,6 +461,22 @@ class HookTests(unittest.TestCase):
             state.prune_handoffs(registry)
         self.assertEqual([path.exists() for path in paths], [True, False, True])
 
+    def test_cleanup_makes_and_removes_no_file_for_the_old_receipt_of_a_live_session(self):
+        """7일 넘은 인계 영수증이라도 그 세션이 아직 등록돼 있으면, 정리는 도우미 잠금을 잡지 않고 넘어가 상태 폴더에 파일을 만들거나 지우지 않는다. 감시와 서비스는 이 폴더가 바뀌면 깨므로, 전에는 1분 점검마다, 분배가 계속 실패하는 동안은 라운드마다 둘을 깨웠다(12-07 3회차 리뷰 W6)."""
+        state = State(self.state_dir)
+        registry = state.root / 'sessions'
+        registry.mkdir()
+        (registry / '1.json').write_text(json.dumps({'sessionId': 'live', 'pid': 1}))
+        receipt = state.root / ('handoff-' + 'a' * 32 + '.json')
+        receipt.write_text(json.dumps({'session_id': 'live'}))
+        os.utime(receipt, (1, 1))
+
+        with refresh_hook.folder_changes(state.root) as changed:
+            state.prune_handoffs(registry)
+            touched = changed(0)
+
+        self.assertEqual((touched, receipt.exists()), ([], True))
+
     def test_log_rotation_retains_one_previous_file(self):
         state = State(self.state_dir)
         with patch.object(refresh_hook, 'RESTART_LOG_BYTES', 1):
@@ -639,7 +656,7 @@ class WatcherTests(unittest.TestCase):
 
     def watch(self, wakes, *, on_wake=None):
         """watch_switches on a fake clock for the given number of waits, each running out its timeout;
-        another process claims the watch at the last one."""
+        another process claims the watch at the last one. Returns the timeouts."""
         waits = []
 
         def wait(timeout):
@@ -651,6 +668,7 @@ class WatcherTests(unittest.TestCase):
                 self.state.save(refresh_hook.WATCH, {'pid': os.getpid() + 1})
         with patch.object(refresh_hook, 'folder_changes', lambda folder, listener=None: nullcontext(wait)):
             refresh_hook.watch_switches(self.state)
+        return waits
 
     def hold_watch(self, record):
         """A running watcher: its lock and the record it wrote."""
@@ -818,7 +836,7 @@ class WatcherTests(unittest.TestCase):
                          [refresh.PARKED + held])
 
     def test_a_parked_wait_whose_check_fails_holds_up_nothing_else_and_never_ends_the_watcher(self):
-        """맡긴 기다림 하나의 확인이 실패하면 그 기다림만 건너뛴다. 같은 라운드의 다른 기다림, 전환 분배와 1분 점검은 그대로 하고, 처음 보는 형의 오류에도 감시는 끝나지 않는다(끝나면 맡긴 기다림이 다음 턴 끝까지 멈춘다). 오류는 이어지는 동안 이름마다 한 번 남긴다(12-01 2회차 리뷰 W2)."""
+        """맡긴 기다림 하나의 확인이 실패하면 그 기다림만 건너뛴다. 같은 라운드의 다른 기다림, 전환 분배와 1분 점검은 그대로 하고, 처음 보는 형의 오류에도 감시는 끝나지 않는다(끝나면 맡긴 기다림이 다음 턴 끝까지 멈춘다). 오류는 이어지는 동안 이름마다 한 번 남기고, 실패가 있던 라운드 뒤에는 WAIT_STEP_SECONDS를 쉰다(12-01 2회차 리뷰 W2, 12-07 3회차 리뷰 W6)."""
         self.park('a')
         self.park('b')
         failing = Mock(signals=Mock(side_effect=itertools.count()),
@@ -829,13 +847,53 @@ class WatcherTests(unittest.TestCase):
                 patch.object(refresh_hook, 'SWEEP_SECONDS', refresh.WAIT_STEP_SECONDS), \
                 patch.object(refresh_hook, 'dispatch_switch', return_value=[]) as dispatch, \
                 patch.object(refresh_hook, 'stuck_sessions', return_value=[]) as sweeps, \
-                patch.object(refresh_hook, 'launch') as launch:
+                patch.object(refresh_hook, 'launch') as launch, patch.object(refresh_hook.time, 'sleep') as rests:
             self.watch(4)
 
         log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
         self.assertEqual(log, ['watch_error:FileNotFoundError', 'watch_error:KeyError'])
         self.assertEqual((dispatch.call_count, sweeps.call_count), (4, 4))
         self.assertEqual([call.args[0] for call in launch.call_args_list], [['--switch-helper', 'b', 'S-b']] * 3)
+        self.assertEqual([call.args for call in rests.call_args_list], [(refresh.WAIT_STEP_SECONDS,)] * 3)
+
+    def test_a_dispatch_that_keeps_failing_holds_up_neither_the_sweep_every_minute_nor_the_watchers_rest(self):
+        """전환 분배가 처음 보는 형의 오류로 계속 실패해도 1분 점검은 1분마다 따로 돌고, 감시는 실패한 라운드 뒤 WAIT_STEP_SECONDS를 쉬고 나서 다음 점검 때까지 잔다. 오류는 한 번만 남긴다(12-07 3회차 리뷰 W6: 다음 점검 시각이 분배 뒤에만 옮겨져 0초 대기를 되풀이했고 점검은 한 번도 돌지 않았다)."""
+        def rest(seconds):
+            self.clock += seconds
+        with patch.object(refresh_hook, 'dispatch_switch', side_effect=KeyError('since')), \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[]) as sweeps, \
+                patch.object(refresh_hook.time, 'sleep', side_effect=rest) as rests:
+            waits = self.watch(3)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        rested = refresh.WAIT_STEP_SECONDS
+        self.assertEqual((sweeps.call_count, rests.call_count, log), (3, 3, ['watch_error:KeyError']))
+        self.assertEqual(waits, [refresh_hook.SWEEP_SECONDS - rested] * 3)
+
+    def test_a_dispatch_that_keeps_failing_lets_the_watcher_rest_on_its_real_folder_wait(self):
+        """전환 분배가 실패할 때마다 상태 폴더를 건드려도(디스크가 차서 session_scan 저장이 임시 파일만 만들고 지운다) 감시는 그 변화로 곧바로 다시 돌지 않고 실패한 라운드 뒤 WAIT_STEP_SECONDS를 쉬며, 1분 점검은 분배와 따로 돈다. 실제 폴더 대기(kqueue)로 돈다(12-07 3회차 리뷰 W6: 5초에 15600라운드를 돌았고 1분 점검은 한 번도 돌지 않았다)."""
+        rounds = []
+
+        def full_disk(state):
+            rounds.append(state)
+            descriptor, temporary = tempfile.mkstemp(dir=state.root)
+            os.close(descriptor)
+            os.unlink(temporary)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with patch.object(refresh_hook, 'dispatch_switch', full_disk), \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[]) as sweeps, \
+                patch.object(refresh_hook, 'WAIT_STEP_SECONDS', 0.25):
+            watcher = threading.Thread(target=refresh_hook.watch_switches, args=(self.state,))
+            watcher.start()
+            time.sleep(1)
+            seen = len(rounds)
+            self.state.save(refresh_hook.WATCH, {'pid': os.getpid() + 1})
+            watcher.join(5)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertFalse(watcher.is_alive())
+        self.assertLessEqual(seen, 5)  # the first round, then at most one every 0.25 s
+        self.assertEqual((sweeps.call_count, log), (1, ['watch_error:OSError']))
 
     def test_waits_due_together_get_helpers_two_seconds_apart_before_a_switch_is_dispatched(self):
         """한꺼번에 깰 기다림은 전환 분배처럼 2초 간격으로 띄우고, 새 전환이 오면 분배보다 먼저 띄운다. 한도에 멈춰 전환을 기다리던 세션은 전에도 그 도우미가 몇 초 안에 이어 갔다."""
