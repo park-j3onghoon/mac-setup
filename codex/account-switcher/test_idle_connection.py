@@ -115,19 +115,19 @@ class ProxyUpgradeTest(unittest.TestCase):
 
 
 class ProxySignalTest(unittest.TestCase):
-    def test_termination_signals_only_ask_the_proxy_to_stop(self):
-        """로그아웃과 재시작이 보내는 SIGTERM과 SIGHUP은 그만두라는 요청만 남기고 하던 일을 끊지 않는다. 처리기가 예외를
-        내면 queue의 Condition.__enter__가 잠금을 잡은 직후를 끊을 수 있어 그 잠금이 잡힌 채 남고, 중계기가 송신
-        대기열에 종료 표시를 넣다가 멈춰 소켓 폴더를 지우지 못했다(12-02 확인)."""
+    def test_termination_signals_run_no_python_code_in_the_proxy(self):
+        """로그아웃과 재시작이 보내는 SIGTERM과 SIGHUP은 중계기를 바로 끝내지도, Python 처리기를 부르지도 않는다. 끝내는
+        일은 serve()의 kqueue가 맡는다. 처리기가 예외를 내면 queue의 Condition.__enter__가 잠금을 잡은 직후를 끊을 수
+        있어 그 잠금이 잡힌 채 남고, 중계기가 송신 대기열에 종료 표시를 넣다가 멈춰 소켓 폴더를 지우지 못했다(12-02 확인)."""
         child = textwrap.dedent('''
             import os, signal, sys
             sys.path.insert(0, sys.argv[1])
             import idle
 
-            def serve(*arguments, stop_requested=lambda: False):
+            def serve(*arguments):
                 for number in (signal.SIGTERM, signal.SIGHUP):
                     os.kill(os.getpid(), number)
-                print('stop requested' if stop_requested() else 'no request', flush=True)
+                print(*(signal.getsignal(number) is signal.SIG_IGN for number in (signal.SIGTERM, signal.SIGHUP)))
 
             idle.serve = serve
             idle.main(['server.sock', 'tui.sock', '900', str(os.getpid())])
@@ -137,7 +137,7 @@ class ProxySignalTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'stop requested')
+        self.assertEqual(result.stdout.split(), ['True', 'True'])
 
 
 class ProxyConnectionTest(unittest.TestCase):
@@ -404,11 +404,33 @@ class ProxyConnectionTest(unittest.TestCase):
 
         self.assert_endpoint_removed()
 
+    def test_owner_exit_removes_endpoint_without_waiting_for_a_periodic_check(self):
+        """터미널이 끝나면 정기 점검을 기다리지 않고 바로 중계 주소를 회수한다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        client.close()
+        self.assert_disconnected(server)
+        self.owner.stdin.close()
+        self.owner.wait(timeout=5)
+        ended = time.monotonic()
+
+        self.assert_endpoint_removed()
+
+        self.assertLess(time.monotonic() - ended, .5)
+
     def test_terminated_proxy_removes_its_socket_folder(self):
         """로그아웃이나 재시작의 SIGTERM으로 끝나도 프록시가 소켓 폴더와 상태 파일을 지운다."""
         proxy = json.loads(self.endpoint.with_suffix('.json').read_text())['pid']
 
         os.kill(proxy, signal.SIGTERM)
+
+        self.assert_endpoint_removed()
+
+    def test_hung_up_proxy_removes_its_socket_folder(self):
+        """로그아웃이 보내는 SIGHUP으로 끝나도 프록시가 소켓 폴더와 상태 파일을 지운다."""
+        proxy = json.loads(self.endpoint.with_suffix('.json').read_text())['pid']
+
+        os.kill(proxy, signal.SIGHUP)
 
         self.assert_endpoint_removed()
 
@@ -496,12 +518,13 @@ class ProxyConnectionTest(unittest.TestCase):
     def test_temporary_descriptor_exhaustion_retries_accept(self):
         endpoint = Path(self.directory.name) / 'recover' / 'tui.sock'
         endpoint.parent.mkdir()
-        listener, owner, connection = Mock(), Mock(), Mock()
+        listener, stop, connection = Mock(), Mock(), Mock()
         listener.bind.side_effect = lambda name: Path(name).touch()
         listener.accept.side_effect = [OSError(errno.ENFILE, 'temporary'), (connection, None)]
-        owner.control.side_effect = [[], [], [], [object()]]
-        with (patch('idle.socket.socket', return_value=listener), patch('idle.select.kqueue', return_value=owner),
-              patch('idle.time.sleep'), patch('idle.ClientSocket'), patch('idle.UnixWebSocket'), patch('idle.Proxy') as proxy):
+        stop.control.side_effect = [[], [], [], [object()]]
+        with (patch('idle.socket.socket', return_value=listener), patch('idle.select.kqueue', return_value=stop),
+              patch('idle.wait_ready', return_value=[listener]), patch('idle.time.sleep'), patch('idle.ClientSocket'),
+              patch('idle.UnixWebSocket'), patch('idle.Proxy') as proxy):
             serve(self.upstream, endpoint, 900, os.getpid())
         self.assertEqual(listener.accept.call_count, 2)
         proxy.return_value.run.assert_called_once()
