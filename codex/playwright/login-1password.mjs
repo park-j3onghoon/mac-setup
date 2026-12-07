@@ -23,6 +23,7 @@ const CALL_TIMEOUT_MS = 30000;
 const OP_TIMEOUT_MS = 45000;
 const CLOSE_TIMEOUT_MS = 5000;
 const LOCK_POLL_MS = 500;
+const STALE_LOCK_MS = 2 * DEADLINE_MS;
 const TOTP_PERIOD_S = 30;
 const TOTP_MIN_REMAINING_S = 5;
 const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost'];
@@ -124,7 +125,10 @@ async function fillStep(browser, page, item, op, flow) {
     await browser.fill(field('code'), await readOneTimeCode(op, item.id, flow.deadline));
     return;
   }
-  if (page.username) await browser.fill(field('username'), item.username);
+  if (page.username) {
+    if (!item.username) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no username`);
+    await browser.fill(field('username'), item.username);
+  }
   if (page.form === 'password') {
     flow.submittedSecret = true;
     await browser.fill(field('password', '[type=password]'), item.password);
@@ -192,8 +196,17 @@ async function readLogins(loginsPath) {
     if (error.code === 'ENOENT') return {sites: []};
     throw error;
   }
-  try { return JSON.parse(text); } catch (error) { throw new SafeError(`${loginsPath} is not valid JSON: ${error.message}`); }
+  let logins;
+  try { logins = JSON.parse(text); } catch (error) { throw new SafeError(`${loginsPath} is not valid JSON: ${error.message}`); }
+  if (!isLogins(logins))
+    throw new SafeError(`${loginsPath} must look like {"account": "<optional>", "sites": [{"host": "<host>", "item": "<item id>"}]}`);
+  return {account: logins.account, sites: logins.sites ?? []};
 }
+
+// The file is written by hand, so its shape is checked before its values reach op arguments.
+const isLogins = value => typeof value === 'object' && value !== null && !Array.isArray(value) &&
+  ['undefined', 'string'].includes(typeof value.account) && Array.isArray(value.sites ?? []) &&
+  (value.sites ?? []).every(site => typeof site?.host === 'string' && typeof site?.item === 'string');
 
 async function chooseItem(op, host, sites) {
   const id = sites.find(site => site.host === host)?.item ?? await findItemId(op, host);
@@ -313,8 +326,10 @@ async function acquireLock(lockDir, host, deadline) {
     } finally {
       await fs.rm(draft, {force: true});
     }
-    const owner = Number(await fs.readFile(lock, 'utf8').catch(() => ''));
-    if (!isRunning(owner)) {
+    const owner = await fs.readFile(lock, 'utf8').then(Number, () => undefined);
+    // A lock that cannot be read is changing hands. A lock that was read is stale when its process is gone, or
+    // when it is older than any run, because the process id of a crashed run can come back as another process.
+    if (owner !== undefined && (!isRunning(owner) || await isOlderThan(lock, STALE_LOCK_MS))) {
       await fs.rm(lock, {force: true});
       continue;
     }
@@ -322,6 +337,8 @@ async function acquireLock(lockDir, host, deadline) {
     await delay(LOCK_POLL_MS);
   }
 }
+
+const isOlderThan = (file, ms) => fs.stat(file).then(stat => Date.now() - stat.mtimeMs > ms, () => false);
 
 function isRunning(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -413,5 +430,4 @@ async function detectLoginForm(attribute) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  process.exitCode = await main(process.argv.slice(2));
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

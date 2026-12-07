@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
@@ -76,7 +76,7 @@ const site = http.createServer(async (req, res) => {
       return html(page('Sign in', `<div id="root">Loading</div><script>setTimeout(() => {
         document.getElementById('root').innerHTML = '<form method="post" action="/late">${SIGN_IN_FIELDS}<button type="submit">Sign in</button></form>';
       }, 2000);</script>`));
-    case '/two': case '/away':
+    case '/two': case '/away': case '/nouser':
       if (req.method === 'GET') return html(form(url.pathname, '<input name="username" autocomplete="username">'));
       if (body.get('username') !== USERNAME) return html(form(url.pathname, '<input name="username">'));
       if (scenario === 'away') return redirect(`http://localhost:${site.address().port}/away/password`);
@@ -119,15 +119,15 @@ const site = http.createServer(async (req, res) => {
       return res.writeHead(429, {'Content-Type': 'text/html'}).end(page('Too many requests', '<p>Try again later.</p>'));
     case '/blocked':
       return res.writeHead(403, {'Content-Type': 'text/html'}).end(page('Forbidden', '<p>Access denied.</p>'));
-    case '/mismatch': case '/ambiguous': case '/denied':
+    case '/mismatch': case '/ambiguous': case '/denied': case '/shape':
       return html(form(url.pathname, SIGN_IN_FIELDS));
     default:
       return res.writeHead(404).end();
   }
 });
 
-function item({id = SITE_ITEM, title = 'Test site', href = `${origin}/`, oneTimeCode = true} = {}) {
-  const fields = [{id: 'username', type: 'STRING', purpose: 'USERNAME', value: USERNAME},
+function item({id = SITE_ITEM, title = 'Test site', href = `${origin}/`, oneTimeCode = true, username = USERNAME} = {}) {
+  const fields = [{id: 'username', type: 'STRING', purpose: 'USERNAME', value: username},
     {id: 'password', type: 'CONCEALED', purpose: 'PASSWORD', value: PASSWORD}];
   if (oneTimeCode) fields.push({id: 'otp', type: 'OTP', value: 'otpauth://totp/test?secret=JBSWY3DPEHPK3PXP', totp: ONE_TIME_CODE});
   return {id, title, urls: [{primary: true, href}], fields};
@@ -414,6 +414,29 @@ test('refuses a mapped item whose URLs do not include the host', async () => {
   assert.deepEqual(postsTo('/mismatch'), []);
 });
 
+test('names the logins.json shape when the file has another shape', async () => {
+  await configureOnePassword();
+  const loginsPath = path.join(directory, 'logins.json');
+  await fs.writeFile(loginsPath, JSON.stringify({sites: {host: '127.0.0.1', item: SITE_ITEM}}));
+
+  const result = await signIn('/shape', {loginsPath});
+
+  assert.equal(result.code, 1, result.stdout);
+  assert.equal(result.stdout,
+    `browser unavailable: ${loginsPath} must look like {"account": "<optional>", "sites": [{"host": "<host>", "item": "<item id>"}]}`);
+  assert.deepEqual(postsTo('/shape'), []);
+});
+
+test('stops before typing when the item has no username for a username step', async () => {
+  await configureOnePassword({items: [item({username: ''})]});
+
+  const result = await signIn('/nouser');
+
+  assert.equal(result.code, 3, result.stdout);
+  assert.equal(result.stdout, 'no 1Password item: "Test site" has no username');
+  assert.deepEqual(postsTo('/nouser'), []);
+});
+
 test('lists the titles and ids when several items match the host', async () => {
   await configureOnePassword({items: [item({id: 'a', title: 'First account'}), item({id: 'b', title: 'Second account'})]});
 
@@ -458,6 +481,47 @@ test('takes over a lock left by a process that exited', async () => {
   assert.equal(result.code, 0, result.stdout);
 });
 
+test('takes over a lock older than any run even when its process id is in use again', async () => {
+  await configureOnePassword();
+  const lock = path.join(lockDir, '127.0.0.1.lock');
+  await fs.mkdir(lockDir, {recursive: true});
+  await fs.writeFile(lock, String(process.pid));
+  const longAgo = new Date(Date.now() - 10 * 60 * 1000);
+  await fs.utimes(lock, longAgo, longAgo);
+
+  // Long enough for a cold browser start, short enough that waiting on the lock fails the test quickly.
+  const result = await signIn('/home', {deadlineMs: 30000});
+
+  assert.equal(result.code, 0, result.stdout);
+});
+
+test('waits for a lock whose owner it cannot read instead of removing it', async () => {
+  await configureOnePassword();
+  const lock = path.join(lockDir, '127.0.0.1.lock');
+  await fs.mkdir(lockDir, {recursive: true});
+  // Stands for a lock that another run removes and takes again between this run's link and read.
+  await fs.symlink(path.join(lockDir, 'missing'), lock);
+
+  const result = await signIn('/home', {deadlineMs: 3000});
+  const kept = await fs.lstat(lock).then(() => true, () => false);
+  await fs.rm(lock, {force: true});
+
+  assert.equal(result.code, 1, result.stdout);
+  assert.equal(result.stdout, 'browser unavailable: another sign-in to 127.0.0.1 is still running');
+  assert(kept, 'the unreadable lock was removed');
+});
+
+test('runs as a command through a linked path', async () => {
+  const link = path.join(directory, 'login-link.mjs');
+  await fs.symlink(fileURLToPath(new URL('./login-1password.mjs', import.meta.url)), link);
+
+  const result = spawnSync(process.execPath, [link], {encoding: 'utf8'});
+
+  assert.equal(result.status, 6, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim(), 'unsupported sign-in: usage: node login-1password.mjs <https URL>');
+});
+
+// Stops the shared server, so it stays the last test.
 test('leaves no copy of the password in outputs, artifacts or the browser profile', async () => {
   // Closing the last session quits Chrome cleanly, so it writes its pending profile data before the scan.
   await otherSession.transport.terminateSession();
