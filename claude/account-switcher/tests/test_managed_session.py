@@ -518,10 +518,15 @@ class ManagedSessionTests(unittest.TestCase):
                     self.assertFalse(target.unfinished)
 
     def test_only_unfinished_work_gets_the_recovery_prompt(self):
-        cases = [('busy', None, False, True), ('idle', None, False, False), ('busy', 'end_turn', False, False),
-                 ('idle', 'tool_use', False, True), ('busy', 'end_turn', True, True)]
+        """background는 전환 때와 종료 뒤 판정에서 background_work가 본 작업이다. 새 메시지 없이 사용자가 직접 /exit한
+        대화는 전환 때 본 작업으로 복구 지시를 보낸다. 종료 뒤에는 거둔 Claude 프로세스의 작업을 프로세스로 볼 수 없고,
+        그사이 온 작업 알림은 아직 답하지 않은 결과이기 때문이다."""
+        cases = [('busy', None, (False, False), True), ('idle', None, (False, False), False),
+                 ('busy', 'end_turn', (False, False), False), ('idle', 'tool_use', (False, False), True),
+                 ('busy', 'end_turn', (True, True), True), ('idle', None, (True, False), True)]
         for status, final_reason, background, recovery in cases:
-            with self.subTest(status=status, final_reason=final_reason), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(status=status, final_reason=final_reason, background=background), \
+                    tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 state = State(root / 'state')
                 home = root / 'config'
@@ -575,7 +580,7 @@ sys.exit(77)
                     def on_notice(message):
                         if '/exit' in message:
                             (root / 'voluntary-exit').touch()
-                    with patch('managed_session.background_work', return_value=background), \
+                    with patch('managed_session.background_work', side_effect=background), \
                          patch('managed_session.process_children', return_value={}), \
                          patch('managed_session.notice', side_effect=on_notice):
                         rc = run_session(str(fixture), ['--effort', 'max', 'old task'],
