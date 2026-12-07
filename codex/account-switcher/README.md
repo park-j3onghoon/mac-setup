@@ -25,6 +25,8 @@
 복원의 오류도 보인다. 감독이 공유 서버의 계정을 확인하지 못했거나 전환이나 감독 자신이 실패했으면 계정별 조회
 실패처럼 `shared server account: <예외 이름>: <이유>`, `switcher: <예외 이름>: <이유>`로 그 원인을 보인다. 실행 중인
 감독이 이 체크아웃과 다른 코드로 돌면 `launchctl kickstart -k`로 다시 띄우라고 알린다(공유 서버는 그대로 돈다).
+등록을 바꾸는 중이면 `service registration:` 줄로 실행 중인 감독이 끝나기를 기다린다고 보이고, launchd가 재등록을
+거부해 감독이 등록 없이 남으면 재등록 감시가 남긴 이유를 보인다(다음 `codex` 실행이 다시 등록한다).
 상태, 등록, 정지 명령은 cmux의 `codex` 래퍼가 앞에 붙인 훅 옵션이 있어도 알아본다. 그 가운데 승인 요청
 (`PermissionRequest`) 훅 명령은 `cmux/codex-permission-filter.py` 뒤로 옮겨, 자동 검토(`auto_review`) 대화의 승인
 요청이 cmux에 needs input으로 뜨지 않게 한다.

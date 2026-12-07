@@ -119,6 +119,8 @@ class DirectSelectionTests(unittest.TestCase):
     def test_duplicate_status_fails_without_forecasting_a_profile(self):
         login(self.homes['personal'], 'company')
         with patch('service.running', return_value=False), patch.object(account_launch, 'load', return_value={}), \
+                patch('service.service_plist',
+                      return_value=self.homes['personal'].parent / 'local.codex-account-switcher.plist'), \
                 patch.object(account_launch, 'read_snapshot') as read:
             self.assertEqual(account_launch.show_status(self.settings), 1)
             read.assert_not_called()

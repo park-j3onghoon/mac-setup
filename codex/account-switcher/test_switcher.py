@@ -171,6 +171,33 @@ class LauncherTest(unittest.TestCase):
 
         self.assertIn("company: sign in again with CODEX_ACCOUNT=company codex login", output.getvalue())
 
+    def test_status_shows_a_pending_or_refused_service_registration(self):
+        """재등록이 거부돼 감독이 등록 없이 남으면 상태 명령이 그 이유를 보인다(11-27 점검 047). 실행 중인 감독이
+        끝나기를 기다리는 동안은 기다린다고 보이고, 대기 표시가 없으면 아무것도 보이지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            plist = Path(directory) / "local.codex-account-switcher.plist"
+            pending = plist.with_suffix(".reload-pending")
+            for content, expected in (
+                    (None, None),
+                    ("", "service registration: waits for the running supervisor to exit"),
+                    ("UsageUnavailable: Bootstrap failed: 5: Input/output error\n",
+                     "service registration: refused (UsageUnavailable: Bootstrap failed: 5: Input/output error); "
+                     "the next codex run registers it again")):
+                with self.subTest(content=content):
+                    if content is None:
+                        pending.unlink(missing_ok=True)
+                    else:
+                        pending.write_text(content)
+                    output = StringIO()
+                    # 감독이 돌 때 상태 명령은 계정 로그인 파일을 읽지 않는다(돌지 않으면 다음 선택을 직접 계산한다).
+                    with patch("service.running", return_value=True), \
+                         patch("service.service_plist", return_value=plist), \
+                         patch.object(account_launch, "load", return_value={"active": "company", "status": "ready"}), \
+                         redirect_stdout(output):
+                        account_launch.show_status()
+                    shown = [line for line in output.getvalue().splitlines() if line.startswith("service registration")]
+                    self.assertEqual(shown, [] if expected is None else [expected])
+
     def setUp(self):
         proxy_patch = patch.object(account_launch, "start_proxy", return_value=SOCKET)
         self.proxy = proxy_patch.start()
@@ -187,7 +214,9 @@ class LauncherTest(unittest.TestCase):
         self.addCleanup(runtime.cleanup)
         for module, name, value in ((launcher, "RUNTIME", Path(runtime.name)),
                                     (account_launch, "RUNTIME", Path(runtime.name)),
-                                    (account_launch, "load", lambda *_: {})):
+                                    (account_launch, "load", lambda *_: {}),
+                                    (service, "service_plist",
+                                     lambda: Path(runtime.name) / "local.codex-account-switcher.plist")):
             isolation = patch.object(module, name, value)
             isolation.start()
             self.addCleanup(isolation.stop)

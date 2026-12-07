@@ -144,7 +144,9 @@ class PluginHookTest(unittest.TestCase):
             output = StringIO()
             with patch('account_launch.RUNTIME', self.home), patch('account_launch.load', return_value={
                     'status': 'ready', 'active': 'company'}), patch('service.running', return_value=True), \
-                    patch('account_launch.warn_missing_shared_items'), redirect_stdout(output):
+                    patch('account_launch.warn_missing_shared_items'), \
+                    patch('service.service_plist', return_value=self.home / 'local.codex-account-switcher.plist'), \
+                    redirect_stdout(output):
                 account_launch.show_status()
             return output.getvalue()
 

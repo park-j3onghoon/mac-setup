@@ -2093,7 +2093,9 @@ class MonitorTest(unittest.TestCase):
 
                 with patch('service.running', return_value=True), \
                         patch.object(account_launch, 'load', return_value=state), \
-                        patch.object(account_launch, 'RUNTIME', supervisor.RUNTIME), redirect_stdout(output):
+                        patch.object(account_launch, 'RUNTIME', supervisor.RUNTIME), \
+                        patch('service.service_plist', return_value=supervisor.RUNTIME / 'local.codex-account-switcher.plist'), \
+                        redirect_stdout(output):
                     account_launch.show_status()
 
                 self.assertIn(line, output.getvalue().splitlines())

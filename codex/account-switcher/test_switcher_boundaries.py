@@ -324,6 +324,7 @@ class SwitcherBoundaryTest(unittest.TestCase):
             patch.object(account_launch, 'RUNTIME', self.home),
             patch.object(account_launch, 'load', return_value={'status': 'ready', 'desired': 'company'}),
             patch.object(service, 'running', return_value=False),
+            patch.object(service, 'service_plist', return_value=self.home / 'local.codex-account-switcher.plist'),
             patch.object(account_launch, 'read_snapshot', return_value=self.accounts['company']),
             redirect_stdout(buf),
         ):
