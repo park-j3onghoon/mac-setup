@@ -122,10 +122,12 @@ class StateTest(unittest.TestCase):
         self.assertEqual((accounts["company"]["used_percent"], delay), (100, 60))
 
     def test_lookups_read_only_the_accounts_whose_reading_can_change_the_choice(self):
-        """지금 계정과 우선 계정은 늘 읽고, 기준 아래인 우선 계정을 쓰는 동안 다른 계정은 540초를 넘기기 전에만, 창 사용률로
-        막힌 계정은 알려진 초기화 뒤에만, 지출 한도로 막힌 계정은 30분마다 읽는다."""
+        """지금 계정과 우선 계정은 늘 읽고, 기준 아래인 우선 계정을 쓰는 동안 다른 계정은 540초를 넘기기 전에만, 창 사용률이나
+        지출 한도로 막힌 계정은 30분마다 읽는다."""
         now, later = 100_000, 900_000
         spend_blocked = snapshot({"rateLimits": {"spendControlReached": True, "primary": {
+            "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
+        usage_blocked = snapshot({"ordinaryUsageAllowed": False, "rateLimits": {"primary": {
             "usedPercent": 10, "resetsAt": later, "windowDurationMins": 10080}}}, observed_at=now - 100)
         failed = {"company": "Timeout"}
         cases = (
@@ -142,10 +144,14 @@ class StateTest(unittest.TestCase):
              {"company", "personal"}),
             ("preferred waits for its window reset", "personal",
              {"company": usage(95, later, now - 100), "personal": usage(10, later, now)}, {}, {"personal"}),
+            ("window block rechecked after 30 minutes", "personal",
+             {"company": usage(95, later, now - 1800), "personal": usage(10, later, now)}, {}, {"company", "personal"}),
             ("preferred below the threshold is read", "personal",
              {"company": usage(50, later, now - 100), "personal": usage(10, later, now)}, {}, {"company", "personal"}),
             ("spending block rechecked after 30 minutes", "personal",
              {"company": record(None, spend_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
+            ("ordinary usage block rechecked after 30 minutes", "personal",
+             {"company": record(None, usage_blocked), "personal": usage(10, later, now)}, {}, {"personal"}),
         )
         for name, active, accounts, errors, expected in cases:
             with self.subTest(name):
@@ -1530,8 +1536,9 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(started, [1000, 1008])
         self.assertEqual([at for at, request_at in acknowledged if request_at == 1003][0], 1010)
 
-    def run_lookups(self, state, active, percents, until):
-        """state로 시작해 until까지 감독을 돌리고 (조회 시각, 읽은 계정)과 전환 대상을 돌려준다."""
+    def run_lookups(self, state, active, percents, until, requested_at=None):
+        """state로 시작해 until까지 감독을 돌리고 (조회 시각, 읽은 계정)과 전환 대상을 돌려준다. requested_at부터는
+        사용량 조회 요청(usage-request.json)이 들어와 있다."""
         clock, reads, selected = [1000], [], []
         stop = Mock()
         stop.is_set.side_effect = lambda: clock[0] > until
@@ -1548,9 +1555,14 @@ class MonitorTest(unittest.TestCase):
             reads.append((clock[0], sorted(names)))
             return {name: usage(percents(name, clock[0]), 9_999_999, clock[0]) for name in names}, {}
 
+        def changed_file(path):
+            requested = requested_at is not None and clock[0] >= requested_at
+            return {'requested_at': requested_at} if requested and path.name == 'usage-request.json' else {}
+
         runtime.select.side_effect = select
         with patch('supervisor.time.time', side_effect=lambda: clock[0]), \
-             patch('supervisor.collect', side_effect=collect), patch('supervisor.changed_file', return_value={}), \
+             patch('supervisor.collect', side_effect=collect), \
+             patch('supervisor.changed_file', side_effect=changed_file), \
              patch('supervisor.save'), patch('supervisor.preference', return_value={}):
             monitor(runtime, {'company': Mock(), 'personal': Mock()}, stop, state)
         return reads, selected
@@ -1579,7 +1591,8 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(switched, ['personal'])
 
     def test_preferred_account_blocked_until_its_reset_is_not_read_but_still_decides(self):
-        """창 사용률로 막힌 회사는 알려진 초기화 전에는 다시 읽지 않고 마지막 값으로 판단한다(개인도 기준 이상이면 지금 계정 유지)."""
+        """창 사용률로 막힌 회사는 알려진 초기화 전이고 읽은 지 30분이 안 됐으면 다시 읽지 않고 마지막 값으로 판단한다(개인도
+        기준 이상이면 지금 계정 유지)."""
         for personal in (10, 95):
             with self.subTest(personal=personal):
                 state = {'preferred': 'company', 'accounts': {'company': usage(95, 9_999_999, 900),
@@ -1589,6 +1602,29 @@ class MonitorTest(unittest.TestCase):
 
                 self.assertEqual(reads, [(1000, ['personal'])])
                 self.assertEqual((switched, state['desired'], state['status']), ([], 'personal', 'ready'))
+
+    def test_blocked_account_is_read_again_after_30_minutes_and_an_early_reset_moves_to_it(self):
+        """창 사용률로 막힌 개인은 알려진 초기화 전이라도 읽은 지 30분이 지나면 다시 읽는다. 예정보다 먼저 초기화돼
+        0%가 되고 다음 초기화가 늦춰졌으면 100%인 회사에서 개인으로 옮긴다."""
+        state = {'preferred': 'personal', 'accounts': {'company': usage(100, 9_999_999, 990),
+                                                       'personal': usage(95, 500_000, 1000 - 1800)}}
+
+        reads, switched = self.run_lookups(state, 'company', lambda name, _: 100 if name == 'company' else 0,
+                                           until=1010)
+
+        self.assertEqual(reads, [(1000, ['company', 'personal'])])
+        self.assertEqual(switched, ['personal'])
+
+    def test_usage_request_reads_every_account(self):
+        """사용량 조회 요청에는 읽은 지 30분이 안 된 막힌 계정까지 모두 새로 읽어 답한다."""
+        state = {'preferred': 'personal', 'accounts': {'company': usage(100, 9_999_999, 990),
+                                                       'personal': usage(95, 9_999_999, 990)}}
+
+        reads, switched = self.run_lookups(state, 'company', lambda name, _: 100 if name == 'company' else 0,
+                                           until=1010, requested_at=1004)
+
+        self.assertEqual(reads, [(1000, ['company']), (1004, ['company', 'personal'])])
+        self.assertEqual(switched, ['personal'])
 
     def test_failed_candidate_check_backs_off_for_that_version(self):
         """새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 30분까지 간격을 늘려 다시 보고, 상태에 실패 이유를 남긴다."""

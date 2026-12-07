@@ -135,7 +135,7 @@ done
 
 echo "== 5. 훅 존재"
 jq -e '.hooks.PreToolUse[] | select(.matcher=="Bash")' "$HOME/git/mac-setup/claude/settings.json" >/dev/null 2>&1 \
-  && note "push/PR 훅 있음" || { note "push/PR 훅 없음"; fail=1; }
+  && note "Bash 훅 있음" || { note "Bash 훅 없음"; fail=1; }
 jq -e '.hooks.PreToolUse[] | select(.matcher=="ExitPlanMode")' "$HOME/git/mac-setup/claude/settings.json" >/dev/null 2>&1 \
   && note "plan 훅 있음" || { note "plan 훅 없음"; fail=1; }
 

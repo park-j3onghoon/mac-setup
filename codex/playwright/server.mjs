@@ -3,10 +3,13 @@ import {loadRuntime, installPerformanceAdapter} from './runtime.mjs';
 import {maintainStorage} from './storage.mjs';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
 
 const require = createRequire(import.meta.url);
+const headlessProfile = process.argv.includes('--headless');
 const runtime = loadRuntime({maxSessions: Number(process.env.SHARED_PLAYWRIGHT_MAX_SESSIONS || 16)});
-installPerformanceAdapter(runtime, {idleMs: Number(process.env.SHARED_PLAYWRIGHT_IDLE_MS || 1800000)});
+installPerformanceAdapter(runtime, {idleMs: Number(process.env.SHARED_PLAYWRIGHT_IDLE_MS || 1800000),
+  headlessProfile});
 const {program} = require('playwright-core/lib/utilsBundle');
 const version = require('@playwright/mcp/package.json').version;
 runtime.tools.decorateMCPCommand(program.version(version).name('Shared Playwright'), version);
@@ -22,4 +25,5 @@ const maintain = async () => {
 };
 await maintain();
 setInterval(maintain, 60000).unref();
-await program.parseAsync([...process.argv, '--output-dir', artifacts]);
+const options = headlessProfile ? ['--config', fileURLToPath(new URL('./headless.json', import.meta.url))] : [];
+await program.parseAsync([...process.argv, ...options, '--output-dir', artifacts]);

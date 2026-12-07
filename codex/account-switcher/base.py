@@ -36,6 +36,21 @@ class UsageUnavailable(ValueError):
     pass
 
 
+def missing_responses_auth(turn):
+    error = turn.get('error') or {}
+    if error.get('codexErrorInfo') != {'httpConnectionFailed': {'httpStatusCode': 401}}:
+        return False
+    message = error.get('message') or ''
+    detail = ('unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, '
+              'url: https://api.openai.com/v1/responses')
+    return message == detail or message.startswith(detail + ',')
+
+
+def needs_account_check(turn):
+    return (turn.get('status') == 'failed' and
+            ((turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded' or missing_responses_auth(turn)))
+
+
 def save(value, path=STATE_FILE, *, durable=False):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

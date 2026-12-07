@@ -174,6 +174,18 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.assertEqual(self.monitor(rt, {}, {}, 3, event), 2)
         self.assertEqual(rt.continue_limited.call_count, 2)
 
+    def test_proxy_usage_request_checks_stopped_threads_on_the_same_account(self):
+        rt = self.monitor_runtime()
+        rt.continue_limited.side_effect = [False, True, True]
+
+        def event(now):
+            if now == 1002:
+                state.save({'requested_at': now}, self.home / 'usage-request.json')
+
+        self.assertEqual(self.monitor(rt, {}, {}, 3, event), 2)
+        # The first scan had already passed this thread when the proxy reported its failure.
+        self.assertEqual(rt.continue_limited.call_count, 3)
+
     def limited(self, queue_failure=False):
         turn = ['original']
         client = Mock()

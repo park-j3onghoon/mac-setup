@@ -17,7 +17,8 @@ import tempfile
 import threading
 import time
 
-from base import SWITCH_GATE, SWITCH_HOLD_SECONDS, peer_process, process_start
+from base import (SWITCH_GATE, SWITCH_HOLD_SECONDS, missing_responses_auth, needs_account_check,
+                  peer_process, process_start)
 from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
@@ -829,10 +830,13 @@ class Runtime:
         owner = params.get('threadId') or (params.get('thread') or {}).get('id')
         with self.activity_lock:
             turn = params.get('turn') or {}
-            if method == 'turn/completed' and (turn.get('error') or {}).get('codexErrorInfo') == 'usageLimitExceeded':
+            if method == 'turn/completed' and needs_account_check(turn):
                 self.limit_failure = True
             if method == 'account/updated':
                 self.must_observe_account = True
+                if self.continuing_thread:
+                    self.continuation_changed = True
+                    self.limit_failure = True
             if owner:
                 if method in ('thread/started', 'turn/completed') or (method == 'thread/status/changed'
                         and params.get('status', {}).get('type') in QUIET):
@@ -1016,7 +1020,7 @@ class Runtime:
             return False
 
     def continue_limited(self):
-        """Start CONTINUE_PROMPT once on each quiet thread whose newest turn hit the usage limit.
+        """Continue quiet threads stopped by quota and recover their failed automatic followups.
 
         A turn started from this connection still sends its approval requests to the terminal
         that opened the thread (measured on 0.168.0, 2026-11-13).
@@ -1129,8 +1133,10 @@ class Runtime:
         turn = newest_turn(client, thread_id)
         period = self.continuation_period()
         prior = self.followups.get(thread_id)
+        auth_retry = bool(prior and turn and prior[0] == turn['id'] and turn['status'] == 'failed'
+                          and missing_responses_auth(turn))
         if prior and turn:
-            if prior == [turn['id'], *period] and turn['status'] == 'failed':
+            if prior == [turn['id'], *period] and turn['status'] == 'failed' and not auth_retry:
                 return
             if prior[0] != turn['id'] or turn['status'] == 'completed':
                 self.followups.pop(thread_id)
@@ -1138,15 +1144,18 @@ class Runtime:
         uncertain = self.uncertain_continuations.get(thread_id)
         if uncertain and turn and turn['id'] != uncertain:
             submitted_period = self.uncertain_periods.get(thread_id)
-            if turn['status'] == 'failed' and (submitted_period is None or submitted_period == period):
+            # An unknown send can also be followed by a manual turn. Only an acknowledged
+            # automatic turn is eligible for the additional missing-auth retry.
+            if (turn['status'] == 'failed' and not missing_responses_auth(turn)
+                    and (submitted_period is None or submitted_period == period)):
                 self.followups[thread_id] = [turn['id'], *period]
                 self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
-            if self.followups.get(thread_id) == [turn['id'], *period]:
+            if self.followups.get(thread_id) == [turn['id'], *period] and not auth_retry:
                 return
         if (not turn or self.continued.get(thread_id) == turn['id'] or turn['status'] != 'failed'
-                or (turn.get('error') or {}).get('codexErrorInfo') != 'usageLimitExceeded'):
+                or not auth_retry and (turn.get('error') or {}).get('codexErrorInfo') != 'usageLimitExceeded'):
             if turn and turn['status'] == 'completed':
                 self.settle(thread_id, client)
             return
@@ -1159,6 +1168,8 @@ class Runtime:
             self.settle(thread_id, client)
             return
         if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}):
+            return
+        if auth_retry and not self.can_retry_after_missing_auth(client, thread_id, turn):
             return
         latest = newest_turn(client, thread_id)
         if self.continuation_changed or latest != turn:
@@ -1203,6 +1214,24 @@ class Runtime:
             self.store_followups(thread_id)
             self.uncertain_continuations.pop(thread_id, None)
             self.store_continuations()
+
+    def can_retry_after_missing_auth(self, client, thread_id, turn):
+        # Only the first automatic followup to a quota failure gets an auth retry.
+        # Reading the two turn headers also works with checkpoints from older supervisors.
+        recent = client.request('thread/turns/list', {
+            'threadId': thread_id, 'limit': 2, 'sortDirection': 'desc', 'itemsView': 'notLoaded',
+        })['data']
+        if len(recent) != 2 or recent[0]['id'] != turn['id'] or recent[1]['status'] != 'failed':
+            return False
+        if (recent[1].get('error') or {}).get('codexErrorInfo') != 'usageLimitExceeded':
+            return False
+        profile = self.profiles.get(self.active)
+        if not profile or not profile.account_id:
+            return False
+        usage = client.request('account/rateLimits/read')
+        owner = usage_account(usage, lambda: client.request('account/read', {'refreshToken': False}))
+        now = time.time()
+        return owner == profile.account_id and self.policy.available(to_usage(utilization(usage), now), now)
 
     def continuation_period(self):
         """지금 계정의 워크스페이스와 그 사용 주기. 이어하기 기록과, 끝난 대화를 다시 읽지 않는 캐시의 키다.

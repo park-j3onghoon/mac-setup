@@ -6,7 +6,7 @@
 
 - Enum 필요성·완전성: `~/.claude/lib/coding/types.md`의 기준으로 값 자체의 의미가 있는지, 판정 → enum → 재분기가 불필요한지 생산자부터 소비자까지 확인한다. 새 enum 값 추가 시 diff 밖의 모든 참조 위치도 확인한다.
 - 데이터 정의: 쿼리는 비즈니스 정의(클릭, 전환, 기여 인정)와 같은 조건으로 센다.
-- SQL 쿼리 논리: JOIN 순서, GROUP BY/DISTINCT, 1:N 카운팅 중복
+- JOIN을 바꾸면 연결 순서에 따라 행이 빠지거나 늘어나는 입력을 대조한다. 집계 쿼리는 무엇을 한 건으로 세는지 정하고 1:N으로 행이 늘어나는 경우에도 GROUP BY와 DISTINCT가 그 단위의 기대 건수를 내는지 확인한다.
 - 시간 계산: floor/shift/ceil과 타임존 변환은 구간 경계에서 하루·한 칸 어긋나지 않게 계산한다.
 - 조건 분기: 한쪽 값만 있는 경우(start_date만 있고 end_date가 없음)와 null·빈 값을 나눠 처리한다.
 
@@ -16,7 +16,7 @@
 - dataclass/VO 필드 추가 시 수동 생성자 동기화: 기본값 없는 필드 추가 시 `grep -rn "ClassName(" tests/`로 수동 dict 구성 테스트 검색. 빠진 필드를 자동으로 채우는 테스트 팩토리는 새 필드도 채우고 수동 dict만 깨진다.
 - SELECT ↔ INSERT 컬럼 동기화: 같은 데이터를 SELECT하는 함수와 INSERT하는 함수가 별도인 경우, SELECT에 새 컬럼을 추가했으면 INSERT에도 추가. SELECT하는 함수의 결과를 테이블을 비우고 INSERT하는 함수로 넣는 패턴이 이 경우다.
 - 하위 호환성: `~/.claude/lib/coding/tests.md`를 Read하고 proto 필드 번호와 그 Refactoring equivalence가 꼽는 계약을 변경 전후로 비교한다. 호환을 이유로 그대로 둔 이름, 문구, 응답 꼴은 `~/.claude/lib/coding/design.md`의 YAGNI대로 배포된 버전의 소비자가 읽는지 확인한다.
-- FE-BE 데이터 정합성: 응답 필드명/타입이 프론트 기대와 일치하는지.
+- 응답 필드나 이를 읽는 화면을 바꾸면 실제 응답을 만드는 코드의 필드명과 타입을 화면에서 읽는 필드명과 타입에 대조한다.
 - proto ↔ cmd DTO 필드 매핑: `MessageToDict(request) → Cmd(**dict)` spread 패턴 사용 시, proto 메시지의 필드 구조와 cmd DTO 의 필드명/타입이 정확히 일치해야 함. proto 가 nested object (`customer: CustomerDetail`) 인데 cmd 가 lookup key (`customer_name: str`) 면 pydantic `extra='ignore'` 기본값에서 silent drop. proto + cmd 가 별도 PR/publish 일 때 publish 순서 의존성을 PR 본문에 머지 차단 조건으로 명시.
 
 ## 4. Simple Design / 네이밍
@@ -37,12 +37,12 @@
 ## 7. 에러 핸들링
 
 - 에러 처리: `~/.claude/lib/coding/errors.md`를 Read하고 Exception ownership·Handling policy·Failure representation으로 판정하며, 위치 이동으로 domain → application 역방향 의존이 생기지 않는지 본다.
-- 조건부 부작용: if 안에서 외부 API 호출, DB 쓰기.
+- 외부 API 호출이나 DB 쓰기 또는 이를 실행하는 조건이 바뀌면 각 분기에서 실제로 일어나는 호출과 쓰기를 해당 입력의 기대 결과와 대조한다.
 - except 범위 최소화: `try` 블록이 그 예외를 의도한 한 줄보다 넓으면, 같은 블록의 다른 단계가 같은 예외 타입을 던질 때 의도치 않게 흡수된다. rollback/cleanup 경로에서 `try: cancel(); close() except NotFound: pass`는 cancel이 NotFound로 실패해도 정리 성공으로 둔갑시켜 좀비 리소스를 silent 방치한다. `except`가 흡수해도 되는 정확한 호출만 내부 try로 감싸고, 나머지 단계의 예외는 밖으로 escalate시켜야 한다. 검증: "이 except가 잡는 예외를 try 안의 모든 호출이 던질 수 있나? 그 중 흡수하면 안 되는 게 있나?"
 
 ## 8. 관측성
 
-- 모니터링 유지: sentry/metric 제거 시 대안.
+- Sentry 이벤트나 metric을 없애면 기존 알림이나 대시보드가 관측하던 사건과 수치를 찾고 변경 뒤에도 어디에서 이를 확인할 수 있는지 대조한다.
 - 루프 안에서 항목마다 남기는 debug 로그는 머지 전에 지운다.
 - info 로그에 `[DEBUG]` 같은 접두어가 붙어 있으면, 테스트용이면 지우고 아니면 debug 레벨로 바꾼다.
 - 기존 로그에 샘플링이 걸려 있으면 같은 종류의 로그를 새로 남기는 곳에도 같은 샘플링을 건다.
@@ -56,8 +56,8 @@
 ## 9. 성능
 
 - N+1 쿼리: 측정된 병목이 있는 경로에서는 루프가 쓰는 행을 루프 앞에서 한 번에 조회한다.
-- 고트래픽 테이블: 빈번 조회 테이블에 불필요한 컬럼 추가.
-- 트랜잭션 범위: 불필요하게 넓지 않은지. 읽기/쓰기 분리 가능 여부.
+- 자주 조회하는 테이블에 컬럼을 더하면 그 값을 읽거나 쓰는 경로 또는 저장을 요구하는 계약을 찾아 추가 목적과 대조한다.
+- 트랜잭션 범위를 바꾸면 함께 성공하거나 실패해야 하는 쓰기와 같은 시점의 값이 필요한 읽기를 찾는다. 그 보장을 유지하면서 밖으로 옮길 수 있는 조회가 있는지 본다.
 - DB 타입: 컬럼 타입은 담을 값의 범위·정밀도에 맞춘다(Decimal vs int, PositiveIntegerField).
 - 루프 안에서 매번 같은 값을 내는 계산은 루프 밖으로 옮긴다.
 - 메모리에서 정렬·필터하는 목록이나 범위 조회는 건수 상한을 코드에 두거나, 운영에서 들어올 최대 건수를 PR에 적는다.
@@ -76,7 +76,7 @@
 ## 11. 운영 안전성
 
 - 배포 순서: 스키마 변경을 코드보다 먼저 배포하고, 각 배포가 직전 버전과 함께 돌도록 하위 호환을 지킨다.
-- 레플리카/마스터 분리: DB 쿼리가 올바른 DB 사용.
+- DB 쿼리를 바꾸면 연결 설정이나 라우터에서 실제 읽기와 쓰기 대상을 확인한다. 쓰기 직후의 값을 반환해야 하는 경로가 replica 지연의 영향을 받는지도 본다.
 - Merge 충돌 해결 후 코드 유실 확인: `--theirs`/`--ours`로 충돌 해결 시, 해결된 파일에서 상대 브랜치의 의도된 변경이 누락되지 않았는지 확인. stacked PR에서 중간 PR을 merge했으면 하위 PR 코드까지 확인한다.
 - 다른 서비스의 변경이 있어야 동작하는 diff면 그 서비스의 PR과 배포 순서(서버 → 게이트웨이 → 화면)를 PR 본문에 적는다.
 - 공유 API 스펙 패키지의 버전을 바꾸면 스펙 저장소의 짝 PR을 함께 낸다.

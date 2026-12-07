@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from compatibility import FAILURE
 from helpers import NOW, MemoryVault, make_app
 from macos import ITEM_NOT_FOUND, KeychainError, NativeKeychain, SavedCredentialDenied, Vault, system_awake
 from storage import SwitcherError
@@ -25,20 +24,6 @@ class KeychainHaltRuleTests(unittest.TestCase):
                                      awake=lambda: True)
         # then
         self.assertTrue(halted)
-
-    def test_compatibility_failure_halts(self):
-        """호환성 검사는 Claude Code로 로그인 정보를 읽으므로, 실패하면 같은 이유로 멈춘다."""
-        # when
-        halted = halts_keychain_work(SwitcherError(FAILURE), awake=lambda: True)
-        # then
-        self.assertTrue(halted)
-
-    def test_compatibility_failure_during_dark_wake_keeps_retrying(self):
-        """뚜껑을 닫은 채 잠깐 깬 다크 웨이크(그래픽 없음)에서 난 호환성 검사 실패는 승인창과 무관해 멈추지 않고 다음 주기에 다시 검사한다."""
-        # when
-        halted = halts_keychain_work(SwitcherError(FAILURE), awake=lambda: False)
-        # then
-        self.assertFalse(halted)
 
     def test_dark_wake_is_read_from_the_system_capabilities(self):
         """pmset이 알려 주는 시스템 기능에 Graphics가 없으면 다크 웨이크로 본다."""

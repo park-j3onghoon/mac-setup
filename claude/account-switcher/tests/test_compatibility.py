@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -12,6 +14,7 @@ from helpers import make_app
 from macos import KeychainError, NativeKeychain
 from service import Switcher
 from storage import SwitcherError
+from switcher import halts_keychain_work, tick_once
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -77,7 +80,6 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_missing_executable_names_its_path_and_does_not_halt(self):
         """init이 기록한 실행 파일이 사라지면 원인 모를 호환성 실패(halt) 대신 그 경로와 고칠 명령을 알린다."""
-        from switcher import halts_keychain_work
         missing = Path(self.tmp.name) / 'gone' / 'claude'
 
         with self.assertRaises(SwitcherError) as raised:
@@ -91,6 +93,46 @@ class CompatibilityTests(unittest.TestCase):
     def test_native_login_mismatch_is_rejected(self):
         with self.assertRaises(SwitcherError):
             check(str(self.binary), self.home, ('work@example.com',), runner=self.runner)
+
+    def test_failed_step_is_named_with_its_cause(self):
+        """12-03 09:42 실패는 일반 메시지 한 줄만 남겨 어느 단계가 왜 실패했는지 알 수 없었다. 실패한 단계와 예외 종류,
+        시간 초과면 그 제한, 끝난 명령이면 종료 코드를 메시지에 남긴다."""
+        version = Mock(stdout='2.1.335 (Claude Code)\n')
+        cases = ((Mock(side_effect=subprocess.TimeoutExpired('claude', 5)), b'\0'.join(MARKERS),
+                  'step=version error=TimeoutExpired timeout_seconds=5'),
+                 (Mock(return_value=version), b'', 'step=binary error=ValueError'),
+                 (Mock(side_effect=[version, subprocess.CalledProcessError(1, 'claude')]), b'\0'.join(MARKERS),
+                  'step=auth_status error=CalledProcessError status=1'))
+        for runner, binary, detail in cases:
+            with self.subTest(detail=detail):
+                self.binary.write_bytes(binary)
+
+                with self.assertRaises(SwitcherError) as raised:
+                    check(str(self.binary), self.home, ('personal@example.com',), runner=runner)
+
+                self.assertEqual(str(raised.exception),
+                                 f'Installed Claude credential compatibility check failed: {detail}')
+
+    def test_failed_step_halts_only_for_a_login_read_while_a_prompt_is_up(self):
+        """12-03 09:42 재부팅 직후 새 Claude Code의 검사가 SecurityAgent(승인창을 띄우는 프로세스) 없이 실패했는데 halt해
+        5시간 전환이 멈췄다. Claude Code로 로그인을 읽는 auth status가 승인창이 내는 모양(로그인을 못 읽어 종료 코드 1,
+        또는 시간 초과)으로 실패하고, Mac이 깨어 있고(다크 웨이크가 아니고), SecurityAgent가 떠 있을 때만 halt한다."""
+        version = Mock(stdout='2.1.335 (Claude Code)\n')
+        refused, slow = subprocess.CalledProcessError(1, 'claude'), subprocess.TimeoutExpired('claude', 5)
+        cases = (('auth status exit 1 with SecurityAgent', [version, refused], True, True, True),
+                 ('auth status timeout with SecurityAgent', [version, slow], True, True, True),
+                 ('auth status output not JSON', [version, Mock(stdout='not json')], True, True, False),
+                 ('--version exit 1 with SecurityAgent', [refused], True, True, False),
+                 ('auth status exit 1 in a dark wake', [version, refused], False, True, False),
+                 ('auth status exit 1 without SecurityAgent', [version, refused], True, False, False),
+                 ('--version timeout without SecurityAgent', [slow], True, False, False))
+        for name, results, awake, prompting, halts in cases:
+            with self.subTest(name):
+                with self.assertRaises(SwitcherError) as raised:
+                    check(str(self.binary), self.home, ('personal@example.com',), runner=Mock(side_effect=results))
+
+                self.assertEqual(halts_keychain_work(raised.exception, awake=lambda: awake,
+                                                     prompting=lambda: prompting), halts)
 
 
 class CompatibilityReuseTests(unittest.TestCase):
@@ -128,6 +170,80 @@ class CompatibilityReuseTests(unittest.TestCase):
             restarted.check_version()
 
         self.assertEqual((runner.call_count, restarted.compatibility['version']), (2, '2.1.333'))
+
+
+class FailedCheckPollTests(unittest.TestCase):
+    """서비스 주기(tick_once)가 새 실행 파일의 호환성 검사에 실패한 뒤의 halt, blocked, 알림과 다음 주기."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = make_app(tmp.name)
+        binary = Path(tmp.name) / 'claude'
+        binary.write_bytes(b'\0'.join(MARKERS))
+        self.app = Switcher(dict(app.config, claude_executable=str(binary)), app.state, app.live, app.vault, app.api)
+        self.app.writer_daemon = True
+        for name in ('switcher.system_awake', 'service.system_awake'):
+            awake = patch(name, return_value=True)
+            awake.start()
+            self.addCleanup(awake.stop)
+        notify = patch('switcher.notify')
+        self.notify = notify.start()
+        self.addCleanup(notify.stop)
+        self.output = io.StringIO()
+        quiet = contextlib.redirect_stdout(self.output)
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        self.version = Mock(stdout='2.1.335 (Claude Code)\n')
+        self.logged_in = Mock(stdout=json.dumps({'loggedIn': True, 'authMethod': 'claude.ai',
+                                                 'email': 'personal@example.com'}))
+
+    def poll(self, results, *, prompting=False, log=None):
+        """Claude CLI 실행이 차례로 `results`를 돌려주는 서비스 주기 한 번."""
+        runner = Mock(side_effect=results)
+        with patch('compatibility.subprocess.run', runner), \
+                patch('switcher.security_agent_running', return_value=prompting):
+            report, _, log = tick_once(self.app, True, log)
+        return report, log, runner.call_count
+
+    def test_check_that_fails_without_a_prompt_is_retried_and_switching_goes_on(self):
+        """12-03 09:42 재부팅 직후 새 Claude Code의 검사가 SecurityAgent 없이 실패하자 halt해, 14:44 resume까지 계정을
+        넘기지 못했다. 승인창 근거가 없으면 halt하지 않고 blocked로 남긴 뒤 다음 주기에 다시 검사하고, 통과하면 resume
+        없이 계정을 넘긴다."""
+        _, log, _ = self.poll([subprocess.TimeoutExpired('claude', 5)])
+        halt, health = self.app.state.load('halt'), self.app.state.load('switcher_health')['state']
+
+        report, _, _ = self.poll([self.version, self.logged_in], log=log)
+
+        self.assertEqual((halt, health), ({}, 'blocked'))
+        self.assertTrue(report['switched'])
+
+    def test_same_failure_on_every_poll_stays_blocked_with_one_notification(self):
+        """승인창 근거 없는 같은 실패가 주기마다 이어지면 halt 없이 blocked로 남아 원인을 runtime.json에 보이고,
+        알림은 처음 한 번만 띄우며, 검사는 주기마다 다시 한다."""
+        log, runs = None, 0
+        for _ in range(3):
+            _, log, count = self.poll([self.version, subprocess.CalledProcessError(1, 'claude')], log=log)
+            runs += count
+
+        self.assertEqual((self.app.state.load('halt'), self.app.state.load('switcher_health')['state']),
+                         ({}, 'blocked'))
+        self.assertEqual(self.app.state.load('runtime')['blocked_reason'],
+                         'Installed Claude credential compatibility check failed: '
+                         'step=auth_status error=CalledProcessError status=1')
+        self.assertEqual((self.notify.call_count, runs), (1, 6))
+
+    def test_login_read_failure_while_a_prompt_is_up_halts_with_its_step(self):
+        """auth status가 실패할 때 SecurityAgent가 떠 있으면 승인창일 수 있어 지금처럼 halt한다. service.log의 오류 줄과
+        halted 줄, halt.json에 실패한 단계와 이유가 남는다."""
+        self.poll([self.version, subprocess.CalledProcessError(1, 'claude')], prompting=True)
+
+        reason = ('Installed Claude credential compatibility check failed: '
+                  'step=auth_status error=CalledProcessError status=1')
+        lines = [{key: value for key, value in json.loads(line).items() if key != 'observed_at'}
+                 for line in self.output.getvalue().splitlines()]
+        self.assertEqual(self.app.state.load('halt')['reason'], reason)
+        self.assertEqual(lines, [{'error': 'CompatibilityStepFailed', 'message': reason}, {'halted': reason}])
 
 
 def hex_of(value):

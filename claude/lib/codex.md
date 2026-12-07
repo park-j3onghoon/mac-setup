@@ -2,6 +2,8 @@
 
 - 스킬의 `/이름`은 Codex에서 `$이름`으로 호출한다. 인자는 사용자 메시지에서 읽고, 하위 모듈은 적힌 `~/.claude/…` 경로로 읽는다.
 - Read·Grep·Glob·Bash는 현재 제공된 파일·검색·명령 도구로 수행한다. 명령 도구만 있으면 `exec_command`에서 `rg`·`rg --files`·`cat`을 쓴다. Edit·Write는 `apply_patch`로 수행한다.
+- 네트워크가 제한된 Codex sandbox에서 `gh pr view`와 읽기 전용 `gh api`는 첫 호출부터 `exec_command`의 `sandbox_permissions="require_escalated"`로 실행한다. 인증을 점검할 때는 `gh auth status`도 같은 경로에서 확인한다.
+- `PreToolUse`에서 `plugins/cache` 아래 hook 실행 파일을 찾지 못하면 요청한 명령은 아직 시작되지 않았다. 작동하는 세션에서 `codex plugin list --json`의 설치 버전과 오류 경로의 버전을 대조한다. 업데이트로 이전 경로가 사라졌으면 기존 대화의 다음 턴에 hook 버전을 확인하고 원래 명령을 이어간다. 현재 버전을 불러온 세션이 있으면 그곳에서 바로 확인할 수 있다.
 - AskUserQuestion은 제공된 질문 도구로 옮긴다. `request_user_input_async`가 있으면 질문을 보내고 답과 무관한 조사만 이어간다. 선택·승인이 필요한 단계는 실제 답을 받은 뒤 수행한다. 질문 도구가 없으면 대화로 묻고 턴을 마친다.
 - Agent·Task의 병렬 조사는 제공된 서브에이전트 도구로 수행한다. 동시 실행 한도를 넘으면 배치로 나누고, 서브에이전트 도구가 없으면 같은 담당 기준을 직접 차례로 적용하고 그 사실을 알린다. 서브에이전트에도 이 파일과 담당 기준 파일 경로를 준다.
 - Skill 도구를 쓰라는 지시는 해당 스킬의 `SKILL.md`를 읽어 수행한다. `allowed-tools`는 현재 세션의 실제 권한 안에서 해석한다.
