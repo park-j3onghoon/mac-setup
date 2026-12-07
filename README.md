@@ -112,7 +112,8 @@ source ~/.zshrc
 
 # 4. 로그인
 claude login
-codex login
+codex login                          # 회사 계정
+CODEX_ACCOUNT=personal codex login   # 개인 계정
 
 # 5. 수동 단계는 mac/setup-notes.md 확인
 ```
