@@ -63,6 +63,10 @@
       "mcp__plugin_sentry_sentry__search_issues",
       "mcp__plugin_sentry_sentry__whoami",
       "mcp__Datadog__check_datadog_mcp_setup"
+    ],
+    "deny": [
+      "Bash(op *)",
+      "Bash(/opt/homebrew/bin/op *)"
     ]
   },
   "model": "opus[1m]",

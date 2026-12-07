@@ -335,13 +335,13 @@ test('refuses a mapped item whose URLs do not include the host', async () => {
   assert.deepEqual(postsTo('/mismatch'), []);
 });
 
-test('lists the titles when several items match the host', async () => {
+test('lists the titles and ids when several items match the host', async () => {
   await configureOnePassword({items: [item({id: 'a', title: 'First account'}), item({id: 'b', title: 'Second account'})]});
 
   const result = await signIn('/ambiguous');
 
   assert.equal(result.code, 2, result.stdout);
-  assert.match(result.stdout, /First account, Second account/);
+  assert.match(result.stdout, /First account \(a\), Second account \(b\)/);
   assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 0);
 });
 
