@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from launch_options import relaunch_command
+import prompt_hook
 from refresh import (CONTINUE_PROMPT, READY_TIMEOUT_SECONDS, REFRESH_WINDOW_SECONDS,
                      RESUME_GAP_SECONDS, RESUME_PROMPT, TASK_GRACE_SECONDS, SelfRestart,
                      ended_with_limit_error, input_ready, is_interruption, live_session, note_turn_end,
@@ -27,6 +29,9 @@ CLAUDE = '/Users/me/.local/bin/claude'
 # cmux's claude wrapper passes its hooks as inline JSON with spaces (2026-11-27).
 HOOK_SETTINGS = ['--settings', '{"hooks": {"Stop": [{"command": "\\"${HOOK_BIN:-hook}\\" stop"}]}}']
 OPTIONS = ['--model', 'opus', '--effort', 'max', '--permission-mode', 'auto']
+# What Claude Code 2.1.337 runs as a command, which its prompt hook never sees: a slash and a command name
+# (`m8e`), then any arguments.
+COMMAND = re.compile(r'/[a-zA-Z0-9_][a-zA-Z0-9:_-]*(?: .*)?', re.S)
 
 
 def screen(prompt_line='❯', footer='  ⏵⏵ auto mode on (shift+tab to cycle)'):
@@ -247,14 +252,15 @@ def typed_keys(argv):
 
 class FakeRunner:
     """Answers ps and cmux like the real tools and records typed text. Keys typed into the input box show
-    there, and Enter or a paste with its submit key sends the box (sent); `/restart` re-registers the session with
-    a new startedAt, as Claude Code's exec restart does, and can bring up the usage-limit choices."""
+    there, and Enter or a paste with its submit key sends the box (sent) past the prompt hook, which may block it
+    (blocked); `/restart` re-registers the session with a new startedAt, as Claude Code's exec restart does, and can
+    bring up the usage-limit choices."""
 
     def __init__(self, fixture, children='', restarts=True, ps_timeouts=0, choices=False):
         self.fixture, self.children, self.restarts = fixture, children, restarts
         self.ps_timeouts, self.choices = ps_timeouts, choices
         self.screen_text = screen()
-        self.typed, self.sent = [], []
+        self.typed, self.sent, self.blocked = [], [], []
 
     def __call__(self, argv, **kwargs):
         if argv[0] == '/usr/bin/pmset':
@@ -281,9 +287,12 @@ class FakeRunner:
         return Mock(returncode=0, stdout=self.screen_text if argv[1] == 'read-screen' else '')
 
     def send(self):
-        """Send what the input box holds and empty it."""
+        """Send what the input box holds and empty it. A prompt for the model goes past the prompt hook first."""
         text = refresh.input_text(self.screen_text)
         self.screen_text = with_input(self.screen_text, refresh.BACKSPACE * len(text))
+        if not COMMAND.fullmatch(text) and prompt_hook.judge(self.fixture.state.root / prompt_hook.MARKS, SESSION, text):
+            self.blocked.append(text)
+            return
         self.sent.append(text)
         self.entered(text)
 
@@ -416,6 +425,24 @@ class DrawingTerminal:
         raise AssertionError('a slash command is not pasted')
 
 
+def typed_first(runner, keys, before):
+    """runner, with the user typing keys into the input box right before a request that makes before(argv) true."""
+    def run(argv, **kwargs):
+        if before(argv):
+            runner.screen_text = with_input(runner.screen_text, keys)
+        return runner(argv, **kwargs)
+
+    return run
+
+
+def before_paste(argv):
+    return argv[1:3] == ['rpc', 'terminal.paste']
+
+
+def before_enter(argv):
+    return argv[1:2] == ['send-key']
+
+
 def deferred_continue_fixture(root):
     """A session restarted in SURFACE for the switch at SWITCHED_AT whose helper could not type the continue
     of the tool turn the restart cut (tool_call() 't0') within two minutes, as its receipt records it."""
@@ -447,10 +474,17 @@ class InputReadyTests(unittest.TestCase):
         self.assertFalse(input_ready(screen('❯\u00a0Resend your message')))
 
     def test_a_sentence_is_pasted_and_submitted_in_one_rpc_without_a_timed_input_gap(self):
-        """이어하기 지시 같은 문장은 문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다."""
-        runner = Mock(side_effect=[Mock(returncode=0, stdout=screen()),
-                                  Mock(returncode=0, stdout='{"submitted":true}')])
-        restart = SelfRestart(self.state(), '/fixture', SESSION, SURFACE,
+        """이어하기 지시 같은 문장은 문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다. 프롬프트 훅이 바로 통과시키면 그 판정도 기다리지 않는다."""
+        state = self.state()
+
+        def claude_code(argv, **kwargs):
+            if argv[1:3] == ['rpc', 'terminal.paste']:
+                prompt_hook.judge(state.root / prompt_hook.MARKS, SESSION, json.loads(argv[3])['text'])
+                return Mock(returncode=0, stdout='{"submitted":true}')
+            return Mock(returncode=0, stdout=screen())
+
+        runner = Mock(side_effect=claude_code)
+        restart = SelfRestart(state, '/fixture', SESSION, SURFACE,
                               CmuxTerminal(runner=runner, path='/fixture/cmux'), runner=runner, sleep=Mock())
 
         typed = restart.type(CONTINUE_PROMPT)
@@ -1672,6 +1706,55 @@ class SelfRestartTests(unittest.TestCase):
                           'continued_after_restart'))
         self.assertEqual((runner.typed, found_by_sweep(fixture)), (['/restart', CONTINUE_PROMPT], []))
 
+    def test_a_restart_the_prompt_hook_blocks_waits_for_the_next_helper_without_a_relaunch(self):
+        """도우미가 /restart를 확인하고 Enter를 누르기 직전에 사용자가 한글을 치면 Claude Code는 /restart가를 모델에 보낼 프롬프트로 보는데, 프롬프트 훅이 막는다. 도우미는 사용자가 치는 중으로 보고(not_ready:input_blocked) /exit로 다시 띄우지 않으며, 다음 도우미가 재시작한다(12-03 사용자 결정: 입력 경합 훅)."""
+        fixture = self.fixture()
+        runner = FakeRunner(fixture)
+
+        first = fixture.restart(typed_first(runner, '가', before_enter)).run()
+        runner.screen_text = screen()
+        then = fixture.restart(runner).run()
+
+        self.assertEqual((first, runner.blocked, then), ('not_ready:input_blocked', ['/restart가'], 'restarted'))
+        self.assertEqual((runner.sent, list((fixture.state.root / prompt_hook.MARKS).iterdir())), (['/restart'], []))
+
+    def test_a_continue_the_prompt_hook_blocks_is_typed_by_the_helper_of_the_next_sweep(self):
+        """이어하기 문구 앞에 사용자가 친 글자가 붙어 프롬프트 훅이 막으면 넣지 못한 것으로 남는다. 재시작 직후의 이어하기든 미뤄 둔 이어하기든 1분 점검이 띄운 다음 도우미가 문구를 넣는다(12-03 사용자 결정: 입력 경합 훅)."""
+        for case in ('after_the_restart', 'put_off'):
+            with self.subTest(case):
+                if case == 'after_the_restart':
+                    fixture = SessionFixture(Path(self.tmp.name) / case)
+                    record_switch(fixture.state, SWITCHED_AT)
+                    fixture.transcript(user_text('작업해 줘'), tool_call())
+                else:
+                    fixture = deferred_continue_fixture(Path(self.tmp.name) / case)
+                runner = FakeRunner(fixture)
+
+                first = fixture.restart(typed_first(runner, 'x', before_paste)).run()
+                due = found_by_sweep(fixture)
+                then = fixture.restart(runner).run()
+
+                self.assertEqual((runner.blocked, due, then),
+                                 (['x' + CONTINUE_PROMPT], [(SESSION, SURFACE, 101, '--switch-helper')],
+                                  'continued_after_restart'))
+                self.assertEqual((runner.sent[-1], found_by_sweep(fixture)), (CONTINUE_PROMPT, []))
+
+    def test_a_limit_stop_continue_the_prompt_hook_blocks_is_typed_by_the_helper_of_the_next_sweep(self):
+        """재시작 기간이 지난 한도 멈춤의 이어하기도 프롬프트 훅이 막으면 대화 기록에 남지 않아 넣은 횟수에 들지 않는다. 1분 점검이 띄운 다음 도우미가 문구를 넣는다(12-03 사용자 결정: 입력 경합 훅)."""
+        fixture = SessionFixture(self.tmp.name)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.clock.now = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 60
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = FakeRunner(fixture)
+
+        first = fixture.restart(typed_first(runner, 'x', before_paste)).run()
+        due = found_by_sweep(fixture)
+        then = fixture.restart(runner).run()
+
+        self.assertEqual((first, due, then, runner.sent),
+                         ('continuation_deferred', [(SESSION, SURFACE, 101, '--helper')], 'continued_after_window',
+                          [CONTINUE_PROMPT]))
+
     def test_a_restart_a_helper_left_waiting_when_it_failed_is_taken_up_by_the_next_sweep(self):
         """도우미가 대기 기록(waiting)을 남긴 채 오류로 끝나면(cmux가 `/restart` 붙여 넣기에 제때 답하지 않음) 다음 턴이 없는 세션은 옛 계정으로 남았다. 1분 점검이 그 세션을 찾아 전환 도우미를 다시 띄우고, 도우미가 세션을 다시 띄운다. 그 뒤에는 점검이 다시 찾지 않는다."""
         fixture = self.fixture()
@@ -1813,6 +1896,19 @@ class SelfRestartTests(unittest.TestCase):
                 outcome = restart.run()
 
                 self.assertEqual((outcome, normal.typed), ('restarted', ['/restart']))
+
+    def test_a_resume_the_prompt_hook_blocks_is_typed_by_the_next_helper(self):
+        """이어하기 문구 앞에 사용자가 친 글자가 붙어 프롬프트 훅이 막으면 한 번만 넣는 기록을 되돌려, 같은 끊김에 다음 도우미가 문구를 넣는다(12-03 사용자 결정: 입력 경합 훅)."""
+        fixture = self.fixture()
+        runner = FakeRunner(fixture)
+
+        helper = fixture.restart(typed_first(runner, 'x', before_paste))
+        typed = helper.type(RESUME_PROMPT, once_for='entry-uuid-1')
+        runner.screen_text = screen()
+        again = fixture.restart(runner).type(RESUME_PROMPT, once_for='entry-uuid-1')
+
+        self.assertEqual((typed, helper.last_failure, runner.blocked, again, runner.sent),
+                         (False, 'input_blocked', ['x' + RESUME_PROMPT], True, [RESUME_PROMPT]))
 
     def test_a_continue_the_terminal_refused_is_typed_by_the_next_helper(self):
         """cmux가 입력 요청을 거부하면(비정상 종료) 아무것도 들어가지 않았으므로 한 번만 넣는 기록을 남기지 않아, 다음 도우미가 같은 끊김에 이어하기 문구를 넣는다. 제출만 확인하지 못했으면 들어갔을 수 있어 기록을 남긴다."""

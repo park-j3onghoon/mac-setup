@@ -28,6 +28,7 @@ except ImportError:
     from _sha256 import sha256  # Python 3.10, 3.11
 
 from launch_options import relaunch_command
+from prompt_hook import typing_into
 from storage import LockBusy
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
@@ -191,6 +192,10 @@ BACKSPACE = '\x7f'
 # still show the input box as it was.
 DRAW_SECONDS = 3
 DRAW_STEP_SECONDS = 0.1
+# How long the helper waits after its input for the prompt hook (prompt_hook.py) to pass or block it: Claude Code runs
+# the hook as it takes the Enter, and its run took about 40 ms (2026-12-07). A slash command that went through as a
+# command never reaches the hook, so after one the whole wait passes.
+HOOK_SECONDS = 1
 STRING_BODY = re.compile(br'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 
 
@@ -1268,6 +1273,8 @@ class SelfRestart:
         if result and self.type(CONTINUE_PROMPT, only_if=lambda: self.unfinished_id() == unfinished,
                                 once_for=unfinished):
             return self.finish(receipt, 'continued_after_restart')
+        if self.last_failure == 'input_blocked':
+            return self.unready('continuation_deferred')  # the receipt still waits: the next sweep tries again
         return self.finish(receipt, self.unready('continuation_deferred'))
 
     def deferred_continue_due(self, receipt):
@@ -1628,19 +1635,38 @@ class SelfRestart:
             return self.input_empty() and send()
 
     def type_now(self, text, key, once_for):
-        if text.startswith('/'):
-            return self.enter_command(text)
+        """Type text with a mark for the prompt hook: a slash command as enter_command() does, other text with Enter
+        in one request. False when it did not go in, or when the hook kept it from the model with keys the user typed
+        meanwhile (input_blocked); the once-per-stop record key then holds what it held before."""
         typed = self.state.load_record(key) if key else {}
+        with typing_into(self.state.root, session_key(self.session_id), self.session_id, text) as verdict:
+            if text.startswith('/'):
+                sent = self.enter_command(text)
+            else:
+                if key:
+                    # A terminal submission may succeed before its reply or transcript is visible.
+                    self.state.save(key, {'entry': once_for})
+                try:
+                    self.terminal.submit(self.pane, text)
+                except TerminalUnavailable:
+                    if key:
+                        self.state.save(key, typed)
+                    raise
+                sent = True
+            blocked = sent and self.blocked(verdict)
+        if not blocked:
+            return sent
         if key:
-            # A terminal submission may succeed before its reply or transcript is visible.
-            self.state.save(key, {'entry': once_for})
-        try:
-            self.terminal.submit(self.pane, text)
-        except TerminalUnavailable:
-            if key:
-                self.state.save(key, typed)
-            raise
-        return True
+            self.state.save(key, typed)
+        self.last_failure = 'input_blocked'
+        return False
+
+    def blocked(self, verdict):
+        """True once the prompt hook blocks the input verdict() tells of, which it gets HOOK_SECONDS to pass or block."""
+        deadline = self.monotonic() + HOOK_SECONDS
+        while (seen := verdict()) is None and self.monotonic() < deadline:
+            self.sleep(DRAW_STEP_SECONDS)
+        return seen == 'blocked'
 
     def enter_command(self, command):
         """Type a slash command without Enter, then press Enter only when the input box shows exactly the
