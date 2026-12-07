@@ -20,7 +20,7 @@
 - `poll_seconds(usage)`: 다음 사용량 조회까지의 초. 전환기는 `poll_interval(policy, usage)`로 물어 `LONGEST_POLL_SECONDS`(540초)를 넘지 않게 한다. 작업 대시보드가 상태 파일을 믿는 10분과 Claude 재시작 도우미가 전환을 기다리는 15분보다 짧아야 하기 때문이다.
 - `settled(order, active, readings, now)`: 한도가 초기화되기 전에는 어떤 조회도 `choose`의 답을 바꿀 수 없는지. 참이면 두 전환기는 `LONGEST_POLL_SECONDS`를 기다리고 한도가 초기화될 때마다 따로 깬다. `readings`에는 지금 계정이 아닌 계정의 지난 조회가 들 수 있다. 한도의 사용량은 초기화될 때까지 늘기만 하기 때문이다. 내장 규칙은 지금 계정이 확인된 조회로 기준 이상이고 다른 계정이 모두 넘겨받을 수 없는 선에 닿았을 때 참이다. 그 선은 `priority`가 100%이고(그 아래면 막힌 지금 계정을 넘겨받을 수 있다) `strict-priority`가 기준이다. Claude 서비스는 재로그인을 기다리는 계정을 빼고 묻는다. 계정 고정이 확인된 주기(`account_pinned`)에는 묻지 않고 가장 긴 간격을 쓴다.
 
-두 내장 규칙은 `Window.binding`이 거짓인 창을 보지 않는다(`Usage.binding_windows`). 그런 창은 상태 파일에만 남는다. Claude 서비스는 기본 모델이 아닌 모델의 전용 주간 한도를 거짓으로 두고([Claude 전환기 README](../README.md) 「규칙」), Codex 감독은 모든 창을 판단에 넣는다.
+두 내장 규칙은 `Window.binding`이 거짓인 창을 보지 않는다(`Usage.binding_windows`). 그런 창도 상태 파일에는 남는다. Claude 서비스는 기본 모델이 아닌 모델의 전용 주간 한도를 거짓으로 두고([Claude 전환기 README](../README.md) 「규칙」), Codex 감독은 모든 창을 판단에 넣는다.
 
 두 내장 규칙은 지금 두 전환기의 규칙을 그대로 옮긴 것이다. 조회 간격 계단은 같다. 기준까지 30%p 이상 남으면 540초, 15%p 이상 300초, 5%p 이상 120초, 그보다 가깝거나 사용량이 없으면 가장 짧은 간격이다(`POLL_TIERS`).
 

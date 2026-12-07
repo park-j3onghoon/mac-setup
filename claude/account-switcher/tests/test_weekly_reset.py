@@ -8,7 +8,7 @@ from storage import write_json
 from switchcore.quota import Usage, Window
 
 
-# 사용량 API의 limits가 Fable 전용 주간 한도에 붙이는 scope(runtime.json, 2026-12-07)
+# The scope the usage API's limits list gives the Fable-only weekly limit (runtime.json, 2026-12-07).
 FABLE = json.dumps({'model': {'display_name': 'Fable', 'id': None}, 'surface': None}, sort_keys=True)
 
 
@@ -55,10 +55,10 @@ class WeeklyResetTests(unittest.TestCase):
 
     def test_saved_reading_keeps_which_windows_bind(self):
         """판단에서 뺀 Fable 전용 한도도 runtime.json에 binding false로 남고, 다음 조회 간격은 판단에 넣는 한도로 정한다.
-        주간 86%는 기준 95%까지 9%p라 120초이고, Fable 100%까지 넣으면 60초다."""
+        주간 86%는 기준 95%까지 9%p라 120초다. Fable 100%까지 넣으면 60초이고, 10초 뒤 Fable 초기화에 맞춰 깨면 12초다."""
         self.readings['token-personal'] = [Window('five_hour', 0, NOW + 500),
                                            Window('seven_day', 86, NOW + 4000),
-                                           Window(FABLE, 100, NOW + 4000)]
+                                           Window(FABLE, 100, NOW + 10)]
         self.readings['token-work'] = [Window('seven_day', 2, NOW + 8000), Window(FABLE, 0, NOW + 8000)]
         write_json(Path(self.app.config['config_home']) / 'settings.json', {'model': 'opus'})
 
@@ -68,6 +68,14 @@ class WeeklyResetTests(unittest.TestCase):
         self.assertEqual([(w['name'], w['binding']) for w in windows],
                          [('five_hour', True), ('seven_day', True), (FABLE, False)])
         self.assertEqual(self.app.next_delay(NOW), 120)
+
+    def test_unreadable_settings_end_the_cycle_without_a_decision(self):
+        """settings.json을 JSON으로 읽지 못하면 기본 모델이 없다고 보지 않고 그 주기를 ValueError로 끝낸다. 서비스는
+        이 오류를 받아 60초 뒤 다시 조회하므로, 한 주기만 판단이 바뀌어 계정이 오갔다가 돌아오는 일이 없다."""
+        (Path(self.app.config['config_home']) / 'settings.json').write_text('{', encoding='utf-8')
+
+        with self.assertRaises(ValueError):
+            self.app.tick(apply=True, now=NOW)
 
     def test_unknown_weekly_deadline_holds_current_account(self):
         for incomplete in ([], [Window('seven_day', 10, None)], [Window('seven_day', 10, NOW - 1)]):

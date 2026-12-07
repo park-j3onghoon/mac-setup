@@ -36,5 +36,5 @@ class Usage:
 
     @property
     def binding_windows(self):
-        """The windows the rules decide on; a window with binding False is only recorded."""
+        """The windows the rules decide on: all but those with binding False."""
         return tuple(w for w in self.windows if w.binding)

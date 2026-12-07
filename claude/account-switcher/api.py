@@ -96,8 +96,8 @@ def parse_usage(data, now):
             raise SchemaChanged('usage schema')
         windows.append(Window(name, window['utilization'], epoch(window.get('resets_at')),
                               window.get('locked_reason') not in (None, '')))
-    # Legacy model limits and the newer scoped weekly windows are both binding, and so is a
-    # seven_day_* limit this code does not know yet (seven_day_breakdown holds no utilization).
+    # Every legacy model limit, scoped weekly limit and seven_day_* limit this code does not know yet
+    # becomes a window (seven_day_breakdown holds no utilization).
     newer = [name for name in data if name.startswith('seven_day_') and name not in MODEL_LIMITS]
     for name in (*MODEL_LIMITS, *newer):
         window = data.get(name)
@@ -148,13 +148,15 @@ def reported(limit, key):
 def window_model(name):
     """The model (model_family) a weekly limit on that one model applies to, such as seven_day_opus or a
     weekly_scoped limit whose scope names only a model; None for any other window."""
-    if not name.startswith('{'):
+    if name in MODEL_LIMITS:
         return model_family(name.removeprefix('seven_day_'))
+    if not name.startswith('{'):
+        return None
     scope = json.loads(name)
     model = scope.pop('model', None)
     if not isinstance(model, dict) or any(value is not None for value in scope.values()):
         return None
-    return model_family(model.get('id')) or model_family(model.get('display_name'))
+    return model_family(model.get('id') or model.get('display_name'))
 
 
 def model_family(model):
@@ -162,8 +164,10 @@ def model_family(model):
     anything else."""
     if not isinstance(model, str):
         return None
-    family = model.lower().split('[')[0].removeprefix('claude-').split('-')[0]
-    return family if family in MODEL_FAMILIES else None
+    name = model.lower().split('[')[0]
+    if name.startswith('claude-'):
+        name = name.split('-')[1]
+    return name if name in MODEL_FAMILIES else None
 
 
 def unrecognized_windows(usage):

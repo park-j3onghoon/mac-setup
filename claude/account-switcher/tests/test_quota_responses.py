@@ -42,25 +42,31 @@ class MetadataRegressionTests(unittest.TestCase):
 
     def test_only_a_limit_on_one_model_names_its_model(self):
         """옛 seven_day_opus와 scope에 모델만 있는 weekly_scoped 한도만 그 모델 이름을 낸다. 전체 한도, surface 한도,
-        다른 kind의 한도와 형식을 모르는 표시 이름은 None이라 기본 모델과 관계없이 판단에 든다."""
+        다른 kind의 한도, 이름을 모르는 seven_day_* 한도와 형식을 모르는 id나 표시 이름은 None이라 기본 모델과
+        관계없이 판단에 든다(Fable-Lite는 Fable이 아니다)."""
         response = {'five_hour': {'utilization': 1}, 'seven_day': {'utilization': 2},
                     'seven_day_opus': {'utilization': 3}, 'seven_day_oauth_apps': {'utilization': 4},
+                    'seven_day_haiku': {'utilization': 9},
                     'limits': [
                         {'kind': 'weekly_scoped', 'percent': 100,
                          'scope': {'model': {'display_name': 'Fable', 'id': None}, 'surface': None}},
                         {'kind': 'weekly_scoped', 'percent': 5,
                          'scope': {'model': {'display_name': 'Sonnet', 'id': 'claude-sonnet-5-5'}}},
+                        {'kind': 'weekly_scoped', 'percent': 10,
+                         'scope': {'model': {'display_name': 'Sonnet', 'id': 'claude-3-5-sonnet-20241022'}}},
                         {'kind': 'weekly_scoped', 'percent': 6,
                          'scope': {'model': {'display_name': 'Haiku', 'id': None}, 'surface': 'claude_code'}},
                         {'kind': 'weekly_scoped', 'percent': 7,
                          'scope': {'model': {'display_name': 'Opus 5.5'}}},
+                        {'kind': 'weekly_scoped', 'percent': 11,
+                         'scope': {'model': {'display_name': 'Fable-Lite', 'id': None}}},
                         {'kind': 'monthly_scoped', 'percent': 8,
                          'scope': {'model': {'display_name': 'Fable'}}}]}
 
         reading = parse_usage(response, 1000)
 
         self.assertEqual([window_model(w.name) for w in reading.windows],
-                         [None, None, 'opus', None, 'fable', 'sonnet', None, None, None])
+                         [None, None, 'opus', None, None, 'fable', 'sonnet', None, None, None, None, None])
 
     def test_a_model_setting_names_a_model_only_when_it_picks_one(self):
         """기본 모델 설정은 별칭, [1m] 별칭, 모델 ID일 때만 모델 이름이 된다. 계정이나 모드로 모델을 고르는
