@@ -36,9 +36,10 @@ if TYPE_CHECKING:
             command typed before once the input box shows it. TerminalUnavailable when the terminal refused
             the key; another OSError when it may have taken it unconfirmed."""
 
-        def type_keys(self, pane: str, keys: str) -> None:
+        def type_keys(self, pane: str, keys: str) -> bool:
             """Send keys as typed, control characters included and without bracketed paste, in one
             request: a shell's line editor reads them, and Claude Code's input box takes a slash command
-            or backspaces without Enter. TerminalUnavailable when the terminal refused them; another OSError
-            when it may have taken them unconfirmed. Only code constants and a session's own quoted command
-            line go in."""
+            or backspaces without Enter. True when the terminal holds them until the pane's program starts,
+            to send them then in order with keys sent after them; False when they went to it now.
+            TerminalUnavailable when the terminal refused them; another OSError when it may have taken them
+            unconfirmed. Only code constants and a session's own quoted command line go in."""

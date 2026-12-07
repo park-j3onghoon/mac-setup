@@ -13,6 +13,7 @@ import base
 from idle import WAKE_RETRY_SECONDS, ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 from runtime import Runtime
+from unix_ws import wait_ready
 
 
 # 계정 전환과 무관한 시험의 중계기가 보는 전환 표시. 이 경로에는 파일이 생기지 않는다.
@@ -469,28 +470,118 @@ class ProxyTest(unittest.TestCase):
         proxy = Proxy(client, server, 900, NO_SWITCH)
         busy, finish = threading.Event(), threading.Event()
 
-        def check_terminal_slowly():
+        def wait_slowly(objects, timeout=None):
             busy.set()
-            return finish.wait(5)
+            finish.wait(5)
+            return wait_ready(objects, timeout=timeout)
 
-        worker = threading.Thread(target=proxy.run, args=(check_terminal_slowly,), daemon=True)
+        with patch('idle.wait_ready', side_effect=wait_slowly):
+            worker = threading.Thread(target=proxy.run, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(busy.wait(2))
+                request = b'{"id":1,"method":"thread/read","params":{"threadId":"thread"}}'
+                reply = b'{"id":1,"result":{}}'
+
+                client.incoming.put(request)
+                forwarded = server.outgoing.get(timeout=2)
+                server.incoming.put(reply)
+                answered = client.outgoing.get(timeout=2)
+
+                self.assertEqual((forwarded, answered), (request, reply))
+            finally:
+                finish.set()
+                proxy.close()
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+
+    def test_main_loop_sleeps_until_its_next_scheduled_check(self):
+        """쉬는 터미널의 중계기는 다음 쉼 판정 시각까지 주 루프를 깨우지 않는다(12-01 점검 P-072)."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900, NO_SWITCH)
+        proxy.initialized = True
+        proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, time.monotonic())
+        with patch.object(proxy, 'inspect_idle', wraps=proxy.inspect_idle) as inspect:
+            worker = threading.Thread(target=proxy.run, daemon=True)
+            worker.start()
+            try:
+                threading.Event().wait(1.3)
+
+                self.assertEqual(inspect.call_count, 0)
+            finally:
+                proxy.close()
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+
+    def test_idle_check_starts_as_soon_as_the_thread_has_rested(self):
+        """대화가 쉼 기준 시간을 채우면 1초 단위 점검을 기다리지 않고 그 시각에 쉼 판정을 시작한다."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, .3, NO_SWITCH)
+        proxy.initialized = True
+        rested = time.monotonic()
+        proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, rested)
+        worker = threading.Thread(target=proxy.run, daemon=True)
         worker.start()
         try:
-            self.assertTrue(busy.wait(2))
-            request = b'{"id":1,"method":"thread/read","params":{"threadId":"thread"}}'
-            reply = b'{"id":1,"result":{}}'
+            query = json.loads(server.outgoing.get(timeout=.8))
 
-            client.incoming.put(request)
-            forwarded = server.outgoing.get(timeout=2)
-            server.incoming.put(reply)
-            answered = client.outgoing.get(timeout=2)
-
-            self.assertEqual((forwarded, answered), (request, reply))
+            self.assertEqual(query['method'], 'thread/read')
+            self.assertGreaterEqual(time.monotonic() - rested, .3)
         finally:
-            finish.set()
             proxy.close()
             worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
+
+    def test_input_held_during_an_unsubscribe_is_sent_once_the_reply_arrives(self):
+        """유휴 반환(thread/unsubscribe) 응답을 기다리는 동안 들어온 입력은 응답이 오면 주 루프가 바로 대화를 다시 열어
+        보낸다. 정해진 점검이 없어 잠든 주 루프를 그 응답이 깨워야 한다."""
+        proxy, client, server, unsubscribe = self.run_until_unsubscribe()
+        client.incoming.put(b'{"id":7,"method":"turn/start","params":{"threadId":"thread"}}')
+        self.wait_until(lambda: 'thread' in proxy.unsubscribe_waiters)
+
+        server.incoming.put(json.dumps({'id': unsubscribe['id'], 'result': {}}).encode())
+        resume = json.loads(server.outgoing.get(timeout=.5))
+
+        self.assertEqual((resume['method'], resume['params']['threadId']), ('thread/resume', 'thread'))
+
+    def test_input_held_during_an_uncertain_unsubscribe_is_sent_once_the_late_reply_arrives(self):
+        """30초 안에 답이 없어 결과를 모르는 유휴 반환의 늦은 응답도 잠든 주 루프를 깨워 붙잡은 입력을 보낸다."""
+        proxy, client, server, unsubscribe = self.run_until_unsubscribe()
+        with proxy.state_lock:
+            proxy.check_deadline = 0
+        proxy.request_maintenance()
+        self.wait_until(lambda: unsubscribe['id'] in proxy.uncertain_unsubscribes)
+        client.incoming.put(b'{"id":7,"method":"turn/start","params":{"threadId":"thread"}}')
+        self.wait_until(lambda: 'thread' in proxy.unsubscribe_waiters)
+
+        server.incoming.put(json.dumps({'id': unsubscribe['id'], 'result': {}}).encode())
+        resume = json.loads(server.outgoing.get(timeout=.5))
+
+        self.assertEqual((resume['method'], resume['params']['threadId']), ('thread/resume', 'thread'))
+
+    def run_until_unsubscribe(self):
+        """실제 주 루프로 오래 쉰 대화 하나를 유휴 반환 요청까지 진행하고 그 요청을 돌려준다."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900, NO_SWITCH)
+        proxy.initialized = True
+        proxy.idle.track({'thread': {'id': 'thread', 'ephemeral': False}}, {}, time.monotonic() - 900)
+        worker = threading.Thread(target=proxy.run, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 3)
+        self.addCleanup(proxy.close)
+        answers = Server()
+        while True:
+            request = json.loads(server.outgoing.get(timeout=3))
+            if request['method'] == 'thread/unsubscribe':
+                return proxy, client, server, request
+            result = answers.request(request['method'], request['params'])
+            server.incoming.put(json.dumps({'id': request['id'], 'result': result}).encode())
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 3
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            threading.Event().wait(.01)
 
     def test_forwarding_parses_each_payload_only_once(self):
         """원문 bytes를 보존하며 전달용 메시지를 한 번만 파싱한다."""
@@ -511,6 +602,42 @@ class ProxyTest(unittest.TestCase):
                 proxy.close()
                 worker.join(timeout=3)
                 self.assertFalse(worker.is_alive())
+
+    def test_tutor_invocation_sets_model_and_effort_including_active_collaboration_mode(self):
+        inputs = [
+            [{'type': 'text', 'text': '  $mastery-tutor\n연습'}],
+            [{'type': 'text', 'text': '이어서'}, {'type': 'skill', 'name': 'mastery-tutor', 'path': '/fixture/SKILL.md'}],
+        ]
+        request_id = 41
+        for items in inputs:
+            for mode in (None, {'mode': 'plan', 'settings': {'model': 'before', 'reasoning_effort': 'max',
+                                                             'developer_instructions': 'keep'}}):
+                request_id += 1  # 응답을 받지 않은 요청 ID를 다시 쓰면 중계기가 연결을 끊는다.
+                with self.subTest(items=items, mode=mode):
+                    params = {'threadId': 'thread', 'input': items, 'model': 'before', 'effort': 'max',
+                              'collaborationMode': mode, 'summary': 'concise'}
+                    message = {'id': request_id, 'method': 'turn/start', 'params': params}
+                    self.proxy.receive('client', json.dumps(message).encode())
+                    forwarded = self.server.send.call_args.args[0]
+                    expected = dict(params, model='gpt-6.2-sol', effort='low')
+                    if mode:
+                        expected['collaborationMode'] = {'mode': 'plan', 'settings': {
+                            'model': 'gpt-6.2-sol', 'reasoning_effort': 'low', 'developer_instructions': 'keep'}}
+                    self.assertEqual(json.loads(forwarded), dict(message, params=expected))
+
+    def test_other_prompts_and_manual_model_choices_pass_through_unchanged(self):
+        for request_id, item in enumerate(({'type': 'text', 'text': '답은 70%예요.'},
+                                           {'type': 'text', 'text': 'explain $mastery-tutor'},
+                                           {'type': 'text', 'text': '$mastery-tutor-other'},
+                                           {'type': 'skill', 'name': 'other', 'path': '/fixture/SKILL.md'}), 42):
+            with self.subTest(item=item):
+                raw = json.dumps({'id': request_id, 'method': 'turn/start', 'params': {
+                    'threadId': 'other', 'model': 'chosen', 'effort': 'medium', 'input': [item]}}).encode()
+                self.proxy.receive('client', raw)
+                self.assertEqual(self.server.send.call_args.args[0], raw)
+        raw = b'{"id":46,"method":"thread/settings/update","params":{"threadId":"thread","model":"chosen"}}'
+        self.proxy.receive('client', raw)
+        self.assertEqual(self.server.send.call_args.args[0], raw)
 
     def test_routing_keeps_resume_configuration_and_blocks_dynamic_tools(self):
         """본문을 queue에서 제외해도 resume 설정과 복원 불가능한 동적 도구 표시는 유지한다."""

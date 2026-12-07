@@ -7,6 +7,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -40,6 +41,8 @@ RECENT_READING_SECONDS = 10
 SWITCH_SETTLE_SECONDS = .2
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
+# 터미널은 `codex --remote unix://<중계기나 공유 서버 주소>`로 붙는다(account_launch.launch_automatic).
+REMOTE_ENDPOINT = re.compile(r'\s--remote[= ]unix://(\S+)')
 
 
 class CleanupBudgetReached(Exception):
@@ -300,6 +303,38 @@ def newest_turn(client, thread_id):
     return turns[0] if turns else None
 
 
+def read_held_threads(shared_socket):
+    """살아 있는 터미널들의 중계기가 붙잡았다고 알린 대화 ID를 모은다.
+
+    중계기 없이 공유 서버에 바로 붙은 터미널과 붙잡은 대화를 알리지 않는 중계기(held_threads를 적기 전 코드, 상태
+    파일을 잃은 중계기)가 있으면 어느 대화가 터미널 없는지 몰라 UsageUnavailable을 낸다.
+    """
+    found = subprocess.run(['/usr/bin/pgrep', '-U', str(os.getuid()), '-x', 'codex'],
+                           capture_output=True, text=True, timeout=5)
+    if found.returncode == 1:
+        return set()
+    found.check_returncode()
+    rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()), '-o', 'pid=,command='],
+                          capture_output=True, text=True, timeout=5)
+    # pgrep 뒤에 그 codex가 모두 끝났을 때도 macOS ps는 1로 끝난다(12-03 실측). 그 확인은 다음으로 미룬다.
+    rows.check_returncode()
+    held = set()
+    for row in rows.stdout.splitlines():
+        pid, command = row.split(None, 1)
+        match = REMOTE_ENDPOINT.search(command)
+        if not match:
+            continue
+        endpoint = Path(match[1])
+        if endpoint == shared_socket:
+            raise UsageUnavailable(f'A terminal is connected to the shared server without a relay: pid={pid}')
+        if endpoint.name == 'tui.sock' and endpoint.parent.name.startswith('codex-idle-'):
+            threads = load(endpoint.with_suffix('.json')).get('held_threads')
+            if not isinstance(threads, list):
+                raise UsageUnavailable(f'A terminal relay does not report its conversations: pid={pid}')
+            held.update(threads)
+    return held
+
+
 class Runtime:
     def __init__(self, profiles, home=RUNTIME, binary=BINARY, policy=DEFAULT_POLICY,
                  server_config=DEFAULT_SETTINGS.server_config):
@@ -337,6 +372,8 @@ class Runtime:
         self.before_drain = None
         self.drain_errors = {}
         self.interrupted_turns = {}
+        self.detached_errors = {}
+        self.detached_interrupts = {}
         self.initial_threshold_account = None
         self.continuation_future = None
         self.continuation_ids = deque()
@@ -663,11 +700,7 @@ class Runtime:
         app-server/src/lib.rs ShutdownState::update, turn_admission.rs begin_drain (0.170.0).
         그래서 interrupt를 보낸 뒤에는 그 대화들만 다시 보고, 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다.
         """
-        if self.client.closed:
-            self.observe_account()
-        if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
-            raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
-        interrupted = []
+        self.verify_own_server()
         self.drain_errors = {}
         if self.interrupted_turns:
             threads = []
@@ -679,26 +712,76 @@ class Runtime:
                     self.drain_errors[thread_id] = type(error).__name__
         else:
             threads = loaded_threads(self.client, errors=self.drain_errors)
+        return self.interrupt_turns(threads, self.interrupted_turns, self.drain_errors)
+
+    def interrupt_detached_turns(self):
+        """어느 터미널도 붙잡지 않은 대화의 실행 중인 턴(터미널 없는 턴)에 turn/interrupt를 보내고
+        [[대화 ID, 턴 ID], ...]를 돌려준다.
+
+        하위 대화는 자신이나 조상 하나를 터미널이 붙잡았으면 붙은 것으로 본다. 터미널 목록은 서버의 대화를 다 읽은 뒤에
+        읽는다. 그사이 터미널이 연 대화는 붙잡은 것으로 보인다.
+        """
+        self.verify_own_server()
+        self.detached_errors = {}
+        threads = list(loaded_threads(self.client, errors=self.detached_errors))
+        held = read_held_threads(self.socket)
+        parents = {thread_id: thread.get('parentThreadId') for thread_id, thread in threads}
+        detached = []
+        for thread_id, thread in threads:
+            try:
+                if not quiet(thread) and not self.is_held(thread_id, parents, held):
+                    detached.append((thread_id, thread))
+            except (UsageUnavailable, OSError) as error:
+                self.detached_errors[thread_id] = type(error).__name__
+        return self.interrupt_turns(detached, self.detached_interrupts, self.detached_errors)
+
+    def is_held(self, thread_id, parents, held):
+        """대화나 그 조상 하나를 터미널이 붙잡았으면 참이다. parents에 없는 조상(서버가 내린 대화)은 서버에서 읽는다."""
+        seen = set()
+        while thread_id is not None and thread_id not in held:
+            if thread_id in seen:
+                raise UsageUnavailable(f'Conversation ancestry loops: id={thread_id}')
+            seen.add(thread_id)
+            if thread_id in parents:
+                thread_id = parents[thread_id]
+            else:
+                thread_id = self.client.request('thread/read', {
+                    'threadId': thread_id, 'includeTurns': False})['thread'].get('parentThreadId')
+        return thread_id is not None
+
+    def verify_own_server(self):
+        if self.client.closed:
+            self.observe_account()
+        if peer_process(self.client.websocket.socket) != (self.pid, self.pid_start):
+            raise UsageUnavailable("The shared socket no longer belongs to the recorded runtime")
+
+    def interrupt_turns(self, threads, sent, errors):
+        """(대화 ID, 대화) 가운데 최신 턴이 실행 중인 대화에 turn/interrupt를 보내고 [[대화 ID, 턴 ID], ...]를 돌려준다.
+
+        sent는 대화마다 interrupt를 보낸 턴 ID다. 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다. 대화 하나의 실패는
+        errors에 남기고 다음 대화를 본다.
+        """
+        interrupted = []
         for thread_id, thread in threads:
             try:
                 if not isinstance(thread, dict) or not isinstance(thread.get('status'), dict):
                     raise UsageUnavailable('Invalid thread status')
                 if quiet(thread):
-                    self.interrupted_turns.pop(thread_id, None)
+                    sent.pop(thread_id, None)
                     continue
                 turn = newest_turn(self.client, thread_id)
                 if turn and (not isinstance(turn, dict) or not turn.get('status') or not turn.get('id')):
                     raise UsageUnavailable('Invalid turn status')
                 if not turn or turn["status"] != "inProgress":
-                    self.interrupted_turns.pop(thread_id, None)
+                    sent.pop(thread_id, None)
                     continue
-                if self.interrupted_turns.get(thread_id) == turn["id"]:
+                if sent.get(thread_id) == turn["id"]:
                     continue
                 self.client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]})
-                self.interrupted_turns[thread_id] = turn["id"]
+                sent[thread_id] = turn["id"]
             except (UsageUnavailable, OSError) as error:
                 if not getattr(error, 'no_active_turn', False):
-                    self.drain_errors[thread_id] = type(error).__name__
+                    errors[thread_id] = type(error).__name__
                 continue
             interrupted.append([thread_id, turn["id"]])
         return interrupted

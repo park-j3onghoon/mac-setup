@@ -5,9 +5,10 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import math
+from pathlib import Path
 import time
 
-from api import ApiError, BackoffWait, unrecognized_windows
+from api import ApiError, BackoffWait, model_family, unrecognized_windows, window_model
 from compatibility import (CompatibilityStepFailed, IncompatibleLayout, binary_identity,
                            check as check_compatibility)
 from macos import KeychainError, SavedCredentialError, system_awake
@@ -120,7 +121,8 @@ def saved_usage(value):
     if not value:
         return None
     return Usage(value.get('checked_at', 0), tuple(
-        Window(w.get('name', ''), w.get('percent'), w.get('resets_at'), w.get('blocked', False))
+        Window(w.get('name', ''), w.get('percent'), w.get('resets_at'), w.get('blocked', False),
+               w.get('binding', True))
         for w in value.get('windows', [])))
 
 
@@ -212,10 +214,15 @@ class Switcher:
         return min(LONGEST_POLL_SECONDS, self.config['poll_seconds'] * 2 ** streak)
 
     def read_usage(self, email, oauth, clock):
-        """A reading dated when its answer arrived, so a sleep during the request does not age it."""
+        """A reading dated when its answer arrived, so a sleep during the request does not age it. A limit on
+        one model binds only while Claude Code's default model is that model or names no single model."""
+        settings = Path(self.config['config_home']) / 'settings.json'
+        default = model_family(read_json(settings).get('model')) if settings.is_file() else None
         started = clock()
         reading = self.request_metadata(email, 'usage', started, self.api.usage, oauth, started)
-        return replace(reading, checked_at=clock())
+        windows = tuple(replace(w, binding=default is None or window_model(w.name) in (None, default))
+                        for w in reading.windows)
+        return replace(reading, checked_at=clock(), windows=windows)
 
     def ownership_record(self, bundle):
         account = bundle['account']
@@ -891,16 +898,15 @@ class Switcher:
         if (runtime.get('target') and runtime['target'] != runtime.get('active')
                 and runtime.get('settle_until', 0) > now):
             wake = min(wake, runtime['settle_until'])
-        # A reset no cycle has sampled since calls for one early lookup; an account that stays unreadable
-        # (stale) after that waits the ordinary interval.
+        # A reset of a window the rules check that no cycle has sampled since calls for one early lookup; an
+        # account that stays unreadable (stale) after that waits the ordinary interval.
         sampled_at = runtime.get('sampled_at', runtime.get('observed_at', 0))
-        for usage in runtime.get('usage', {}).values():
-            for window in usage.get('windows', []):
-                reset = window.get('resets_at')
+        for usage in map(saved_usage, runtime.get('usage', {}).values()):
+            for window in usage.binding_windows:
+                reset = window.resets_at
                 if isinstance(reset, (int, float)) and reset > now:
                     wake = min(wake, reset + 2)
-                elif (isinstance(reset, (int, float)) and usage.get('checked_at', reset) <= reset
-                      and sampled_at <= reset):
+                elif isinstance(reset, (int, float)) and usage.checked_at <= reset and sampled_at <= reset:
                     wake = min(wake, now + self.config['poll_seconds'])
         limits = self.state.load('api_backoff')
         deadlines = [backoff_deadline(limits.get(key, {}), 'usage', now) for key in self.accounts]

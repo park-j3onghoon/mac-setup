@@ -49,7 +49,7 @@ def poll_interval(policy: SwitchPolicy, usage: Usage | None) -> float:
 
 
 class PriorityPolicy:
-    """The first account a fresh reading shows below the threshold on every window.
+    """The first account a fresh reading shows below the threshold on every binding window.
 
     Without a verified reading of the first account the active account stays: the Claude usage
     endpoint answers HTTP 429 to about half the lookups, and reading that as a reached limit
@@ -99,15 +99,15 @@ class PriorityPolicy:
         return self.below(usage, now, self.threshold)
 
     def below(self, usage, now, limit):
-        """A verified reading under `limit` percent on every window, none locked or past its reset."""
+        """A verified reading under `limit` percent on every binding window, none locked or past its reset."""
         return self.verified(usage, now) and all(
             w.percent < limit and not w.blocked and (w.resets_at is None or w.resets_at > now)
-            for w in usage.windows)
+            for w in usage.binding_windows)
 
     def reached(self, usage, now, limit):
-        """A window not yet reset is locked or at `limit` percent."""
+        """A binding window not yet reset is locked or at `limit` percent."""
         return any((w.blocked or (w.percent is not None and w.percent >= limit))
-                   and (w.resets_at is None or w.resets_at > now) for w in usage.windows)
+                   and (w.resets_at is None or w.resets_at > now) for w in usage.binding_windows)
 
     def recent(self, usage, now):
         return 0 <= now - usage.checked_at <= self.max_age
@@ -116,9 +116,9 @@ class PriorityPolicy:
         return _tiered_poll_seconds(usage, self.threshold, self.shortest_poll)
 
     def verified(self, usage, now):
-        """A reading from the last max_age seconds that reports every window's percentage."""
-        return (bool(usage.windows) and self.recent(usage, now)
-                and all(w.percent is not None for w in usage.windows))
+        """A reading from the last max_age seconds that reports every binding window's percentage."""
+        windows = usage.binding_windows
+        return bool(windows) and self.recent(usage, now) and all(w.percent is not None for w in windows)
 
 
 class StrictPriorityPolicy(PriorityPolicy):
@@ -133,7 +133,7 @@ class StrictPriorityPolicy(PriorityPolicy):
         for name in order:
             reading = readings.get(name)
             if (reading is None or not self.verified(reading, now)
-                    or any(w.resets_at is not None and w.resets_at <= now for w in reading.windows)):
+                    or any(w.resets_at is not None and w.resets_at <= now for w in reading.binding_windows)):
                 return Decision(None, 'unverified')
             if self.available(reading, now):
                 return Decision(name, 'available')
@@ -145,8 +145,9 @@ class StrictPriorityPolicy(PriorityPolicy):
 
 
 def _tiered_poll_seconds(usage, threshold, shortest):
-    """Look up usage less often the further the highest window is from the threshold."""
-    percents = [w.percent for w in usage.windows if w.percent is not None] if usage is not None else []
+    """Look up usage less often the further the highest binding window is from the threshold."""
+    windows = usage.binding_windows if usage is not None else ()
+    percents = [w.percent for w in windows if w.percent is not None]
     if not percents:
         return shortest
     headroom = threshold - max(percents)

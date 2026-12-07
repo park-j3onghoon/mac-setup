@@ -20,6 +20,8 @@
 - `poll_seconds(usage)`: 다음 사용량 조회까지의 초. 전환기는 `poll_interval(policy, usage)`로 물어 `LONGEST_POLL_SECONDS`(540초)를 넘지 않게 한다. 작업 대시보드가 상태 파일을 믿는 10분과 Claude 재시작 도우미가 전환을 기다리는 15분보다 짧아야 하기 때문이다.
 - `settled(order, active, readings, now)`: 한도가 초기화되기 전에는 어떤 조회도 `choose`의 답을 바꿀 수 없는지. 참이면 두 전환기는 `LONGEST_POLL_SECONDS`를 기다리고 한도가 초기화될 때마다 따로 깬다. `readings`에는 지금 계정이 아닌 계정의 지난 조회가 들 수 있다. 한도의 사용량은 초기화될 때까지 늘기만 하기 때문이다. 내장 규칙은 지금 계정이 확인된 조회로 기준 이상이고 다른 계정이 모두 넘겨받을 수 없는 선에 닿았을 때 참이다. 그 선은 `priority`가 100%이고(그 아래면 막힌 지금 계정을 넘겨받을 수 있다) `strict-priority`가 기준이다. Claude 서비스는 재로그인을 기다리는 계정을 빼고 묻는다. 계정 고정이 확인된 주기(`account_pinned`)에는 묻지 않고 가장 긴 간격을 쓴다.
 
+두 내장 규칙은 `Window.binding`이 거짓인 창을 보지 않는다(`Usage.binding_windows`). 그런 창도 상태 파일에는 남는다. Claude 서비스는 기본 모델이 아닌 모델의 전용 주간 한도를 거짓으로 두고([Claude 전환기 README](../README.md) 「규칙」), Codex 감독은 모든 창을 판단에 넣는다.
+
 두 내장 규칙은 지금 두 전환기의 규칙을 그대로 옮긴 것이다. 조회 간격 계단은 같다. 기준까지 30%p 이상 남으면 540초, 15%p 이상 300초, 5%p 이상 120초, 그보다 가깝거나 사용량이 없으면 가장 짧은 간격이다(`POLL_TIERS`).
 
 | 경우 | `priority` | `strict-priority` |
@@ -34,11 +36,11 @@
 
 - `pane_in(environment)`: 그 환경 변수를 가진 프로세스가 떠 있는 창. 이 터미널 밖이면 None이다. 훅은 자기 환경으로, 멈춘 세션 찾기는 다른 Claude 프로세스의 환경으로 부른다.
 - `read_screen(pane, lines)`: 창의 마지막 줄들. 지금 못 읽으면 `TerminalUnavailable`을 낸다. 도우미는 기다리는 동안에는 이것을 「아직 준비 안 됨」으로 보고 다시 본다.
-- `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
-- `press_enter(pane)`: Enter만 누른다. 도우미는 `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때만 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
-- `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때 쓴다. 도우미는 `/exit` 뒤 zsh에 다시 띄울 명령을 넣을 때와 `/exit`가 띄운 백그라운드 작업 선택창을 Esc로 닫을 때 쓴다. 명령 앞에는 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 키를 받지 않으면 `OSError`다.
+- `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 도우미는 이어하기 지시 같은 글에만 쓴다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
+- `press_enter(pane)`: Enter만 누른다. 도우미는 `type_keys`로 넣은 슬래시 명령이 입력창에 정확히 그려졌을 때 보내거나, `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
+- `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때와 Claude Code 입력창에 Enter 없이 슬래시 명령이나 Backspace를 넣을 때 쓴다. 도우미는 `/restart`, `/exit`와 그 명령을 거두는 Backspace(0x7f), `/exit` 뒤 zsh에 다시 띄울 명령, 백그라운드 작업 선택창을 닫는 Esc, plugin 복구 단축키(Ctrl+Q)를 넣는다. zsh에 넣는 명령 앞에는 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 그 창의 프로그램이 시작할 때까지 키를 쌓아 두었다가 뒤에 넣은 키와 함께 순서대로 보내면 True, 바로 보냈으면 False를 돌려준다(cmux 0.64.22의 `queued`). 터미널이 키를 받지 않으면 `OSError`다.
 
-도우미는 입력창이 비었는지 마지막으로 확인한 직후에 `submit`을 부른다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남는다. 넣는 글은 코드 상수(`/restart`, `/exit`, 이어하기 지시)와 셸이 창을 되찾은 뒤 넣는 그 세션 자신의 명령줄(따옴표로 감쌈)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다. 넣는 메서드 셋은 터미널이 요청을 거부해 아무것도 넣지 않았으면 `TerminalUnavailable`을 낸다. 넣었는지 확인하지 못했으면 다른 `OSError`를 낸다. 도우미는 `TerminalUnavailable`만 30초 동안 다시 시도한다.
+도우미는 창마다 하나인 입력 잠금 안에서 입력창이 비었는지 마지막으로 확인한 직후에 넣는다. 확인과 넣기 사이에 사용자가 친 글이 섞일 수 있는 틈만 남고, 그렇게 섞여 모델에 갈 프롬프트는 Claude 전환기의 프롬프트 제출 훅이 막는다([Claude 전환기](../README.md)의 「입력」). 넣는 글은 코드 상수(`/restart`, `/exit`, 이어하기 지시)와 셸이 창을 되찾은 뒤 넣는 그 세션 자신의 명령줄(따옴표로 감쌈)뿐이다. Claude Code 입력창은 `!`로 시작하는 줄을 셸 명령으로 돌리기 때문에, 설정이나 대화 기록에서 온 글은 넣지 않는다. 넣는 메서드 셋은 터미널이 요청을 거부해 아무것도 넣지 않았으면 `TerminalUnavailable`을 낸다. 넣었는지 확인하지 못했으면 다른 `OSError`를 낸다. 도우미는 `TerminalUnavailable`만 30초 동안 다시 시도한다.
 
 ## 로컬 설정
 
@@ -103,7 +105,8 @@ class TmuxTerminal:
         ...  # Enter 하나. 거부되면 TerminalUnavailable, 확인하지 못하면 OSError
 
     def type_keys(self, pane, keys):
-        ...  # 붙여 넣기 표시 없이 친 그대로 한 요청으로. 거부되면 TerminalUnavailable, 확인하지 못하면 OSError
+        ...  # 붙여 넣기 표시 없이 친 그대로 한 요청으로. 바로 보냈으면 False, 창의 프로그램이 시작할 때까지 쌓아 뒀으면 True.
+             # 거부되면 TerminalUnavailable, 확인하지 못하면 OSError
 
 # switchcore/choices.py
 TERMINALS = {'cmux': CmuxTerminal, 'tmux': TmuxTerminal}

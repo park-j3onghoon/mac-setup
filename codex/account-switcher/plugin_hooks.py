@@ -1,8 +1,6 @@
 """Observe versioned plugin hooks on a managed terminal's existing app-server subscription."""
 
-from __future__ import annotations
-
-from dataclasses import dataclass, field
+from collections import namedtuple
 import json
 from pathlib import Path
 import re
@@ -22,23 +20,19 @@ MISSING_EXECUTABLE = re.compile(
     r'|^(?:/[^:\r\n]+/)?zsh:\d+: no such file or directory: (?P<zsh>/[^\r\n]+)', re.MULTILINE)
 
 
-@dataclass(frozen=True)
-class HookCompletion:
-    plugin: str
-    version: str
-    declaration: Path
-    relative_declaration: tuple[str, ...]
-    order: int
-    missing_file: Path | None
+# 중계기가 불러오는 모듈이라 dataclasses 대신 namedtuple과 보통 클래스를 쓴다. dataclasses는 inspect까지 불러와
+# 중계기마다 RSS 1.3MiB를 더 차지한다(12-07 측정, 3.10).
+# missing_file은 사라진 버전 안의 상대 경로이고, 성공한 실행이면 None이다.
+HookCompletion = namedtuple('HookCompletion', 'plugin version declaration relative_declaration order missing_file')
 
 
-@dataclass
 class HookIssue:
-    version: str
-    failed_turn: str
-    files: set[Path] = field(default_factory=set)
-    checking: tuple[str, str] | None = None
-    orders: set[int] = field(default_factory=set)
+    def __init__(self, version, failed_turn, files):
+        self.version = version
+        self.failed_turn = failed_turn
+        self.files = files
+        self.checking = None
+        self.orders = set()
 
 
 class PluginHooks:
