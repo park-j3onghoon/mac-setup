@@ -483,6 +483,40 @@ class ProxyTest(unittest.TestCase):
                 worker.join(timeout=3)
                 self.assertFalse(worker.is_alive())
 
+    def test_tutor_invocation_sets_model_and_effort_including_active_collaboration_mode(self):
+        inputs = [
+            [{'type': 'text', 'text': '  $mastery-tutor\n연습'}],
+            [{'type': 'text', 'text': '이어서'}, {'type': 'skill', 'name': 'mastery-tutor', 'path': '/fixture/SKILL.md'}],
+        ]
+        for items in inputs:
+            for mode in (None, {'mode': 'plan', 'settings': {'model': 'before', 'reasoning_effort': 'max',
+                                                             'developer_instructions': 'keep'}}):
+                with self.subTest(items=items, mode=mode):
+                    params = {'threadId': 'thread', 'input': items, 'model': 'before', 'effort': 'max',
+                              'collaborationMode': mode, 'summary': 'concise'}
+                    message = {'id': 42, 'method': 'turn/start', 'params': params}
+                    self.proxy.receive('client', json.dumps(message).encode())
+                    _, forwarded, _ = self.proxy.events.get_nowait()
+                    expected = dict(params, model='gpt-6.2-sol', effort='low')
+                    if mode:
+                        expected['collaborationMode'] = {'mode': 'plan', 'settings': {
+                            'model': 'gpt-6.2-sol', 'reasoning_effort': 'low', 'developer_instructions': 'keep'}}
+                    self.assertEqual(json.loads(forwarded), dict(message, params=expected))
+
+    def test_other_prompts_and_manual_model_choices_pass_through_unchanged(self):
+        for item in ({'type': 'text', 'text': '답은 70%예요.'},
+                     {'type': 'text', 'text': 'explain $mastery-tutor'},
+                     {'type': 'text', 'text': '$mastery-tutor-other'},
+                     {'type': 'skill', 'name': 'other', 'path': '/fixture/SKILL.md'}):
+            with self.subTest(item=item):
+                raw = json.dumps({'id': 42, 'method': 'turn/start', 'params': {
+                    'threadId': 'other', 'model': 'chosen', 'effort': 'medium', 'input': [item]}}).encode()
+                self.proxy.receive('client', raw)
+                self.assertEqual(self.proxy.events.get_nowait()[1], raw)
+        raw = b'{"id":43,"method":"thread/settings/update","params":{"threadId":"thread","model":"chosen"}}'
+        self.proxy.receive('client', raw)
+        self.assertEqual(self.proxy.events.get_nowait()[1], raw)
+
     def test_routing_keeps_resume_configuration_and_blocks_dynamic_tools(self):
         """본문을 queue에서 제외해도 resume 설정과 복원 불가능한 동적 도구 표시는 유지한다."""
         request = {'id': 10, 'method': 'thread/start', 'params': {
