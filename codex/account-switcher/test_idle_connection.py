@@ -278,6 +278,51 @@ class ProxyConnectionTest(unittest.TestCase):
 
         self.assertEqual((opened_first, after_others, resumed), ("first", "first", "second"))
 
+    def test_status_file_lists_the_conversations_the_relay_holds_and_rewrites_only_when_they_change(self):
+        """감독이 터미널 없는 턴을 가릴 수 있게 중계기는 지금 붙잡은 대화(터미널이 연 대화와 그 하위 대화)를 상태 파일에
+        적고 터미널이 놓은 대화는 뺀다. 아무 대화도 붙잡지 않았을 때도 빈 목록을 적어 목록을 알리지 않는 옛 중계기와
+        구별되게 한다. 목록이 그대로인 일(이미 붙잡은 하위 대화를 다시 열기)에는 파일을 다시 쓰지 않는다."""
+        status = self.endpoint.with_suffix('.json')
+
+        def held():
+            return json.loads(status.read_text())['held_threads']
+
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        before = held()
+        self.exchange(client, server, {"id": 2, "method": "thread/start", "params": {}},
+                      {"thread": {"id": "root", "ephemeral": False, "parentThreadId": None}})
+        started = {"method": "thread/started", "params": {"thread": {
+            "id": "helper", "ephemeral": False, "parentThreadId": "root"}}}
+        server.send(json.dumps(started).encode())
+        self.assertEqual(json.loads(next(client.messages())), started)
+        with_helper = held()
+        written = status.stat()
+        self.exchange(client, server, {"id": 3, "method": "thread/resume", "params": {"threadId": "helper"}},
+                      {"thread": {"id": "helper", "ephemeral": False, "parentThreadId": "root"}})
+        reopened = status.stat()
+        self.exchange(client, server, {"id": 4, "method": "thread/unsubscribe", "params": {"threadId": "helper"}}, {})
+        released = held()
+
+        self.assertEqual((before, with_helper, released), ([], ["helper", "root"], ["root"]))
+        self.assertEqual((reopened.st_ino, reopened.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+
+    def test_status_file_keeps_the_held_conversations_while_the_relay_reconnects(self):
+        """서버 연결이 끊겨 다시 붙는 동안에도 터미널은 대화를 놓지 않았다. 그사이 목록을 비우면 그 대화에서 아직 도는
+        턴이 터미널 없는 턴으로 보인다."""
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+        self.exchange(client, server, {"id": 2, "method": "thread/start", "params": {}},
+                      {"thread": {"id": "root", "ephemeral": False, "parentThreadId": None}})
+        server.close()
+        self.assert_disconnected(client)
+        client, server = self.connect()
+        self.exchange(client, server, {"id": 1, "method": "initialize", "params": {}}, {})
+
+        held = json.loads(self.endpoint.with_suffix('.json').read_text())['held_threads']
+
+        self.assertEqual(held, ["root"])
+
     def test_a_turn_sent_while_the_supervisor_switches_accounts_reaches_the_server_after_the_switch(self):
         """공유 서버 폴더의 감독이 계정을 바꾸는 동안 터미널이 보낸 turn/start는 서버에 가지 않다가 전환이 끝나면 간다."""
         client, server = self.connect()
