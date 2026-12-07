@@ -1159,6 +1159,17 @@ class ReviewBotTest(unittest.TestCase):
         self.run_process.assert_not_called()
 
 
+class ClaudeReviewTest(unittest.TestCase):
+    def test_review_launches_opus_5_5_with_xhigh_effort(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(subprocess, 'run') as run:
+            directory = Path(temp)
+            review_bot.run_claude('review', directory / 'settings.json', directory, 'session')
+
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(command[command.index('--effort') + 1], 'xhigh')
+
+
 class CodexReviewTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -1193,6 +1204,8 @@ class CodexReviewTest(unittest.TestCase):
             self.assertNotIn('CODEX_HOME', options['env'])
             self.assertIn('default_permissions="review-bot"', command)
             self.assertIn('--ignore-user-config', command)
+            self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-astra')
+            self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), zip(command, command[1:]))
             self.assertIn('permissions.review-bot.network.enabled=false', command)
             source = Path(re.search(r', (/.+?/source)는 그 커밋', options['input']).group(1))
             self.assertEqual((source / 'price.py').read_text(), 'rate = 2\n')

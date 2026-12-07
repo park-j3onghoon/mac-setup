@@ -71,7 +71,7 @@ COMMAND_TIMEOUT_SECONDS = 60
 # 처음 보는 큰 레포(앱 13개가 든 모노레포)의 클론과 오래 쉰 클론의 fetch도 끝나게 한다.
 GIT_TIMEOUT_SECONDS = 30 * 60
 REVIEW_TIMEOUT_SECONDS = 90 * 60
-MODEL_ARGS = ('--model', 'opus', '--effort', 'xhigh')
+MODEL_ARGS = ('--model', 'claude-opus-5-5', '--effort', 'xhigh')
 TOOLS = 'Read,Grep,Glob,Edit,Write,Bash,Agent'
 REQUEST_SEARCH = 'is:pr is:open archived:false draft:false user-review-requested:@me'
 REQUEST_HISTORY = '''fragment RequestHistory on PullRequest {
@@ -1179,7 +1179,7 @@ def codex_command(run_dir, source):
     paths = {path.resolve() for path in [run_dir, source, SIMPLE_DESIGN, *instruction_paths()]}
     access = ['":minimal"="read"', *(f'{json.dumps(str(path))}="read"' for path in sorted(paths))]
     filesystem = 'permissions.review-bot.filesystem={' + ','.join(access) + '}'
-    return [str(CODEX), 'exec', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+    return [str(CODEX), 'exec', '--model', 'gpt-6.2-astra', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
             '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '-c', 'approval_policy="never"',
             '-c', 'default_permissions="review-bot"', '-c', filesystem, '-c', 'permissions.review-bot.network.enabled=false',
             '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0', '-c', 'model_reasoning_effort="xhigh"',
