@@ -1,7 +1,11 @@
+import errno
 import json
+import math
 import os
 from pathlib import Path
 import queue
+import select
+import selectors
 import subprocess
 import tempfile
 import threading
@@ -13,7 +17,6 @@ import base
 from idle import WAKE_RETRY_SECONDS, ForwardQueue, IdleThreads, Proxy
 from policy import UsageUnavailable
 from runtime import Runtime
-from unix_ws import wait_ready
 
 
 # 계정 전환과 무관한 시험의 중계기가 보는 전환 표시. 이 경로에는 파일이 생기지 않는다.
@@ -470,12 +473,14 @@ class ProxyTest(unittest.TestCase):
         proxy = Proxy(client, server, 900, NO_SWITCH)
         busy, finish = threading.Event(), threading.Event()
 
-        def wait_slowly(objects, timeout=None):
+        real_select = selectors.DefaultSelector.select
+
+        def select_slowly(selector, timeout=None):
             busy.set()
             finish.wait(5)
-            return wait_ready(objects, timeout=timeout)
+            return real_select(selector, timeout)
 
-        with patch('idle.wait_ready', side_effect=wait_slowly):
+        with patch.object(selectors.DefaultSelector, 'select', select_slowly):
             worker = threading.Thread(target=proxy.run, daemon=True)
             worker.start()
             try:
@@ -491,6 +496,47 @@ class ProxyTest(unittest.TestCase):
                 self.assertEqual((forwarded, answered), (request, reply))
             finally:
                 finish.set()
+                proxy.close()
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+
+    def test_descriptor_shortage_while_relaying_keeps_the_connection(self):
+        """시스템의 파일 기술자가 잠깐 모자란 동안 주 루프가 깨어도 연결을 끊지 않는다. 깰 때마다 kqueue를 새로 만들면 그
+        기다림이 실패해 연결을 닫았다(12-07 3회차 리뷰 M1)."""
+        client, server = Transport(), Transport()
+        proxy = Proxy(client, server, 900, NO_SWITCH)
+        proxy.initialized = True
+        short, woke = threading.Event(), threading.Event()
+        real_kqueue, inspect_idle = select.kqueue, proxy.inspect_idle
+
+        def kqueue():
+            if short.is_set():
+                raise OSError(errno.ENFILE, 'Too many open files in system')
+            return real_kqueue()
+
+        def inspect_while_short():
+            woke.set()
+            inspect_idle()
+
+        with patch('select.kqueue', side_effect=kqueue), \
+                patch.object(proxy, 'inspect_idle', side_effect=inspect_while_short):
+            worker = threading.Thread(target=proxy.run, daemon=True)
+            worker.start()
+            try:
+                self.wait_until(lambda: proxy.planned_maintenance == math.inf)
+                client.incoming.put(b'{"id":1,"method":"thread/start","params":{}}')
+                server.outgoing.get(timeout=2)
+                short.set()
+                server.incoming.put(b'{"id":1,"result":{"thread":{"id":"thread","ephemeral":false}}}')
+                client.outgoing.get(timeout=2)
+                self.assertTrue(woke.wait(2))
+                threading.Event().wait(.2)
+                short.clear()
+                payload = b'{"id":2,"method":"thread/read","params":{"threadId":"thread"}}'
+                client.incoming.put(payload)
+
+                self.assertEqual(server.outgoing.get(timeout=2), payload)
+            finally:
                 proxy.close()
                 worker.join(timeout=3)
                 self.assertFalse(worker.is_alive())
