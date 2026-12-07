@@ -366,7 +366,6 @@ class Runtime:
         self.package_cleanup_error = None
         self.server_binary = None
         self.socket_connected = False
-        self.recovering_socket = False
         self.before_drain = None
         self.drain_errors = {}
         self.interrupted_turns = {}
@@ -499,14 +498,9 @@ class Runtime:
         return Rpc(self.binary, self.home, self.socket, {'account/chatgptAuthTokens/refresh': self.refresh},
                    notification=self.activity)
 
-    def recover_missing_socket(self):
-        if not self.socket_connected or self.socket.exists() or self.recovering_socket:
-            return self.recovering_socket
-        if not self.pid_start or process_start(self.pid) != self.pid_start:
-            raise UsageUnavailable('Missing socket belongs to an unverified runtime')
-        os.kill(self.pid, signal.SIGHUP)
-        self.recovering_socket = True
-        return True
+    def has_lost_socket(self):
+        """연결했던 공유 소켓 경로가 사라졌다. 새 터미널은 이 서버에 붙지 못한다."""
+        return self.socket_connected and not self.socket.exists()
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.

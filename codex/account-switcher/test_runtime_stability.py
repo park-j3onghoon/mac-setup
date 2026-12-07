@@ -149,11 +149,59 @@ class RuntimeStabilityTest(unittest.TestCase):
         signal.assert_called_once_with(4321, runtime.signal.SIGHUP)
 
     def test_missing_owned_socket_requests_only_one_graceful_drain(self):
+        """돌던 감독이 연결했던 공유 소켓 경로가 사라지면 기록한 서버에 drain을 한 번만 보내고, 보냈다는 기록을 신호보다
+        먼저 durable로 남겨 감독이 다시 떠도 두 번째 신호(Codex는 실행 중인 턴을 끊는 강제 재시작으로 받는다)를 보내지
+        않는다. 서버가 끝나면 새 서버로 바꾼다."""
         self.rt.pid, self.rt.pid_start, self.rt.socket_connected = 12345, 'fixture', True
-        with patch('runtime.process_start', return_value='fixture'), patch('runtime.os.kill') as signal:
-            self.assertTrue(self.rt.recover_missing_socket())
-            self.assertTrue(self.rt.recover_missing_socket())
-        signal.assert_called_once()
+        self.rt.running = Mock(side_effect=[True, True, False])
+        state = {'runtime_pid': 12345, 'runtime_pid_start': 'fixture'}
+        saved, signals = [], []
+        stop = Mock(**{'is_set.return_value': False})
+        with patch.object(runtime, 'process_start', return_value='fixture'), \
+                patch.object(supervisor, 'process_start', return_value='fixture'), \
+                patch.object(supervisor.os, 'kill', side_effect=lambda *sent: signals.append(
+                    (sent, saved[-1] if saved else ({}, False)))), \
+                patch.object(supervisor, 'save', side_effect=lambda value, *_, **options: saved.append(
+                    (dict(value), options.get('durable', False)))):
+            replaced = supervisor.monitor(self.rt, self.profiles, stop, state)
+
+        self.assertTrue(replaced)
+        self.assertEqual([sent for sent, _ in signals], [(12345, runtime.signal.SIGHUP)])
+        record, durable = signals[0][1]
+        self.assertEqual((record.get('socket_recovery'), durable), (True, True))
+
+    def test_supervisor_started_after_the_socket_vanished_drains_the_recorded_server_once(self):
+        """감독이 꺼져 있는 사이 공유 소켓 경로가 사라지면 새 터미널은 그 서버에 붙지 못한다. 새 감독도 돌던 감독처럼
+        기록한 PID와 시작 시각이 같은 그 서버에 drain을 한 번 보내고 보냈다는 기록을 신호보다 먼저 durable로 남긴다.
+        앞선 감독이 이미 보냈으면 다시 보내지 않는다. 서버가 실행 중인 턴을 마치고 끝나면 직전 계정으로 새 서버를 띄운다."""
+        for case, recorded, drains in (('drain not sent yet', {}, 1),
+                                       ('drain sent by an earlier supervisor', {'socket_recovery': True}, 0)):
+            with self.subTest(case):
+                alive, saved, signals = [True], [], []
+                lost = Mock(home=self.home)
+                lost.socket.exists.return_value = False
+                replacement = Mock(pid=202, pid_start='new', restore_error=None, displaced_socket=None,
+                                   active='personal')
+                state = {'runtime_pid': 101, 'runtime_pid_start': 'old', 'last_observed_active': 'personal',
+                         **recorded}
+                stop = Mock(**{'is_set.return_value': False})
+                stop.wait.side_effect = lambda _: alive.__setitem__(0, False)
+                with patch.object(supervisor, 'Runtime',
+                                  side_effect=lambda *_, **__: lost if alive[0] else replacement), \
+                        patch.object(supervisor, 'process_start',
+                                     side_effect=lambda pid: 'old' if alive[0] else None), \
+                        patch.object(supervisor.os, 'kill', side_effect=lambda *sent: signals.append(
+                            (sent, saved[-1] if saved else ({}, False)))), \
+                        patch.object(supervisor, 'save', side_effect=lambda value, *_, **options: saved.append(
+                            (dict(value), options.get('durable', False)))), \
+                        patch.object(supervisor, 'system_awake', return_value=False), \
+                        patch.object(supervisor, 'monitor', return_value=False):
+                    supervisor.run_runtimes({}, stop, state, profiles.DEFAULT_SETTINGS)
+
+                self.assertEqual([sent for sent, _ in signals], [(101, runtime.signal.SIGHUP)] * drains)
+                self.assertTrue(all(record.get('socket_recovery') and durable for _, (record, durable) in signals))
+                replacement.start.assert_called_once_with(restore_account='personal')
+                self.assertNotIn('socket_recovery', state)
 
     def test_unloaded_and_deleted_threads_have_distinct_rpc_results(self):
         client, wire = connect()
