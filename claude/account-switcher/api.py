@@ -3,10 +3,8 @@
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPSConnection
-import errno
 import json
 import math
-import socket
 import ssl
 import time
 from urllib.parse import urlsplit
@@ -209,11 +207,11 @@ class Anthropic:
         try:
             if connection.sock is None:
                 connection.connect()
-        except OSError as exc:
+        except OSError:
+            # connect() only opens TCP and completes the TLS handshake, so no byte of the request has gone out.
             connection.close()
             error = ApiError(operation)
-            error.not_sent = (isinstance(exc, (socket.gaierror, ConnectionRefusedError))
-                              or exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH))
+            error.not_sent = True
             raise error from None
         try:
             connection.request('GET' if body is None else 'POST', url.path, body=body, headers=headers)
