@@ -24,6 +24,11 @@ const site = http.createServer((req, res) => {
     } else res.end('');
     return;
   }
+  if (req.url === '/element') {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<button>Press</button>');
+    return;
+  }
   if (req.url === '/sign-in') res.setHeader('Set-Cookie', 'test_login=yes; HttpOnly; Max-Age=3600; Path=/');
   if (req.url === '/sign-in') {
     res.writeHead(302, {Location: '/signed-in'}).end();
@@ -39,7 +44,10 @@ const origin = 'http://127.0.0.1:' + site.address().port;
 async function quitChrome(userDataDir) {
   const [port, browserPath] = (await fs.readFile(path.join(userDataDir, 'DevToolsActivePort'), 'utf8')).trim().split('\n');
   const socket = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
-  await once(socket, 'open');
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = () => reject(new Error('Cannot reach Chrome to quit it.'));
+  });
   socket.send(JSON.stringify({id: 1, method: 'Browser.close'}));
 }
 
@@ -58,11 +66,16 @@ async function run(check) {
         const client = new Client({name: 'headless-test', version: '1'});
         clients.push({transport, client});
         await client.connect(transport);
-        return async (name, args = {}) => {
+        const call = async (name, args = {}) => {
           const result = await client.callTool({name, arguments: args});
           assert(!result.isError, JSON.stringify(result.content));
           return result.content.map(item => item.text).join('\n');
         };
+        call.rejects = async (name, args) => {
+          const result = await client.callTool({name, arguments: args}).catch(error => ({isError: true, error}));
+          assert(result.isError, `${name} accepted ${JSON.stringify(args)}`);
+        };
+        return call;
       };
       return await check(connect);
     }
@@ -110,6 +123,11 @@ try {
     const next = await connect();
     await next('browser_navigate', {url: origin + '/again'});
     assert.match(await next('browser_evaluate', {function: '() => document.body.textContent'}), /Signed in/);
+    await next('browser_navigate', {url: origin + '/element'});
+    const ref = (await next('browser_snapshot')).match(/button "Press" \[ref=(\w+)\]/)?.[1];
+    assert(ref, 'The snapshot has no ref for the button.');
+    assert.match(await next('browser_evaluate', {element: 'button', target: ref, function: 'element => element.textContent'}),
+      /^### Result\n"Press"$/m);
     await next('browser_close');
   });
   await run(async connect => {
@@ -120,19 +138,28 @@ try {
     };
     await first('browser_set_baggage', {baggage: 'env=a'});
     await open(first, origin + '/baggage?run=a1');
+    // A value that a header cannot carry is refused and leaves the session's baggage as it was.
+    await first.rejects('browser_set_baggage', {baggage: 'env=a\nb'});
     await open(second, origin + '/baggage?run=b1');
     await first('browser_tabs', {action: 'new', url: origin + '/baggage?run=a2'});
     await open(first, origin + '/baggage?run=a2-again');
+    // A popup sends the baggage once the session tracks it; its first request can go out before that.
+    await first('browser_evaluate', {function: '() => { window.open("/baggage?run=p1"); }'});
+    const popup = (await first('browser_tabs', {action: 'list'})).match(/^- (\d+):.*run=p1/m)?.[1];
+    assert(popup, 'The popup is not among the session tabs.');
+    await first('browser_tabs', {action: 'select', index: Number(popup)});
+    await open(first, origin + '/baggage?run=p2');
     await first('browser_set_baggage', {baggage: ''});
-    await open(first, origin + '/baggage?run=a3');
+    await open(first, origin + '/baggage?run=p3');
     const requests = (run, baggage) => ['/baggage?', '/baggage-script.js?', '/baggage-frame?'].map(prefix => `${prefix}run=${run} ${baggage}`);
-    assert.deepEqual(baggageSeen.filter(line => !line.includes('run=a2 ')).sort(), [...requests('a1', 'env=a'), ...requests('b1', '-'),
-      ...requests('a2-again', 'env=a'), ...requests('a3', '-')].sort());
+    assert.deepEqual(baggageSeen.filter(line => !/run=(a2|p1) /.test(line)).sort(), [...requests('a1', 'env=a'), ...requests('b1', '-'),
+      ...requests('a2-again', 'env=a'), ...requests('p2', 'env=a'), ...requests('p3', '-')].sort());
     assert(baggageSeen.includes('/baggage?run=a2 env=a'), baggageSeen.join('\n'));
     await first('browser_close');
     await second('browser_close');
   });
-  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups, cleanup and baggage headers.');
+  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups, cleanup and baggage headers. ' +
+    'An evaluate given a target ran on that element.');
 } finally {
   site.close();
   await fs.rm(directory, {recursive: true, force: true});

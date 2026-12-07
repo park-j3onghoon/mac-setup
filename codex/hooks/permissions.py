@@ -16,6 +16,15 @@ HOME_DIR = Path.home()
 SECRET_NAME_SCOPES = HOME_DIR / "git/mac-setup/private/codex/hooks/secret-name-scopes.json"
 READ_COMMANDS = {"cat", "head", "tail", "sed", "tee", "cp", "mv", "awk", "grep", "rg", "less", "more"}
 PATH_KEYS = {"path", "file_path", "file", "filename", "paths", "files"}
+OPERATOR_CHARS = ";&|()<>\n`"
+# A Bash rule names a command, but the shell also runs a command that comes after variable assignments, after a
+# wrapper such as env or sudo, inside a command substitution, or in text given to a shell or eval. The rule is
+# matched against each of those; it is a guardrail against a plain call, not a sandbox, since a script, a variable
+# or another interpreter still reaches the command.
+WRAPPERS = {"command", "env", "eval", "exec", "nice", "nohup", "sudo", "time", "timeout", "xargs"}
+SHELLS = {"bash", "dash", "eval", "ksh", "sh", "zsh"}
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)\\?([A-Za-z_][\w.-]*)\1")
 
 
 def settings_files(cwd):
@@ -57,11 +66,34 @@ def mcp_key(name):
     return None
 
 
+def split_heredocs(command):
+    """Return the command without here-document bodies, which the shell passes as input, and the bodies."""
+    kept, bodies, ends = [], [], []
+    for line in command.replace("\\\n", "").split("\n"):
+        if ends:
+            if line.strip() == ends[0]:
+                ends.pop(0)
+            else:
+                bodies[len(bodies) - len(ends)].append(line)
+            continue
+        kept.append(line)
+        for match in HEREDOC.finditer(line):
+            ends.append(match.group(2))
+            bodies.append([])
+    return "\n".join(kept), ["\n".join(body) for body in bodies]
+
+
 def shell_tokens(command):
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+    lexer = shlex.shlex(split_heredocs(command)[0], posix=True, punctuation_chars=OPERATOR_CHARS)
+    lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     return list(lexer)
+
+
+def is_separator(token):
+    """Tell whether a token ends one command: ;, &, &&, |, ||, (, ), a backquote, a newline or a run of them."""
+    return set(token) <= set(OPERATOR_CHARS) and (token in {"&", "&&"} or bool(set(token) & set(";|()\n`")))
 
 
 def input_paths(tool, arguments):
@@ -85,7 +117,7 @@ def input_paths(tool, arguments):
         tokens = shell_tokens(command)
         segment = []
         for index, token in enumerate(tokens):
-            if token in {";", "&&", "||", "|", "&", "(", ")"}:
+            if is_separator(token):
                 segment = []
             else:
                 segment.append(token)
@@ -94,6 +126,46 @@ def input_paths(tool, arguments):
                 if segment and Path(segment[0]).name in READ_COMMANDS and len(segment) > 1 and not token.startswith("-"):
                     paths.append(token)
     return paths
+
+
+def bash_rule(command, patterns):
+    """Return the pattern that a command run by this command line matches, checking each command separately."""
+    try:
+        tokens = shell_tokens(command)
+    except ValueError:
+        tokens = command.split()
+    bodies = split_heredocs(command)[1]
+    segment = []
+    for token in [*tokens, ";"]:
+        if not is_separator(token):
+            segment.append(token)
+        elif segment:
+            pattern = command_rule(segment, bodies, patterns)
+            if pattern:
+                return pattern
+            segment = []
+    return None
+
+
+def command_rule(words, bodies, patterns):
+    start = next((index for index, word in enumerate(words) if not ASSIGNMENT.match(word)), len(words))
+    last = len(words) if start < len(words) and Path(words[start]).name in WRAPPERS else start + 1
+    for index in range(start, min(last, len(words))):
+        # A client invoked by its absolute path matches by its name.
+        name = Path(words[index]).name
+        command = " ".join([name, *words[index + 1:]])
+        pattern = next((pattern for pattern in patterns if fnmatch.fnmatchcase(command, pattern)), None)
+        if not pattern and name in SHELLS:
+            texts = [*words[index + 1:], *(bodies if "<<" in words[index + 1:] else [])]
+            pattern = next(filter(None, (bash_rule(text, patterns) for text in texts)), None)
+        if pattern:
+            return pattern
+    for word in words:
+        if "$(" in word or "`" in word:
+            pattern = bash_rule(word.replace("$(", "\n").replace("`", "\n"), patterns)
+            if pattern:
+                return pattern
+    return None
 
 
 def denied_rule(tool, arguments, cwd, rules):
@@ -108,18 +180,9 @@ def denied_rule(tool, arguments, cwd, rules):
             return rule
     if tool == "Bash":
         patterns = [r[5:-1] for r in rules if isinstance(r, str) and r.startswith("Bash(") and r.endswith(")")]
-        # Check each command separately, including a client invoked by its absolute path.
-        segment = []
-        for token in [*shell_tokens(arguments.get("command", "")), ";"]:
-            if token not in {";", "&&", "||", "|", "&", "(", ")"}:
-                segment.append(token)
-                continue
-            if segment:
-                command = " ".join([Path(segment[0]).name, *segment[1:]])
-                for pattern in patterns:
-                    if fnmatch.fnmatchcase(command, pattern):
-                        return f"Bash({pattern})"
-                segment = []
+        pattern = bash_rule(arguments.get("command", ""), patterns)
+        if pattern:
+            return f"Bash({pattern})"
     paths = input_paths(tool, arguments)
     for path in paths:
         expanded = os.path.expandvars(os.path.expanduser(path))
