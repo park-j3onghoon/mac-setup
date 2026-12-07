@@ -3,6 +3,7 @@
 
 import argparse
 import getpass
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -14,6 +15,26 @@ import tempfile
 
 RUNTIME = Path.home() / '.local/share/codex-playwright'
 HEADLESS_PROFILE = RUNTIME / 'headless' / 'profile'
+# The AI profile neither saves the passwords the sign-in helper types nor fills forms on its own.
+PREFERENCES = Path(__file__).resolve().parent / 'headless-preferences.json'
+
+
+def disable_saved_credentials(profile):
+    """Write the settings of headless-preferences.json into the profile, keeping its other preferences."""
+    def merge(target, source):
+        for key, value in source.items():
+            if isinstance(value, dict) and isinstance(target.get(key), dict):
+                merge(target[key], value)
+            else:
+                target[key] = value
+
+    path = profile / 'Default' / 'Preferences'
+    preferences = json.loads(path.read_text()) if path.is_file() else {}
+    merge(preferences, json.loads(PREFERENCES.read_text()))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name('.Preferences.install')
+    temporary.write_text(json.dumps(preferences))
+    os.replace(temporary, path)
 
 
 def install(profile=None, token=None):
@@ -41,6 +62,8 @@ def install(profile=None, token=None):
     runtime.chmod(0o700)
     if not profile:
         HEADLESS_PROFILE.mkdir(mode=0o700, exist_ok=True)
+        # Chrome writes its preferences back when it quits, so they change while the service is not loaded.
+        disable_saved_credentials(HEADLESS_PROFILE)
     log = runtime / 'performance-server.log'
     descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.fchmod(descriptor, 0o600)

@@ -17,11 +17,6 @@ const USERNAME = 'tester@example.test';
 const PASSWORD = `p'a"s\\s-${randomBytes(8).toString('hex')}`;
 const ONE_TIME_CODE = '493817';
 const SITE_ITEM = 'site-item';
-const PROFILE_PREFERENCES = {
-  credentials_enable_service: false,
-  profile: {password_manager_enabled: false, password_manager_leak_detection: false},
-  autofill: {profile_enabled: false, credit_card_enabled: false},
-};
 const SIGN_IN_FIELDS = '<input name="username" autocomplete="username">' +
   '<input type="password" name="password" autocomplete="current-password">';
 const SEARCH_FORM = '<form action="/header/search"><input name="q" placeholder="Search"><button type="submit">Search</button></form>';
@@ -316,7 +311,8 @@ else if (command === 'item' && subcommand === 'get' && found && args.includes('-
 else { console.error('[ERROR] "' + id + '" isn\\'t an item'); process.exit(1); }
 `, {mode: 0o755});
   await fs.mkdir(path.join(profile, 'Default'), {recursive: true});
-  await fs.writeFile(path.join(profile, 'Default', 'Preferences'), JSON.stringify(PROFILE_PREFERENCES));
+  // The settings install.py --headless writes into the AI profile.
+  await fs.copyFile(new URL('./headless-preferences.json', import.meta.url), path.join(profile, 'Default', 'Preferences'));
   server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url)),
     '--headless', '--browser', 'chrome', '--sandbox', '--shared-browser-context', '--user-data-dir', profile,
     '--host', '127.0.0.1', '--port', '0'], {cwd: directory, stdio: ['ignore', 'ignore', 'pipe']});

@@ -27,7 +27,7 @@ Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 �
 
 ## 창 없는 기본 연결 설치
 
-이 디렉토리에서 `npm ci --ignore-scripts` 후 `python3 install.py --headless`를 실행한다. 사용자 launchd 서비스 `local.codex-playwright-headless`가 8933 포트로 수신한다. Claude Code에는 `claude mcp add --transport http --scope user playwright http://127.0.0.1:8933/mcp`로 등록하고 `/chrome` 메뉴의 Enabled by default를 끈다(`~/.claude.json`의 `claudeInChromeDefaultEnabled`가 `false`). 그러면 `--chrome`이나 환경 변수 `CLAUDE_CODE_ENABLE_CFC=1` 없이 시작한 세션은 개인 Chrome에 연결하지 않는다. 실제 브라우저는 첫 도구 호출 때 시작한다. 전용 프로필은 `~/.local/share/codex-playwright/headless/profile`에 보관하며 사이트의 로그인 유효기간 동안 다음 작업에서도 사용한다. `node headless-verify.mjs`로 별도 임시 프로필에서 로그인 유지, 동시 세션의 탭 분리와 종료, 세션별 `baggage` 헤더를 검증할 수 있다. 공유 Chrome은 마지막 세션이 끝나면 닫히고, 다시 뜰 때 만료 시각이 없는 세션 쿠키는 사라진다.
+이 디렉토리에서 `npm ci --ignore-scripts` 후 `python3 install.py --headless`를 실행한다. 사용자 launchd 서비스 `local.codex-playwright-headless`가 8933 포트로 수신한다. Claude Code에는 `claude mcp add --transport http --scope user playwright http://127.0.0.1:8933/mcp`로 등록하고 `/chrome` 메뉴의 Enabled by default를 끈다(`~/.claude.json`의 `claudeInChromeDefaultEnabled`가 `false`). 그러면 `--chrome`이나 환경 변수 `CLAUDE_CODE_ENABLE_CFC=1` 없이 시작한 세션은 개인 Chrome에 연결하지 않는다. 실제 브라우저는 첫 도구 호출 때 시작한다. 전용 프로필은 `~/.local/share/codex-playwright/headless/profile`에 보관하며 사이트의 로그인 유효기간 동안 다음 작업에서도 사용한다. 설치는 이 프로필의 비밀번호 저장, 유출 검사와 자동 완성을 `headless-preferences.json`대로 끈다. 도우미가 입력한 비밀번호가 프로필에 남지 않게 하려는 설정이다. `node headless-verify.mjs`로 별도 임시 프로필에서 로그인 유지, 동시 세션의 탭 분리와 종료, 세션별 `baggage` 헤더를 검증할 수 있다. 공유 Chrome은 마지막 세션이 끝나면 닫히고, 다시 뜰 때 만료 시각이 없는 세션 쿠키는 사라진다.
 
 ## 기존 개인 Chrome 확장 연결 (8932)
 
