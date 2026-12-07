@@ -1,0 +1,399 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawn} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {once} from 'node:events';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import {createRequire} from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import {createInterface} from 'node:readline';
+import {after, before, test} from 'node:test';
+import {fileURLToPath} from 'node:url';
+
+const {Client, StreamableHTTPClientTransport} = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
+const USERNAME = 'tester@example.test';
+const PASSWORD = `p'a"s\\s-${randomBytes(8).toString('hex')}`;
+const ONE_TIME_CODE = '493817';
+const SITE_ITEM = 'site-item';
+const PROFILE_PREFERENCES = {
+  credentials_enable_service: false,
+  profile: {password_manager_enabled: false, password_manager_leak_detection: false},
+  autofill: {profile_enabled: false, credit_card_enabled: false},
+};
+const SIGN_IN_FIELDS = '<input name="username" autocomplete="username">' +
+  '<input type="password" name="password" autocomplete="current-password">';
+
+const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'login-1password-test-'));
+const profile = path.join(directory, 'profile');
+const opConfig = path.join(directory, 'op-config.json');
+const opLog = path.join(directory, 'op-calls.jsonl');
+const opPath = path.join(directory, 'op');
+const lockDir = path.join(directory, 'locks');
+const noLogins = path.join(directory, 'no-logins.json');
+const outputs = [];
+const serverErrors = [];
+const posts = new Map();
+let origin, mcpUrl, server, serverExited, otherSession;
+
+const page = (title, body) => `<!doctype html><title>${title}</title>${body}`;
+const form = (action, fields) => page('Sign in',
+  `<form method="post" action="${action}">${fields}<button type="submit">Sign in</button></form>`);
+const record = (pathname, values) => posts.set(pathname, [...(posts.get(pathname) || []), values]);
+const postsTo = pathname => posts.get(pathname) || [];
+
+const site = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://site');
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body = new URLSearchParams(Buffer.concat(chunks).toString());
+  const html = text => res.writeHead(200, {'Content-Type': 'text/html'}).end(text);
+  const redirect = location => res.writeHead(302, {Location: location}).end();
+  const scenario = url.pathname.split('/')[1];
+  const signedIn = req.headers.cookie?.includes(`signed_${scenario}=yes`);
+  const signIn = home => res.writeHead(302, {'Set-Cookie': `signed_${scenario}=yes; HttpOnly; Path=/`, Location: home}).end();
+  const valid = body.get('username') === USERNAME && body.get('password') === PASSWORD;
+  if (req.method === 'POST') record(url.pathname, Object.fromEntries(body));
+  if (req.method === 'GET' && signedIn && url.pathname === `/${scenario}`) return redirect(`/${scenario}/home`);
+  if (url.pathname === '/home') return html(page('Dashboard', '<h1>Welcome</h1>'));
+  if (url.pathname === `/${scenario}/home`) return signedIn ? html(page('Dashboard', '<h1>Welcome</h1>')) : redirect(`/${scenario}`);
+  switch (url.pathname) {
+    case '/one': case '/con': case '/wrong':
+      if (req.method === 'GET') return html(form(url.pathname, SIGN_IN_FIELDS));
+      return valid && scenario !== 'wrong' ? signIn(`/${scenario}/home`) : html(form(url.pathname, SIGN_IN_FIELDS + '<p>Wrong password</p>'));
+    case '/csp':
+      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'");
+      if (req.method === 'GET') return html(form('/csp', SIGN_IN_FIELDS));
+      return valid ? signIn('/csp/home') : html(form('/csp', SIGN_IN_FIELDS));
+    case '/slow':
+      if (req.method === 'GET') return html(form('/slow', SIGN_IN_FIELDS));
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      return valid ? signIn('/slow/home') : html(form('/slow', SIGN_IN_FIELDS));
+    case '/late':
+      if (req.method === 'POST') return valid ? signIn('/late/home') : html(form('/late', SIGN_IN_FIELDS));
+      return html(page('Sign in', `<div id="root">Loading</div><script>setTimeout(() => {
+        document.getElementById('root').innerHTML = '<form method="post" action="/late">${SIGN_IN_FIELDS}<button type="submit">Sign in</button></form>';
+      }, 2000);</script>`));
+    case '/two': case '/away':
+      if (req.method === 'GET') return html(form(url.pathname, '<input name="username" autocomplete="username">'));
+      if (body.get('username') !== USERNAME) return html(form(url.pathname, '<input name="username">'));
+      if (scenario === 'away') return redirect(`http://localhost:${site.address().port}/away/password`);
+      return html(form('/two/password', '<input type="password" name="password">'));
+    case '/two/password':
+      return body.get('password') === PASSWORD ? signIn('/two/home') : html(form('/two/password', '<input type="password" name="password">'));
+    case '/away/password':
+      return html(form('/away/password', '<input type="password" name="password">'));
+    case '/otp': case '/nootp':
+      if (req.method === 'GET') return html(form(url.pathname, SIGN_IN_FIELDS));
+      return valid ? redirect(`/${scenario}/code`) : html(form(url.pathname, SIGN_IN_FIELDS));
+    case '/otp/code': case '/nootp/code':
+      if (req.method === 'GET') return html(form(url.pathname, '<input name="code" autocomplete="one-time-code">'));
+      return body.get('code') === ONE_TIME_CODE ? signIn(`/${scenario}/home`) : html(form(url.pathname, '<input name="code">'));
+    case '/button':
+      if (req.method === 'POST') return valid ? signIn('/button/home') : res.writeHead(401).end();
+      return html(page('Sign in', `${SIGN_IN_FIELDS}<button>Sign in</button><script>
+        document.querySelector('button').onclick = async () => {
+          const body = new URLSearchParams({username: document.querySelector('[name=username]').value,
+            password: document.querySelector('[name=password]').value});
+          const response = await fetch('/button', {method: 'POST', body, redirect: 'manual'});
+          if (response.type === 'opaqueredirect') location.href = '/button/home';
+        };</script>`));
+    case '/mismatch': case '/ambiguous': case '/denied':
+      return html(form(url.pathname, SIGN_IN_FIELDS));
+    default:
+      return res.writeHead(404).end();
+  }
+});
+
+function item({id = SITE_ITEM, title = 'Test site', href = `${origin}/`, oneTimeCode = true} = {}) {
+  const fields = [{id: 'username', type: 'STRING', purpose: 'USERNAME', value: USERNAME},
+    {id: 'password', type: 'CONCEALED', purpose: 'PASSWORD', value: PASSWORD}];
+  if (oneTimeCode) fields.push({id: 'otp', type: 'OTP', value: 'otpauth://totp/test?secret=JBSWY3DPEHPK3PXP', totp: ONE_TIME_CODE});
+  return {id, title, urls: [{primary: true, href}], fields};
+}
+
+async function configureOnePassword({items = [item()], denied = false} = {}) {
+  await fs.writeFile(opConfig, JSON.stringify({items, denied, code: ONE_TIME_CODE}));
+  await fs.writeFile(opLog, '');
+}
+
+async function onePasswordCalls() {
+  return (await fs.readFile(opLog, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+async function writeLogins(sites) {
+  const file = path.join(directory, `logins-${randomBytes(4).toString('hex')}.json`);
+  await fs.writeFile(file, JSON.stringify({sites}));
+  return file;
+}
+
+async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl} = {}) {
+  const helper = new URL('./login-1password.mjs', import.meta.url).href;
+  const options = {mcpUrl: serviceUrl, opPath, lockDir, loginsPath, allowLoopbackHttp: true};
+  const child = spawn(process.execPath, ['--input-type=module', '-e',
+    `import {main} from ${JSON.stringify(helper)}; process.exitCode = await main(${JSON.stringify([origin + pathname])}, ${JSON.stringify(options)});`],
+  {stdio: ['ignore', 'pipe', 'pipe']});
+  let stdout = '', stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const [code] = await once(child, 'exit');
+  outputs.push(stdout, stderr);
+  return {code, stdout: stdout.trim(), stderr};
+}
+
+async function filesUnder(root) {
+  const entries = await fs.readdir(root, {recursive: true, withFileTypes: true}).catch(() => []);
+  return entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
+}
+
+async function waitForChromeExit() {
+  const lock = path.join(profile, 'SingletonLock');
+  for (const started = Date.now(); Date.now() - started < 15000;) {
+    if (!await fs.lstat(lock).then(() => true, () => false)) return;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error('the shared Chrome did not exit after its last session closed');
+}
+
+function countRows(database, table) {
+  return fs.access(database).then(
+    () => Number(execFileSync('sqlite3', [`file:${database}?mode=ro&immutable=1`, `select count(*) from ${table}`], {encoding: 'utf8'})),
+    () => 0);
+}
+
+before(async () => {
+  site.listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  origin = `http://127.0.0.1:${site.address().port}`;
+  await fs.writeFile(opPath, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(opLog)}, JSON.stringify(args) + '\\n');
+const config = JSON.parse(fs.readFileSync(${JSON.stringify(opConfig)}, 'utf8'));
+if (config.denied) { console.error('[ERROR] authorization prompt dismissed, please try again'); process.exit(1); }
+const [command, subcommand, id] = args;
+const found = config.items.find(item => item.id === id);
+if (command === 'item' && subcommand === 'list') console.log(JSON.stringify(config.items.map(({id, title, urls}) => ({id, title, urls}))));
+else if (command === 'item' && subcommand === 'get' && found && args.includes('--otp')) console.log(config.code);
+else if (command === 'item' && subcommand === 'get' && found && args.includes('--reveal')) console.log(JSON.stringify(found));
+else { console.error('[ERROR] "' + id + '" isn\\'t an item'); process.exit(1); }
+`, {mode: 0o755});
+  await fs.writeFile(noLogins, JSON.stringify({sites: []}));
+  await fs.mkdir(path.join(profile, 'Default'), {recursive: true});
+  await fs.writeFile(path.join(profile, 'Default', 'Preferences'), JSON.stringify(PROFILE_PREFERENCES));
+  server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url)),
+    '--headless', '--browser', 'chrome', '--sandbox', '--shared-browser-context', '--user-data-dir', profile,
+    '--host', '127.0.0.1', '--port', '0'], {cwd: directory, stdio: ['ignore', 'ignore', 'pipe']});
+  serverExited = once(server, 'exit');
+  const lines = createInterface({input: server.stderr});
+  for await (const line of lines) {
+    serverErrors.push(line);
+    const url = line.match(/Listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (url) { mcpUrl = `${url}/mcp`; break; }
+  }
+  server.stderr.on('data', chunk => serverErrors.push(String(chunk)));
+  assert(mcpUrl, 'shared browser server did not start');
+  // The shared Chrome closes with its last session and drops session cookies; at work another AI session holds it open.
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
+  const client = new Client({name: 'other-ai-session', version: '1'});
+  await client.connect(transport);
+  await client.callTool({name: 'browser_navigate', arguments: {url: `${origin}/home`}});
+  otherSession = {client, transport};
+});
+
+after(async () => {
+  server.kill();
+  await serverExited;
+  site.close();
+  await fs.rm(directory, {recursive: true, force: true});
+});
+
+test('signs in on a single-step form with the matching 1Password item', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/one');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `signed in: ${origin}/one/home (Test site)`);
+  assert.deepEqual(postsTo('/one'), [{username: USERNAME, password: PASSWORD}]);
+});
+
+test('fills a username-first form one step at a time', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/two');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/two'), [{username: USERNAME}]);
+  assert.deepEqual(postsTo('/two/password'), [{password: PASSWORD}]);
+});
+
+test('stops before the password when the next step is on another host', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/away');
+
+  assert.equal(result.code, 6, result.stdout);
+  assert.match(result.stdout, /^unsupported sign-in: .*localhost/);
+  assert.deepEqual(postsTo('/away/password'), []);
+});
+
+test('waits for a form that the page draws after loading', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/late');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(postsTo('/late').length, 1);
+});
+
+test('waits for a sign-in response that redirects late', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/slow');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `signed in: ${origin}/slow/home (Test site)`);
+});
+
+test('enters the one-time code from the 1Password item', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/otp');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/otp/code'), [{code: ONE_TIME_CODE}]);
+});
+
+test('stops at a code step that the 1Password item cannot fill', async () => {
+  await configureOnePassword({items: [item({oneTimeCode: false})]});
+
+  const result = await signIn('/nootp');
+
+  assert.equal(result.code, 6, result.stdout);
+  assert.match(result.stdout, /^unsupported sign-in: .*one-time code/);
+  assert.deepEqual(postsTo('/nootp/code'), []);
+});
+
+test('reports a signed-in page without asking 1Password', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/home');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `already signed in: ${origin}/home`);
+  assert.deepEqual(await onePasswordCalls(), []);
+});
+
+test('submits a rejected password once and reports it', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/wrong');
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.equal(postsTo('/wrong').length, 1);
+});
+
+test('clicks the sign-in button of a page that ignores Enter', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/button');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/button'), [{username: USERNAME, password: PASSWORD}]);
+});
+
+test('signs in on a page with a strict content security policy', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/csp');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(postsTo('/csp').length, 1);
+});
+
+test('lets one of two concurrent runs for a host sign in', async () => {
+  await configureOnePassword();
+
+  const results = await Promise.all([signIn('/con'), signIn('/con')]);
+
+  assert.deepEqual(results.map(result => result.code), [0, 0], results.map(result => result.stdout).join('\n'));
+  assert.deepEqual(results.map(result => result.stdout.split(':')[0]).sort(), ['already signed in', 'signed in']);
+  assert.equal(postsTo('/con').length, 1);
+  assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 1);
+});
+
+test('refuses a mapped item whose URLs do not include the host', async () => {
+  await configureOnePassword({items: [item({id: 'other', title: 'Other site', href: 'https://example.com/'})]});
+  const loginsPath = await writeLogins([{host: '127.0.0.1', item: 'other', title: 'Other site'}]);
+
+  const result = await signIn('/mismatch', {loginsPath});
+
+  assert.equal(result.code, 3, result.stdout);
+  assert.match(result.stdout, /^no 1Password item: .*Other site/);
+  assert.deepEqual(postsTo('/mismatch'), []);
+});
+
+test('lists the titles when several items match the host', async () => {
+  await configureOnePassword({items: [item({id: 'a', title: 'First account'}), item({id: 'b', title: 'Second account'})]});
+
+  const result = await signIn('/ambiguous');
+
+  assert.equal(result.code, 2, result.stdout);
+  assert.match(result.stdout, /First account, Second account/);
+  assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 0);
+});
+
+test('reports a refused 1Password request', async () => {
+  await configureOnePassword({denied: true});
+
+  const result = await signIn('/denied');
+
+  assert.equal(result.code, 5, result.stdout);
+  assert.match(result.stdout, /^1Password failed: .*authorization prompt dismissed/);
+});
+
+test('reports a browser service that is not running', async () => {
+  await configureOnePassword();
+  const closed = net.createServer().listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const serviceUrl = `http://127.0.0.1:${closed.address().port}/mcp`;
+  closed.close();
+
+  const result = await signIn('/one', {serviceUrl});
+
+  assert.equal(result.code, 1, result.stdout);
+  assert.match(result.stdout, /^browser unavailable: /);
+});
+
+test('takes over a lock left by a process that exited', async () => {
+  await configureOnePassword();
+  const exited = spawn(process.execPath, ['-e', '']);
+  await once(exited, 'exit');
+  await fs.mkdir(lockDir, {recursive: true});
+  await fs.writeFile(path.join(lockDir, '127.0.0.1.lock'), String(exited.pid));
+
+  const result = await signIn('/home');
+
+  assert.equal(result.code, 0, result.stdout);
+});
+
+test('leaves no copy of the password in outputs, artifacts or the browser profile', async () => {
+  // Closing the last session quits Chrome cleanly, so it writes its pending profile data before the scan.
+  await otherSession.transport.terminateSession();
+  await otherSession.client.close();
+  await waitForChromeExit();
+  server.kill();
+  await serverExited;
+  const encodings = [PASSWORD, JSON.stringify(PASSWORD).slice(1, -1), PASSWORD.replaceAll('\\', '\\\\').replaceAll("'", "\\'"),
+    encodeURIComponent(PASSWORD), new URLSearchParams({p: PASSWORD}).toString().slice(2), Buffer.from(PASSWORD).toString('base64')];
+  const files = [...await filesUnder(path.join(directory, 'artifacts')), ...await filesUnder(profile), ...await filesUnder(lockDir)];
+  const texts = [...outputs, serverErrors.join('\n'), ...await Promise.all(files.map(file => fs.readFile(file, 'latin1')))];
+
+  const copies = encodings.filter(encoding => texts.some(text => text.includes(encoding)));
+
+  assert.deepEqual(copies, []);
+  assert.equal(await countRows(path.join(profile, 'Default', 'Login Data'), 'logins'), 0);
+  assert.equal(await countRows(path.join(profile, 'Default', 'Web Data'), 'autofill'), 0);
+});

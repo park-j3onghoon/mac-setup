@@ -20,6 +20,9 @@ async function withDeadline(promise, milliseconds) {
     })]);
   } finally { clearTimeout(timer); }
 }
+// Page-level headers reach every request of the page, its frames included, and no other page.
+const applyBaggage = (page, baggage) => page.setExtraHTTPHeaders(baggage ? {baggage} : {});
+
 export function loadRuntime({maxSessions = 16} = {}) {
   if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 16) throw new Error('Session limit must be 1..16.');
   const file = require.resolve('playwright-core/lib/coreBundle');
@@ -154,6 +157,9 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       if (context.workPages.has(page)) return;
       context.workPages.add(page);
       page.once('close', () => { context.workPages.delete(page); context.keptPages.delete(page); });
+      if (context.baggage) applyBaggage(page, context.baggage).catch(error => {
+        if (!page.isClosed()) console.error('Cannot set baggage:', error.message);
+      });
     };
     if (headlessProfile) {
       this._drainHeadlessTabs = scopeHeadlessTabs(context, track);
@@ -207,6 +213,20 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       response.setClose();
       response.addTextResult('Closed this session’s work tabs.');
     };
+    // Sessions share one browser, so a header extension would reach every session; this stays in one.
+    tools.browserTools.push({
+      capability: 'core',
+      schema: {
+        name: 'browser_set_baggage', title: 'Set the baggage header', type: 'action',
+        description: 'Send this W3C baggage header with every request from this session’s tabs, including tabs opened later. Other sessions are unaffected. An empty value removes it.',
+        inputSchema: z.object({baggage: z.string().max(8192).describe('Header value such as key=value; empty to remove')}),
+      },
+      handle: async (context, {baggage}, response) => {
+        context.baggage = baggage;
+        await Promise.all([...context.workPages].filter(page => !page.isClosed()).map(page => applyBaggage(page, baggage)));
+        response.addTextResult(baggage ? 'This session’s tabs send the baggage header.' : 'This session no longer sends a baggage header.');
+      },
+    });
   } else tools.browserTools.push({
     capability: 'core-tabs',
     schema: {
