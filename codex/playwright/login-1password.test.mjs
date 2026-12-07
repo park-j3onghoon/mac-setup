@@ -84,10 +84,10 @@ const site = http.createServer(async (req, res) => {
       return body.get('password') === PASSWORD ? signIn('/two/home') : html(form('/two/password', '<input type="password" name="password">'));
     case '/away/password':
       return html(form('/away/password', '<input type="password" name="password">'));
-    case '/otp': case '/nootp':
+    case '/otp': case '/nootp': case '/stall':
       if (req.method === 'GET') return html(form(url.pathname, SIGN_IN_FIELDS));
       return valid ? redirect(`/${scenario}/code`) : html(form(url.pathname, SIGN_IN_FIELDS));
-    case '/otp/code': case '/nootp/code':
+    case '/otp/code': case '/nootp/code': case '/stall/code':
       if (req.method === 'GET') return html(form(url.pathname, '<input name="code" autocomplete="one-time-code">'));
       return body.get('code') === ONE_TIME_CODE ? signIn(`/${scenario}/home`) : html(form(url.pathname, '<input name="code">'));
     case '/button':
@@ -113,8 +113,8 @@ function item({id = SITE_ITEM, title = 'Test site', href = `${origin}/`, oneTime
   return {id, title, urls: [{primary: true, href}], fields};
 }
 
-async function configureOnePassword({items = [item()], denied = false} = {}) {
-  await fs.writeFile(opConfig, JSON.stringify({items, denied, code: ONE_TIME_CODE}));
+async function configureOnePassword({items = [item()], denied = false, stallOneTimeCode = false} = {}) {
+  await fs.writeFile(opConfig, JSON.stringify({items, denied, stallOneTimeCode, code: ONE_TIME_CODE}));
   await fs.writeFile(opLog, '');
 }
 
@@ -122,9 +122,9 @@ async function onePasswordCalls() {
   return (await fs.readFile(opLog, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl} = {}) {
+async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl, deadlineMs} = {}) {
   const helper = new URL('./login-1password.mjs', import.meta.url).href;
-  const options = {mcpUrl: serviceUrl, opPath, lockDir, loginsPath, allowLoopbackHttp: true};
+  const options = {mcpUrl: serviceUrl, opPath, lockDir, loginsPath, allowLoopbackHttp: true, deadlineMs};
   const child = spawn(process.execPath, ['--input-type=module', '-e',
     `import {main} from ${JSON.stringify(helper)}; process.exitCode = await main(${JSON.stringify([origin + pathname])}, ${JSON.stringify(options)});`],
   {stdio: ['ignore', 'pipe', 'pipe']});
@@ -169,7 +169,10 @@ if (config.denied) { console.error('[ERROR] authorization prompt dismissed, plea
 const [command, subcommand, id] = args;
 const found = config.items.find(item => item.id === id);
 if (command === 'item' && subcommand === 'list') console.log(JSON.stringify(config.items.map(({id, title, urls}) => ({id, title, urls}))));
-else if (command === 'item' && subcommand === 'get' && found && args.includes('--otp')) console.log(config.code);
+else if (command === 'item' && subcommand === 'get' && found && args.includes('--otp')) {
+  if (config.stallOneTimeCode) setInterval(() => {}, 1000);
+  else console.log(config.code);
+}
 else if (command === 'item' && subcommand === 'get' && found && args.includes('--reveal')) console.log(JSON.stringify(found));
 else { console.error('[ERROR] "' + id + '" isn\\'t an item'); process.exit(1); }
 `, {mode: 0o755});
@@ -267,6 +270,18 @@ test('stops at a code step that the 1Password item cannot fill', async () => {
   assert.equal(result.code, 6, result.stdout);
   assert.match(result.stdout, /^unsupported sign-in: .*one-time code/);
   assert.deepEqual(postsTo('/nootp/code'), []);
+});
+
+test('prints its result before the time limit when 1Password stalls after the password step', async () => {
+  await configureOnePassword({stallOneTimeCode: true});
+  const started = Date.now();
+
+  const result = await signIn('/stall', {deadlineMs: 15000});
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.equal(result.stdout, 'not signed in: sign-in did not finish within 15 s');
+  assert(Date.now() - started < 25000, `took ${Date.now() - started} ms`);
+  assert((await onePasswordCalls()).some(args => args.includes('--otp')));
 });
 
 test('reports a signed-in page without asking 1Password', async () => {

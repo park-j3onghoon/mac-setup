@@ -17,10 +17,11 @@ const DEFAULT_MCP_URL = 'http://127.0.0.1:8933/mcp';
 const DEFAULT_OP_PATH = '/opt/homebrew/bin/op';
 const DEFAULT_LOGINS_PATH = fileURLToPath(new URL('../../private/codex/playwright/logins.json', import.meta.url));
 const DEFAULT_LOCK_DIR = path.join(os.homedir(), '.local/share/codex-playwright/headless/login-locks');
-// Ends before the 120 s default Bash timeout so that the finally block closes the browser session.
+// Ends before the 120 s default Bash timeout, leaving time to close the browser session and print the result.
 const DEADLINE_MS = 110000;
 const CALL_TIMEOUT_MS = 30000;
 const OP_TIMEOUT_MS = 45000;
+const CLOSE_TIMEOUT_MS = 5000;
 const LOCK_POLL_MS = 500;
 const TOTP_PERIOD_S = 30;
 const TOTP_MIN_REMAINING_S = 5;
@@ -59,13 +60,12 @@ export async function main(argv, options = {}) {
 }
 
 async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, loginsPath = DEFAULT_LOGINS_PATH,
-  lockDir = DEFAULT_LOCK_DIR, allowLoopbackHttp = false}) {
-  const deadline = Date.now() + DEADLINE_MS;
+  lockDir = DEFAULT_LOCK_DIR, allowLoopbackHttp = false, deadlineMs = DEADLINE_MS}) {
   const target = parseTarget(url, allowLoopbackHttp);
-  const flow = {submittedSecret: false};
-  const releaseLock = await acquireLock(lockDir, target.hostname, deadline);
+  const flow = {deadline: {at: Date.now() + deadlineMs, ms: deadlineMs}, submittedSecret: false};
+  const releaseLock = await acquireLock(lockDir, target.hostname, flow.deadline);
   try {
-    const browser = await openBrowser(mcpUrl, deadline);
+    const browser = await openBrowser(mcpUrl, flow.deadline);
     try {
       return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath});
     } finally {
@@ -88,7 +88,7 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   requireSupportedPage(page, allowLoopbackHttp);
   const host = page.url.hostname;
   const logins = await readLogins(loginsPath);
-  const op = onePassword(opPath, logins.account);
+  const op = onePassword(opPath, logins.account, flow.deadline);
   const item = await chooseItem(op, host, logins.sites);
   const filled = new Set();
   for (;;) {
@@ -112,7 +112,7 @@ async function fillStep(browser, page, item, op, flow) {
     if (!item.hasOneTimeCode)
       throw new SignInStopped(Outcome.unsupported, `the site asks for a one-time code that "${item.title}" does not hold`);
     flow.submittedSecret = true;
-    await browser.fill(field('code'), await readOneTimeCode(op, item.id));
+    await browser.fill(field('code'), await readOneTimeCode(op, item.id, flow.deadline));
     return;
   }
   if (page.username) await browser.fill(field('username'), item.username);
@@ -221,19 +221,21 @@ function parseJson(text) {
 
 const hostsOf = item => (item.urls ?? []).map(({href}) => URL.parse(href.includes('://') ? href : `https://${href}`)?.hostname);
 
-async function readOneTimeCode(op, id) {
+async function readOneTimeCode(op, id, deadline) {
   const remainingSeconds = TOTP_PERIOD_S - Math.floor(Date.now() / 1000) % TOTP_PERIOD_S;
-  if (remainingSeconds < TOTP_MIN_REMAINING_S) await delay(remainingSeconds * 1000 + 500);
+  if (remainingSeconds < TOTP_MIN_REMAINING_S) await delay(timeLeft(deadline, remainingSeconds * 1000 + 500));
   return (await op(['item', 'get', id, '--otp'])).trim();
 }
 
-function onePassword(opPath, account) {
+function onePassword(opPath, account, deadline) {
   return async args => {
+    const timeout = timeLeft(deadline, OP_TIMEOUT_MS);
     try {
-      const options = {timeout: OP_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024};
+      const options = {timeout, maxBuffer: 4 * 1024 * 1024};
       return (await execFileAsync(opPath, account ? [...args, '--account', account] : args, options)).stdout;
     } catch (error) {
       if (error.code === 'ENOENT') throw new SignInStopped(Outcome.onePasswordFailed, `1Password CLI not found at ${opPath}`);
+      if (error.killed && timeout < OP_TIMEOUT_MS) throw outOfTime(deadline);
       if (error.killed)
         throw new SignInStopped(Outcome.onePasswordFailed, `no answer within ${OP_TIMEOUT_MS / 1000} s; approve the Touch ID prompt or unlock 1Password`);
       throw new SignInStopped(Outcome.onePasswordFailed, String(error.stderr).trim().split('\n')[0] || `op exited with ${error.code}`);
@@ -244,14 +246,11 @@ function onePassword(opPath, account) {
 async function openBrowser(mcpUrl, deadline) {
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
   const client = new Client({name: 'login-1password', version: '1'});
-  try { await client.connect(transport, {timeout: CALL_TIMEOUT_MS}); } catch {
+  const connectTimeout = timeLeft(deadline, CALL_TIMEOUT_MS);
+  try { await client.connect(transport, {timeout: connectTimeout}); } catch {
     throw new SignInStopped(Outcome.browserUnavailable, `the shared browser does not answer at ${mcpUrl}`);
   }
-  const call = (name, args) => {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) throw new SafeError(`sign-in did not finish within ${DEADLINE_MS / 1000} s`);
-    return client.callTool({name, arguments: args}, undefined, {timeout: Math.min(CALL_TIMEOUT_MS, remainingMs)});
-  };
+  const call = (name, args) => client.callTool({name, arguments: args}, undefined, {timeout: timeLeft(deadline, CALL_TIMEOUT_MS)});
   return {
     async run(name, args) {
       const result = await call(name, args).catch(error => { throw new SafeError(`${name} failed: ${error.message}`); });
@@ -265,11 +264,21 @@ async function openBrowser(mcpUrl, deadline) {
       if (result.isError) throw new SafeError('the sign-in page changed while its field was being filled');
     },
     async close() {
-      await transport.terminateSession().catch(() => {});
+      // A server that stops answering must not hold back the result line; closing the client aborts the request.
+      await Promise.race([transport.terminateSession().catch(() => {}), delay(CLOSE_TIMEOUT_MS, undefined, {ref: false})]);
       await client.close().catch(() => {});
     },
   };
 }
+
+// Caps a wait at what is left of the run, so the result line comes out before the caller gives up.
+function timeLeft(deadline, limitMs) {
+  const remainingMs = deadline.at - Date.now();
+  if (remainingMs <= 0) throw outOfTime(deadline);
+  return Math.min(limitMs, remainingMs);
+}
+
+const outOfTime = deadline => new SafeError(`sign-in did not finish within ${deadline.ms / 1000} s`);
 
 function describeToolError(text) {
   const message = text.replace(/^### Error\n/, '').trim();
@@ -298,7 +307,7 @@ async function acquireLock(lockDir, host, deadline) {
       await fs.rm(lock, {force: true});
       continue;
     }
-    if (Date.now() > deadline) throw new SignInStopped(Outcome.browserUnavailable, `another sign-in to ${host} is still running`);
+    if (Date.now() > deadline.at) throw new SignInStopped(Outcome.browserUnavailable, `another sign-in to ${host} is still running`);
     await delay(LOCK_POLL_MS);
   }
 }
