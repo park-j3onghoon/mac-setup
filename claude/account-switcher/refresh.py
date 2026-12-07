@@ -28,6 +28,7 @@ except ImportError:
     from _sha256 import sha256  # Python 3.10, 3.11
 
 from launch_options import relaunch_command
+from prompt_hook import typing_into
 from storage import LockBusy
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
@@ -191,6 +192,10 @@ BACKSPACE = '\x7f'
 # still show the input box as it was.
 DRAW_SECONDS = 3
 DRAW_STEP_SECONDS = 0.1
+# How long the helper waits after its input for the prompt hook (prompt_hook.py) to pass or block it: Claude Code runs
+# the hook as it takes the Enter, and its run took about 40 ms (2026-12-07). A slash command that went through as a
+# command never reaches the hook, so after one the whole wait passes.
+HOOK_SECONDS = 1
 STRING_BODY = re.compile(br'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 
 
@@ -216,10 +221,6 @@ def helper_running(state, mode, session_id, pane):
     """True while a helper of this mode holds the session or left its wait to the watcher."""
     lock = helper_lock(mode, session_id, pane)
     return (state.root / f'{PARKED}{lock}.json').exists() or state.lock_held(lock)
-
-
-def terminal_input_lock(state, pane):
-    return state.lock('restart-input-' + session_key(pane), blocking=True) if state is not None else contextlib.nullcontext()
 
 
 def session_key(session_id):
@@ -299,6 +300,16 @@ def input_text(screen):
             text = ''.join(line.strip() for line in lines[i:end]).removeprefix('❯').strip()
             return '' if text in PROMPT_HINTS else text
     return None
+
+
+def before_command(box, command, drawn):
+    """What deleting command's keys leaves of the input box: the keys in front of the command when the box ends with
+    it, or nothing when, not drawn whole yet, it holds only its start. None when neither."""
+    if box is None:
+        return None
+    if box.endswith(command):
+        return box.removesuffix(command)
+    return '' if not drawn and command.startswith(box) else None
 
 
 def asks_about_background_work(screen):
@@ -1254,6 +1265,8 @@ class SelfRestart:
         if result and self.type(CONTINUE_PROMPT, only_if=lambda: self.unfinished_id() == unfinished,
                                 once_for=unfinished):
             return self.finish(receipt, 'continued_after_restart')
+        if self.last_failure == 'input_blocked':
+            return self.unready('continuation_deferred')  # the receipt still waits: the next sweep tries again
         return self.finish(receipt, self.unready('continuation_deferred'))
 
     def deferred_continue_due(self, receipt):
@@ -1593,73 +1606,148 @@ class SelfRestart:
         input box changed under the helper."""
         self.last_failure = None
         key = 'continue-' + session_key(self.session_id) if once_for else None
-        def submit():
-            with terminal_input_lock(self.state, self.pane):
-                return self.type_once(text, only_if, key, once_for)
-        with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
-            return self.retry(submit)
 
-    def type_once(self, text, only_if, key, once_for):
-        typed = self.state.load_record(key) if key else {}
-        if key and typed.get('entry') == once_for:
-            return False
-        if only_if and not only_if():
-            return False
-        if getattr(self, 'require_foreground', False):
-            session = self.session()
-            if not session or '+' not in process_state(session['pid'], self.runner)[0]:
+        def due():
+            return not (key and self.state.load_record(key).get('entry') == once_for) and (not only_if or only_if())
+
+        with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
+            return self.retry(lambda: self.send_when_ready(due, lambda: self.type_now(text, key, once_for)))
+
+    def send_when_ready(self, due, send, *, foreground=False):
+        """send()'s result when, while this helper holds the pane's input lock, due() still holds, the session's process
+        holds its terminal's foreground (when foreground, or for a switch helper) and a last look finds the input box
+        empty; else False. Every input a helper makes into a session goes through this look."""
+        with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
+            if not due():
                 return False
-        if not self.input_empty():
-            return False
-        if text.startswith('/'):
-            return self.enter_command(text)
+            if foreground or getattr(self, 'require_foreground', False):
+                session = self.session()
+                if not session or '+' not in process_state(session['pid'], self.runner)[0]:
+                    return False
+            return self.input_empty() and send()
+
+    def type_now(self, text, key, once_for):
+        """Type text with a mark for the prompt hook: a slash command as enter_command() does, other text with Enter
+        in one request. False when it did not go in, or when the hook kept it from the model with keys the user typed
+        meanwhile (input_blocked); the once-per-stop record key then holds what it held before."""
+        typed = self.state.load_record(key) if key else {}
+        with typing_into(self.state.root, session_key(self.session_id), self.session_id, text) as verdict:
+            if text.startswith('/'):
+                sent = self.enter_command(text)
+            else:
+                if key:
+                    # A terminal submission may succeed before its reply or transcript is visible.
+                    self.state.save(key, {'entry': once_for})
+                try:
+                    self.terminal.submit(self.pane, text)
+                except TerminalUnavailable:
+                    if key:
+                        self.state.save(key, typed)
+                    raise
+                sent = True
+            blocked = sent and self.blocked(verdict)
+        if not blocked:
+            return sent
         if key:
-            # A terminal submission may succeed before its reply or transcript is visible.
-            self.state.save(key, {'entry': once_for})
-        try:
-            self.terminal.submit(self.pane, text)
-        except TerminalUnavailable:
-            if key:
-                self.state.save(key, typed)
-            raise
-        return True
+            self.state.save(key, typed)
+        self.last_failure = 'input_blocked'
+        return False
+
+    def blocked(self, verdict):
+        """True once the prompt hook blocks the input verdict() tells of, which it gets HOOK_SECONDS to pass or block."""
+        deadline = self.monotonic() + HOOK_SECONDS
+        while (seen := verdict()) is None and self.monotonic() < deadline:
+            self.sleep(DRAW_STEP_SECONDS)
+        return seen == 'blocked'
 
     def enter_command(self, command):
         """Type a slash command without Enter, then press Enter only when the input box shows exactly the
         command (11-19 check 9: a draft typed after the last look went to the model with the command in
-        one paste). Keys the user typed meanwhile in front of the command are left with the command deleted
-        again; anything else stays as it is. A key typed after this look still joins the command, but
-        Claude Code 2.1.333 keeps an unknown command away from the model when its name matches
-        `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (`M7e`), and a space only adds arguments."""
-        unconfirmed = None
+        one paste). While Claude Code draws no input box or only the start of the command, look again for up to
+        DRAW_SECONDS. Every way out without Enter takes the command back (take_back()). A key typed after the
+        last look still joins the command, but Claude Code 2.1.333-2.1.337 keeps an unknown command away from the
+        model when its name matches `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` (2.1.337 `m8e`), and a space only adds
+        arguments."""
         try:
-            self.terminal.type_keys(self.pane, command)
+            queued = self.terminal.type_keys(self.pane, command)
         except TerminalUnavailable:
             raise  # typed nothing: type() tries again
         except OSError as error:
-            unconfirmed = error  # the screen tells whether the keys went in
-        shown = self.drawn_input('')
-        if unconfirmed and not shown:
-            raise unconfirmed
-        if shown == command:
-            self.retry(lambda: self.terminal.press_enter(self.pane))
-            return True
-        self.last_failure = 'input_mixed'
-        if shown is not None and shown.endswith(command):
+            unconfirmed, queued = error, False  # the screen tells whether the keys went in
+        else:
+            unconfirmed = None
+        if queued:
+            # The terminal sends held keys in order once its pane starts, so backspaces held behind them cancel them.
             self.terminal.type_keys(self.pane, BACKSPACE * len(command))
-            if self.drawn_input(shown) == shown.removesuffix(command):
-                self.last_failure = 'input_changed'
+            self.last_failure = 'input_queued'
+            return False
+        shown = self.drawn_input('', command)
+        if shown != command:
+            self.take_back(command, shown, drawn=False)
+            if unconfirmed and not shown:
+                raise unconfirmed
+            return False
+        try:
+            shown = self.press_enter_on(command)
+        except OSError:
+            self.take_back(command, command, drawn=True)
+            raise
+        if shown is None:
+            return True
+        self.take_back(command, shown, drawn=True)
         return False
 
-    def drawn_input(self, before):
-        """The input box's text once Claude Code draws it differently from before, or as it stands after
-        DRAW_SECONDS; None when no input box shows."""
+    def press_enter_on(self, command):
+        """Press Enter on command, which the input box was just seen to show exactly; after a refusal press again, for
+        RETRY_SECONDS, once a new look finds the box still showing exactly command. None once a press went through,
+        else the box that look found."""
+        first = True
+
+        def press():
+            nonlocal first
+            shown = command if first else self.read_input()
+            first = False
+            if shown != command:
+                return shown
+            self.terminal.press_enter(self.pane)
+            return None
+
+        return self.retry(press)
+
+    def take_back(self, command, shown, *, drawn):
+        """Delete command's keys when one more look right before leaves the same keys in front of it as shown, the box
+        at the last look: a box that changed between the two has a key the user is typing, and stays as it is like a
+        box with keys after the command or no box. last_failure tells what is left: the keys from before the command
+        (input_changed), nothing after a draw too late (input_slow), the box as it was (input_mixed, input_hidden),
+        or less than the keys from before, a key typed after that look deleted in the command's place
+        (input_touched)."""
+        kept = before_command(shown, command, drawn)
+        if kept is None or before_command(self.retry(self.read_input), command, drawn) != kept:
+            self.last_failure = 'input_hidden' if shown is None else 'input_mixed'
+            return
+        self.terminal.type_keys(self.pane, BACKSPACE * len(command))
+        if self.drawn_input(kept + command, kept) != kept:
+            self.last_failure = 'input_touched'
+        elif kept:
+            self.last_failure = 'input_changed'
+        elif not drawn:
+            self.last_failure = 'input_slow'
+
+    def drawn_input(self, before, after):
+        """The input box's text once Claude Code has drawn its way from before to after, or as it stands after
+        DRAW_SECONDS; None when no input box shows. A look finding no box or a frame between the two (one of which
+        extends the other) looks again."""
+        shorter, longer = sorted((before, after), key=len)
         deadline = self.monotonic() + DRAW_SECONDS
         while True:
-            shown = input_text(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
-            if shown != before or self.monotonic() >= deadline:
+            shown = self.retry(self.read_input)
+            midway = shown is None or (shown != after and longer.startswith(shown) and shown.startswith(shorter))
+            if not midway or self.monotonic() >= deadline:
                 return shown
             self.sleep(DRAW_STEP_SECONDS)
+
+    def read_input(self):
+        return input_text(self.terminal.read_screen(self.pane, QUESTION_LINES))
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""

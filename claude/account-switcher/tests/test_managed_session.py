@@ -378,22 +378,24 @@ class ManagedSessionTests(unittest.TestCase):
             self.assertEqual(target.call_count, 2)
 
     def test_a_failed_exit_send_is_tried_again(self):
-        """/exit 전송이 cmux 오류로 끝나면 다음 확인에서 다시 보내 그 전환의 인계를 마친다."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            state = State(root / 'state')
-            self.register(root, status='idle')
-            since = time.time()
-            switch = lambda: state.save('session_refresh', {'since': since})
-            ui = Mock()
-            ui.ready.return_value = {'pid': 4242}
-            ui.type.side_effect = [OSError('cmux accepted the paste without confirming submission'), True]
-            handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
+        """/exit 전송이 cmux 오류로 끝나거나, 사용자가 친 글자가 섞여 프롬프트 훅이 막아 들어가지 않았으면(12-03 사용자 결정: 입력 경합 훅) 다음 확인에서 다시 보내 그 전환의 인계를 마친다."""
+        for case, first in (('error', OSError('cmux accepted the paste without confirming submission')),
+                            ('blocked', False)):
+            with self.subTest(case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state = State(root / 'state')
+                self.register(root, status='idle')
+                since = time.time()
+                switch = lambda: state.save('session_refresh', {'since': since})
+                ui = Mock()
+                ui.ready.return_value = {'pid': 4242}
+                ui.type.side_effect = [first, True]
+                handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
 
-            self.run_handoff(root, state, [switch, Mock(), Mock(), Mock()], sys.executable,
-                             switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
+                self.run_handoff(root, state, [switch, Mock(), Mock(), Mock()], sys.executable,
+                                 switch_target=Mock(return_value=handoff), SelfRestart=Mock(return_value=ui))
 
-            self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
+                self.assertEqual([call.args for call in ui.type.call_args_list], [('/exit',), ('/exit',)])
 
     def test_a_switch_record_torn_before_the_exit_still_reopens_the_conversation(self):
         """전환을 알아챈 뒤 /exit 전에 전환 기록 파일이 깨져도 인계한 대화를 다시 연다."""

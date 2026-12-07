@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from refresh import SelfRestart
 from storage import State, write_json
 import plugin_recovery as recovery
 import refresh_hook
@@ -44,6 +45,12 @@ class PluginRecoveryTests(unittest.TestCase):
             'type': 'hook_non_blocking_error', 'hookName': 'PreToolUse:Bash', 'hookEvent': 'PreToolUse',
             'stderr': text, 'exitCode': 1}}
 
+    def helper(self):
+        """The session's helper with the real look before its input over a stubbed session, screen and terminal."""
+        restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
+        restart.send_when_ready.side_effect = lambda due, send, **kw: SelfRestart.send_when_ready(restart, due, send, **kw)
+        return restart
+
     def failure(self):
         return recovery.current_failure(self.history, self.prompt, self.registration, self.config)
 
@@ -78,7 +85,7 @@ class PluginRecoveryTests(unittest.TestCase):
         self.append(self.missing_root())
         incident = self.failure()
         self.assertEqual(recovery.schedule(self.state, self.registration, 'pane', incident), (True, True))
-        restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
+        restart = self.helper()
         restart.transcript_path.return_value = self.history
         restart.session.return_value = self.registration
         restart.ready.side_effect = [False, False, True]
@@ -105,7 +112,7 @@ class PluginRecoveryTests(unittest.TestCase):
                     return result
             self.fail('recovery did not complete')
         restart.wait.side_effect = wait
-        with patch('plugin_recovery.process_state', return_value=('+', 'claude')):
+        with patch('refresh.process_state', return_value=('+', 'claude')):
             recovery.reload_session(restart)
             recovery.reload_session(restart)
         self.assertEqual(restart.terminal.type_keys.call_count, 1)
@@ -145,12 +152,12 @@ class PluginRecoveryTests(unittest.TestCase):
         recovery.schedule(self.state, self.registration, 'pane', self.failure())
         recovery.install_binding(self.config)
         os.utime(self.config / 'keybindings.json', (1, 1))
-        restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
+        restart = self.helper()
         restart.session.return_value = self.registration
         restart.transcript_path.return_value = self.history
         restart.wait.side_effect = lambda check, timeout: check()
         restart.terminal.type_keys.side_effect = OSError('lost reply')
-        with patch('plugin_recovery.process_state', return_value=('+', 'claude')):
+        with patch('refresh.process_state', return_value=('+', 'claude')):
             recovery.reload_session(restart)
             recovery.reload_session(restart)
         restart.terminal.type_keys.assert_called_once_with('pane', '\x11')
@@ -166,7 +173,7 @@ class PluginRecoveryTests(unittest.TestCase):
         recovery.save_status(self.state, name, dict(record, offset=self.history.stat().st_size, previous_pin=None),
                              'submitted')
         self.assertEqual(recovery.schedule(self.state, self.registration, 'pane', None), (True, False))
-        restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
+        restart = self.helper()
         restart.session.return_value = self.registration
         restart.transcript_path.return_value = self.history
         restart.wait.side_effect = lambda check, timeout: check()
