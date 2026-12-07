@@ -149,9 +149,17 @@ async function submit(browser, page) {
   }
 }
 
+// Forms the page check reports but this helper does not fill.
+const unsupportedForms = new Map([
+  ['iframe', host => `the sign-in form on ${host} is inside a frame`],
+  ['shadow', host => `the sign-in form on ${host} is inside a shadow root`],
+  ['several-passwords', host => `${host} shows several password fields`],
+  ['new-password', host => `${host} asks for a new password`],
+]);
+
 function requireSupportedPage(page, allowLoopbackHttp) {
-  if (page.form === 'iframe')
-    throw new SignInStopped(Outcome.unsupported, `the sign-in form on ${page.url.hostname} is inside a frame`);
+  const unsupported = unsupportedForms.get(page.form);
+  if (unsupported) throw new SignInStopped(Outcome.unsupported, unsupported(page.url.hostname));
   if (!isSecure(page.url, allowLoopbackHttp))
     throw new SignInStopped(Outcome.unsupported, `${page.url.origin} is not https; nothing was sent`);
 }
@@ -393,18 +401,21 @@ async function detectLoginForm(attribute) {
       !element.disabled && !element.readOnly;
   };
   const describe = input => [input.name, input.id, input.placeholder, input.getAttribute('aria-label')].join(' ');
+  // Autocomplete holds space-separated tokens, such as "username webauthn".
+  const hasToken = (input, ...tokens) => (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/)
+    .some(token => tokens.includes(token));
   const textInputs = root => [...root.querySelectorAll('input')]
     .filter(input => ['text', 'email', 'tel', 'number'].includes(input.type) && visible(input));
-  const isCode = input => input.autocomplete === 'one-time-code' || codeWords.test(describe(input));
+  const isCode = input => hasToken(input, 'one-time-code') || codeWords.test(describe(input));
   const findUsername = (root, before) => {
     const inputs = textInputs(root).filter(input => !isCode(input));
-    return inputs.find(input => ['username', 'email'].includes(input.autocomplete)) ??
+    return inputs.find(input => hasToken(input, 'username', 'email')) ??
       inputs.find(input => input.type === 'email' || usernameWords.test(describe(input))) ??
       (before && inputs.filter(input => input.compareDocumentPosition(before) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1));
   };
+  const label = button => `${button.textContent} ${button.value ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
   const findSubmit = root => {
     const buttons = [...root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')].filter(visible);
-    const label = button => `${button.textContent} ${button.value ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
     return buttons.find(button => button.form === root && button.type === 'submit') ??
       buttons.find(button => signInWords.test(label(button)) || continueWords.test(label(button))) ??
       (buttons.length === 1 ? buttons[0] : undefined);
@@ -417,27 +428,39 @@ async function detectLoginForm(attribute) {
       const inputs = [fields.username, fields.password, fields.code].filter(Boolean);
       return {state: {form, username: Boolean(fields.username), submit: Boolean(fields.submit)}, inputs};
     };
+    const unsupported = form => ({state: {form}, inputs: []});
+    // Sign-up and password change forms ask for the password twice.
+    if (passwords.length > 1) return unsupported('several-passwords');
     if (passwords.length === 1) {
-      const root = passwords[0].form ?? document;
-      return mark('password', {username: findUsername(root, passwords[0]), password: passwords[0], submit: findSubmit(root)});
+      const [password] = passwords;
+      const root = password.form ?? document;
+      const submit = findSubmit(root);
+      // Some sign-in forms call their password new to keep browsers from filling it; without sign-in words it is a new one.
+      if (hasToken(password, 'new-password') && !signInWords.test(`${location.pathname} ${document.title} ${submit ? label(submit) : ''}`))
+        return unsupported('new-password');
+      return mark('password', {username: findUsername(root, password), password, submit});
     }
-    if (passwords.length) return {state: {form: 'none'}, inputs: []};
     const code = textInputs(document).find(isCode);
     if (code) {
       // A promo or search code field on a signed-in page is not a sign-in step.
       const submit = findSubmit(code.form ?? document);
       const hints = `${location.pathname} ${document.title} ${code.form?.innerText ?? ''} ${submit?.textContent ?? ''}`;
-      if (code.autocomplete === 'one-time-code' || signInWords.test(hints) || verifyWords.test(hints)) return mark('code', {code, submit});
+      if (hasToken(code, 'one-time-code') || signInWords.test(hints) || verifyWords.test(hints)) return mark('code', {code, submit});
     }
     const username = findUsername(document);
     const submit = username && findSubmit(username.form ?? document);
     const hints = `${location.pathname} ${document.title} ${submit?.textContent ?? ''}`;
     if (username && signInWords.test(hints)) return mark('username', {username, submit});
-    const framed = [...document.querySelectorAll('iframe')].some(frame => {
-      try { return [...frame.contentDocument.querySelectorAll('input[type=password]')].some(visible); } catch { return false; }
-    });
-    return {state: {form: framed ? 'iframe' : 'none'}, inputs: []};
+    // The helper fills only the top document. A frame from another origin cannot be read, so it stays unseen.
+    const asksToSignIn = root => [...root.querySelectorAll('input[type=password]')].some(visible) ||
+      Boolean(root.location && findUsername(root) && signInWords.test(`${root.location.pathname} ${root.title}`));
+    if ([...document.querySelectorAll('iframe')].some(frame => frame.contentDocument && asksToSignIn(frame.contentDocument)))
+      return unsupported('iframe');
+    if (openShadowRoots(document).some(asksToSignIn)) return unsupported('shadow');
+    return unsupported('none');
   };
+  const openShadowRoots = root => [...root.querySelectorAll('*')]
+    .flatMap(element => element.shadowRoot ? [element.shadowRoot, ...openShadowRoots(element.shadowRoot)] : []);
   try {
     for (;;) {
       const {state, inputs} = inspect();

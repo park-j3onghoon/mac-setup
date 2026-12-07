@@ -153,6 +153,33 @@ const site = http.createServer(async (req, res) => {
     case '/swap/typed':
       swap.typed.push(body.keys().next().value ?? '');
       return res.end();
+    case '/passkey':
+      if (req.method === 'GET') return html(form('/passkey', '<input name="identifier" autocomplete="username webauthn">'));
+      return body.get('identifier') === USERNAME ? html(form('/passkey/password', '<input type="password" name="password">'))
+        : html(form('/passkey', '<input name="identifier" autocomplete="username webauthn">'));
+    case '/passkey/password':
+      return body.get('password') === PASSWORD ? signIn('/passkey/home') : html(form('/passkey/password', '<input type="password" name="password">'));
+    case '/antiauto':
+      if (req.method === 'GET')
+        return html(form('/antiauto', '<input name="username"><input type="password" name="password" autocomplete="new-password">'));
+      return valid ? signIn('/antiauto/home') : html(form('/antiauto', SIGN_IN_FIELDS));
+    case '/reset':
+      return html(page('Reset password', '<form method="post" action="/reset"><input type="password" name="new" ' +
+        'autocomplete="new-password"><button type="submit">Save</button><a href="/one">Back to sign in</a></form>'));
+    case '/signup':
+      return html(page('Create account', '<form method="post" action="/signup"><input name="username">' +
+        '<input type="password" name="password"><input type="password" name="confirm"><button type="submit">Create</button></form>'));
+    case '/framed':
+      return html(page('Dashboard', '<iframe src="/framed/inner" width="400" height="300"></iframe>'));
+    case '/framed/inner':
+      return html(form('/framed/inner', '<input name="username" autocomplete="username">'));
+    case '/shadow':
+      return html(page('Sign in', `<sign-in-box></sign-in-box><script>
+        customElements.define('sign-in-box', class extends HTMLElement {
+          connectedCallback() {
+            this.attachShadow({mode: 'open'}).innerHTML = '<form method="post" action="/shadow">${SIGN_IN_FIELDS}<button type="submit">Sign in</button></form>';
+          }
+        });</script>`));
     case '/mismatch': case '/ambiguous': case '/denied': case '/shape':
       return html(form(url.pathname, SIGN_IN_FIELDS));
     default:
@@ -378,6 +405,43 @@ test('types nothing into a page that replaces the sign-in page while 1Password w
   assert.equal(result.code, 6, result.stdout);
   assert.match(result.stdout, /^unsupported sign-in: the sign-in moved from 127\.0\.0\.1 to localhost; nothing was sent there$/);
 });
+
+test('takes a field marked for both usernames and passkeys as the username', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/passkey');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(result.stdout, `signed in: ${origin}/passkey/home (Test site)`);
+  assert.deepEqual(postsTo('/passkey'), [{identifier: USERNAME}]);
+});
+
+test('signs in on a form that marks its password field as new to keep browsers from filling it', async () => {
+  await configureOnePassword();
+
+  const result = await signIn('/antiauto');
+
+  assert.equal(result.code, 0, result.stdout);
+  assert.deepEqual(postsTo('/antiauto'), [{username: USERNAME, password: PASSWORD}]);
+});
+
+for (const [pathname, reason] of [
+  ['/reset', '127.0.0.1 asks for a new password'],
+  ['/signup', '127.0.0.1 shows several password fields'],
+  ['/framed', 'the sign-in form on 127.0.0.1 is inside a frame'],
+  ['/shadow', 'the sign-in form on 127.0.0.1 is inside a shadow root'],
+]) {
+  test(`stops without 1Password where the helper cannot sign in: ${pathname}`, async () => {
+    await configureOnePassword();
+
+    const result = await signIn(pathname);
+
+    assert.equal(result.code, 6, result.stdout);
+    assert.equal(result.stdout, `unsupported sign-in: ${reason}`);
+    assert.deepEqual(await onePasswordCalls(), []);
+    assert.deepEqual(postsTo(pathname), []);
+  });
+}
 
 test('stops at a code step that the 1Password item cannot fill', async () => {
   await configureOnePassword({items: [item({oneTimeCode: false})]});
