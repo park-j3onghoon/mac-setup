@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+from base import remote_terminals
 from policy import is_available
 from profiles import BINARY, load_settings
 from rpc import Rpc
@@ -51,32 +52,19 @@ class Terminal(CmuxTerminal):
 
 
 def managed_surfaces(terminal):
-    # Read only Codex process rows. A fixed login and a terminal connected to an unrelated
-    # remote server must keep their own quota prompts.
-    found = subprocess.run(['/usr/bin/pgrep', '-U', str(os.getuid()), '-x', 'codex'],
-                           capture_output=True, text=True, timeout=5)
-    if found.returncode == 1:
+    # A fixed login and a terminal connected to an unrelated remote server must keep their own quota prompts.
+    terminals = remote_terminals()
+    if not terminals:
         return []
-    found.check_returncode()
-    rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()),
-                           '-o', 'pid=,tty=,stat=,command='], capture_output=True, text=True, timeout=5)
     surfaces = terminal.surfaces()
     managed = []
-    for row in rows.stdout.splitlines():
-        parts = row.split(None, 3)
-        if len(parts) != 4:
-            continue
-        pid, tty, flags, command = parts
+    for pid, tty, flags, command, endpoint, relay in terminals:
         if tty not in surfaces or '+' not in flags:
             continue
-        match = re.match(r'\S*/bin/codex (?:-c check_for_update_on_startup=false )?--remote unix://(\S+) ', command)
-        if not match:
-            continue
-        endpoint = Path(match[1])
         if endpoint != SOCKET:
-            if endpoint.name != 'tui.sock' or not endpoint.parent.name.startswith('codex-idle-'):
+            if relay is None:
                 continue
-            owner = load(endpoint.with_suffix('.json')).get('owner_pid')
+            owner = relay.get('owner_pid')
             if owner is None:
                 # Some live proxies predate tui.json or lost it during temporary-file cleanup.
                 # The launcher also binds the real exec PID and cmux surface in its own argv.
@@ -85,7 +73,7 @@ def managed_surfaces(terminal):
                         or pane_arg.lower() not in command.lower()
                         or not endpoint.is_socket()):
                     continue
-            elif owner != int(pid):
+            elif owner != pid:
                 continue
         managed.append(surfaces[tty])
     return managed

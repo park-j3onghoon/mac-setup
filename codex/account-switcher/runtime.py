@@ -7,7 +7,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from pathlib import Path
-import re
 import select
 import shutil
 import signal
@@ -19,7 +18,7 @@ import threading
 import time
 
 from base import (SWITCH_GATE, SWITCH_HOLD_SECONDS, missing_responses_auth, needs_account_check,
-                  peer_process, process_start)
+                  peer_process, process_start, remote_terminals)
 from filelimit import raise_file_limit
 from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
@@ -41,8 +40,6 @@ RECENT_READING_SECONDS = 10
 SWITCH_SETTLE_SECONDS = .2
 # 새 버전 후보 서버 확인(패키지 보존, 스키마 확인, 기동과 initialize 최대 30초)은 감독 루프 밖의 이 작업자에서 한다.
 UPGRADE_STAGING = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codex-upgrade')
-# 터미널은 `codex --remote unix://<중계기나 공유 서버 주소>`로 붙는다(account_launch.launch_automatic).
-REMOTE_ENDPOINT = re.compile(r'\s--remote[= ]unix://(\S+)')
 
 
 class CleanupBudgetReached(Exception):
@@ -309,31 +306,16 @@ def read_held_threads(shared_socket):
     중계기 없이 공유 서버에 바로 붙은 터미널과 붙잡은 대화를 알리지 않는 중계기(held_threads를 적기 전 코드, 상태
     파일을 잃은 중계기)가 있으면 어느 대화가 터미널 없는지 몰라 UsageUnavailable을 낸다.
     """
-    found = subprocess.run(['/usr/bin/pgrep', '-U', str(os.getuid()), '-x', 'codex'],
-                           capture_output=True, text=True, timeout=5)
-    if found.returncode == 1:
-        return set()
-    found.check_returncode()
-    rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()), '-o', 'pid=,command='],
-                          capture_output=True, text=True, timeout=5)
-    # pgrep 뒤에 그 codex가 모두 끝났을 때도 macOS ps는 1로 끝난다(12-03 실측). 그 확인은 다음으로 미룬다.
-    rows.check_returncode()
     held = set()
-    for row in rows.stdout.splitlines():
-        pid, command = row.split(None, 1)
-        match = REMOTE_ENDPOINT.search(command)
-        if not match:
-            continue
-        endpoint = Path(match[1])
+    for pid, _tty, _stat, _command, endpoint, relay in remote_terminals():
         if endpoint == shared_socket:
             raise UsageUnavailable(f'A terminal is connected to the shared server without a relay: pid={pid}')
-        if endpoint.name == 'tui.sock' and endpoint.parent.name.startswith('codex-idle-'):
-            threads = load(endpoint.with_suffix('.json')).get('held_threads')
+        if relay is not None:
+            threads = relay.get('held_threads')
             if not isinstance(threads, list):
                 raise UsageUnavailable(f'A terminal relay does not report its conversations: pid={pid}')
             held.update(threads)
     return held
-
 
 class Runtime:
     def __init__(self, profiles, home=RUNTIME, binary=BINARY, policy=DEFAULT_POLICY,

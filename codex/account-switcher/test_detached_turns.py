@@ -28,14 +28,15 @@ class DetachedTurnTest(unittest.TestCase):
         self.turns = {}
         stack.enter_context(patch('runtime.newest_turn', side_effect=lambda _, thread_id: self.turns.get(thread_id)))
         self.terminals = []
-        stack.enter_context(patch('runtime.subprocess.run', side_effect=self.list_processes))
+        stack.enter_context(patch('subprocess.run', side_effect=self.list_processes))
 
     def list_processes(self, command, **_):
-        """pgrep -x codex와 ps -o pid=,command=를 흉내 낸다."""
+        """pgrep -x codex와 ps -o pid=,tty=,stat=,command=를 흉내 낸다."""
         if command[0] == '/usr/bin/pgrep':
             pids = ''.join(f'{pid}\n' for pid, _ in self.terminals)
             return CompletedProcess(command, 0 if pids else 1, pids, '')
-        return CompletedProcess(command, 0, ''.join(f'{pid:>6} {line}\n' for pid, line in self.terminals), '')
+        rows = ''.join(f'{pid:>6} ttys{pid:03} S+ {line}\n' for pid, line in self.terminals)
+        return CompletedProcess(command, 0, rows, '')
 
     def relay_terminal(self, pid, held):
         """pid 터미널과 그 중계기. held가 None이면 붙잡은 대화를 알리지 않는 옛 중계기다."""
