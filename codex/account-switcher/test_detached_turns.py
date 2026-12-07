@@ -107,6 +107,20 @@ class DetachedTurnTest(unittest.TestCase):
 
         self.assertEqual(interrupted, [['closed', 'closed-turn'], ['closed-side', 'closed-side-turn']])
 
+    def test_a_subagent_conversation_whose_parent_is_unknown_is_not_interrupted(self):
+        """서버가 만드는 승인 검토 대화는 출처가 {"subagent": {"other": "guardian"}}이고 부모를 알려 주지 않을 수 있다.
+        어느 터미널의 대화를 검토하는지 모르므로 멈추지 않는다. 출처만 사용자 대화로 다른 같은 모양의 대화는 멈춘다."""
+        self.relay_terminal(10, ['open'])
+        self.load_threads(open=('active', None), closed=('active', None))
+        for thread_id, source in (('review', {'subagent': {'other': 'guardian'}}), ('user', 'vscode')):
+            thread = {'id': thread_id, 'status': {'type': 'active'}, 'parentThreadId': None, 'source': source}
+            self.threads.return_value.append((thread_id, thread))
+            self.turns[thread_id] = {'id': f'{thread_id}-turn', 'status': 'inProgress'}
+
+        interrupted = self.runtime.interrupt_detached_turns()
+
+        self.assertEqual(interrupted, [['closed', 'closed-turn'], ['user', 'user-turn']])
+
     def test_nothing_is_interrupted_while_any_terminal_does_not_report_its_conversations(self):
         """배포 전에 연 터미널의 중계기(held_threads 없음), 상태 파일을 잃은 중계기, 중계기 없이 공유 서버에 바로 붙은
         터미널은 어느 대화를 붙잡았는지 모른다. 그런 터미널이 하나라도 살아 있으면 아무 턴도 멈추지 않고 이유를 낸다."""

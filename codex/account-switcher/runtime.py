@@ -323,6 +323,13 @@ def parent_of(thread):
     return thread.get('parentThreadId') or thread.get('attachedToThreadId')
 
 
+def orphaned_subagent(thread):
+    """출처(source)가 하위 에이전트라는 구조값인데 부모를 알려 주지 않는 대화다. 서버가 만드는 승인 검토 대화의
+    출처는 {"subagent": {"other": "guardian"}}이고 부모 대화 ID를 담지 않는다(12-07 공유 서버 상태 DB의 819개).
+    어느 터미널의 대화에 딸렸는지 알 수 없으므로 터미널 없는 턴으로 멈추지 않는다."""
+    return parent_of(thread) is None and isinstance(thread.get('source'), dict)
+
+
 class Runtime:
     def __init__(self, profiles, home=RUNTIME, binary=BINARY, policy=DEFAULT_POLICY,
                  server_config=DEFAULT_SETTINGS.server_config):
@@ -731,7 +738,7 @@ class Runtime:
         detached = []
         for thread_id, thread in threads:
             try:
-                if not quiet(thread) and not is_held(thread_id):
+                if not quiet(thread) and not orphaned_subagent(thread) and not is_held(thread_id):
                     detached.append((thread_id, thread))
             except (UsageUnavailable, OSError) as error:
                 self.detached_errors[thread_id] = type(error).__name__
