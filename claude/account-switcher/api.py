@@ -22,6 +22,9 @@ MODEL_LIMITS = ('seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps',
                 'seven_day_cowork', 'seven_day_omelette')
 # The window each known limits kind fills; a weekly_scoped window is named by its scope.
 LIMIT_KINDS = {'session': 'five_hour', 'weekly_all': 'seven_day', 'weekly_scoped': None}
+# The model names Claude Code 2.1.337 knows. Its other model settings (default, best, opusplan) pick a model
+# by plan or mode.
+MODEL_FAMILIES = ('sonnet', 'opus', 'haiku', 'fable', 'mythos')
 
 
 class ApiError(SwitcherError):
@@ -140,6 +143,27 @@ def parse_usage(data, now):
 def reported(limit, key):
     """Whether a limit this code does not know yet reports a percentage under `key`."""
     return isinstance(limit, dict) and limit.get(key) is not None
+
+
+def window_model(name):
+    """The model (model_family) a weekly limit on that one model applies to, such as seven_day_opus or a
+    weekly_scoped limit whose scope names only a model; None for any other window."""
+    if not name.startswith('{'):
+        return model_family(name.removeprefix('seven_day_'))
+    scope = json.loads(name)
+    model = scope.pop('model', None)
+    if not isinstance(model, dict) or any(value is not None for value in scope.values()):
+        return None
+    return model_family(model.get('id')) or model_family(model.get('display_name'))
+
+
+def model_family(model):
+    """The model a Claude Code model alias (opus, fable[1m]) or model id (claude-opus-5-5) names; None for
+    anything else."""
+    if not isinstance(model, str):
+        return None
+    family = model.lower().split('[')[0].removeprefix('claude-').split('-')[0]
+    return family if family in MODEL_FAMILIES else None
 
 
 def unrecognized_windows(usage):
