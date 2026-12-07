@@ -138,10 +138,12 @@ def routing(message, side):
 
 
 class IdleThreads:
-    def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0):
+    def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0,
+                 held_changed=lambda _threads: None):
         self.request, self.delay = request, delay
         self.can_park = can_park
         self.discovery_revision = discovery_revision
+        self.held_changed = held_changed
         self.threads = {}
         self.sleeping = set()
         self.realtime = set()
@@ -163,6 +165,8 @@ class IdleThreads:
             self.child_counts[parent] -= 1
             if not self.child_counts[parent]:
                 del self.child_counts[parent]
+        if saved:
+            self.held_changed(self.threads)
 
     def track(self, result, params, now):
         thread = result["thread"]
@@ -195,6 +199,8 @@ class IdleThreads:
         if self.child_counts[thread["id"]]:
             self.preserve(thread["id"])
         self.schedule(thread['id'], now + self.delay)
+        if not saved:
+            self.held_changed(self.threads)
 
     def resume_params(self, owner):
         params = {key: value for key, value in self.threads[owner]["params"].items()
@@ -490,7 +496,8 @@ class Proxy:
     request_limit = 4096
     request_byte_limit = 256 << 20
 
-    def __init__(self, client, upstream, delay, gate, opened=lambda _thread_id: None, plugin_hooks=None):
+    def __init__(self, client, upstream, delay, gate, opened=lambda _thread_id: None, plugin_hooks=None,
+                 held_changed=lambda _threads: None):
         self.client, self.upstream = client, upstream
         self.gate = gate
         self.opened = opened
@@ -532,7 +539,7 @@ class Proxy:
         self.check_params = {}
         self.writers = {}
         self.stopped = threading.Event()
-        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision)
+        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision, held_changed)
         self.initialized = False
         self.drain_reported = False
         self.prefix = "idle-" + uuid.uuid4().hex + "-"
@@ -1367,8 +1374,10 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
         if not owner_finished:
             owner_finished = bool(owner.control([], 1, 0))
         return owner_finished or stop_requested()
+    # held_threads는 이 터미널이 붙잡은 대화다. 처음부터 빈 목록으로 두어 목록을 알리지 않는 옛 중계기와 구별되게 하고,
+    # 서버에 다시 붙는 동안에도 직전 목록을 둔다(비우면 그사이 실행 중인 턴이 터미널 없는 턴으로 보인다).
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
-              'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0}
+              'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0, 'held_threads': []}
     status_kept = threading.Event()
     plugin_hooks = PluginHooks(Path(upstream).parent)
     def record_status():
@@ -1379,6 +1388,11 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
     def record_thread(thread_id):
         status['thread_id'] = thread_id
         record_status()
+    def record_held_threads(threads):
+        held = sorted(threads)
+        if held != status['held_threads']:
+            status['held_threads'] = held
+            record_status()
     try:
         # Kernel registration follows this process incarnation, even after reparenting/PID reuse.
         owner.control([select.kevent(owner_pid, filter=select.KQ_FILTER_PROC,
@@ -1417,7 +1431,7 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None, stop_requested=la
                 record_status()
                 # TUI가 새 initialize/resume로 복구한다. 이전 요청은 재전송하지 않는다.
                 Proxy(client, server, delay, Path(upstream).with_name(SWITCH_GATE), record_thread,
-                      plugin_hooks).run(finished)
+                      plugin_hooks, record_held_threads).run(finished)
             except (OSError, EOFError):
                 # 서버가 아직 없거나 연결이 끊겨도 같은 주소로 다음 재접속을 받는다.
                 pass
