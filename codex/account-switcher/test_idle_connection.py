@@ -45,11 +45,28 @@ class RelaySocketTest(unittest.TestCase):
 class ProxyStartTest(unittest.TestCase):
     def test_proxy_process_returns_memory_freed_after_a_large_message(self):
         """프록시는 큰 메시지를 중계한 뒤 비운 메모리를 붙잡지 않도록 macOS malloc 절약 모드로 시작한다."""
-        with patch("idle.subprocess.Popen", side_effect=OSError("not started")) as spawn, \
+        with patch("subprocess.Popen", side_effect=OSError("not started")) as spawn, \
                 patch("idle.remove_stale_proxies"), self.assertRaises(OSError):
             start_proxy(Path("/unused/server.sock"), 900)
 
         self.assertEqual(spawn.call_args.kwargs["env"]["MallocSpaceEfficient"], "1")
+
+    def test_proxy_process_starts_from_the_cached_bytecode(self):
+        """프록시는 idle.py를 스크립트로 컴파일하지 않고, 실행기가 import하며 만든 바이트코드로 모듈을 띄운다. 스크립트로
+        띄우면 컴파일에 쓴 메모리가 프록시가 사는 동안 남는다."""
+        with patch("subprocess.Popen", side_effect=OSError("not started")) as spawn, \
+                patch("idle.remove_stale_proxies"), self.assertRaises(OSError):
+            start_proxy(Path("/unused/server.sock"), 900)
+
+        command, options = spawn.call_args.args[0], spawn.call_args.kwargs
+        self.assertEqual((command[1:3], options["cwd"]), (["-m", "idle"], Path(__file__).resolve().parent))
+
+    def test_proxy_imports_only_what_relaying_needs(self):
+        """자동 터미널마다 떠 있는 프록시는 실행기만 쓰는 subprocess와 tempfile(shutil, random, bz2, lzma를 부른다),
+        uuid, dataclasses(inspect를 부른다)를 불러오지 않는다."""
+        code = ("import sys, idle; loaded = {'subprocess', 'tempfile', 'shutil', 'random', 'uuid', 'dataclasses', "
+                "'inspect'} & set(sys.modules); assert not loaded, sorted(loaded)")
+        subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).parent, check=True)
 
 
 class ProxyStatusTest(unittest.TestCase):

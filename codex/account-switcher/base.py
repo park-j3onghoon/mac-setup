@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import socket
 import struct
-import tempfile
 import time
 
 
@@ -54,7 +53,10 @@ def needs_account_check(turn):
 def save(value, path=STATE_FILE, *, durable=False):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-{os.getpid()}-", dir=path.parent)
+    # 감독은 끝난 프로세스가 이 이름(.<대상>-<pid>-<임의 문자>)으로 남긴 임시 파일을 지운다(supervisor.SAVE_TEMPORARY).
+    # tempfile.mkstemp와 같게 연다. tempfile은 중계기가 쓰지 않는 모듈을 함께 불러온다(idle.start_proxy).
+    temporary = path.parent / f".{path.name}-{os.getpid()}-{os.urandom(8).hex()}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)

@@ -15,12 +15,9 @@ import select
 import signal
 import socket
 import struct
-import subprocess
 import sys
-import tempfile
 import threading
 import time
-import uuid
 
 from base import (DRAIN_REPORT, RUNTIME, SWITCH_GATE, SWITCH_HOLD_SECONDS, UsageUnavailable, is_switching_accounts,
                   needs_account_check, peer_process, request_usage, save)
@@ -549,7 +546,7 @@ class Proxy:
         self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision)
         self.initialized = False
         self.drain_reported = False
-        self.prefix = "idle-" + uuid.uuid4().hex + "-"
+        self.prefix = "idle-" + os.urandom(16).hex() + "-"
         self.serial = 0
         self.checks = None
         self.check_id = None
@@ -1356,6 +1353,10 @@ def keep_status_file(path, stop):
 
 
 def start_proxy(upstream, delay):
+    # 실행기 쪽에서만 쓰는 두 모듈이다. 중계기 프로세스가 불러오면 tempfile이 끌어오는 shutil, random, bz2, lzma와 함께
+    # 중계기마다 RSS 1.2MiB를 더 차지한다(12-07 측정, 3.10).
+    import subprocess
+    import tempfile
     directory = Path(tempfile.mkdtemp(prefix="codex-idle-"))
     if len(os.fsencode(directory / 'tui.sock')) >= 104:
         directory.rmdir()
@@ -1367,9 +1368,11 @@ def start_proxy(upstream, delay):
     try:
         # macOS malloc otherwise keeps freed large blocks dirty for the proxy's whole life, 2 to 5 times
         # each large message it relayed (measured 2026-12-01).
+        # 모듈로 띄워 실행기가 idle을 import하며 만든 바이트코드로 시작한다. 스크립트로 띄우면 idle.py를 매번 컴파일하고
+        # 그 메모리(RSS 약 5MiB, 12-07 측정, 3.10)가 중계기가 사는 동안 남는다.
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), str(upstream), str(endpoint), str(delay),
-             str(os.getpid()), str(write_fd)], pass_fds=(write_fd,),
+            [sys.executable, '-m', 'idle', str(upstream), str(endpoint), str(delay), str(os.getpid()), str(write_fd)],
+            pass_fds=(write_fd,), cwd=Path(__file__).resolve().parent,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, env=dict(os.environ, MallocSpaceEfficient='1'),
         )
