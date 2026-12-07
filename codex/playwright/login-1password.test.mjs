@@ -122,12 +122,6 @@ async function onePasswordCalls() {
   return (await fs.readFile(opLog, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-async function writeLogins(sites) {
-  const file = path.join(directory, `logins-${randomBytes(4).toString('hex')}.json`);
-  await fs.writeFile(file, JSON.stringify({sites}));
-  return file;
-}
-
 async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl} = {}) {
   const helper = new URL('./login-1password.mjs', import.meta.url).href;
   const options = {mcpUrl: serviceUrl, opPath, lockDir, loginsPath, allowLoopbackHttp: true};
@@ -139,7 +133,7 @@ async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl} = {
   child.stderr.on('data', chunk => { stderr += chunk; });
   const [code] = await once(child, 'exit');
   outputs.push(stdout, stderr);
-  return {code, stdout: stdout.trim(), stderr};
+  return {code, stdout: stdout.trim()};
 }
 
 async function filesUnder(root) {
@@ -179,7 +173,6 @@ else if (command === 'item' && subcommand === 'get' && found && args.includes('-
 else if (command === 'item' && subcommand === 'get' && found && args.includes('--reveal')) console.log(JSON.stringify(found));
 else { console.error('[ERROR] "' + id + '" isn\\'t an item'); process.exit(1); }
 `, {mode: 0o755});
-  await fs.writeFile(noLogins, JSON.stringify({sites: []}));
   await fs.mkdir(path.join(profile, 'Default'), {recursive: true});
   await fs.writeFile(path.join(profile, 'Default', 'Preferences'), JSON.stringify(PROFILE_PREFERENCES));
   server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url)),
@@ -326,7 +319,8 @@ test('lets one of two concurrent runs for a host sign in', async () => {
 
 test('refuses a mapped item whose URLs do not include the host', async () => {
   await configureOnePassword({items: [item({id: 'other', title: 'Other site', href: 'https://example.com/'})]});
-  const loginsPath = await writeLogins([{host: '127.0.0.1', item: 'other', title: 'Other site'}]);
+  const loginsPath = path.join(directory, 'logins.json');
+  await fs.writeFile(loginsPath, JSON.stringify({sites: [{host: '127.0.0.1', item: 'other', title: 'Other site'}]}));
 
   const result = await signIn('/mismatch', {loginsPath});
 

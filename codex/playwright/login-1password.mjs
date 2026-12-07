@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 
@@ -41,7 +42,7 @@ class SignInStopped extends Error {
   }
 }
 
-// A failure whose message holds no credentials; its outcome depends on whether a secret was submitted.
+// A failure whose message holds no credentials.
 class SafeError extends Error {}
 
 export async function main(argv, options = {}) {
@@ -57,7 +58,7 @@ export async function main(argv, options = {}) {
   }
 }
 
-export async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, loginsPath = DEFAULT_LOGINS_PATH,
+async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, loginsPath = DEFAULT_LOGINS_PATH,
   lockDir = DEFAULT_LOCK_DIR, allowLoopbackHttp = false}) {
   const deadline = Date.now() + DEADLINE_MS;
   const target = parseTarget(url, allowLoopbackHttp);
@@ -66,7 +67,7 @@ export async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP
   try {
     const browser = await openBrowser(mcpUrl, deadline);
     try {
-      return await completeSignIn({target, browser, flow, deadline, allowLoopbackHttp, loginsPath, opPath});
+      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath});
     } finally {
       await browser.close();
     }
@@ -79,10 +80,10 @@ export async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP
   }
 }
 
-async function completeSignIn({target, browser, flow, deadline, allowLoopbackHttp, loginsPath, opPath}) {
-  const marker = randomBytes(16).toString('hex');
+async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath}) {
+  const attribute = `data-ai-login-${randomBytes(16).toString('hex')}`;
   await browser.run('browser_navigate', {url: target.href});
-  let page = await readPage(browser, marker, deadline);
+  let page = await readPage(browser, attribute);
   if (page.form === 'none') return {status: 'already signed in', url: printable(page.url)};
   requireSupportedPage(page, allowLoopbackHttp);
   const host = page.url.hostname;
@@ -99,7 +100,7 @@ async function completeSignIn({target, browser, flow, deadline, allowLoopbackHtt
     await fillStep(browser, page, item, op, flow);
     filled.add(page.form);
     await submit(browser, page);
-    page = await readPage(browser, marker, deadline);
+    page = await readPage(browser, attribute);
     if (page.form === 'none') return {status: 'signed in', url: printable(page.url), title: item.title};
   }
 }
@@ -127,7 +128,7 @@ async function submit(browser, page) {
     if (page.submit) await browser.run('browser_click', {element: 'sign-in button', target: `[${page.attribute}="submit"]`, ...settle});
     else await browser.run('browser_press_key', {key: 'Enter', ...settle});
   } catch (error) {
-    if (!(error instanceof SafeError && isNavigationRace(error.message))) throw error;
+    if (!isNavigationRace(error)) throw error;
   }
 }
 
@@ -138,15 +139,15 @@ function requireSupportedPage(page, allowLoopbackHttp) {
     throw new SignInStopped(Outcome.unsupported, `${page.url.origin} is not https; nothing was sent`);
 }
 
-async function readPage(browser, marker, deadline) {
+async function readPage(browser, attribute) {
   for (;;) {
     try {
-      const form = parseEvaluation(await browser.run('browser_evaluate', {function: `() => (${detectLoginForm})(${JSON.stringify(marker)})`}));
+      const form = parseEvaluation(await browser.run('browser_evaluate', {function: `() => (${detectLoginForm})(${JSON.stringify(attribute)})`}));
       // The evaluation runs in the page and the page can forge it, so the URL comes from the browser.
       const url = trustedPageUrl(await browser.run('browser_snapshot', {depth: 1}));
-      return {...form, url, attribute: `data-ai-login-${marker}`};
+      return {...form, url, attribute};
     } catch (error) {
-      if (!(error instanceof SafeError && isNavigationRace(error.message)) || Date.now() > deadline) throw error;
+      if (!isNavigationRace(error)) throw error;
     }
   }
 }
@@ -162,14 +163,14 @@ function trustedPageUrl(text) {
   return new URL(url);
 }
 
-const isNavigationRace = message => /Execution context was destroyed|frame was detached|navigation/i.test(message);
+const isNavigationRace = error => error instanceof SafeError && /Execution context was destroyed|frame was detached|navigation/i.test(error.message);
 const isSecure = (url, allowLoopbackHttp) => url.protocol === 'https:' ||
   (allowLoopbackHttp && url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname));
 const printable = url => url.origin + url.pathname;
 
 function parseTarget(url, allowLoopbackHttp) {
-  let target;
-  try { target = new URL(url); } catch { throw new SignInStopped(Outcome.unsupported, `not a URL: ${url}`); }
+  const target = URL.parse(url);
+  if (!target) throw new SignInStopped(Outcome.unsupported, `not a URL: ${url}`);
   if (!isSecure(target, allowLoopbackHttp)) throw new SignInStopped(Outcome.unsupported, `${target.origin} is not https`);
   return target;
 }
@@ -193,7 +194,7 @@ async function chooseItem(op, host, sites) {
 
 async function findItemId(op, host) {
   const items = parseJson(await op(['item', 'list', '--categories', 'Login', '--format', 'json']));
-  const matches = items.filter(item => (item.urls ?? []).some(url => hostOf(url.href) === host));
+  const matches = items.filter(item => hostsOf(item).includes(host));
   if (!matches.length) throw new SignInStopped(Outcome.noItem, `no Login item has a URL for ${host}`);
   if (matches.length > 1)
     throw new SignInStopped(Outcome.ambiguousItem,
@@ -207,7 +208,7 @@ function parseItem(text) {
   const value = purpose => fields.find(field => field.purpose === purpose)?.value;
   return {
     id: item.id, title: item.title,
-    hosts: (item.urls ?? []).map(url => hostOf(url.href)),
+    hosts: hostsOf(item),
     username: value('USERNAME'), password: value('PASSWORD'),
     hasOneTimeCode: fields.some(field => field.type === 'OTP'),
   };
@@ -218,13 +219,11 @@ function parseJson(text) {
   try { return JSON.parse(text); } catch { throw new SignInStopped(Outcome.onePasswordFailed, 'op printed something other than JSON'); }
 }
 
-function hostOf(href) {
-  try { return new URL(href.includes('://') ? href : `https://${href}`).hostname; } catch { return undefined; }
-}
+const hostsOf = item => (item.urls ?? []).map(({href}) => URL.parse(href.includes('://') ? href : `https://${href}`)?.hostname);
 
 async function readOneTimeCode(op, id) {
   const remainingSeconds = TOTP_PERIOD_S - Math.floor(Date.now() / 1000) % TOTP_PERIOD_S;
-  if (remainingSeconds < TOTP_MIN_REMAINING_S) await sleep(remainingSeconds * 1000 + 500);
+  if (remainingSeconds < TOTP_MIN_REMAINING_S) await delay(remainingSeconds * 1000 + 500);
   return (await op(['item', 'get', id, '--otp'])).trim();
 }
 
@@ -266,7 +265,6 @@ async function openBrowser(mcpUrl, deadline) {
       if (result.isError) throw new SafeError('the sign-in page changed while its field was being filled');
     },
     async close() {
-      await client.callTool({name: 'browser_close', arguments: {}}, undefined, {timeout: CALL_TIMEOUT_MS}).catch(() => {});
       await transport.terminateSession().catch(() => {});
       await client.close().catch(() => {});
     },
@@ -277,8 +275,6 @@ function describeToolError(text) {
   const message = text.replace(/^### Error\n/, '').trim();
   if (message.includes('Browser is already in use'))
     return 'another Chrome holds the shared profile; quit its sign-in window (Command-Q) or wait for it to close';
-  if (message.includes('Active browser session limit')) return 'every shared browser session is in use; retry after idle sessions close';
-  if (message.includes('Shared browser is busy')) return 'the shared browser is busy; retry after its queued work finishes';
   return message.split('\n')[0].slice(0, 300);
 }
 
@@ -303,7 +299,7 @@ async function acquireLock(lockDir, host, deadline) {
       continue;
     }
     if (Date.now() > deadline) throw new SignInStopped(Outcome.browserUnavailable, `another sign-in to ${host} is still running`);
-    await sleep(LOCK_POLL_MS);
+    await delay(LOCK_POLL_MS);
   }
 }
 
@@ -317,13 +313,10 @@ function isRunning(pid) {
   }
 }
 
-const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
-
 // Runs in the page through browser_evaluate. It marks the fields to fill with the run's attribute and
 // reports the sign-in step it found. A page drawn by script gets until it has been quiet for 3 s, and
 // fields this run marked before submitting mean the response has not replaced them yet.
-async function detectLoginForm(marker) {
-  const attribute = `data-ai-login-${marker}`;
+async function detectLoginForm(attribute) {
   const submittedFields = [...document.querySelectorAll(`input[${attribute}]`)];
   const signInWords = /log ?in|sign ?in|signin|auth|sso|로그인/i;
   const continueWords = /next|continue|submit|verify|다음|계속|확인/i;

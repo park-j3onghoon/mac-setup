@@ -213,7 +213,7 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       response.setClose();
       response.addTextResult('Closed this session’s work tabs.');
     };
-    // Sessions share one browser, so a header extension would reach every session; this stays in one.
+    // All sessions share one browser context, so the header goes on this session's pages, not on the context.
     tools.browserTools.push({
       capability: 'core',
       schema: {
@@ -223,7 +223,7 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       },
       handle: async (context, {baggage}, response) => {
         context.baggage = baggage;
-        await Promise.all([...context.workPages].filter(page => !page.isClosed()).map(page => applyBaggage(page, baggage)));
+        await Promise.all([...context.workPages].map(page => applyBaggage(page, baggage)));
         response.addTextResult(baggage ? 'This session’s tabs send the baggage header.' : 'This session no longer sends a baggage header.');
       },
     });
