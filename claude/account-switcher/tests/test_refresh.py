@@ -790,7 +790,9 @@ class LiveSessionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             # given
             fixture = SessionFixture(tmp)
-            runner = Mock(return_value=Mock(stdout='Sat Nov 14 01:00:00 2026\n'))
+            # ps가 같은 pid의 다른 시작 시각을 알린다. returncode를 비워 두면 Mock이 참이라 ps 실패 경로로 가서,
+            # 이 Mac에서 pid 101이 살아 있는지에 따라 결과가 바뀌었다(12-07 Chrome 도우미가 101을 씀).
+            runner = Mock(return_value=Mock(stdout='Sat Nov 14 01:00:00 2026\n', returncode=0))
             # when
             session = live_session(fixture.home, SESSION, runner)
             # then
