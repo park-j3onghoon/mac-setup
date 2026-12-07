@@ -1031,6 +1031,9 @@ class SelfRestart:
         self.cut_read = {}  # the cut turn's last entry and resume counts, by transcript stamp
         self.can_park = lambda waited: False  # whether a long wait that went on here so many seconds raises Parked
         self.parked = None  # the parked wait this helper takes up
+        # Type only while the session's process holds its terminal's foreground: a switch helper, which the watcher
+        # starts for a session that did not end a turn, and a plugin reload.
+        self.require_foreground = False
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -1551,7 +1554,7 @@ class SelfRestart:
         try:
             if not self.resuming(('window', args)):
                 session = self.wait_or_park('ready', args, min(READY_TIMEOUT_SECONDS, max(0, expires - self.clock())))
-                if session or not (getattr(self, 'require_foreground', False) or self.limited()):
+                if session or not (self.require_foreground or self.limited()):
                     return session
             return self.wait_or_park('window', args, max(0, expires - self.clock()), LIMIT_WAIT_STEP_SECONDS)
         except WindowPassed:
@@ -1613,14 +1616,14 @@ class SelfRestart:
         with self.state.lock(key, blocking=True) if key else contextlib.nullcontext():
             return self.retry(lambda: self.send_when_ready(due, lambda: self.type_now(text, key, once_for)))
 
-    def send_when_ready(self, due, send, *, foreground=False):
+    def send_when_ready(self, due, send):
         """send()'s result when, while this helper holds the pane's input lock, due() still holds, the session's process
-        holds its terminal's foreground (when foreground, or for a switch helper) and a last look finds the input box
-        empty; else False. Every input a helper makes into a session goes through this look."""
+        holds its terminal's foreground when require_foreground, and a last look finds the input box empty; else False.
+        Every input a helper makes into a session goes through this look."""
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
             if not due():
                 return False
-            if foreground or getattr(self, 'require_foreground', False):
+            if self.require_foreground:
                 session = self.session()
                 if not session or '+' not in process_state(session['pid'], self.runner)[0]:
                     return False
@@ -1681,7 +1684,7 @@ class SelfRestart:
             self.terminal.type_keys(self.pane, BACKSPACE * len(command))
             self.last_failure = 'input_queued'
             return False
-        shown = self.drawn_input('', command)
+        shown = self.drawn_input(lambda text: command in text)
         if shown != command:
             self.take_back(command, shown, drawn=False)
             if unconfirmed and not shown:
@@ -1726,23 +1729,24 @@ class SelfRestart:
             self.last_failure = 'input_hidden' if shown is None else 'input_mixed'
             return
         self.terminal.type_keys(self.pane, BACKSPACE * len(command))
-        if self.drawn_input(kept + command, kept) != kept:
+        # A frame on the way still shows the keys in front with the start of the command.
+        left = self.drawn_input(lambda text: text == kept or not (
+            text.startswith(kept) and command.startswith(text[len(kept):])))
+        if left != kept:
             self.last_failure = 'input_touched'
         elif kept:
             self.last_failure = 'input_changed'
         elif not drawn:
             self.last_failure = 'input_slow'
 
-    def drawn_input(self, before, after):
-        """The input box's text once Claude Code has drawn its way from before to after, or as it stands after
-        DRAW_SECONDS; None when no input box shows. A look finding no box or a frame between the two (one of which
-        extends the other) looks again."""
-        shorter, longer = sorted((before, after), key=len)
+    def drawn_input(self, done):
+        """The input box's text once done(text) holds, or as it stands after DRAW_SECONDS; None when no input box
+        shows. Claude Code draws keys a frame or more after they arrive, keys the user typed just before them first
+        (12-07 round-3 review S6)."""
         deadline = self.monotonic() + DRAW_SECONDS
         while True:
             shown = self.retry(self.read_input)
-            midway = shown is None or (shown != after and longer.startswith(shown) and shown.startswith(shorter))
-            if not midway or self.monotonic() >= deadline:
+            if shown is not None and done(shown) or self.monotonic() >= deadline:
                 return shown
             self.sleep(DRAW_STEP_SECONDS)
 

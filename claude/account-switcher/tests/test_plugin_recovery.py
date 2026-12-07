@@ -48,7 +48,7 @@ class PluginRecoveryTests(unittest.TestCase):
     def helper(self):
         """The session's helper with the real look before its input over a stubbed session, screen and terminal."""
         restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
-        restart.send_when_ready.side_effect = lambda due, send, **kw: SelfRestart.send_when_ready(restart, due, send, **kw)
+        restart.send_when_ready.side_effect = lambda due, send: SelfRestart.send_when_ready(restart, due, send)
         return restart
 
     def failure(self):
