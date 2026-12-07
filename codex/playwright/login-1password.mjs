@@ -1,0 +1,397 @@
+// Signs the shared headless Chrome profile in to one site with the site's 1Password Login item.
+// Credentials stay in this process: never print them or pass them in arguments, files or logs.
+import {execFile} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import fs from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
+
+const {Client, StreamableHTTPClientTransport} = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_MCP_URL = 'http://127.0.0.1:8933/mcp';
+const DEFAULT_OP_PATH = '/opt/homebrew/bin/op';
+const DEFAULT_LOGINS_PATH = fileURLToPath(new URL('../../private/codex/playwright/logins.json', import.meta.url));
+const DEFAULT_LOCK_DIR = path.join(os.homedir(), '.local/share/codex-playwright/headless/login-locks');
+// Ends before the 120 s default Bash timeout so that the finally block closes the browser session.
+const DEADLINE_MS = 110000;
+const CALL_TIMEOUT_MS = 30000;
+const OP_TIMEOUT_MS = 45000;
+const LOCK_POLL_MS = 500;
+const TOTP_PERIOD_S = 30;
+const TOTP_MIN_REMAINING_S = 5;
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost'];
+// Exit statuses are documented in README.md.
+const Outcome = Object.freeze({
+  browserUnavailable: {code: 1, label: 'browser unavailable'},
+  ambiguousItem: {code: 2, label: 'several 1Password items match'},
+  noItem: {code: 3, label: 'no 1Password item'},
+  notSignedIn: {code: 4, label: 'not signed in'},
+  onePasswordFailed: {code: 5, label: '1Password failed'},
+  unsupported: {code: 6, label: 'unsupported sign-in'},
+});
+
+class SignInStopped extends Error {
+  constructor(outcome, message) {
+    super(message);
+    this.outcome = outcome;
+  }
+}
+
+// A failure whose message holds no credentials; its outcome depends on whether a secret was submitted.
+class SafeError extends Error {}
+
+export async function main(argv, options = {}) {
+  try {
+    if (argv.length !== 1) throw new SignInStopped(Outcome.unsupported, 'usage: node login-1password.mjs <https URL>');
+    const result = await signIn({...options, url: argv[0]});
+    console.log(`${result.status}: ${result.url}${result.title ? ` (${result.title})` : ''}`);
+    return 0;
+  } catch (error) {
+    if (!(error instanceof SignInStopped)) throw error;
+    console.log(`${error.outcome.label}: ${error.message}`);
+    return error.outcome.code;
+  }
+}
+
+export async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, loginsPath = DEFAULT_LOGINS_PATH,
+  lockDir = DEFAULT_LOCK_DIR, allowLoopbackHttp = false}) {
+  const deadline = Date.now() + DEADLINE_MS;
+  const target = parseTarget(url, allowLoopbackHttp);
+  const flow = {submittedSecret: false};
+  const releaseLock = await acquireLock(lockDir, target.hostname, deadline);
+  try {
+    const browser = await openBrowser(mcpUrl, deadline);
+    try {
+      return await completeSignIn({target, browser, flow, deadline, allowLoopbackHttp, loginsPath, opPath});
+    } finally {
+      await browser.close();
+    }
+  } catch (error) {
+    if (error instanceof SignInStopped) throw error;
+    const outcome = flow.submittedSecret ? Outcome.notSignedIn : Outcome.browserUnavailable;
+    throw new SignInStopped(outcome, error instanceof SafeError ? error.message : `unexpected ${error.name}`);
+  } finally {
+    await releaseLock();
+  }
+}
+
+async function completeSignIn({target, browser, flow, deadline, allowLoopbackHttp, loginsPath, opPath}) {
+  const marker = randomBytes(16).toString('hex');
+  await browser.run('browser_navigate', {url: target.href});
+  let page = await readPage(browser, marker, deadline);
+  if (page.form === 'none') return {status: 'already signed in', url: printable(page.url)};
+  requireSupportedPage(page, allowLoopbackHttp);
+  const host = page.url.hostname;
+  const logins = await readLogins(loginsPath);
+  const op = onePassword(opPath, logins.account);
+  const item = await chooseItem(op, host, logins.sites);
+  const filled = new Set();
+  for (;;) {
+    requireSupportedPage(page, allowLoopbackHttp);
+    if (page.url.hostname !== host)
+      throw new SignInStopped(Outcome.unsupported, `the sign-in moved from ${host} to ${page.url.hostname}; nothing was sent there`);
+    if (filled.has(page.form))
+      throw new SignInStopped(Outcome.notSignedIn, `still on the ${page.form} step after submitting it once; not retried`);
+    await fillStep(browser, page, item, op, flow);
+    filled.add(page.form);
+    await submit(browser, page);
+    page = await readPage(browser, marker, deadline);
+    if (page.form === 'none') return {status: 'signed in', url: printable(page.url), title: item.title};
+  }
+}
+
+async function fillStep(browser, page, item, op, flow) {
+  // The page can rewrite the marks, so the selector itself keeps the password out of text fields.
+  const field = (name, type = '') => `input${type}[${page.attribute}="${name}"]`;
+  if (page.form === 'code') {
+    if (!item.hasOneTimeCode)
+      throw new SignInStopped(Outcome.unsupported, `the site asks for a one-time code that "${item.title}" does not hold`);
+    flow.submittedSecret = true;
+    await browser.fill(field('code'), await readOneTimeCode(op, item.id));
+    return;
+  }
+  if (page.username) await browser.fill(field('username'), item.username);
+  if (page.form === 'password') {
+    flow.submittedSecret = true;
+    await browser.fill(field('password', '[type=password]'), item.password);
+  }
+}
+
+async function submit(browser, page) {
+  const settle = {waitForSettled: true};
+  try {
+    if (page.submit) await browser.run('browser_click', {element: 'sign-in button', target: `[${page.attribute}="submit"]`, ...settle});
+    else await browser.run('browser_press_key', {key: 'Enter', ...settle});
+  } catch (error) {
+    if (!(error instanceof SafeError && isNavigationRace(error.message))) throw error;
+  }
+}
+
+function requireSupportedPage(page, allowLoopbackHttp) {
+  if (page.form === 'iframe')
+    throw new SignInStopped(Outcome.unsupported, `the sign-in form on ${page.url.hostname} is inside a frame`);
+  if (!isSecure(page.url, allowLoopbackHttp))
+    throw new SignInStopped(Outcome.unsupported, `${page.url.origin} is not https; nothing was sent`);
+}
+
+async function readPage(browser, marker, deadline) {
+  for (;;) {
+    try {
+      const form = parseEvaluation(await browser.run('browser_evaluate', {function: `() => (${detectLoginForm})(${JSON.stringify(marker)})`}));
+      // The evaluation runs in the page and the page can forge it, so the URL comes from the browser.
+      const url = trustedPageUrl(await browser.run('browser_snapshot', {depth: 1}));
+      return {...form, url, attribute: `data-ai-login-${marker}`};
+    } catch (error) {
+      if (!(error instanceof SafeError && isNavigationRace(error.message)) || Date.now() > deadline) throw error;
+    }
+  }
+}
+
+function parseEvaluation(text) {
+  const result = text.match(/(?:^|\n)### Result\n([\s\S]*?)(?=\n### |$)/)?.[1];
+  try { return JSON.parse(result); } catch { throw new SafeError('the page did not return its sign-in state'); }
+}
+
+function trustedPageUrl(text) {
+  const url = text.match(/(?:^|\n)### Page\n- Page URL: (.+)/)?.[1];
+  if (!url) throw new SafeError('the browser did not report the page URL');
+  return new URL(url);
+}
+
+const isNavigationRace = message => /Execution context was destroyed|frame was detached|navigation/i.test(message);
+const isSecure = (url, allowLoopbackHttp) => url.protocol === 'https:' ||
+  (allowLoopbackHttp && url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname));
+const printable = url => url.origin + url.pathname;
+
+function parseTarget(url, allowLoopbackHttp) {
+  let target;
+  try { target = new URL(url); } catch { throw new SignInStopped(Outcome.unsupported, `not a URL: ${url}`); }
+  if (!isSecure(target, allowLoopbackHttp)) throw new SignInStopped(Outcome.unsupported, `${target.origin} is not https`);
+  return target;
+}
+
+async function readLogins(loginsPath) {
+  let text;
+  try { text = await fs.readFile(loginsPath, 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return {sites: []};
+    throw error;
+  }
+  try { return JSON.parse(text); } catch (error) { throw new SafeError(`${loginsPath} is not valid JSON: ${error.message}`); }
+}
+
+async function chooseItem(op, host, sites) {
+  const id = sites.find(site => site.host === host)?.item ?? await findItemId(op, host);
+  const item = parseItem(await op(['item', 'get', id, '--reveal', '--format', 'json']));
+  if (!item.hosts.includes(host)) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no URL for ${host}`);
+  if (!item.password) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no password`);
+  return item;
+}
+
+async function findItemId(op, host) {
+  const items = parseJson(await op(['item', 'list', '--categories', 'Login', '--format', 'json']));
+  const matches = items.filter(item => (item.urls ?? []).some(url => hostOf(url.href) === host));
+  if (!matches.length) throw new SignInStopped(Outcome.noItem, `no Login item has a URL for ${host}`);
+  if (matches.length > 1)
+    throw new SignInStopped(Outcome.ambiguousItem, `${host}: ${matches.map(item => item.title).join(', ')}; add the one to use to logins.json`);
+  return matches[0].id;
+}
+
+function parseItem(text) {
+  const item = parseJson(text);
+  const fields = item.fields ?? [];
+  const value = purpose => fields.find(field => field.purpose === purpose)?.value;
+  return {
+    id: item.id, title: item.title,
+    hosts: (item.urls ?? []).map(url => hostOf(url.href)),
+    username: value('USERNAME'), password: value('PASSWORD'),
+    hasOneTimeCode: fields.some(field => field.type === 'OTP'),
+  };
+}
+
+// V8 quotes part of the input in JSON syntax errors, and op output holds secrets.
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { throw new SignInStopped(Outcome.onePasswordFailed, 'op printed something other than JSON'); }
+}
+
+function hostOf(href) {
+  try { return new URL(href.includes('://') ? href : `https://${href}`).hostname; } catch { return undefined; }
+}
+
+async function readOneTimeCode(op, id) {
+  const remainingSeconds = TOTP_PERIOD_S - Math.floor(Date.now() / 1000) % TOTP_PERIOD_S;
+  if (remainingSeconds < TOTP_MIN_REMAINING_S) await sleep(remainingSeconds * 1000 + 500);
+  return (await op(['item', 'get', id, '--otp'])).trim();
+}
+
+function onePassword(opPath, account) {
+  return async args => {
+    try {
+      const options = {timeout: OP_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024};
+      return (await execFileAsync(opPath, account ? [...args, '--account', account] : args, options)).stdout;
+    } catch (error) {
+      if (error.code === 'ENOENT') throw new SignInStopped(Outcome.onePasswordFailed, `1Password CLI not found at ${opPath}`);
+      if (error.killed)
+        throw new SignInStopped(Outcome.onePasswordFailed, `no answer within ${OP_TIMEOUT_MS / 1000} s; approve the Touch ID prompt or unlock 1Password`);
+      throw new SignInStopped(Outcome.onePasswordFailed, String(error.stderr).trim().split('\n')[0] || `op exited with ${error.code}`);
+    }
+  };
+}
+
+async function openBrowser(mcpUrl, deadline) {
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
+  const client = new Client({name: 'login-1password', version: '1'});
+  try { await client.connect(transport, {timeout: CALL_TIMEOUT_MS}); } catch {
+    throw new SignInStopped(Outcome.browserUnavailable, `the shared browser does not answer at ${mcpUrl}`);
+  }
+  const call = (name, args) => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) throw new SafeError(`sign-in did not finish within ${DEADLINE_MS / 1000} s`);
+    return client.callTool({name, arguments: args}, undefined, {timeout: Math.min(CALL_TIMEOUT_MS, remainingMs)});
+  };
+  return {
+    async run(name, args) {
+      const result = await call(name, args).catch(error => { throw new SafeError(`${name} failed: ${error.message}`); });
+      const text = result.content.map(item => item.text).join('\n');
+      if (result.isError) throw new SafeError(describeToolError(text));
+      return text;
+    },
+    // The browser_type response repeats the typed text, so drop it even when it reports an error.
+    async fill(target, text) {
+      const result = await call('browser_type', {element: 'sign-in field', target, text}).catch(() => ({isError: true}));
+      if (result.isError) throw new SafeError('the sign-in page changed while its field was being filled');
+    },
+    async close() {
+      await client.callTool({name: 'browser_close', arguments: {}}, undefined, {timeout: CALL_TIMEOUT_MS}).catch(() => {});
+      await transport.terminateSession().catch(() => {});
+      await client.close().catch(() => {});
+    },
+  };
+}
+
+function describeToolError(text) {
+  const message = text.replace(/^### Error\n/, '').trim();
+  if (message.includes('Browser is already in use'))
+    return 'another Chrome holds the shared profile; quit its sign-in window (Command-Q) or wait for it to close';
+  if (message.includes('Active browser session limit')) return 'every shared browser session is in use; retry after idle sessions close';
+  if (message.includes('Shared browser is busy')) return 'the shared browser is busy; retry after its queued work finishes';
+  return message.split('\n')[0].slice(0, 300);
+}
+
+async function acquireLock(lockDir, host, deadline) {
+  const lock = path.join(lockDir, `${host}.lock`);
+  await fs.mkdir(lockDir, {recursive: true, mode: 0o700});
+  for (;;) {
+    // link() publishes the PID together with the lock, so no reader sees an empty lock file.
+    const draft = `${lock}.${process.pid}`;
+    await fs.writeFile(draft, String(process.pid), {mode: 0o600});
+    try {
+      await fs.link(draft, lock);
+      return () => fs.rm(lock, {force: true});
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    } finally {
+      await fs.rm(draft, {force: true});
+    }
+    const owner = Number(await fs.readFile(lock, 'utf8').catch(() => ''));
+    if (!isRunning(owner)) {
+      await fs.rm(lock, {force: true});
+      continue;
+    }
+    if (Date.now() > deadline) throw new SignInStopped(Outcome.browserUnavailable, `another sign-in to ${host} is still running`);
+    await sleep(LOCK_POLL_MS);
+  }
+}
+
+function isRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+// Runs in the page through browser_evaluate. It marks the fields to fill with the run's attribute and
+// reports the sign-in step it found. A page drawn by script gets until it has been quiet for 3 s, and
+// fields this run marked before submitting mean the response has not replaced them yet.
+async function detectLoginForm(marker) {
+  const attribute = `data-ai-login-${marker}`;
+  const submittedFields = [...document.querySelectorAll(`input[${attribute}]`)];
+  const signInWords = /log ?in|sign ?in|signin|auth|sso|로그인/i;
+  const continueWords = /next|continue|submit|verify|다음|계속|확인/i;
+  const usernameWords = /user|e-?mail|login|account|아이디|이메일/i;
+  const codeWords = /otp|totp|mfa|2fa|one.?time|verif|passcode|code|token|인증/i;
+  const started = Date.now();
+  let changedAt = Date.now();
+  const observer = new MutationObserver(records => {
+    if (records.some(record => record.attributeName !== attribute)) changedAt = Date.now();
+  });
+  observer.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
+  const visible = element => {
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden' &&
+      !element.disabled && !element.readOnly;
+  };
+  const describe = input => [input.name, input.id, input.placeholder, input.getAttribute('aria-label')].join(' ');
+  const textInputs = root => [...root.querySelectorAll('input')]
+    .filter(input => ['text', 'email', 'tel', 'number'].includes(input.type) && visible(input));
+  const isCode = input => input.autocomplete === 'one-time-code' || codeWords.test(describe(input));
+  const findUsername = (root, before) => {
+    const inputs = textInputs(root).filter(input => !isCode(input));
+    return inputs.find(input => ['username', 'email'].includes(input.autocomplete)) ??
+      inputs.find(input => input.type === 'email' || usernameWords.test(describe(input))) ??
+      (before && inputs.filter(input => input.compareDocumentPosition(before) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1));
+  };
+  const findSubmit = root => {
+    const buttons = [...root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')].filter(visible);
+    const label = button => `${button.textContent} ${button.value ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
+    return buttons.find(button => button.form && button.type === 'submit') ??
+      buttons.find(button => signInWords.test(label(button)) || continueWords.test(label(button))) ??
+      (buttons.length === 1 ? buttons[0] : undefined);
+  };
+  const inspect = () => {
+    for (const element of document.querySelectorAll(`[${attribute}]`)) element.removeAttribute(attribute);
+    const passwords = [...document.querySelectorAll('input[type=password]')].filter(visible);
+    const mark = (form, fields) => {
+      for (const [name, element] of Object.entries(fields)) element?.setAttribute(attribute, name);
+      const inputs = [fields.username, fields.password, fields.code].filter(Boolean);
+      return {state: {form, username: Boolean(fields.username), submit: Boolean(fields.submit)}, inputs};
+    };
+    if (passwords.length === 1) {
+      const root = passwords[0].form ?? document;
+      return mark('password', {username: findUsername(root, passwords[0]), password: passwords[0], submit: findSubmit(root)});
+    }
+    if (passwords.length) return {state: {form: 'none'}, inputs: []};
+    const code = textInputs(document).find(isCode);
+    if (code) return mark('code', {code, submit: findSubmit(code.form ?? document)});
+    const username = findUsername(document);
+    const submit = username && findSubmit(username.form ?? document);
+    const hints = `${location.pathname} ${document.title} ${submit?.textContent ?? ''}`;
+    if (username && signInWords.test(hints)) return mark('username', {username, submit});
+    const framed = [...document.querySelectorAll('iframe')].some(frame => {
+      try { return [...frame.contentDocument.querySelectorAll('input[type=password]')].some(visible); } catch { return false; }
+    });
+    return {state: {form: framed ? 'iframe' : 'none'}, inputs: []};
+  };
+  try {
+    for (;;) {
+      const {state, inputs} = inspect();
+      const unanswered = submittedFields.some(field => field.isConnected) && inputs.every(input => submittedFields.includes(input));
+      const settled = document.readyState === 'complete' && Date.now() - changedAt >= 3000 && performance.now() >= 5000;
+      if (Date.now() - started >= 20000 || (!unanswered && (state.form !== 'none' || settled))) return state;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  } finally {
+    observer.disconnect();
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+  process.exitCode = await main(process.argv.slice(2));

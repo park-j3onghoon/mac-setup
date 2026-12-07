@@ -263,6 +263,22 @@ class ReviewBotTest(unittest.TestCase):
 
         self.assertEqual(self.entry()['account'], 'company')
 
+    def test_a_limit_the_switcher_does_not_count_leaves_the_claude_capacity_alone(self):
+        """전환기가 기본 모델이 아니라서 판단에서 뺀 모델 전용 한도(binding false)는 Claude 사용률에 넣지 않는다. 12-07 개인 계정의
+        Fable 전용 한도 100% 때문에 Opus로 리뷰할 수 있는데도 Codex로 넘기던 사례."""
+        self.weekly = [{'percent': 10}, {'percent': 5}]
+        self.answer_switcher()
+        path = self.switcher / 'runtime.json'
+        runtime = json.loads(path.read_text())
+        fable = json.dumps({'model': {'display_name': 'Fable', 'id': None}, 'surface': None}, sort_keys=True)
+        runtime['usage']['account0']['windows'].append({'name': fable, 'percent': 100, 'binding': False})
+        path.write_text(json.dumps(runtime))
+        self.codex_usage(40, 70)
+
+        self.run_bot()
+
+        self.assertEqual(self.entry()['provider'], 'claude')
+
     def test_a_new_head_picks_the_provider_again_before_posting(self):
         self.heads_after_review = [NEW_HEAD]
         def finish_claude(*args):
@@ -1159,6 +1175,17 @@ class ReviewBotTest(unittest.TestCase):
         self.run_process.assert_not_called()
 
 
+class ClaudeReviewTest(unittest.TestCase):
+    def test_review_launches_opus_5_5_with_xhigh_effort(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(subprocess, 'run') as run:
+            directory = Path(temp)
+            review_bot.run_claude('review', directory / 'settings.json', directory, 'session')
+
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(command[command.index('--effort') + 1], 'xhigh')
+
+
 class CodexReviewTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -1193,6 +1220,8 @@ class CodexReviewTest(unittest.TestCase):
             self.assertNotIn('CODEX_HOME', options['env'])
             self.assertIn('default_permissions="review-bot"', command)
             self.assertIn('--ignore-user-config', command)
+            self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-astra')
+            self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), zip(command, command[1:]))
             self.assertIn('permissions.review-bot.network.enabled=false', command)
             source = Path(re.search(r', (/.+?/source)는 그 커밋', options['input']).group(1))
             self.assertEqual((source / 'price.py').read_text(), 'rate = 2\n')
