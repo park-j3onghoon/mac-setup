@@ -64,11 +64,16 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
   lockDir = DEFAULT_LOCK_DIR, allowLoopbackHttp = false, deadlineMs = DEADLINE_MS}) {
   const target = parseTarget(url, allowLoopbackHttp);
   const flow = {deadline: {at: Date.now() + deadlineMs, ms: deadlineMs}, submittedSecret: false};
-  const releaseLock = await acquireLock(lockDir, target.hostname, flow.deadline);
+  const locks = new Map();
+  // Runs for one host take turns, so a second run finds the first one's sign-in instead of submitting again.
+  const takeTurn = async host => {
+    if (!locks.has(host)) locks.set(host, await acquireLock(lockDir, host, flow.deadline));
+  };
   try {
+    await takeTurn(target.hostname);
     const browser = await openBrowser(mcpUrl, flow.deadline);
     try {
-      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath});
+      return await completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn});
     } finally {
       await browser.close();
     }
@@ -77,20 +82,31 @@ async function signIn({url, mcpUrl = DEFAULT_MCP_URL, opPath = DEFAULT_OP_PATH, 
     const outcome = flow.submittedSecret ? Outcome.notSignedIn : Outcome.browserUnavailable;
     throw new SignInStopped(outcome, error instanceof SafeError ? error.message : `unexpected ${error.name}`);
   } finally {
-    await releaseLock();
+    // A lock left behind is taken over by the next run, so it must not replace the result.
+    for (const release of locks.values()) await release().catch(() => {});
   }
 }
 
-async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath}) {
+async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsPath, opPath, takeTurn}) {
   const attribute = `data-ai-login-${randomBytes(16).toString('hex')}`;
-  await browser.run('browser_navigate', {url: target.href});
-  let page = await readPage(browser, attribute);
-  if (page.form === 'none') {
-    if (page.httpStatus >= 400)
-      throw new SignInStopped(Outcome.unsupported, `${printable(page.url)} answered HTTP ${page.httpStatus} without a sign-in form`);
-    return {status: 'already signed in', url: printable(page.url)};
+  const openSignIn = async () => {
+    await browser.run('browser_navigate', {url: target.href});
+    const page = await readPage(browser, attribute);
+    if (page.form === 'none') {
+      if (page.httpStatus >= 400)
+        throw new SignInStopped(Outcome.unsupported, `${printable(page.url)} answered HTTP ${page.httpStatus} without a sign-in form`);
+      return page;
+    }
+    requireSupportedPage(page, allowLoopbackHttp);
+    return page;
+  };
+  let page = await openSignIn();
+  // Runs that start on different hosts can share one sign-in host; the one that waited there opens the page again.
+  if (page.form !== 'none' && page.url.hostname !== target.hostname) {
+    await takeTurn(page.url.hostname);
+    page = await openSignIn();
   }
-  requireSupportedPage(page, allowLoopbackHttp);
+  if (page.form === 'none') return {status: 'already signed in', url: printable(page.url)};
   const host = page.url.hostname;
   const stayOnSignIn = url => {
     if (!isSecure(url, allowLoopbackHttp)) throw new SignInStopped(Outcome.unsupported, `${url.origin} is not https; nothing was sent`);
@@ -337,21 +353,26 @@ function describeToolError(text) {
   const message = text.replace(/^### Error\n/, '').trim();
   if (message.includes('Browser is already in use'))
     return 'another Chrome holds the shared profile; quit its sign-in window (Command-Q) or wait for it to close';
-  return message.split('\n')[0].slice(0, 300);
+  // Like the result line, addresses keep only their origin and path; a query can hold a sign-in token.
+  return message.split('\n')[0].slice(0, 300).replace(/https?:\/\/[^\s"'<>]+/g, href => {
+    const url = URL.parse(href);
+    return url ? printable(url) : href;
+  });
 }
 
 async function acquireLock(lockDir, host, deadline) {
   const lock = path.join(lockDir, `${host}.lock`);
-  await fs.mkdir(lockDir, {recursive: true, mode: 0o700});
+  const unusable = error => new SafeError(`cannot use the lock directory ${lockDir}: ${error.code ?? error.name}`);
+  await fs.mkdir(lockDir, {recursive: true, mode: 0o700}).catch(error => { throw unusable(error); });
   for (;;) {
     // link() publishes the PID together with the lock, so no reader sees an empty lock file.
     const draft = `${lock}.${process.pid}`;
-    await fs.writeFile(draft, String(process.pid), {mode: 0o600});
     try {
+      await fs.writeFile(draft, String(process.pid), {mode: 0o600});
       await fs.link(draft, lock);
       return () => fs.rm(lock, {force: true});
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if (error.code !== 'EEXIST') throw unusable(error);
     } finally {
       await fs.rm(draft, {force: true});
     }

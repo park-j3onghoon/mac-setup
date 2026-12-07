@@ -180,6 +180,13 @@ const site = http.createServer(async (req, res) => {
             this.attachShadow({mode: 'open'}).innerHTML = '<form method="post" action="/shadow">${SIGN_IN_FIELDS}<button type="submit">Sign in</button></form>';
           }
         });</script>`));
+    case '/hop':
+      // Both hosts send the sign-in to one host, the way several apps share one sign-in service.
+      return redirect(`${origin}/hop/login`);
+    case '/hop/login':
+      if (req.method === 'GET') return signedIn ? redirect('/hop/home') : html(form('/hop/login', SIGN_IN_FIELDS));
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      return valid ? signIn('/hop/home') : html(form('/hop/login', SIGN_IN_FIELDS));
     case '/mismatch': case '/ambiguous': case '/denied': case '/shape':
       return html(form(url.pathname, SIGN_IN_FIELDS));
     default:
@@ -203,9 +210,9 @@ async function onePasswordCalls() {
   return (await fs.readFile(opLog, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl, deadlineMs, startOrigin = origin} = {}) {
+async function signIn(pathname, {loginsPath = noLogins, serviceUrl = mcpUrl, deadlineMs, startOrigin = origin, lockDirectory = lockDir} = {}) {
   const helper = new URL('./login-1password.mjs', import.meta.url).href;
-  const options = {mcpUrl: serviceUrl, opPath, lockDir, loginsPath, allowLoopbackHttp: true, deadlineMs};
+  const options = {mcpUrl: serviceUrl, opPath, lockDir: lockDirectory, loginsPath, allowLoopbackHttp: true, deadlineMs};
   const child = spawn(process.execPath, ['--input-type=module', '-e',
     `import {main} from ${JSON.stringify(helper)}; process.exitCode = await main(${JSON.stringify([startOrigin + pathname])}, ${JSON.stringify(options)});`],
   {stdio: ['ignore', 'pipe', 'pipe']});
@@ -513,6 +520,17 @@ test('lets one of two concurrent runs for a host sign in', async () => {
   assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 1);
 });
 
+test('lets runs that start on different hosts take turns at their shared sign-in host', async () => {
+  await configureOnePassword({approvalMs: 1000});
+
+  const results = await Promise.all([signIn('/hop'), signIn('/hop', {startOrigin: origin.replace('127.0.0.1', 'localhost')})]);
+
+  assert.deepEqual(results.map(result => result.code), [0, 0], results.map(result => result.stdout).join('\n'));
+  assert.deepEqual(results.map(result => result.stdout.split(':')[0]).sort(), ['already signed in', 'signed in']);
+  assert.equal(postsTo('/hop/login').length, 1);
+  assert.equal((await onePasswordCalls()).filter(args => args.includes('--reveal')).length, 1);
+});
+
 test('refuses a mapped item whose URLs do not include the host', async () => {
   await configureOnePassword({items: [item({id: 'other', title: 'Other site', href: 'https://example.com/'})]});
   const loginsPath = path.join(directory, 'logins.json');
@@ -578,6 +596,32 @@ test('reports a browser service that is not running', async () => {
 
   assert.equal(result.code, 1, result.stdout);
   assert.match(result.stdout, /^browser unavailable: /);
+});
+
+test('leaves the query of an address it could not open out of its result', async () => {
+  await configureOnePassword();
+  const closed = net.createServer().listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const unreachable = `https://127.0.0.1:${closed.address().port}`;
+  closed.close();
+
+  const result = await signIn('/login?token=SECRET-TOKEN', {startOrigin: unreachable});
+
+  assert.equal(result.code, 1, result.stdout);
+  assert.match(result.stdout, /^browser unavailable: /);
+  assert(!result.stdout.includes('SECRET-TOKEN'), result.stdout);
+});
+
+test('reports a lock directory it cannot create', async () => {
+  await configureOnePassword();
+  const file = path.join(directory, 'not-a-directory');
+  await fs.writeFile(file, '');
+
+  const result = await signIn('/one', {lockDirectory: path.join(file, 'locks')});
+
+  assert.equal(result.code, 1, result.stdout);
+  assert.equal(result.stdout, `browser unavailable: cannot use the lock directory ${path.join(file, 'locks')}: ENOTDIR`);
+  assert.deepEqual(await onePasswordCalls(), []);
 });
 
 test('takes over a lock left by a process that exited', async () => {
