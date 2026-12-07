@@ -27,6 +27,8 @@ const opConfig = path.join(directory, 'op-config.json');
 const opLog = path.join(directory, 'op-calls.jsonl');
 const opPath = path.join(directory, 'op');
 const lockDir = path.join(directory, 'locks');
+// Tests of refusal marks keep their own lock directories, so a mark never reaches another test.
+const markLocks = path.join(directory, 'mark-locks');
 const noLogins = path.join(directory, 'no-logins.json');
 const outputs = [];
 const serverErrors = [];
@@ -56,9 +58,13 @@ const site = http.createServer(async (req, res) => {
   if (url.pathname === '/home') return html(page('Dashboard', '<h1>Welcome</h1>'));
   if (url.pathname === `/${scenario}/home`) return signedIn ? html(page('Dashboard', '<h1>Welcome</h1>')) : redirect(`/${scenario}`);
   switch (url.pathname) {
-    case '/one': case '/con': case '/wrong':
+    case '/one': case '/con': case '/wrong': case '/undated':
       if (req.method === 'GET') return html(form(url.pathname, SIGN_IN_FIELDS));
-      return valid && scenario !== 'wrong' ? signIn(`/${scenario}/home`) : html(form(url.pathname, SIGN_IN_FIELDS + '<p>Wrong password</p>'));
+      return valid && !['wrong', 'undated'].includes(scenario) ? signIn(`/${scenario}/home`)
+        : html(form(url.pathname, SIGN_IN_FIELDS + '<p>Wrong password</p>'));
+    case '/outage':
+      if (req.method === 'GET') return html(form('/outage', SIGN_IN_FIELDS));
+      return res.writeHead(503, {'Content-Type': 'text/html'}).end(form('/outage', SIGN_IN_FIELDS));
     case '/csp':
       res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'");
       if (req.method === 'GET') return html(form('/csp', SIGN_IN_FIELDS));
@@ -81,12 +87,20 @@ const site = http.createServer(async (req, res) => {
       return body.get('password') === PASSWORD ? signIn('/two/home') : html(form('/two/password', '<input type="password" name="password">'));
     case '/away/password':
       return html(form('/away/password', '<input type="password" name="password">'));
+    case '/back':
+      if (req.method === 'GET' || body.get('username') !== USERNAME) return html(form('/back', '<input name="username" autocomplete="username">'));
+      return html(form('/back/password', '<input type="password" name="password">'));
+    case '/back/password':
+      // Refuses every password by starting the sign-in again.
+      return redirect('/back');
     case '/otp': case '/nootp': case '/stall': case '/badcode':
       if (req.method === 'GET') return html(form(url.pathname, SIGN_IN_FIELDS));
       return valid ? redirect(`/${scenario}/code`) : html(form(url.pathname, SIGN_IN_FIELDS));
     case '/otp/code': case '/nootp/code': case '/stall/code': case '/badcode/code':
       if (req.method === 'GET') return html(form(url.pathname, '<input name="code" autocomplete="one-time-code">'));
-      return body.get('code') === ONE_TIME_CODE ? signIn(`/${scenario}/home`) : html(form(url.pathname, '<input name="code">'));
+      if (body.get('code') === ONE_TIME_CODE) return signIn(`/${scenario}/home`);
+      // Sends a wrong code back to the password form, as some sites do.
+      return scenario === 'badcode' ? redirect('/badcode') : html(form(url.pathname, '<input name="code">'));
     case '/button': case '/header':
       if (req.method === 'POST') return valid ? signIn(`/${scenario}/home`) : res.writeHead(401).end();
       return html(page('Sign in', `${scenario === 'header' ? SEARCH_FORM : ''}${SIGN_IN_FIELDS}<button id="sign-in">Sign in</button><script>
@@ -531,27 +545,40 @@ test('reports a signed-in page without asking 1Password', async () => {
 });
 
 test('submits a rejected password once, and no run submits it again until the item changes', async () => {
-  const locks = path.join(directory, 'rejected-locks');
+  const locks = path.join(markLocks, 'rejected');
   const mark = path.join(locks, `${SITE_ITEM}.rejected`);
-  await configureOnePassword();
+  const otherHost = origin.replace('127.0.0.1', 'localhost');
+  const bothHosts = {...item(), urls: [{href: `${origin}/`}, {href: `${otherHost}/`}]};
+  await configureOnePassword({items: [bothHosts]});
 
-  const rejected = await signIn('/wrong', {lockDirectory: locks});
-  const again = await signIn('/wrong', {lockDirectory: locks});
+  const concurrent = await Promise.all([signIn('/wrong', {lockDirectory: locks}),
+    signIn('/wrong', {lockDirectory: locks, startOrigin: otherHost})]);
   const postsBeforeChange = postsTo('/wrong').length;
-  await configureOnePassword({items: [item({updatedAt: '2026-12-07T09:00:00Z'})]});
+  await configureOnePassword({items: [{...bothHosts, updated_at: '2026-12-07T09:00:00Z'}]});
   const changed = await signIn('/wrong', {lockDirectory: locks});
 
-  assert.equal(rejected.code, 4, rejected.stdout);
-  assert.equal(again.code, 4, again.stdout);
-  assert.match(again.stdout, /"Test site"/);
-  assert(again.stdout.includes(mark), again.stdout);
+  const outputs = concurrent.map(result => result.stdout).join('\n');
+  assert.deepEqual(concurrent.map(result => result.code), [4, 4], outputs);
+  assert(concurrent.every(result => result.stdout.includes('ask the user to fix the password of "Test site" in 1Password')), outputs);
+  assert(concurrent.some(result => result.stdout.includes(`delete ${mark} only if they say it is right`)), outputs);
   assert.equal(postsBeforeChange, 1);
   assert.equal(changed.code, 4, changed.stdout);
   assert.equal(postsTo('/wrong').length, 2);
 });
 
-test('leaves no rejection mark when only the one-time code was refused', async () => {
-  const locks = path.join(directory, 'code-locks');
+test('takes a sign-in that starts again after the password as a refusal', async () => {
+  const locks = path.join(markLocks, 'back');
+  await configureOnePassword();
+
+  const result = await signIn('/back', {lockDirectory: locks});
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.equal(postsTo('/back/password').length, 1);
+  await fs.access(path.join(locks, `${SITE_ITEM}.rejected`));
+});
+
+test('leaves no refusal mark when the one-time code was refused', async () => {
+  const locks = path.join(markLocks, 'code');
   await configureOnePassword({code: '000000'});
 
   const first = await signIn('/badcode', {lockDirectory: locks});
@@ -561,6 +588,30 @@ test('leaves no rejection mark when only the one-time code was refused', async (
   assert.equal(second.code, 4, second.stdout);
   assert.equal(postsTo('/badcode').length, 2);
   assert.deepEqual((await fs.readdir(locks)).filter(name => name.endsWith('.rejected')), []);
+});
+
+test('leaves no refusal mark when the server fails the password with an error', async () => {
+  const locks = path.join(markLocks, 'outage');
+  await configureOnePassword();
+
+  const result = await signIn('/outage', {lockDirectory: locks});
+
+  assert.equal(result.code, 4, result.stdout);
+  assert.match(result.stdout, /HTTP 503/);
+  assert.deepEqual((await fs.readdir(locks)).filter(name => name.endsWith('.rejected')), []);
+});
+
+test('keeps the refusal mark of an item without updated_at until its file is deleted', async () => {
+  const locks = path.join(markLocks, 'undated');
+  await configureOnePassword({items: [item({updatedAt: undefined})]});
+
+  const first = await signIn('/undated', {lockDirectory: locks});
+  const second = await signIn('/undated', {lockDirectory: locks});
+  await fs.rm(path.join(locks, `${SITE_ITEM}.rejected`));
+  const third = await signIn('/undated', {lockDirectory: locks});
+
+  assert.deepEqual([first.code, second.code, third.code], [4, 4, 4], [first, second, third].map(result => result.stdout).join('\n'));
+  assert.equal(postsTo('/undated').length, 2);
 });
 
 test('clicks the sign-in button of a page that ignores Enter', async () => {
@@ -871,7 +922,8 @@ test('leaves no copy of the password in outputs, artifacts or the browser profil
   await serverExited;
   const encodings = [PASSWORD, JSON.stringify(PASSWORD).slice(1, -1), PASSWORD.replaceAll('\\', '\\\\').replaceAll("'", "\\'"),
     encodeURIComponent(PASSWORD), new URLSearchParams({p: PASSWORD}).toString().slice(2), Buffer.from(PASSWORD).toString('base64')];
-  const files = [...await filesUnder(path.join(directory, 'artifacts')), ...await filesUnder(profile), ...await filesUnder(lockDir)];
+  const files = [...await filesUnder(path.join(directory, 'artifacts')), ...await filesUnder(profile), ...await filesUnder(lockDir),
+    ...await filesUnder(markLocks)];
   const buffers = await Promise.all(files.map(file => fs.readFile(file)));
   // Chrome stores some text as UTF-16, at either byte alignment.
   const texts = [...outputs, serverErrors.join('\n'), ...buffers.flatMap(buffer =>
