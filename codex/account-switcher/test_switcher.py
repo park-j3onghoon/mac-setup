@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -283,8 +284,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("personal: 10% used", output.getvalue())
 
     CMUX_HOOKS = ["--enable", "hooks", "--dangerously-bypass-hook-trust",
-                  "-c", 'hooks.SessionStart=[{hooks=[{type="command",command="cmux-hook"}]}]',
-                  "-c", 'hooks.Stop=[{hooks=[{type="command",command="cmux-hook"}]}]']
+                  "-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command='''/h/start.sh''',timeout=120000}]}]",
+                  "-c", "hooks.Stop=[{hooks=[{type=\"command\",command='''/h/stop.sh''',timeout=120000}]}]"]
 
     def test_status_through_the_cmux_wrapper_shows_status(self):
         """cmux 래퍼가 훅 옵션을 앞에 붙여도 --account-status는 상태 명령으로 처리한다."""
@@ -307,6 +308,50 @@ class LauncherTest(unittest.TestCase):
 
         self.assertEqual(saved["account_id"], "workspace")
         automatic.assert_not_called()
+
+    def test_cmux_permission_hook_skips_auto_review_turns(self):
+        """cmux 래퍼가 붙인 PermissionRequest 훅 명령만 검토자 필터 뒤로 옮겨, auto_review 대화의 승인 요청은 cmux 훅에 가지 않는다."""
+        with tempfile.TemporaryDirectory() as directory:
+            permission, launched = self.launch_with_cmux_permission_hook(directory)
+            routed = launched.pop(len(self.CMUX_HOOKS) + 1)
+
+            reached = [self.cmux_hook_reached(directory, routed, reviewer) for reviewer in ("auto_review", "user")]
+
+            self.assertEqual(routed.replace(routed.split("'''")[1], str(Path(directory, "cmux-hook.sh"))), permission)
+        self.assertEqual(reached, [False, True])
+        self.assertEqual(launched, [*self.CMUX_HOOKS, "-c", "exec", "hi"])
+
+    def test_cmux_permission_hook_runs_without_the_filter_file(self):
+        """실행 중인 세션의 필터 파일을 열 수 없으면, Codex가 승인 거절로 읽는 종료 코드 2 대신 cmux 훅을 바로 부른다."""
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(launcher, "__file__", str(Path(directory, "moved", "codex", "account-switcher", "launcher.py"))):
+            _, launched = self.launch_with_cmux_permission_hook(directory)
+
+            reached = self.cmux_hook_reached(directory, launched[len(self.CMUX_HOOKS) + 1], "auto_review")
+
+        self.assertTrue(reached)
+
+    def launch_with_cmux_permission_hook(self, directory):
+        """입력을 received.json에 적는 cmux 훅을 PermissionRequest 옵션으로 붙여 실행기를 돌리고, 그 옵션과 실행기가 넘긴 인자를 돌려준다."""
+        hook = Path(directory, "cmux-hook.sh")
+        hook.write_text(f'#!/bin/sh\ncat > "{Path(directory, "received.json")}"\n')
+        hook.chmod(0o755)
+        permission = f"hooks.PermissionRequest=[{{hooks=[{{type=\"command\",command='''{hook}''',timeout=120000}}]}}]"
+        with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
+             patch.object(launcher.os, "execv", side_effect=SystemExit) as run:
+            with self.assertRaises(SystemExit):
+                launcher.main([*self.CMUX_HOOKS, "-c", permission, "exec", "hi"])
+        return permission, run.call_args.args[1][1:]
+
+    @staticmethod
+    def cmux_hook_reached(directory, routed, reviewer):
+        """바뀐 PermissionRequest 명령을 셸로 실행해, 마지막 turn_context 검토자가 reviewer인 대화에서 cmux 훅이 입력을 받았는지 돌려준다."""
+        received, transcript = Path(directory, "received.json"), Path(directory, "rollout.jsonl")
+        received.unlink(missing_ok=True)
+        transcript.write_text(json.dumps({"type": "turn_context", "payload": {"approvals_reviewer": reviewer}}))
+        subprocess.run(["sh", "-c", routed.split("'''")[1]], input=json.dumps({"transcript_path": str(transcript)}).encode(),
+                       check=True, timeout=10)
+        return received.exists()
 
     def test_explicit_home_is_preserved(self):
         with patch.dict(launcher.os.environ, {"CODEX_HOME": "/chosen"}), \
