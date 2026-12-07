@@ -440,6 +440,9 @@ def claude_used(reading, requested_at, max_age):
         return None
     used = 0
     for window in windows:
+        # 전환기는 기본 모델이 아닌 모델의 전용 한도에 binding false를 붙이고 계정 판단에서 뺀다.
+        if window.get('binding') is False:
+            continue
         if window.get('resets_at') is not None and window['resets_at'] <= requested_at:
             continue
         if window.get('blocked'):

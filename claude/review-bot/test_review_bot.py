@@ -263,6 +263,22 @@ class ReviewBotTest(unittest.TestCase):
 
         self.assertEqual(self.entry()['account'], 'company')
 
+    def test_a_limit_the_switcher_does_not_count_leaves_the_claude_capacity_alone(self):
+        """전환기가 기본 모델이 아니라서 판단에서 뺀 모델 전용 한도(binding false)는 Claude 사용률에 넣지 않는다. 12-07 개인 계정의
+        Fable 전용 한도 100% 때문에 Opus로 리뷰할 수 있는데도 Codex로 넘기던 사례."""
+        self.weekly = [{'percent': 10}, {'percent': 5}]
+        self.answer_switcher()
+        path = self.switcher / 'runtime.json'
+        runtime = json.loads(path.read_text())
+        fable = json.dumps({'model': {'display_name': 'Fable', 'id': None}, 'surface': None}, sort_keys=True)
+        runtime['usage']['account0']['windows'].append({'name': fable, 'percent': 100, 'binding': False})
+        path.write_text(json.dumps(runtime))
+        self.codex_usage(40, 70)
+
+        self.run_bot()
+
+        self.assertEqual(self.entry()['provider'], 'claude')
+
     def test_a_new_head_picks_the_provider_again_before_posting(self):
         self.heads_after_review = [NEW_HEAD]
         def finish_claude(*args):
