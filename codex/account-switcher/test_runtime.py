@@ -631,12 +631,22 @@ with socket.socket(socket.AF_UNIX) as server:
         return runtime
 
     def call_tool(self, runtime):
-        with socket.socket(socket.AF_UNIX) as client:
-            # This fixture execs another Python interpreter for its first reply.
-            client.settimeout(20)
-            client.connect(str(runtime.socket))
-            with client.makefile() as response:
-                return response.readline().strip()
+        # Rpc를 가짜로 바꿔 start()는 소켓 파일만 보고 돌아온다. 가짜 서버가 아직 listen()하기 전이면 연결이 거부되므로
+        # 제품의 start()처럼 다시 시도한다.
+        deadline = time.monotonic() + 20
+        while True:
+            with socket.socket(socket.AF_UNIX) as client:
+                # This fixture execs another Python interpreter for its first reply.
+                client.settimeout(20)
+                try:
+                    client.connect(str(runtime.socket))
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+                    continue
+                with client.makefile() as response:
+                    return response.readline().strip()
 
     def test_resumed_client_can_call_the_original_tool_after_cask_cleanup(self):
         """공유 서버는 원본 Cask가 지워진 뒤에도 같은 릴리스의 host와 리소스를 사용한다."""

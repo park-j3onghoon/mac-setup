@@ -1145,8 +1145,10 @@ class ProxyTest(unittest.TestCase):
         client, server = Transport(), Transport()
         proxy = Proxy(client, server, 900, NO_SWITCH)
         proxy.initialized = True
+        # 마지막 활동을 지금으로 둔다. 0으로 두면 주 루프가 시작하자마자 이 대화의 유휴 검사(thread/read)를 보내
+        # resume과 순서를 다툰다(주 루프는 할 일이 생긴 때 바로 깬다).
         proxy.idle.track({'thread': {'id': 'child', 'ephemeral': False,
-                                    'parentThreadId': 'parent'}}, {}, 0)
+                                    'parentThreadId': 'parent'}}, {}, time.monotonic())
         proxy.idle.sleeping.add('child')
         worker = threading.Thread(target=proxy.run, daemon=True)
         worker.start()
