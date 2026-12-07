@@ -7,9 +7,9 @@ stopped at a usage limit or started before the latest switch, it launches a deta
 (`--helper`) that waits for the switch and does the restart through the session's own terminal
 pane (see refresh.py). When an interruption cut the turn, a `--resume` helper types the
 continue prompt once the Mac is awake. A helper whose wait outlasts PARK_SECONDS leaves it to the
-watcher (`--watch-switches`) in a parked- record and ends; the watcher makes the same check and starts
-a helper to go on from there once it is due. Set ACCOUNT_SWITCHER_STATE_DIR to use another state
-directory (tests).
+watcher (`--watch-switches`) in a parked- record and ends, while the watcher says it wakes parked waits; the
+watcher makes the same check and starts a helper to go on from there once it is due. Set
+ACCOUNT_SWITCHER_STATE_DIR to use another state directory (tests).
 """
 
 from contextlib import ExitStack, contextmanager, suppress
@@ -29,7 +29,7 @@ from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT
                      LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, PARK_SECONDS, PARKED,
                      REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
                      helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
-                     lock_held, note_turn_end, process_children, stuck_sessions, switch_pending)
+                     note_turn_end, process_children, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -299,75 +299,81 @@ def run_sweep():
 def watch_switches(state):
     """Dispatch each new switch, sweep stopped sessions every SWEEP_SECONDS and wake the helpers of parked
     waits, also while every session idles and no turn ends, until a newer watcher claims the watch. A failed
-    step is logged and tried again on the next wake."""
+    step or parked wait is logged once while it keeps failing and tried again on the next wake; it holds up none
+    of the others, and no error ends the watcher, without which parked waits wait for the next turn end (12-01
+    round-2 review W2)."""
     with ExitStack() as watch:
         take_watch(state, watch)
         listener = watch.enter_context(reap_listener(state.root))
         wait = watch.enter_context(folder_changes(state.root, listener))
-        helpers, due, failure, waits = [], 0.0, None, {}
+        helpers, due, logged, waits = [], 0.0, set(), {}
         while state.load_record(WATCH).get('pid', os.getpid()) == os.getpid():
             # Popen only reaps finished children when it starts another: 15 helpers stayed <defunct> for
             # a day (2026-12-01).
             helpers = reap_helpers(helpers, listener)
+            failed = set()
+            # Parked waits first: a session stopped at a limit waits for a switch there, and its helper
+            # noticed the switch within seconds while the dispatch of the others takes 2 seconds a session.
+            helpers += wake_parked(state, waits, failed)
             try:
-                # Parked waits first: a session stopped at a limit waits for a switch there, and its helper
-                # noticed the switch within seconds while the dispatch of the others takes 2 seconds a session.
-                helpers += wake_parked(state, waits)
                 helpers += dispatch_switch(state)
                 if time.monotonic() >= due:
                     due = time.monotonic() + SWEEP_SECONDS
                     with state.lock('sweep'):
                         helpers += sweep(state)
-                failure = None
             except LockBusy:
                 pass  # a sweep that could not take the watch runs now
-            except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as error:
-                if type(error).__name__ != failure:
-                    record_outcome(state, 'watch', f'watch_error:{type(error).__name__}')
-                failure = type(error).__name__
+            except Exception as error:
+                failed.add(type(error).__name__)
+            for name in sorted(failed - logged):
+                record_outcome(state, 'watch', f'watch_error:{name}')
+            logged = failed
             wake = min(due, time.monotonic() + WAIT_STEP_SECONDS) if waits else due
             wait(max(0, wake - time.monotonic()))
 
 
-def wake_parked(state, waits):
+def wake_parked(state, waits, failed):
     """Start the helper of each parked wait whose check finds what it waits for or why it ends, whose session
     ended or whose deadline passed, DISPATCH_GAP_SECONDS apart as a switch's dispatch does; returns them. Like
     the helper that parked it, a wait is checked every LIMIT_WAIT_STEP_SECONDS, by its deadline, and at once
     when the switch record or its session's registration changed (waits keeps its SelfRestart, with the
     caches, and when to look again); all checks of a round share one process snapshot. A record parked before
-    the Mac started is dropped: its helper and session ended with that boot."""
+    the Mac started is dropped: its helper and session ended with that boot. Its lock is looked at only before
+    its helper would start: a helper that takes a wait up removes its record under that lock. A wait whose look
+    fails is passed over until it is due again, its error's name added to failed."""
     boot = time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
     snapshot = functools.cache(lambda: process_children(subprocess.run))
     helpers, parked = [], set()
     for path in sorted(state.root.glob(f'{PARKED}*.json')):
-        record = state.load_record(path.stem)
-        if not record or record['at'] < boot:
-            path.unlink(missing_ok=True)
-            continue
-        parked.add(path.stem)
-        if lock_held(state, path.stem.removeprefix(PARKED)):
-            continue  # its helper is taking it up
-        watched = waits.get(path.stem)
-        if not watched or watched['at'] != record['at']:
-            # Its helper checked it last just before it parked the wait.
-            restart = parked_restart(state, record)
-            waits[path.stem] = {'at': record['at'], 'restart': restart, 'signals': restart.signals(),
-                                'next': min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline'])}
-            continue
-        restart = watched['restart']
-        signals = restart.signals()
-        if time.monotonic() < watched['next'] and signals == watched['signals']:
-            continue
-        watched.update(next=min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline']), signals=signals)
-        restart.children = snapshot
-        if not restart.parked_due(record):
-            continue
-        if helpers:
-            time.sleep(DISPATCH_GAP_SECONDS)
-        if lock_held(state, path.stem.removeprefix(PARKED)):
-            continue  # a resume helper a newer cut started has it
-        environment = dict(helper_environment(state, record['terminal'], record['context']), **{WOKEN: '1'})
-        helpers.append(launch([record['mode'], record['session_id'], record['pane']], environment))
+        try:
+            record = state.load_record(path.stem)
+            if not record or record['at'] < boot:
+                path.unlink(missing_ok=True)
+                continue
+            parked.add(path.stem)
+            watched = waits.get(path.stem)
+            if not watched or watched['at'] != record['at']:
+                # Its helper checked it last just before it parked the wait.
+                restart = parked_restart(state, record)
+                waits[path.stem] = {'at': record['at'], 'restart': restart, 'signals': restart.signals(),
+                                    'next': min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline'])}
+                continue
+            restart = watched['restart']
+            signals = restart.signals()
+            if time.monotonic() < watched['next'] and signals == watched['signals']:
+                continue
+            watched.update(next=min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline']), signals=signals)
+            restart.children = snapshot
+            if not restart.parked_due(record):
+                continue
+            if helpers:
+                time.sleep(DISPATCH_GAP_SECONDS)
+            if state.lock_held(path.stem.removeprefix(PARKED)):
+                continue  # its helper or a resume helper a newer cut started is taking it up
+            environment = dict(helper_environment(state, record['terminal'], record['context']), **{WOKEN: '1'})
+            helpers.append(launch([record['mode'], record['session_id'], record['pane']], environment))
+        except Exception as error:
+            failed.add(type(error).__name__)
     for name in waits.keys() - parked:
         del waits[name]
     return helpers
@@ -431,8 +437,9 @@ def reap_helpers(helpers, listener=None):
 
 def take_watch(state, watch):
     """Claim the watch, then hold its lock once the watcher before this one sees the claim and lets go;
-    LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS."""
-    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version()})
+    LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS. The claim tells helpers that this watcher wakes
+    parked waits."""
+    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version(), 'wakes_parked': True})
     deadline = time.monotonic() + WATCH_HANDOVER_SECONDS
     while True:
         try:
@@ -498,8 +505,8 @@ def sweep(state, *, switched_at=None):
 
 def helper(session_id, pane, mode='--helper'):
     """Handle the session in pane as mode says and log the outcome. A long wait goes on in the watcher once it
-    outlasts PARK_SECONDS here (a parked- record, no outcome yet); a helper the watcher starts for that record
-    takes it up where it was left."""
+    outlasts PARK_SECONDS here while the watcher wakes parked waits (a parked- record, no outcome yet); a helper
+    the watcher starts for that record takes it up where it was left."""
     state = State(state_dir())
     resume = mode == '--resume'
     try:
@@ -559,7 +566,7 @@ def helper_restart(state, session_id, pane, mode, terminal, context):
     """The SelfRestart a helper of mode runs for the session with the context its starter passed."""
     restart = SelfRestart(state, Path.home() / '.claude', session_id, pane, terminal)
     restart.require_foreground = mode == '--switch-helper'
-    restart.park_after = PARK_SECONDS
+    restart.can_park = lambda waited: waited > PARK_SECONDS and parked_waits_woken(state)
     chain = context.get('CLAUDE_SWITCHER_ANCESTORS')
     if chain is not None:
         restart.ancestors = [int(pid) for pid in chain.split(',') if pid.isdecimal()]
@@ -573,6 +580,13 @@ def helper_restart(state, session_id, pane, mode, terminal, context):
     if pid.isdecimal():
         restart.registry_hint = {'pid': int(pid)}
     return restart
+
+
+def parked_waits_woken(state):
+    """True while the watcher holding the watch says in its claim that it wakes parked waits. One on the code
+    before 2026-12-03 knows none, and stays after an update until a turn end replaces it: a wait parked under it
+    waited for nobody, and its sweep started a helper for the session every minute (12-01 round-2 review W5)."""
+    return state.lock_held('switch-watch') and state.load_record(WATCH).get('wakes_parked') is True
 
 
 def helper_environment(state, terminal_name, context):

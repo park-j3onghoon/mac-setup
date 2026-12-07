@@ -220,15 +220,7 @@ def helper_lock(mode, session_id, pane):
 def helper_running(state, mode, session_id, pane):
     """True while a helper of this mode holds the session or left its wait to the watcher."""
     lock = helper_lock(mode, session_id, pane)
-    return (state.root / f'{PARKED}{lock}.json').exists() or lock_held(state, lock)
-
-
-def lock_held(state, name):
-    try:
-        with state.lock(name):
-            return False
-    except LockBusy:
-        return True
+    return (state.root / f'{PARKED}{lock}.json').exists() or state.lock_held(lock)
 
 
 def session_key(session_id):
@@ -1037,7 +1029,7 @@ class SelfRestart:
         # The process table background_work() reads; the watcher gives all its waits one snapshot a round.
         self.children = functools.partial(process_children, runner)
         self.cut_read = {}  # the cut turn's last entry and resume counts, by transcript stamp
-        self.park_after = None  # seconds a long wait goes on here before Parked; None never parks
+        self.can_park = lambda waited: False  # whether a long wait that went on here so many seconds raises Parked
         self.parked = None  # the parked wait this helper takes up
 
     def session(self):
@@ -1773,7 +1765,7 @@ class SelfRestart:
         every WAIT_STEP_SECONDS at the files a switch or the session's turn end rewrites and check at once
         when one changed: a helper saw them up to 29 seconds late (a median 14). A long wait named by park
         (site, args) keeps the deadline of the parked wait this helper took up there, and raises Parked
-        rather than check here past park_after seconds."""
+        rather than check here once can_park allows it for the time waited."""
         started = self.monotonic()
         deadline = started + timeout
         if park and self.resuming(park):
@@ -1792,7 +1784,7 @@ class SelfRestart:
             if self.monotonic() >= deadline:
                 return None
             due = min(self.monotonic() + step, deadline)
-            if park and self.park_after is not None and due - started > self.park_after:
+            if park and self.can_park(due - started):
                 raise Parked(*park, deadline)
             while self.monotonic() < due:
                 self.sleep(min(WAIT_STEP_SECONDS, due - self.monotonic()))

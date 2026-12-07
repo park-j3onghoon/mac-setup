@@ -35,6 +35,8 @@ from state import (RUNTIME, STATE_FILE, accounts_to_read, changed_file, known_wi
 
 DRAIN_STATUSES = ("draining", "drain_timeout")
 IMMEDIATE_REQUEST_SECONDS = 120
+# 계정 전환이 쉬지 않는 대화 때문에 이만큼 미뤄지면 그 가운데 터미널 없는 턴을 멈춘다(12-03 사용자 결정).
+DETACHED_TURN_WAIT_SECONDS = 600
 # 바뀐 것이 없어도 이 간격으로 상태를 다시 저장한다. service.running()이 updated_at을 300초까지 믿는다.
 STATE_REFRESH_SECONDS = 240
 # 새 버전 후보 확인이 계속 실패하면 그 버전은 15초에서 이 간격까지 늘려 다시 본다.
@@ -230,6 +232,29 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             lookup = None
         next_poll, first_usage = 0, None
 
+    def stop_detached_turns(waited):
+        """터미널 없는 턴을 멈추고, 멈춘 턴이나 멈추지 못한 이유를 상태와 감독 로그(stderr)에 남긴다."""
+        now = time.time()
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+        try:
+            interrupted = runtime.interrupt_detached_turns()
+        except Exception as error:
+            reason = f'{type(error).__name__}: {error}'
+            if state.get('detached_interrupt_error') != reason:
+                print(f'{stamp} Turns without a terminal were not interrupted: {reason}', file=sys.stderr)
+            state['detached_interrupt_error'] = reason
+            return
+        state.pop('detached_interrupt_error', None)
+        if runtime.detached_errors:
+            state['detached_thread_errors'] = runtime.detached_errors
+        else:
+            state.pop('detached_thread_errors', None)
+        if interrupted:
+            state['last_detached_interrupt'] = {'at': now, 'turns': interrupted}
+            turns = ', '.join(f'{thread_id}/{turn_id}' for thread_id, turn_id in interrupted)
+            print(f'{stamp} Interrupted turns without a terminal after the switch to {desired} waited '
+                  f'{waited:.0f}s: {turns}', file=sys.stderr)
+
     state.setdefault("preferred", "company")
     power = Wakefulness()
     next_poll = 0 if first_usage is None else math.inf
@@ -241,6 +266,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     drain_deadline = None
     retry_switch_at = 0
     idle_retry_delay = 2
+    # 전환이 필요한데 대화가 쉬지 않아 처음 미룬 때(단조 시계). 잠든 시간은 세지 않는다.
+    switch_waiting_since = None
     desired = None
     # 진행 중인 조회, 그 조회가 답하는 직접 조회 요청 시각, 조회한 계정. 미리 시작한 첫 조회는 모든 계정을 읽고
     # 어느 직접 조회 요청에도 답하지 않는다.
@@ -537,6 +564,13 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     retry_switch_at = time.time() + idle_retry_delay
                     idle_retry_delay = (2 if runtime.idle_pending is True
                                         else min(idle_retry_delay * 2, 30))
+                    if switch_waiting_since is None:
+                        switch_waiting_since = time.monotonic()
+                    waited = time.monotonic() - switch_waiting_since
+                    # 유휴 검사가 끝나 바쁜 대화를 확인한 재시도에서만 본다.
+                    if (waited >= DETACHED_TURN_WAIT_SECONDS and runtime.idle_pending is False
+                            and desired != runtime.active):
+                        stop_detached_turns(waited)
                 state.pop("runtime_error", None)
             except Exception as error:
                 state["status"] = "degraded"
@@ -545,6 +579,10 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
         state['active'] = runtime.active
+        if desired in (None, runtime.active):
+            switch_waiting_since = None
+            state.pop('detached_interrupt_error', None)
+            state.pop('detached_thread_errors', None)
         if state.get('upgrade_status') == 'drain_timeout' and runtime.active is not None:
             state['restore_account'] = runtime.active
         if isinstance(runtime.continuation_error, str):
