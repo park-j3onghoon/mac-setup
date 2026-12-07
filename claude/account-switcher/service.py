@@ -8,8 +8,8 @@ import math
 import time
 
 from api import ApiError, BackoffWait, unrecognized_windows
-from compatibility import FAILURE as COMPATIBILITY_FAILURE
-from compatibility import IncompatibleLayout, binary_identity, check as check_compatibility
+from compatibility import (CompatibilityStepFailed, IncompatibleLayout, binary_identity,
+                           check as check_compatibility)
 from macos import KeychainError, SavedCredentialError, system_awake
 from refresh import DEFAULT_TERMINAL, record_switch
 from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
@@ -425,7 +425,7 @@ class Switcher:
     def check_version(self, *, recovery_email=None):
         """Run the compatibility check only for a binary or login it has not answered for yet. A pass is
         kept in compatibility.json for the next process; a definite failure only in this process, since
-        the operator fixes it outside (a generic FAILURE may be a dark wake and is tried again)."""
+        the operator fixes it outside (a step that did not finish may pass on the next poll)."""
         accounts = self.accounts + (recovery_email,) if recovery_email else self.accounts
         executable = self.config['claude_executable']
         if self.compatibility_failure and self.compatibility_failure[0] == self.compatibility_key(executable):
@@ -433,11 +433,10 @@ class Switcher:
         previous = getattr(self, 'compatibility', None) or self.state.load('compatibility')
         try:
             result = check_compatibility(executable, self.config['config_home'], accounts, previous)
-        except IncompatibleLayout:
+        except (IncompatibleLayout, CompatibilityStepFailed):
             raise
         except SwitcherError as error:
-            if str(error) != COMPATIBILITY_FAILURE:
-                self.compatibility_failure = (self.compatibility_key(executable), error)
+            self.compatibility_failure = (self.compatibility_key(executable), error)
             raise
         if result != previous:
             self.state.save('compatibility', result)
