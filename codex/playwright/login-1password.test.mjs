@@ -220,6 +220,8 @@ const site = http.createServer(async (req, res) => {
     case '/smtp':
       return html(page('Settings', '<form method="post" action="/smtp"><input name="smtp_user">' +
         '<input type="password" name="smtp_password"><button type="submit">Save</button></form>'));
+    case '/stale':
+      return html(form('/stale', SIGN_IN_FIELDS));
     case '/lessons':
       return html(page('Authors', '<form action="/lessons/search"><input name="user" placeholder="Find a user"><button type="submit">Find</button></form>'));
     case '/neterror':
@@ -690,6 +692,18 @@ test('refuses a mapped item whose URLs do not include the host', async () => {
   assert.equal(result.code, 3, result.stdout);
   assert.match(result.stdout, /^no 1Password item: .*Other site/);
   assert.deepEqual(postsTo('/mismatch'), []);
+});
+
+test('asks to fix logins.json when it maps the host to an id that 1Password does not have', async () => {
+  await configureOnePassword();
+  const loginsPath = path.join(directory, 'logins.json');
+  await fs.writeFile(loginsPath, JSON.stringify({sites: [{host: '127.0.0.1', item: 'deleted-item'}]}));
+
+  const result = await signIn('/stale', {loginsPath});
+
+  assert.equal(result.code, 3, result.stdout);
+  assert.equal(result.stdout, `no 1Password item: ${loginsPath} maps 127.0.0.1 to deleted-item, which 1Password does not have; fix the id there`);
+  assert.deepEqual(postsTo('/stale'), []);
 });
 
 test('names the logins.json shape when the file has another shape', async () => {

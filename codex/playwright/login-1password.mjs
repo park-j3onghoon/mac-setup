@@ -115,7 +115,7 @@ async function completeSignIn({target, browser, flow, allowLoopbackHttp, loginsP
   };
   const logins = await readLogins(loginsPath);
   const op = onePassword(opPath, logins.account, flow.deadline);
-  const item = await chooseItem(op, host, logins.sites);
+  const item = await chooseItem(op, host, logins);
   const filled = new Set();
   for (;;) {
     requireSupportedPage(page, allowLoopbackHttp);
@@ -232,14 +232,14 @@ function parseTarget(url, allowLoopbackHttp) {
 async function readLogins(loginsPath) {
   let text;
   try { text = await fs.readFile(loginsPath, 'utf8'); } catch (error) {
-    if (error.code === 'ENOENT') return {sites: []};
+    if (error.code === 'ENOENT') return {path: loginsPath, sites: []};
     throw error;
   }
   let logins;
   try { logins = JSON.parse(text); } catch (error) { throw new SafeError(`${loginsPath} is not valid JSON: ${error.message}`); }
   if (!isLogins(logins))
     throw new SafeError(`${loginsPath} must look like {"account": "<optional>", "sites": [{"host": "<host>", "item": "<item id>"}]}`);
-  return {account: logins.account, sites: logins.sites ?? []};
+  return {path: loginsPath, account: logins.account, sites: logins.sites ?? []};
 }
 
 // The file is written by hand, so its shape is checked before its values reach op arguments.
@@ -247,9 +247,15 @@ const isLogins = value => typeof value === 'object' && value !== null && !Array.
   ['undefined', 'string'].includes(typeof value.account) && Array.isArray(value.sites ?? []) &&
   (value.sites ?? []).every(site => typeof site?.host === 'string' && typeof site?.item === 'string');
 
-async function chooseItem(op, host, sites) {
-  const id = sites.find(site => site.host === host)?.item ?? await findItemId(op, host);
-  const item = parseItem(await op(['item', 'get', id, '--reveal', '--format', 'json']));
+async function chooseItem(op, host, logins) {
+  const mapped = logins.sites.find(site => site.host === host)?.item;
+  const id = mapped ?? await findItemId(op, host);
+  const item = parseItem(await op(['item', 'get', id, '--reveal', '--format', 'json']).catch(error => {
+    // A mapped id goes stale when its item is made again, and op names an id it cannot find this way.
+    if (mapped && /isn't an item/.test(error.message))
+      throw new SignInStopped(Outcome.noItem, `${logins.path} maps ${host} to ${id}, which 1Password does not have; fix the id there`);
+    throw error;
+  }));
   if (!item.hosts.includes(host)) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no URL for ${host}`);
   if (!item.password) throw new SignInStopped(Outcome.noItem, `"${item.title}" has no password`);
   return item;
