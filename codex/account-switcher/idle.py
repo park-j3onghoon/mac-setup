@@ -128,6 +128,8 @@ def routing(message, side):
         result = message['result']
         thread = result.get('thread') if isinstance(result, dict) else None
         route['result'] = {}
+        if isinstance(result, dict) and result.get('reviewThreadId'):
+            route['result']['reviewThreadId'] = result['reviewThreadId']
         if thread:
             route['result']['thread'] = {key: thread[key] for key in
                                         ('id', 'parentThreadId', 'ephemeral') if key in thread}
@@ -150,7 +152,7 @@ def invokes_mastery_tutor(item):
 
 class IdleThreads:
     def __init__(self, request, delay, can_park=lambda: True, discovery_revision=lambda: 0,
-                 held_changed=lambda _threads: None):
+                 held_changed=lambda: None):
         self.request, self.delay = request, delay
         self.can_park = can_park
         self.discovery_revision = discovery_revision
@@ -177,7 +179,7 @@ class IdleThreads:
             if not self.child_counts[parent]:
                 del self.child_counts[parent]
         if saved:
-            self.held_changed(self.threads)
+            self.held_changed()
 
     def track(self, result, params, now):
         thread = result["thread"]
@@ -211,7 +213,7 @@ class IdleThreads:
             self.preserve(thread["id"])
         self.schedule(thread['id'], now + self.delay)
         if not saved:
-            self.held_changed(self.threads)
+            self.held_changed()
 
     def resume_params(self, owner):
         params = {key: value for key, value in self.threads[owner]["params"].items()
@@ -516,6 +518,7 @@ class Proxy:
         self.client, self.upstream = client, upstream
         self.gate = gate
         self.opened = opened
+        self.held_changed = held_changed
         self.plugin_hooks = plugin_hooks if plugin_hooks is not None else PluginHooks(gate.parent)
         self.held = deque()
         self.held_since = 0
@@ -560,7 +563,8 @@ class Proxy:
         self.check_params = {}
         self.writers = {}
         self.stopped = threading.Event()
-        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision, held_changed)
+        self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision,
+                                self.report_held_threads)
         self.initialized = False
         self.drain_reported = False
         self.prefix = "idle-" + os.urandom(16).hex() + "-"
@@ -1126,6 +1130,8 @@ class Proxy:
             if method:
                 self.retain_request('client', message['id'], len(payload), thread_id)
                 self.client_requests[message["id"]] = (method, params)
+                if method == 'thread/resume':
+                    self.report_held_threads()
                 if not thread_id and method in GLOBAL_TRANSITIONS:
                     self.global_transitions[('client', message['id'])] = time.monotonic() + 30
             else:
@@ -1173,6 +1179,7 @@ class Proxy:
             self.discoveries.pop(thread_id, None)
             self.wakeups.pop(thread_id, None)
             self.flush_deferred(thread_id, failed=True)
+            self.report_held_threads()
         if (method == "thread/status/changed" and thread_id in self.idle.sleeping
                 and params["status"]["type"] != "notLoaded"
                 and (self.idle.threads[thread_id]["parent"] or params["status"]["type"] == "active")):
@@ -1200,6 +1207,12 @@ class Proxy:
                     thread = message["result"]["thread"]
                     if not thread.get("parentThreadId") and not thread.get("ephemeral"):
                         self.opened(thread["id"])
+                if request and "result" in message and request[0] == "review/start":
+                    review = message["result"].get("reviewThreadId")
+                    if review and review not in self.idle.threads:
+                        # 서버가 리뷰를 다른 대화에서 돌리면 그 대화도 이 터미널이 연 대화다. 응답에 그 대화의 설정이
+                        # 없어 쉬게 한 뒤 다시 열 수 없으므로 ephemeral이 빠진 대화처럼 내려놓지 않는다.
+                        self.idle.track({"thread": {"id": review}}, {}, time.monotonic())
                 if request and request[0] == "thread/unsubscribe" and "result" in message:
                     owner = request[1].get('threadId')
                     if owner in self.unsubscribe_waiters and owner in self.idle.threads:
@@ -1211,6 +1224,7 @@ class Proxy:
                     self.resuming.discard(owner)
                     self.explicit_resumes.pop(owner, None)
                     self.flush_deferred(owner, failed="result" not in message)
+                    self.report_held_threads()
         if method in ('thread/environment/connected', 'thread/environment/disconnected') and thread_id:
             if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
                 raise OSError('Too many undiscovered environments')
@@ -1276,12 +1290,17 @@ class Proxy:
                 self.send('client', json.dumps({'method': 'warning',
                                                 'params': {'threadId': thread_id, 'message': warning}}).encode())
 
-    def owns(self, thread_id):
+    def held_threads(self):
         """이 터미널이 추적하거나 지금 다시 여는(thread/resume 응답 전) 대화다. 재접속 직후에는 부모의 resume 응답보다
         그 대화가 띄운 하위 에이전트의 알림이 먼저 올 수 있다."""
-        return thread_id in self.idle.threads or any(
-            method == 'thread/resume' and params.get('threadId') == thread_id
-            for method, params in self.client_requests.values())
+        return self.idle.threads.keys() | {params.get('threadId') for method, params in self.client_requests.values()
+                                           if method == 'thread/resume' and params.get('threadId')}
+
+    def owns(self, thread_id):
+        return thread_id in self.held_threads()
+
+    def report_held_threads(self):
+        self.held_changed(self.held_threads())
 
     def release_foreign(self, thread_id):
         """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""

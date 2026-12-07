@@ -28,14 +28,15 @@ class DetachedTurnTest(unittest.TestCase):
         self.turns = {}
         stack.enter_context(patch('runtime.newest_turn', side_effect=lambda _, thread_id: self.turns.get(thread_id)))
         self.terminals = []
-        stack.enter_context(patch('runtime.subprocess.run', side_effect=self.list_processes))
+        stack.enter_context(patch('subprocess.run', side_effect=self.list_processes))
 
     def list_processes(self, command, **_):
-        """pgrep -x codex와 ps -o pid=,command=를 흉내 낸다."""
+        """pgrep -x codex와 ps -o pid=,tty=,stat=,command=를 흉내 낸다."""
         if command[0] == '/usr/bin/pgrep':
             pids = ''.join(f'{pid}\n' for pid, _ in self.terminals)
             return CompletedProcess(command, 0 if pids else 1, pids, '')
-        return CompletedProcess(command, 0, ''.join(f'{pid:>6} {line}\n' for pid, line in self.terminals), '')
+        rows = ''.join(f'{pid:>6} ttys{pid:03} S+ {line}\n' for pid, line in self.terminals)
+        return CompletedProcess(command, 0, rows, '')
 
     def relay_terminal(self, pid, held):
         """pid 터미널과 그 중계기. held가 None이면 붙잡은 대화를 알리지 않는 옛 중계기다."""
@@ -78,16 +79,33 @@ class DetachedTurnTest(unittest.TestCase):
 
     def test_a_child_of_an_unloaded_conversation_follows_its_ancestors(self):
         """부모 대화가 서버에서 내려가도 하위 대화의 턴은 돌 수 있다. 터미널이 쉬게 둔 부모(parked)의 하위 대화는 멈추지
-        않고, 아무도 붙잡지 않은 부모(gone)는 서버에서 다시 읽어 최상위까지 따라간 뒤 멈춘다."""
+        않고, 아무도 붙잡지 않은 부모(gone)는 서버에서 한 번만 읽어 최상위까지 따라간 뒤 그 하위 대화들을 멈춘다."""
         self.relay_terminal(10, ['parked'])
-        self.load_threads(kept=('active', 'parked'), dropped=('active', 'gone'))
+        self.load_threads(kept=('active', 'parked'), dropped=('active', 'gone'), sibling=('active', 'gone'))
         self.runtime.client.request.side_effect = lambda method, params: (
             {'thread': {'id': 'gone', 'status': {'type': 'notLoaded'}, 'parentThreadId': None}}
             if method == 'thread/read' else {})
 
         interrupted = self.runtime.interrupt_detached_turns()
 
-        self.assertEqual(interrupted, [['dropped', 'dropped-turn']])
+        reads = [call.args[1]['threadId'] for call in self.runtime.client.request.call_args_list
+                 if call.args[0] == 'thread/read']
+        self.assertEqual(interrupted, [['dropped', 'dropped-turn'], ['sibling', 'sibling-turn']])
+        self.assertEqual(reads, ['gone'])
+
+    def test_a_side_chat_follows_the_conversation_it_is_attached_to(self):
+        """곁 대화(attachedToThreadId)는 붙은 대화를 터미널이 붙잡았으면 멈추지 않고, 붙은 대화가 터미널 없는 대화면 함께
+        멈춘다."""
+        self.relay_terminal(10, ['open'])
+        self.load_threads(open=('active', None), closed=('active', None))
+        for side, main in (('open-side', 'open'), ('closed-side', 'closed')):
+            thread = {'id': side, 'status': {'type': 'active'}, 'parentThreadId': None, 'attachedToThreadId': main}
+            self.threads.return_value.append((side, thread))
+            self.turns[side] = {'id': f'{side}-turn', 'status': 'inProgress'}
+
+        interrupted = self.runtime.interrupt_detached_turns()
+
+        self.assertEqual(interrupted, [['closed', 'closed-turn'], ['closed-side', 'closed-side-turn']])
 
     def test_nothing_is_interrupted_while_any_terminal_does_not_report_its_conversations(self):
         """배포 전에 연 터미널의 중계기(held_threads 없음), 상태 파일을 잃은 중계기, 중계기 없이 공유 서버에 바로 붙은
