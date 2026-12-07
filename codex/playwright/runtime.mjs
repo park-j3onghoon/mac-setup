@@ -22,6 +22,9 @@ async function withDeadline(promise, milliseconds) {
 }
 // Page-level headers reach every request of the page, its frames included, and no other page.
 const applyBaggage = (page, baggage) => page.setExtraHTTPHeaders(baggage ? {baggage} : {});
+// Playwright calls a page function only when it gets a function; given the source as a string, it returns the
+// function uncalled. So the element evaluate gets a real function that carries evaluateBounded's source.
+const evaluateOnElement = new Function('element', 'params', `return (${evaluateBounded})(params, element);`);
 
 export function loadRuntime({maxSessions = 16} = {}) {
   if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 16) throw new Error('Session limit must be 1..16.');
@@ -69,7 +72,7 @@ export function installPerformanceAdapter({tools}, {idleMs = 30 * 60 * 1000, hea
       await tab.waitForCompletion(async () => {
         const expression = params.function;
         const text = await withDeadline(target
-          ? target.locator.evaluate(`(element, params) => (${evaluateBounded.toString()})(params, element)`, {expression})
+          ? target.locator.evaluate(evaluateOnElement, {expression})
           : tab.page.evaluate(evaluateBounded, {expression}), 40000);
         await response.addResult('Evaluation result', text, {prefix: 'result', ext: 'json', suggestedFilename: params.filename});
       });

@@ -24,6 +24,11 @@ const site = http.createServer((req, res) => {
     } else res.end('');
     return;
   }
+  if (req.url === '/element') {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<button>Press</button>');
+    return;
+  }
   if (req.url === '/sign-in') res.setHeader('Set-Cookie', 'test_login=yes; HttpOnly; Max-Age=3600; Path=/');
   if (req.url === '/sign-in') {
     res.writeHead(302, {Location: '/signed-in'}).end();
@@ -110,6 +115,11 @@ try {
     const next = await connect();
     await next('browser_navigate', {url: origin + '/again'});
     assert.match(await next('browser_evaluate', {function: '() => document.body.textContent'}), /Signed in/);
+    await next('browser_navigate', {url: origin + '/element'});
+    const ref = (await next('browser_snapshot')).match(/button "Press" \[ref=(\w+)\]/)?.[1];
+    assert(ref, 'The snapshot has no ref for the button.');
+    assert.match(await next('browser_evaluate', {element: 'button', target: ref, function: 'element => element.textContent'}),
+      /^### Result\n"Press"$/m);
     await next('browser_close');
   });
   await run(async connect => {
@@ -132,7 +142,8 @@ try {
     await first('browser_close');
     await second('browser_close');
   });
-  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups, cleanup and baggage headers.');
+  console.log('Headless login survived restart. Concurrent clients had independent tabs, popups, cleanup and baggage headers. ' +
+    'An evaluate given a target ran on that element.');
 } finally {
   site.close();
   await fs.rm(directory, {recursive: true, force: true});
