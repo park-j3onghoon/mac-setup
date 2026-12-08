@@ -233,7 +233,8 @@ class Rpc:
             if "error" in message:
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
-                rejected = RpcRejected(f"Codex {method} failed")
+                # 서버의 거절 이유를 붙여 감독 상태와 실행 메시지만 보고 원인을 알게 한다(12-08 설정 오류가 이름만 남았던 사고).
+                rejected = RpcRejected(f"Codex {method} failed: {message['error'].get('message')}")
                 # 0.172.0 app-server는 모르는 메서드를 요청 해석 오류로 거절한다(바이너리 문자열 「Invalid request: 」,
                 # 「unknown variant `」로 2026-12-01 확인). 표준 JSON-RPC의 -32601도 같은 뜻으로 받는다.
                 rejected.method_missing = (message['error'].get('code') == -32601

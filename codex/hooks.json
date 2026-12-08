@@ -42,6 +42,19 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/codex/account-switcher/config_check.py\"",
+            "timeout": 10,
+            "statusMessage": "공유 Codex 서버가 설정을 읽는지 확인"
+          }
+        ]
+      }
     ]
   }
 }

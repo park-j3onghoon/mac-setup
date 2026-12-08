@@ -2455,6 +2455,14 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn('settings_error', state)
         self.assertIn('UsageUnavailable: fixture failure', service.unready_reason(state))
 
+    def test_unready_reason_names_why_the_shared_account_is_unknown(self):
+        """공유 서버 계정을 읽지 못해 degraded면 실행 메시지에 그 이유가 나온다(12-08에는 status degraded만 나왔다)."""
+        error = 'RpcRejected: Codex account/read failed: invalid configuration at config.toml:13:1'
+
+        reason = service.unready_reason({'status': 'degraded', 'active': None, 'account_error': error})
+
+        self.assertEqual(reason, f'status degraded; {error}')
+
     def test_lookup_failure_keeps_current_account_and_old_reset_record(self):
         first = {"company": usage(5, 9999, 1000), "personal": usage(20, 9999, 1000)}
         selected, state = self.run_monitor([(first, {}), ({}, {"company": "Timeout"})])

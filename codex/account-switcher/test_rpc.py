@@ -194,6 +194,19 @@ class RpcTest(unittest.TestCase):
 
         self.assertEqual(marks, {'unknown variant': True, 'method not found': True, 'thread rejection': False})
 
+    def test_rejection_names_the_server_reason(self):
+        """감독 상태와 실행 메시지만 보고 원인을 알도록 거절 오류에 서버의 이유를 붙인다(12-08 설정 오류 사고)."""
+        client, transport = connect()
+        self.addCleanup(client.close)
+        reason = 'failed to load workspace requirements: invalid configuration at /home/config.toml:13:1'
+        transport.send = lambda data, deadline=None: transport.incoming.put(
+            json.dumps({'id': json.loads(data)['id'], 'error': {'code': -32603, 'message': reason}}).encode())
+
+        with self.assertRaises(RpcRejected) as rejected:
+            client.request('account/read', {'refreshToken': False})
+
+        self.assertEqual(str(rejected.exception), f'Codex account/read failed: {reason}')
+
     def test_budget_shortened_read_timeouts_keep_the_connection(self):
         """정리 예산으로 줄인 제한시간을 두 번 넘겨도 연결을 닫지 않고 기본 제한시간 초과 두 번은 닫는다."""
         client, _ = connect()
