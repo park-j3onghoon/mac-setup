@@ -55,6 +55,10 @@ class ReviewBotTest(unittest.TestCase):
         for name in ('lib', 'skills'):
             (root / 'claude' / name).mkdir(parents=True)
         self.patch('CLAUDE_HOME', root / 'claude')
+        self.source_config = root / 'review-sources.json'
+        config_patch = mock.patch.object(review_bot.review_sources, 'CONFIG', self.source_config)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
         self.clone = root / 'clones/widgets'
         self.clone.mkdir(parents=True)
         self.patch('clone_path', lambda repo: self.clone)
@@ -130,7 +134,7 @@ class ReviewBotTest(unittest.TestCase):
                     for name, used in [('company', company), ('personal', personal)]}
         self.codex_state.write_text(json.dumps({'accounts': accounts, 'status': 'ready', **state}))
 
-    def codex(self, request, since, run_dir, account):
+    def codex(self, request, since, run_dir, account, *, with_sources=False, workspace=None):
         (run_dir / 'review.json').write_text(json.dumps({'commit_id': request['head'], **self.draft}))
         return review_bot.ReviewRun(0, self.result_line, (), self.codex_session)
 
@@ -138,8 +142,9 @@ class ReviewBotTest(unittest.TestCase):
         pull = self.pulls[number]
         timeline = search_node(pull, **self.requests[number])['timelineItems'] if number in self.requests else {'nodes': []}
         reviewers = [{'requestedReviewer': {'login': 'me'}}] if number in self.requests else []
-        node = {**pull, 'isDraft': False, 'timelineItems': timeline, 'reviewRequests': {'nodes': reviewers}}
-        return [{'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': node}}}]
+        node = {**pull, 'isDraft': False, 'isCrossRepository': False, 'timelineItems': timeline, 'reviewRequests': {'nodes': reviewers}}
+        return [{'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': node, 'nameWithOwner': repo,
+                          'visibility': pull['repository'].get('visibility')}}}]
 
     def pause(self, seconds):
         """기다리는 동안 시계를 돌리고, 읽기 요청이 와 있으면 계정 전환기처럼 두 계정을 읽어 runtime.json에 쓴다."""
@@ -512,6 +517,108 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual([rule for rule in reads if not rule[len('Read('):].startswith(tuple(readable))], [])
         self.assertEqual([rule for rule in allow if rule.startswith('Bash(gh ')
                           and any(f' {option}' in rule for option in review_bot.GH_WRITE_OPTIONS)], [])
+
+    def test_source_profile_applies_only_to_one_explicit_manual_draft(self):
+        config = self.clone.parent / 'sources.json'
+        config.write_text(json.dumps({'allowed_owners': [REPO.split('/')[0]]}))
+        self.weekly = [{'percent': 98}, {'percent': 95}]
+        self.codex_usage(40, 15)
+        with mock.patch.object(review_bot.review_sources, 'CONFIG', config):
+            self.run_bot()
+            self.assertFalse(self.run_codex.call_args.kwargs['with_sources'])
+            self.bot('review', '--repo', REPO, '7', '--sources-account', 'company')
+            request, _, _, account = self.run_codex.call_args.args
+            self.assertEqual((request['repo'], request['number'], account), (REPO, 7, 'company'))
+            self.assertTrue(self.run_codex.call_args.kwargs['with_sources'])
+            self.assertEqual(self.entry()['mode'], 'draft')
+            self.bot('review', '--repo', REPO, '7')
+            self.assertFalse(self.run_codex.call_args.kwargs['with_sources'])
+            count = self.run_codex.call_count
+            with self.assertRaisesRegex(ValueError, '조직'):
+                self.bot('review', '--repo', 'outside/project', '7', '--sources-account', 'personal')
+            self.assertEqual(self.run_codex.call_count, count)
+        self.assertFalse(self.sent)
+
+    def test_manual_source_review_reports_a_busy_bot_for_retry(self):
+        self.state_dir.mkdir()
+        with review_bot.hold_lock(self.state_dir) as locked:
+            self.assertTrue(locked)
+            self.assertEqual(self.bot('review', '--repo', REPO, '7', '--sources-account', 'company'), 1)
+            self.assertEqual(self.bot('run'), 0)
+        self.run_codex.assert_not_called()
+
+    def scheduled_company(self, *, used=40, plan='team', workspace='company'):
+        self.source_config.write_text(json.dumps({'allowed_owners': ['acme']}))
+        policy = self.source_config.with_name('review-scheduled-sources.json')
+        policy.write_text(json.dumps({'repository': REPO, 'account': 'company', 'workspace_id': workspace}))
+        self.codex_usage(used, 1)
+        reading = json.loads(self.codex_state.read_text())
+        reading['accounts']['company']['plan_type'] = plan
+        self.codex_state.write_text(json.dumps(reading))
+        self.pulls[7]['repository']['visibility'] = 'PRIVATE'
+
+    def test_scheduled_company_sources_are_preferred_and_rechecked_after_head_moves(self):
+        self.scheduled_company()
+        self.draft['unverified'] = []
+        self.pulls[7]['headRefOid'] = HEAD
+        calls = []
+        def advance(request, since, run_dir, account, **kwargs):
+            result = self.codex(request, since, run_dir, account, **kwargs)
+            calls.append((request['head'], account, kwargs))
+            self.pulls[7]['headRefOid'] = NEW_HEAD
+            return result
+        self.run_codex.side_effect = advance
+        self.run_bot(auto=True)
+        self.assertEqual(calls, [(head, 'company', {'with_sources': True, 'workspace': 'company'})
+                                 for head in (HEAD, NEW_HEAD)])
+        self.assertEqual(self.entry()['status'], 'posted')
+
+    def test_scheduled_fallback_records_missing_evidence_and_rechecks_profile_on_retry(self):
+        self.scheduled_company(used=95)
+        self.draft['unverified'] = ['contract could not be read']
+        self.run_bot(auto=True)
+        self.assertEqual(self.run_codex.call_args.args[-1], 'personal')
+        self.assertFalse(self.run_codex.call_args.kwargs['with_sources'])
+        self.assertIn('contract could not be read', self.entry()['note'])
+        self.assertFalse(self.sent)
+        self.scheduled_company()
+        self.draft['unverified'] = []
+        self.run_bot(auto=True)
+        self.assertEqual(self.entry()['status'], 'posted')
+        self.assertEqual(self.run_codex.call_args.args[-1], 'company')
+        self.assertTrue(self.run_codex.call_args.kwargs['with_sources'])
+
+    def test_public_repositories_and_unrecognized_accounts_never_receive_scheduled_sources(self):
+        for visibility, plan, workspace in [('PUBLIC', 'team', 'company'), ('PRIVATE', 'prolite', 'company'),
+                                             ('INTERNAL', 'team', 'unknown-workspace')]:
+            with self.subTest(visibility=visibility, plan=plan, workspace=workspace):
+                self.scheduled_company(plan=plan, workspace=workspace)
+                self.pulls[7]['repository']['visibility'] = visibility
+                self.requests[7]['requested_at'] += '1'
+                self.draft['unverified'] = []
+                self.run_bot()
+                self.assertFalse(self.run_codex.call_args.kwargs['with_sources'])
+                self.assertEqual(self.entry()['status'], 'draft')
+
+    def test_revoked_direct_request_cannot_open_sources_and_publication_cannot_follow_repo_exposure(self):
+        self.scheduled_company()
+        self.draft['unverified'] = []
+        original = self.pull_review_pages
+        def revoked(repo, number):
+            pages = original(repo, number)
+            pages[0]['data']['repository']['pullRequest']['reviewRequests']['nodes'] = []
+            return pages
+        with mock.patch.object(review_bot, 'fetch_pull_review_pages', side_effect=revoked):
+            self.run_bot(auto=True)
+        self.run_codex.assert_not_called()
+        def expose(*args, **kwargs):
+            result = self.codex(*args, **kwargs)
+            self.pulls[7]['repository']['visibility'] = 'PUBLIC'
+            return result
+        self.run_codex.side_effect = expose
+        self.run_bot(auto=True)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.entry()['status'], 'skipped')
 
     def test_incremental_diff_commands_are_allowed_in_the_review_session(self):
         """증분 diff 블록(~/.claude/lib/review/diff.md)이 쓰는 파이프 명령을 모델 세션 권한에 둔다."""
@@ -1210,19 +1317,55 @@ class CodexReviewTest(unittest.TestCase):
                                '-c', 'user.email=example@example.invalid', '-c', 'commit.gpgSign=false',
                                '-C', str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
+    def test_reference_reads_fresh_default_branch_named_branch_and_pinned_tag(self):
+        self.git('branch', '-M', 'main')
+        self.git('branch', 'feature', self.base)
+        self.git('tag', 'v1', self.base)
+        clone = self.root / 'reference'
+        self.git('clone', '-q', str(self.repo), str(clone))
+        (self.repo / 'price.py').write_text('rate = 3\n')
+        self.git('commit', '-qam', 'advance remote default')
+        local_edits = clone / 'price.py'
+        local_edits.write_text('unfinished local change\n')
+        def read(branch=None, tag=None):
+            with review_bot.reference_checkout(clone, branch=branch, tag=tag) as checkout:
+                self.assertNotEqual(checkout, clone)
+                return (checkout / 'price.py').read_text()
+        self.assertEqual(read(), 'rate = 3\n')
+        self.assertEqual(read(branch='feature'), 'rate = 1\n')
+        self.git('branch', '-f', 'feature', self.head)
+        self.assertEqual(read(branch='feature'), 'rate = 2\n')
+        self.assertEqual(read(tag='v1'), 'rate = 1\n')
+        self.git('branch', '-D', 'feature')
+        with self.assertRaises(subprocess.CalledProcessError):
+            read(branch='feature')
+        self.assertEqual(local_edits.read_text(), 'unfinished local change\n')
+        self.assertEqual(self.git('-C', str(clone), 'worktree', 'list', '--porcelain').count('worktree '), 1)
+
     def test_codex_exec_reads_the_pinned_increment_and_produces_a_resumable_line_review(self):
         session = '12345678-1234-4567-89ab-123456789abc'
         execute = subprocess.run
+        config = self.root / 'sources.json'
+        config.write_text(json.dumps({'allowed_owners': [REPO.split('/')[0]]}))
+        state = self.root / 'profiles.json'
+        state.write_text(json.dumps({'accounts': {'company': {'account_id': 'workspace-1', 'plan_type': 'team',
+                                    'used_percent': 12, 'observed_at': review_bot.now().timestamp()}}}))
         def cli(command, **options):
             if command[0] != str(review_bot.CODEX):
                 return execute(command, **options)
-            self.assertEqual(options['env']['CODEX_ACCOUNT'], 'personal')
+            self.assertEqual(options['env']['CODEX_ACCOUNT'], account)
             self.assertNotIn('CODEX_HOME', options['env'])
             self.assertIn('default_permissions="review-bot"', command)
             self.assertIn('--ignore-user-config', command)
             self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-astra')
             self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), zip(command, command[1:]))
             self.assertIn('permissions.review-bot.network.enabled=false', command)
+            self.assertEqual(any(s.startswith('mcp_servers.review_sources.command=') for s in command), with_sources)
+            self.assertEqual('list_sources' in options['input'], with_sources)
+            self.assertEqual('--enable' in command, with_sources)
+            self.assertEqual('forced_chatgpt_workspace_id="workspace-1"' in command, bool(workspace and with_sources))
+            schema = json.loads(Path(command[command.index('--output-schema') + 1]).read_text())
+            self.assertEqual('unverified' in schema['required'], bool(workspace))
             source = Path(re.search(r', (/.+?/source)는 그 커밋', options['input']).group(1))
             self.assertEqual((source / 'price.py').read_text(), 'rate = 2\n')
             self.assertFalse((source / '.env.local').exists())
@@ -1231,6 +1374,8 @@ class CodexReviewTest(unittest.TestCase):
             self.assertIn('+rate = 2', patch)
             reply = {'event': 'COMMENT', 'commit_id': self.head, 'critical': 1, 'info': 0, 'body': '확인 부탁드립니다!',
                      'comments': [{'path': 'price.py', 'line': 1, 'body': '요율을 확인해 주세요.', 'start_line': None}]}
+            if workspace:
+                reply['unverified'] = []
             Path(command[command.index('--output-last-message') + 1]).write_text(json.dumps(reply))
             print(json.dumps({'type': 'thread.started', 'thread_id': session}), file=options['stdout'])
             return subprocess.CompletedProcess(command, 0)
@@ -1239,9 +1384,15 @@ class CodexReviewTest(unittest.TestCase):
              mock.patch.object(review_bot, 'gh', return_value=json.dumps({'baseRefOid': self.base})), \
              mock.patch.object(review_bot, 'current_login', return_value='me'), \
              mock.patch.object(review_bot, 'instruction_paths', return_value=[]), \
+             mock.patch.object(review_bot, 'CODEX_STATE', state), \
+             mock.patch.object(review_bot.review_sources, 'CONFIG', config), \
              mock.patch.object(subprocess, 'run', side_effect=cli):
-            run = review_bot.run_codex(self.request, self.base, self.run_dir, 'personal')
-            outcome = review_bot.judge(run, self.run_dir, self.head)
+            for account, with_sources, workspace in [('personal', False, None), ('personal', True, None),
+                                                     ('company', True, 'workspace-1'), ('personal', False, 'workspace-1')]:
+                run = review_bot.run_codex(self.request, self.base, self.run_dir, account, with_sources=with_sources,
+                                           workspace=workspace)
+                outcome = review_bot.judge(run, self.run_dir, self.head, require_evidence=bool(workspace))
+                self.assertEqual(outcome['status'], 'draft')
 
         self.assertEqual((run.session, outcome['status'], outcome['critical']), (session, 'draft', 1))
         comment, = review_bot.read_draft(self.run_dir)['comments']
