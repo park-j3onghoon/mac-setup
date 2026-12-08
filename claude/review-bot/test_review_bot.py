@@ -581,12 +581,38 @@ class ReviewBotTest(unittest.TestCase):
         self.assertFalse(self.run_codex.call_args.kwargs['with_sources'])
         self.assertIn('contract could not be read', self.entry()['note'])
         self.assertFalse(self.sent)
-        self.scheduled_company()
+        self.assertEqual(self.entry()['status'], 'waiting')
+        self.pulls[8] = pull_request(number=8)
+        self.requests[8] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
         self.draft['unverified'] = []
+        self.run_bot()
+        self.assertEqual(self.entry(8)['status'], 'draft')
+        self.pulls[7]['headRefOid'] = NEW_HEAD
+        for _ in range(3):
+            self.run_bot()
+        self.assertEqual(self.run_codex.call_count, 2)
+        self.assertEqual(self.entry()['attempts'], 1)
+        self.scheduled_company()
         self.run_bot(auto=True)
         self.assertEqual(self.entry()['status'], 'posted')
         self.assertEqual(self.run_codex.call_args.args[-1], 'company')
         self.assertTrue(self.run_codex.call_args.kwargs['with_sources'])
+        self.assertEqual(self.entry()['sha'], NEW_HEAD)
+
+    def test_incomplete_fallback_waits_across_quota_changes_but_company_failure_has_bounded_retries(self):
+        self.scheduled_company(used=99)
+        incomplete = review_bot.ReviewRun(0, '', (), error='검토 미완료: 계약 확인 필요', missing_evidence=True)
+        self.run_codex.side_effect = [incomplete, review_bot.CompanyUnavailable('한도 변경'), incomplete, incomplete]
+        self.run_bot(auto=True)
+        self.assertEqual(self.entry()['status'], 'waiting')
+        self.scheduled_company()
+        self.run_bot(auto=True)
+        self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('waiting', 1))
+        for _ in range(4):
+            self.run_bot(auto=True)
+        self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('failed', review_bot.MAX_ATTEMPTS))
+        self.assertEqual(self.run_codex.call_count, 4)
+        self.assertFalse(self.sent)
 
     def test_public_repositories_and_unrecognized_accounts_never_receive_scheduled_sources(self):
         for visibility, plan, workspace in [('PUBLIC', 'team', 'company'), ('PRIVATE', 'prolite', 'company'),

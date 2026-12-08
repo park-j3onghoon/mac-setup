@@ -130,6 +130,7 @@ class Status(str, enum.Enum):
     POSTED = 'posted'
     CLOSED = 'closed'
     FAILED = 'failed'
+    WAITING = 'waiting'
     SKIPPED = 'skipped'
 
 
@@ -151,6 +152,7 @@ class ReviewRun:
     denied: tuple[str, ...]
     session: str | None = None
     error: str | None = None
+    missing_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +169,10 @@ class ReviewRejected(Exception):
     def __init__(self, status, message):
         super().__init__(f'HTTP {status}: {message}')
         self.status = status
+
+
+class CompanyUnavailable(ValueError):
+    pass
 
 
 def main(argv=None):
@@ -319,10 +325,19 @@ def handle(request, args, state, state_dir, login):
                     entry['postingPolicy'] = policy.value
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
             return ReviewJob(key, partial(resume_delivery, request, entry), needs_quota=False)
-        elif entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
+        waiting = entry['status'] == Status.WAITING
+        if waiting or (entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS):
+            workspace = scheduled_workspace(request)
+            if waiting and not workspace:
+                finish(key, {**entry, 'status': Status.SKIPPED.value,
+                             'note': '회사 원천을 기다리던 요청의 적용 범위가 바뀜'}, state, state_dir)
+                return None
+            if waiting and not company_available(read_json(CODEX_STATE), workspace):
+                return None
             since = last_review_commit(request['repo'], request['number'], login)
-            return ReviewJob(key, partial(review, request, policy, entry['attempts'] + 1, since),
-                             workspace=scheduled_workspace(request))
+            attempt = entry['attempts'] if waiting else entry['attempts'] + 1
+            return ReviewJob(key, partial(review, request, policy, attempt, since),
+                             workspace=workspace, requires_sources=waiting)
         return None
     if request['fork']:
         finish(key, record(request, policy, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
@@ -342,6 +357,7 @@ class ReviewJob:
     run: Callable
     needs_quota: bool = True
     workspace: str | None = None
+    requires_sources: bool = False
 
 
 def resume_delivery(request, entry, state, state_dir):
@@ -367,6 +383,11 @@ def review_requests(jobs, discover, state, state_dir):
                 job = pending.popleft()
                 if job.needs_quota:
                     reviewer = select_reviewer(state, state_dir, job.workspace)
+                    if job.requires_sources and (reviewer is None or not reviewer.with_sources):
+                        with STATE_LOCK:
+                            state['queued'].remove(job.key)
+                            save_state(state_dir, state)
+                        continue
                     if reviewer is None:
                         for task in active:
                             task.result()
@@ -403,11 +424,9 @@ def check_quota(*, manual=False, workspace=None):
         readings.append((Reviewer('codex', account), codex_used(codex, account)))
     limit = 100 if manual else QUOTA_LIMIT
     available = [(reviewer, percent) for reviewer, percent in readings if percent is not None and percent < limit]
+    if workspace and company_available(codex, workspace):
+        return Reviewer('codex', 'company', with_sources=True, scheduled_workspace=workspace), None
     if available:
-        if workspace and managed_company(codex, workspace):
-            for candidate, _ in available:
-                if candidate.account == 'company':
-                    return replace(candidate, with_sources=True, scheduled_workspace=workspace), None
         reviewer = min(available, key=lambda row: row[1])[0]
         return replace(reviewer, scheduled_workspace=workspace), None
     details = [detail] + [f'Codex {reviewer.account} ' + (f'{percent:g}%' if percent is not None else '미확인')
@@ -430,6 +449,11 @@ def managed_company(state, workspace):
     company = state.get('accounts', {}).get('company', {})
     return (company.get('account_id') == workspace and company.get('plan_type') in BUSINESS_PLANS
             and company.get('ordinary_usage_allowed') is not False and company.get('spend_control_reached') is not True)
+
+
+def company_available(state, workspace):
+    used = codex_used(state, 'company')
+    return used is not None and used < QUOTA_LIMIT and managed_company(state, workspace)
 
 
 def claude_quota(*, refresh):
@@ -657,7 +681,11 @@ def draft_review(request, policy, attempt, since, state, state_dir, reviewer):
                     run = run_claude(prompt, settings, run_dir, session)
                 finally:
                     end_codex_session(review_worktree(repo, number), session, state_dir)
-            result, denied = judge(run, run_dir, head, require_evidence=bool(reviewer.scheduled_workspace)), run.denied
+            result, denied = judge(run, run_dir, head, require_evidence=bool(reviewer.scheduled_workspace),
+                                   wait_for_sources=bool(reviewer.scheduled_workspace and not reviewer.with_sources)), run.denied
+        except CompanyUnavailable as error:
+            waiting = state['prs'].get(key, {}).get('status') == Status.WAITING
+            result, denied = evidence_failure(str(error), waiting), ()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result, denied = failure(f'{reviewer.provider} 리뷰 실패: {failure_detail(error)[:300]}'), ()
     entry = record(request, policy, since=since, runDir=str(run_dir), session=session, attempts=attempt,
@@ -698,10 +726,10 @@ def record(request, policy, **fields):
             'session': None, 'reviewUrl': None, 'attempts': 0, 'note': '', **fields, 'at': now_utc()}
 
 
-def judge(run, run_dir, head, *, require_evidence=False):
+def judge(run, run_dir, head, *, require_evidence=False, wait_for_sources=False):
     """마지막 줄이 결과 줄이고 review.json이 같은 event의 올바른 초안이면 초안, 아니면 실패 이유."""
     if run.error:
-        return failure(run.error)
+        return evidence_failure(run.error, wait_for_sources) if run.missing_evidence else failure(run.error)
     lines = run.final_text.strip().splitlines()
     line = DRAFT_LINE.fullmatch(lines[-1].strip(' `')) if lines else None
     if line is None:
@@ -719,15 +747,21 @@ def judge(run, run_dir, head, *, require_evidence=False):
     if require_evidence:
         missing = draft.get('unverified')
         if not isinstance(missing, list) or not all(isinstance(item, str) and item.strip() for item in missing):
-            return failure('미확인 필수 근거가 있는지 검토 결과에 기록되지 않음')
+            return evidence_failure('미확인 필수 근거가 있는지 검토 결과에 기록되지 않음', wait_for_sources)
         if missing:
-            return failure('필수 근거 미확인: ' + ', '.join(missing)[:180])
+            return evidence_failure('필수 근거 미확인: ' + ', '.join(missing)[:180], wait_for_sources)
     return {'status': Status.DRAFT.value, 'sha': draft['commit_id'], 'event': draft['event'],
             'critical': int(line.group(2)), 'info': int(line.group(3)), 'note': line.group(0)}
 
 
 def failure(note):
     return {'status': Status.FAILED.value, 'sha': None, 'event': None, 'critical': None, 'info': None, 'note': note}
+
+
+def evidence_failure(note, wait_for_sources):
+    if wait_for_sources:
+        return {**failure('회사 원천 조회 대기 · ' + note), 'status': Status.WAITING.value}
+    return failure(note)
 
 
 def read_draft(run_dir, filename='review.json'):
@@ -1262,9 +1296,8 @@ def run_codex(request, since, run_dir, account, *, with_sources=False, workspace
                 raise ValueError('수동으로 지정한 PR 조직 및 Codex 계정의 참고 자료 연결을 확인하세요')
             if workspace:
                 state = read_json(CODEX_STATE)
-                used = codex_used(state, account)
-                if account != 'company' or used is None or used >= QUOTA_LIMIT or not managed_company(state, workspace):
-                    raise ValueError('회사 워크스페이스와 한도 확인 실패로 업무 원천 연결을 중단함')
+                if account != 'company' or not company_available(state, workspace):
+                    raise CompanyUnavailable('회사 워크스페이스와 한도 확인 실패로 업무 원천 연결을 중단함')
                 servers['review_sources']['args'].extend(('--owner', repo.partition('/')[0]))
             prompt += '\n' + SOURCE_PROMPT
         schema = Path(__file__).with_name('codex-draft.schema.json')
@@ -1291,7 +1324,7 @@ def run_codex(request, since, run_dir, account, *, with_sources=False, workspace
         raise ValueError('Codex 세션 ID를 확인하지 못함')
     draft = read_json(run_dir / 'codex-result.json')
     if draft.get('event') == 'INCOMPLETE':
-        return ReviewRun(code, '', (), session, f'검토 미완료: {draft.get("body", "")[:180]}')
+        return ReviewRun(code, '', (), session, f'검토 미완료: {draft.get("body", "")[:180]}', missing_evidence=True)
     try:
         critical, info = draft.pop('critical'), draft.pop('info')
         for comment in draft['comments']:
