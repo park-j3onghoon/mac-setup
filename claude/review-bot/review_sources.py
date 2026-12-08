@@ -1,4 +1,7 @@
-"""Read-only MCP server for a review's locally configured knowledge and reference clones."""
+"""Read-only MCP server for a review's local knowledge and the owners' local clones.
+
+Git reads the local default branch after fast-forwarding it to the remote, or a named branch or tag in a
+temporary worktree fetched just before the read."""
 from __future__ import annotations
 
 import contextlib
@@ -8,7 +11,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
 
 CONFIG = Path(__file__).resolve().parents[2] / 'private/claude/review-sources.json'
@@ -22,7 +24,7 @@ PRIVATE_NAME = re.compile(r'secret|credential|passwd|password|^id_(rsa|ed25519|e
 PRIVATE_VALUE = re.compile(r'-----BEGIN [\w ]*PRIVATE KEY-----|github_pat_|gh[pousr]_[A-Za-z0-9]{20,}|'
                            r'sk-ant-|xox[abpr]-|AKIA[0-9A-Z]{16}')
 STRING = {'type': 'string'}
-SOURCE = {'type': 'string', 'description': 'knowledge or git/<repository>. A missing repository may be fetched '
+SOURCE = {'type': 'string', 'description': 'knowledge or git/<repository>. A missing repository is cloned '
           'from the configured organization.'}
 REF = {'branch': STRING, 'tag': STRING}
 PAGE = {'offset': {'type': 'integer', 'minimum': 0}}
@@ -36,8 +38,8 @@ def tool(name, description, fields, required=()):
 
 TOOLS = [
     tool('list_sources', 'List approved local knowledge and Git repository names.', {}),
-    tool('find_files', 'List paths containing a text fragment. Git defaults to fresh remote HEAD. '
-         'Use branch or tag to pin a named revision. Each page has up to 200 paths.',
+    tool('find_files', 'List paths containing a text fragment. Git defaults to the default branch updated to the '
+         'remote. Use branch or tag to read a named revision. Each page has up to 200 paths.',
          {'source': SOURCE, 'contains': STRING, **REF, **PAGE}, ['source']),
     tool('read_file', 'Read up to 200 lines of a source file. Use the same source and ref as find_files.',
          {'source': SOURCE, 'path': STRING, **REF, **PAGE}, ['source', 'path']),
@@ -69,26 +71,34 @@ class Sources:
     def available(self):
         if self.catalog is not None:
             return self.catalog
-        repos = Path(self.config['repositories']).expanduser()
+        from review_bot import clone_path
         knowledge = Path(self.config['knowledge']).expanduser()
         if not knowledge.is_dir():
             raise ValueError('등록한 지식 디렉토리를 확인할 수 없음')
         catalog = {'knowledge': knowledge}
-        for clone in repos.iterdir():
-            if (not NAME.fullmatch(clone.name) or clone.is_symlink()
-                    or not (clone / '.git').is_dir() or (clone / '.git').is_symlink()):
-                continue
-            if self.approved_origin(clone, clone.name):
-                catalog['git/' + clone.name] = clone
+        for owner in self.config['allowed_owners']:
+            # 리뷰 PR의 메인 클론과 같은 자리(~/{owner 소문자}/{repo})다.
+            folder = clone_path(f'{owner}/x').parent
+            for clone in sorted(folder.iterdir()) if folder.is_dir() else ():
+                if (not NAME.fullmatch(clone.name) or clone.is_symlink() or f'git/{clone.name}' in catalog
+                        or not (clone / '.git').is_dir() or (clone / '.git').is_symlink()):
+                    continue
+                if self.approved_origin(clone, clone.name):
+                    catalog['git/' + clone.name] = clone
         self.catalog = catalog
         return catalog
 
     def snapshot(self, clone, branch, tag):
-        from review_bot import git, reference_checkout
+        from review_bot import git, reference_checkout, refresh_default_branch
         key = (clone, branch, tag)
         if key not in self.snapshots:
-            tree = self.stack.enter_context(reference_checkout(clone, branch=branch, tag=tag, materialize=False))
-            sha = git(tree, 'rev-parse', 'HEAD').stdout.strip()
+            if branch is None and tag is None:
+                sha, synced = refresh_default_branch(clone)
+                revision = sha if synced else f'{sha} (로컬 기본 브랜치에 로컬 변경이 있어 원격 최신 커밋을 읽음)'
+                tree = clone
+            else:
+                tree = self.stack.enter_context(reference_checkout(clone, branch=branch, tag=tag))
+                sha = revision = git(tree, 'rev-parse', 'HEAD').stdout.strip()
             records = git(tree, '-c', 'core.quotePath=false', 'ls-tree', '-rz', sha).stdout.split('\0')
             blobs = {}
             for record in filter(None, records):
@@ -96,7 +106,7 @@ class Sources:
                 mode, kind, oid = meta.split()
                 if mode in ('100644', '100755') and kind == 'blob' and safe_path(path):
                     blobs[path] = oid
-            self.snapshots[key] = (sha, blobs)
+            self.snapshots[key] = (revision, blobs)
         return self.snapshots[key]
 
     def call(self, name, args):
@@ -121,11 +131,10 @@ class Sources:
             owner = next(iter(self.config['allowed_owners']), '')
             if prefix != 'git' or not sep or not NAME.fullmatch(repo) or not NAME.fullmatch(owner):
                 raise ValueError('등록된 source 또는 허용된 조직의 저장소 이름을 지정하세요')
-            from review_bot import gh, GIT_TIMEOUT_SECONDS
-            temp = self.stack.enter_context(tempfile.TemporaryDirectory(prefix='review-clone-'))
-            root = Path(temp) / 'repo'
-            gh('repo', 'clone', f'{owner}/{repo}', str(root), '--', '--no-checkout',
-               '-c', 'core.hooksPath=/dev/null', timeout=GIT_TIMEOUT_SECONDS)
+            from review_bot import clone_path, clone_repo
+            root = clone_path(f'{owner}/{repo}')
+            if not root.exists():
+                clone_repo(f'{owner}/{repo}', root)
             if not self.approved_origin(root, repo):
                 raise ValueError('요청한 저장소와 clone의 origin이 일치하지 않습니다')
             self.clones[source] = root

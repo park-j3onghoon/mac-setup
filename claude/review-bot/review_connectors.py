@@ -1,4 +1,4 @@
-"""Read-only review tools for the explicitly selected Codex profile."""
+"""Read-only Slack, Confluence and Linear tools for a review by either Codex profile."""
 
 import json
 

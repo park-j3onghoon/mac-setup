@@ -41,13 +41,15 @@ class SourceToolsTest(unittest.TestCase):
             if args == ('remote', 'get-url', 'origin'):
                 if clone == self.repos / 'schema':
                     return subprocess.CompletedProcess(args, 0, 'git@github.com:acme/schema.git\n', '')
-                if clone.parent.name.startswith('review-clone-'):
+                if clone == self.repos / 'new-schema':
                     return subprocess.CompletedProcess(args, 0, 'git@github.com:acme/new-schema.git\n', '')
             return real_git(clone, *args, **kwargs)
-        patcher = mock.patch.object(review_bot, 'git', side_effect=git)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.config = {'knowledge': str(self.notes), 'repositories': str(self.repos), 'allowed_owners': ['Acme']}
+        for name, value in [('git', mock.Mock(side_effect=git)),
+                            ('clone_path', lambda repo: self.repos / repo.split('/')[1])]:
+            patcher = mock.patch.object(review_bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.config = {'knowledge': str(self.notes), 'allowed_owners': ['Acme']}
 
     def git(self, *args):
         return subprocess.run(['/usr/bin/git', '-C', str(self.remote), '-c', 'core.hooksPath=/dev/null',
@@ -58,6 +60,16 @@ class SourceToolsTest(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         return review_sources.Sources(self.config, stack)
+
+    def test_default_branch_is_fast_forwarded_locally_before_it_is_read(self):
+        (self.remote / 'rate.tf').write_text('rate = 2')
+        self.git('commit', '-qam', 'advance')
+        result = self.session().call('read_file', {'source': 'git/schema', 'path': 'rate.tf'})
+        self.assertEqual(result['rows'], ['rate = 2'])
+        local = subprocess.run(['/usr/bin/git', '-C', str(self.repos / 'schema'), 'rev-parse', 'main'],
+                               capture_output=True, text=True).stdout.strip()
+        self.assertEqual(result['revision'], local)
+        self.assertEqual((self.repos / 'schema/rate.tf').read_text(), 'rate = 2')
 
     def test_pins_each_remote_ref_on_first_use_and_reads_current_local_notes(self):
         session = self.session()
@@ -116,8 +128,8 @@ class SourceToolsTest(unittest.TestCase):
     def test_missing_clone_is_scoped_to_the_configured_organization(self):
         def clone(*args, **kwargs):
             self.assertEqual(args[:3], ('repo', 'clone', 'Acme/new-schema'))
-            self.assertIn('--no-checkout', args)
-            self.git('clone', '--no-checkout', str(self.remote), args[3])
+            self.assertEqual(args[3], str(self.repos / 'new-schema'))
+            self.git('clone', '-q', str(self.remote), args[3])
         with mock.patch.object(review_bot, 'gh', side_effect=clone) as gh:
             session = self.session()
             for source in ('git/other/new-schema', 'git/../repo', 'git/-option'):
@@ -134,5 +146,5 @@ class SourceToolsTest(unittest.TestCase):
         with mock.patch.object(review_sources, 'CONFIG', config):
             self.assertFalse(review_bot.source_servers('external/project'))
             server = review_bot.source_servers('ACME/project')['review_sources']
-        self.assertEqual(server['args'], [str(Path(review_sources.__file__).resolve())])
+        self.assertEqual(server['args'], [str(Path(review_sources.__file__).resolve()), '--owner', 'ACME'])
         self.assertEqual(server['tools'], ['list_sources', 'find_files', 'read_file'])
