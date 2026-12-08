@@ -48,18 +48,25 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | 스킬 | 하는 일 |
 |---|---|
 | [`/ai-review`](claude/skills/engineering/ai-review/SKILL.md) | 다른 사람의 PR에 리뷰를 달아 달라고 할 때, PR을 위험도에 맞춘 리뷰어로 리뷰하고 코드는 고치지 않은 채 결과를 GitHub 리뷰 한 건으로 단다. 승인할 때는 함께 올릴 코멘트를 고르고, CRITICAL이 있으면 CRITICAL 코멘트만 달아 수정을 요청한다. 올리기 전에 초안을 승인받는다. 내 PR을 고치는 리뷰와 GitHub에 올리지 않는 읽기 전용 리뷰에는 쓰지 않는다. |
+| [`/app-develop`](claude/skills/engineering/app-develop/SKILL.md) | 사용자가 개인 사이드 프로젝트의 기능 구현, 버그 수정, 성능 개선을 맡기거나 이어 달라고 할 때 결정, 계획, 구현, 이전 버전과의 비교, 구현 리뷰, 최종 비교를 거쳐 개인 저장소 push까지 진행하고 Trello에 작업과 정책을 기록한다. 진행 중인 작업은 앞 단계의 결과를 확인해 처음 빠진 단계부터 이어간다. 테스트 앱 배포와 회사 저장소 작업에는 쓰지 않는다. |
+| [`/bug-verify`](claude/skills/engineering/bug-verify/SKILL.md) | 개인 프로젝트의 버그 수정을 확인할 때 수정 전 커밋에서 같은 조건으로 버그를 재현하고 수정 커밋에서 같은 절차로 고쳐졌는지 확인한 뒤 두 버전, 절차, 결과와 판정을 Trello 작업 카드에 기록한다. 원인을 찾는 조사에는 쓰지 않는다. |
 | [`/cso`](claude/skills/engineering/cso/SKILL.md) | 레포 전체 보안 감사를 해 달라고 할 때, Read-only로 시크릿·공급망·CI/CD·OWASP·STRIDE를 훑어 exploitable한 발견만 보고서로 낸다. 브랜치 변경분만 보는 보안 점검에는 쓰지 않는다. |
 | [`/grill`](claude/skills/engineering/grill/SKILL.md) | 계획·초안·주제의 결정을 확인해 달라고 할 때 결정을 끝까지 캐묻는다. 사실은 내가 찾고, 갈림길은 한 턴에 하나씩 묻고, 합의된 결정을 decisions.md로 남긴다. 답이 하나로 정해지는 사실 질문에는 쓰지 않는다. |
 | [`guard`](claude/skills/engineering/guard/SKILL.md) | 코드·설정을 고치는 작업을 시작할 때 이번 세션에 안전 모드를 건다. 위험 명령을 경고하고, 고칠 디렉토리 밖을 편집할 때 확인한다. 범위 밖을 고쳐야 하면 `off`로 편집 제한을 푼다. 읽기만 하는 조사·답변에는 쓰지 않는다. |
 | [`/implement`](claude/skills/engineering/implement/SKILL.md) | 확정된 계획이나 정한 범위를 구현해 달라고 할 때, 계획을 vertical slice 단위로 구현한다. 안전 모드와 코드 규칙을 적용하고, 슬라이스마다 테스트 통과 후 커밋하며, 끝에 simplify로 정리한 변경도 검증 후 별도 커밋한다. 원인을 모르는 버그 수정에는 쓰지 않는다. |
 | [`/implement-review`](claude/skills/engineering/implement-review/SKILL.md) | 내 PR이나 구현 커밋을 리뷰해 달라고 할 때 위험도에 맞춘 리뷰어로 리뷰한다. 다시 리뷰할 때는 직전 리뷰 뒤 커밋만 보고, `--full`이면 처음부터 다시 본다. 발견마다 고치거나 하나씩 물어 반영하고, 테스트 통과 후 수정분을 별도 커밋한다. 다른 사람의 PR 리뷰에는 쓰지 않는다. |
 | [`/investigate`](claude/skills/engineering/investigate/SKILL.md) | 버그·에러·장애의 원인을 모를 때 근본 원인까지 추적해 고치고 DEBUG REPORT로 마감한다. 원인과 고칠 곳이 이미 정해진 수정에는 쓰지 않는다. |
+| [`/perf-compare`](claude/skills/engineering/perf-compare/SKILL.md) | 개인 프로젝트의 성능 개선을 확인할 때 이전 버전과 개선 버전을 같은 조건에서 10회씩 재서 worst, best, avg를 비교하고, 나빠진 값 없이 avg나 worst가 흔들림 폭보다 크게 좋아졌는지 판정해 Trello 작업 카드에 기록한다. 성능 문제의 원인 조사에는 쓰지 않는다. |
 | [`/plan-decisions`](claude/skills/engineering/plan-decisions/SKILL.md) | 구현 계획을 세우거나 고칠 때 제품 동작, 시스템, 데이터, 출시 기준에서 사용자가 정할 선택을 찾는다. 이미 합의한 내용은 재사용하고 새 결정만 묻는다. |
+| [`/policy-record`](claude/skills/engineering/policy-record/SKILL.md) | 개인 프로젝트에서 개발 정책이나 도메인 정책을 정하거나 바꿨을 때 기록한다. 개발 정책은 저장소 정책 파일에만 적고 Trello에는 그 파일 링크 카드만 둔다. 도메인 정책은 Trello 정책 리스트의 상위 카드에 정해진 정책 문장을, 정책마다 하위 카드에 정한 상황, 시각, 근거와 바뀐 이력을 승인받아 올린다. 정책을 정하는 질문에는 쓰지 않는다. |
 | [`/plan-review`](claude/skills/engineering/plan-review/SKILL.md) | 구현 계획을 리뷰해 달라고 할 때, 계획을 코드 작성 전에 스코프 챌린지·6차원 리뷰·다른 AI 교차 검증으로 통과시킨다. 이미 구현한 코드의 리뷰에는 쓰지 않는다. |
 | [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | push된 브랜치로 PR을 만들어 달라고 할 때 Draft PR을 만든다. 받을 리뷰(CodeRabbit·사내 AI 리뷰 봇)를 추천과 함께 고르게 한 뒤, 제목·본문 초안을 승인받아 만들고 고른 리뷰를 한꺼번에 요청해 모두 끝날 때까지 기다린 뒤 지적에 모두 대응한다. push 전인 변경과 이미 PR이 있는 브랜치에는 쓰지 않는다. |
 | [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
+| [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
+| [`/test-app-deploy`](claude/skills/engineering/test-app-deploy/SKILL.md) | 사용자가 개인 프로젝트의 테스트 앱 배포를 요청할 때 프로젝트 설정 파일에 적힌 계정, 앱, 트랙과 절차로 버전을 올려 빌드하고 서명을 확인한 뒤 테스트 트랙에 게시하고 배포 버전을 Trello에 기록한다. 배포 여부 조회와 회사 서비스 배포에는 쓰지 않는다. |
 
 기본 흐름은 `/implement`(테스트·구현 커밋) → `/implement-review`(테스트·별도 수정 커밋) → `/push-commit` → `/pr-create`(Draft 생성, 고른 경우 CodeRabbit·사내 AI 리뷰 봇 리뷰를 한꺼번에 받고 지적 대응)다.
+개인 프로젝트는 `/app-develop`이 `/grill` → `/plan-decisions` → `/implement` → `/bug-verify` 또는 `/perf-compare` → `/implement-review` → 최종 비교 → `/push-commit`으로 잇는다. 테스트 앱 배포는 `/test-app-deploy`로 따로 요청한다.
 
 ### productivity
 
@@ -96,6 +103,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`lib/push.md`](claude/lib/push.md) | 대상 확정(브랜치·저장소·PR), push(사람 리뷰 여부로 push할 사람을 정함·stacked 전파), PR 제목·본문 갱신 절차 |
 | [`lib/review/`](claude/lib/review/) | 코드 리뷰 기준(공통·언어별·도구별·관점·보안 게이트) · 리뷰 준비(PR 링크 → diff) · 문제 지점 찾기(리뷰 공통 절차) · 지적 반영(AUTO-FIX·ASK) · 주장 검증 |
 | [`lib/skill-writing.md`](claude/lib/skill-writing.md) | 스킬·모듈 작성 규칙 25개 |
+| [`lib/side-project.md`](claude/lib/side-project.md) | 개인 프로젝트 스킬이 함께 쓰는 저장소 설정 파일(`PROJECT-CONFIG.md`) 절, 커밋할 브랜치, 산출물 폴더, Trello 쓰기와 작업 카드, 상위 카드와 하위 카드 모양 |
 
 ## 새 맥에서 사용법
 
