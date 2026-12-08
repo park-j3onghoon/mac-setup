@@ -2,11 +2,11 @@
 name: perf-compare
 description: 개인 프로젝트의 성능 개선을 확인할 때 이전 버전과 개선 버전을 같은 조건에서 10회씩 재서 worst, best, avg를 비교하고, 나빠진 값 없이 avg나 worst가 흔들림 폭보다 크게 좋아졌는지 판정해 Trello 작업 카드에 기록한다. 성능 문제의 원인 조사에는 쓰지 않는다.
 argument-hint: "[이전 커밋] [개선 커밋] [계획 파일 경로]"
-model: claude-opus-5-5
-effort: xhigh
+model: sonnet
+effort: medium
 ---
 
-`~/.claude/lib/skill-agents.md`를 Read하고 `skill-xhigh`로 수행한다. `~/.claude/lib/side-project.md`를 Read하고 설정 파일, 산출물 폴더, Trello 쓰기, 작업 카드를 그 문서대로 한다.
+`~/.claude/lib/skill-agents.md`를 Read하고 `skill-medium`으로 수행한다. `~/.claude/lib/side-project.md`를 Read하고 설정 파일, 산출물 폴더, Trello 쓰기, 작업 카드를 그 문서대로 한다.
 
 ## 1. 측정 설계
 

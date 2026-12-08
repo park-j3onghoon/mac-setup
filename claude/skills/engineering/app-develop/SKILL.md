@@ -4,7 +4,7 @@ description: 사용자가 개인 사이드 프로젝트의 기능 구현, 버그
 argument-hint: "<작업 내용 또는 계획 파일 경로>"
 ---
 
-`~/.claude/lib/skill-agents.md`를 Read하고 단계마다 그 스킬의 지정 역할을 호출한다. 이전 버전과의 비교는 `skill-xhigh`가 맡는다. `~/.claude/lib/side-project.md`를 Read하고 설정 파일, 커밋, 산출물 폴더, Trello 쓰기, 작업 카드를 그 문서대로 한다. 하위 스킬에 일을 넘길 때 그 문서 커밋 절의 제약을 함께 넘긴다.
+`~/.claude/lib/skill-agents.md`를 Read하고 단계마다 그 스킬의 지정 역할을 호출한다. `~/.claude/lib/side-project.md`를 Read하고 설정 파일, 커밋, 산출물 폴더, Trello 쓰기, 작업 카드를 그 문서대로 한다. 하위 스킬에 일을 넘길 때 그 문서 커밋 절의 제약을 함께 넘긴다.
 
 이 스킬로 맡긴 요청은 8단계의 확인을 모두 통과했을 때 설정 파일의 개인 저장소로 push하는 것까지 승인한 것으로 본다. 확인이 하나라도 실패하면 push 전에 멈춘다.
 

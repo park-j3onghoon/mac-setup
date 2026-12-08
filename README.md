@@ -57,6 +57,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/implement-review`](claude/skills/engineering/implement-review/SKILL.md) | 내 PR이나 구현 커밋을 리뷰해 달라고 할 때 위험도에 맞춘 리뷰어로 리뷰한다. 다시 리뷰할 때는 직전 리뷰 뒤 커밋만 보고, `--full`이면 처음부터 다시 본다. 발견마다 고치거나 하나씩 물어 반영하고, 테스트 통과 후 수정분을 별도 커밋한다. 다른 사람의 PR 리뷰에는 쓰지 않는다. |
 | [`/investigate`](claude/skills/engineering/investigate/SKILL.md) | 버그·에러·장애의 원인을 모를 때 근본 원인까지 추적해 고치고 DEBUG REPORT로 마감한다. 원인과 고칠 곳이 이미 정해진 수정에는 쓰지 않는다. |
 | [`/perf-compare`](claude/skills/engineering/perf-compare/SKILL.md) | 개인 프로젝트의 성능 개선을 확인할 때 이전 버전과 개선 버전을 같은 조건에서 10회씩 재서 worst, best, avg를 비교하고, 나빠진 값 없이 avg나 worst가 흔들림 폭보다 크게 좋아졌는지 판정해 Trello 작업 카드에 기록한다. 성능 문제의 원인 조사에는 쓰지 않는다. |
+| [`/phone-test`](claude/skills/engineering/phone-test/SKILL.md) | 사용자가 개인 프로젝트의 앱을 안드로이드폰에서 테스트해 달라고 할 때 비교할 빌드를 이름 붙은 사본으로 쓰는 앱 옆에 깔고, 빌드마다 같은 검사를 돌려 결과를 나란히 작업 카드에 기록한 뒤 테스트 전에 켜져 있던 앱으로 되돌린다. 이전 버전 대비 성능 판정과 버그 재현 판정에는 쓰지 않는다. |
 | [`/plan-decisions`](claude/skills/engineering/plan-decisions/SKILL.md) | 구현 계획을 세우거나 고칠 때 제품 동작, 시스템, 데이터, 출시 기준에서 사용자가 정할 선택을 찾는다. 이미 합의한 내용은 재사용하고 새 결정만 묻는다. |
 | [`/policy-record`](claude/skills/engineering/policy-record/SKILL.md) | 개인 프로젝트에서 개발 정책이나 도메인 정책을 정하거나 바꿨을 때 기록한다. 개발 정책은 저장소 정책 파일에만 적고 Trello에는 그 파일 링크 카드만 둔다. 도메인 정책은 Trello 정책 리스트의 상위 카드에 정해진 정책 문장을, 정책마다 하위 카드에 정한 상황, 시각, 근거와 바뀐 이력을 승인받아 올린다. 정책을 정하는 질문에는 쓰지 않는다. |
 | [`/plan-review`](claude/skills/engineering/plan-review/SKILL.md) | 구현 계획을 리뷰해 달라고 할 때, 계획을 코드 작성 전에 스코프 챌린지·6차원 리뷰·다른 AI 교차 검증으로 통과시킨다. 이미 구현한 코드의 리뷰에는 쓰지 않는다. |
