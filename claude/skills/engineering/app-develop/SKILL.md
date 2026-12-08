@@ -22,7 +22,7 @@ argument-hint: "<작업 내용 또는 계획 파일 경로>"
 3. 계획. `~/.claude/skills/plan-decisions/SKILL.md`를 Read하고 `plan.md`를 쓴다. 비교 방법을 계획에 적는다. 버그 수정은 증상, 재현 절차, 관찰할 값을, 성능 개선은 지표, 좋은 방향, 잴 조건을, 기능 구현은 확인할 사용자 흐름과 기대 결과를 적는다.
 4. 구현. `~/.claude/skills/implement/SKILL.md`를 Read하고 계획을 넘긴다. 종료 지점은 구현 커밋과 검증까지이고, 그 스킬의 구현 리뷰 절은 6단계에서 한다. 구현 시작 커밋과 정리 기준 ref는 2단계에서 적은 구현 시작 커밋이다. 최종 구현 커밋을 받는다.
 5. 이전 버전과 비교. 버그 수정은 `~/.claude/skills/bug-verify/SKILL.md`, 성능 개선은 `~/.claude/skills/perf-compare/SKILL.md`를 Read하고 구현 시작 커밋과 최종 구현 커밋을 넘긴다. 기능 구현은 `~/.claude/lib/coding/tests.md`를 Read하고 Personal full-stack projects 절대로 최종 구현 커밋에서 사용자 흐름을 실행하고 결과를 작업 카드에 단다. 판정이 `고쳐짐`이나 `통과`가 아니거나 흐름이 기대와 다르면 멈추고 결과를 알린다.
-6. 구현 리뷰. `~/.claude/skills/implement-review/SKILL.md`를 Read하고 구현 시작 커밋부터 최종 구현 커밋까지를 넘긴다. 커밋 절의 제약대로 리뷰 worktree와 리뷰 브랜치 대신 작업 트리에서 그 범위의 diff를 리뷰하고 수정 커밋을 같은 브랜치에 남기게 한다.
+6. 구현 리뷰. `~/.claude/skills/implement-review/SKILL.md`를 Read하고 구현 시작 커밋부터 최종 구현 커밋까지를 넘긴다.
 7. 최종 비교. 6단계에서 수정 커밋이 생겼으면 5단계를 같은 조건으로 구현 시작 커밋과 리뷰 뒤 HEAD 사이에서 다시 한다. 수정 커밋이 없으면 5단계 결과를 쓴다.
 8. Push. 설정 파일 저장소 절의 GitHub 원격이 `없음`이면 push하지 않고 원격을 정해야 한다고 알린 뒤 멈춘다. 아래가 모두 맞으면 `~/.claude/skills/push-commit/SKILL.md`를 Read하고 커밋 없이 push만 맡긴다. 하나라도 다르면 다른 값을 알리고 멈춘다.
    - 5단계와 7단계 판정이 `고쳐짐`이나 `통과`이거나 사용자 흐름이 기대와 같고, 6단계 리뷰의 수정이 모두 커밋됐다.
