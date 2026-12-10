@@ -126,9 +126,9 @@ def owner_refused(uuid='e0', text='This session belongs to another account, so n
 
 
 STARTED_AS, LOGGED_IN_AS = 'alice@example.com', 'bob@example.com'
-DONT_ASK_AGAIN = f"Continue, and don't ask again for {STARTED_AS} → {LOGGED_IN_AS}"
-OWNER_CHOICES = ('Exit Claude Code', 'Change login', f'Copy to {LOGGED_IN_AS} and continue', DONT_ASK_AGAIN)
-DOWN, UP = '\x1b[B', '\x1b[A'
+DONT_ASK_AGAIN_CHOICE = f"Continue, and don't ask again for {STARTED_AS} → {LOGGED_IN_AS}"
+OWNER_CHOICES = ('Exit Claude Code', 'Change login', f'Copy to {LOGGED_IN_AS} and continue', DONT_ASK_AGAIN_CHOICE)
+DOWN = '\x1b[B'
 
 
 def owner_question(choices=OWNER_CHOICES, focus=0):
@@ -391,13 +391,12 @@ class TaskStoppingRunner(RefusingRunner):
 
 class OwnerQuestionRunner(FakeRunner):
     """Claude Code 2.1.341 asking which account a session goes on with, its registration waiting on the dialog: the
-    arrow keys move the focus, Enter takes the focused choice (chosen), and 「Continue, and don't ask again」 leaves the
+    down arrow moves the focus, Enter takes the focused choice (chosen), and 「Continue, and don't ask again」 leaves the
     session idle with an empty input box. at_restart asks only once `/restart` started the process again."""
 
     def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
         super().__init__(fixture)
-        self.choices, self.at_restart, self.focus, self.chosen = choices, at_restart, 0, []
-        self.asking = False
+        self.choices, self.at_restart, self.focus, self.chosen, self.asking = choices, at_restart, 0, [], False
         if not at_restart:
             self.ask()
 
@@ -407,20 +406,18 @@ class OwnerQuestionRunner(FakeRunner):
         self.screen_text = owner_question(self.choices, self.focus)
 
     def __call__(self, argv, **kwargs):
-        keys = typed_keys(argv)
-        if self.asking and keys in (DOWN, UP):
-            self.typed.append(keys)
-            self.focus = max(0, min(len(self.choices) - 1, self.focus + (1 if keys == DOWN else -1)))
-            self.screen_text = owner_question(self.choices, self.focus)
-            return Mock(returncode=0, stdout=json.dumps({'queued': False, 'surface_id': SURFACE}))
-        if self.asking and argv[1:2] == ['send-key']:
+        if self.asking and before_enter(argv):
             self.chosen.append(self.choices[self.focus])
-            if self.choices[self.focus] == DONT_ASK_AGAIN:
+            if self.choices[self.focus] == DONT_ASK_AGAIN_CHOICE:
                 self.asking = False
                 self.fixture.register('idle', self.fixture.started_at())
                 self.screen_text = screen()
             return Mock(returncode=0, stdout='OK\n')
-        return super().__call__(argv, **kwargs)
+        result = super().__call__(argv, **kwargs)
+        if self.asking and typed_keys(argv) == DOWN:
+            self.focus = min(len(self.choices) - 1, self.focus + 1)
+            self.screen_text = owner_question(self.choices, self.focus)
+        return result
 
     def entered(self, text):
         super().entered(text)
@@ -1032,7 +1029,7 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
 
         self.assertEqual((outcome, runner.chosen, runner.typed),
-                         ('restarted_and_continued', [DONT_ASK_AGAIN], ['/restart', DOWN, DOWN, DOWN, CONTINUE_PROMPT]))
+                         ('restarted_and_continued', [DONT_ASK_AGAIN_CHOICE], ['/restart', DOWN, DOWN, DOWN, CONTINUE_PROMPT]))
 
     def test_a_restarted_session_whose_question_offers_no_dont_ask_again_is_left_to_the_user(self):
         """창에 「Continue, and don't ask again」이 없으면 다른 선택지를 고르지 않고 이유를 결과와 진행 기록에 남기며, 1분 점검도 그 세션에 도우미를 다시 띄우지 않는다."""
@@ -2094,7 +2091,7 @@ class ResumeTests(unittest.TestCase):
         outcome = fixture.restart(runner).resume()
 
         self.assertEqual(found, [(SESSION, SURFACE, 101, '--resume')])
-        self.assertEqual((outcome, runner.chosen, runner.typed), ('resumed', [DONT_ASK_AGAIN], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+        self.assertEqual((outcome, runner.chosen, runner.typed), ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
 
     def test_a_question_without_dont_ask_again_is_left_to_the_user_and_logged_once(self):
         """「Continue, and don't ask again」이 없는 창(Claude Code가 그 선택을 기억할 수 없을 때)에서는 아무것도 고르지 않고 이유를 결과에 남기며, 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""
@@ -2433,6 +2430,24 @@ class ParkingTests(unittest.TestCase):
         self.assertEqual((record['site'], left_after, while_busy, once_idle), ('ready', 75, False, True))
         self.assertEqual(record['deadline'], started + READY_TIMEOUT_SECONDS)
         self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_the_watcher_wakes_the_helper_for_the_account_question_and_leaves_the_answer_to_it(self):
+        """맡긴 기다림 중에 어느 계정으로 이어 갈지 묻는 창이 뜨면 감시는 키를 넣지 않고 도우미를 깨우고, 깨운 도우미가 「Continue, and don't ask again」을 고른 뒤 이어하기 문구를 넣는다."""
+        fixture = SessionFixture(self.tmp.name)
+        fixture.transcript(user_text('작업해 줘'), owner_refused())
+        runner = OwnerQuestionRunner(fixture, at_restart=True)
+        runner.screen_text = screen('❯ 아직 쓰는 중')
+        helper = fixture.restart(runner)
+
+        record = self.park(helper, helper.resume)
+        runner.ask()
+        due = self.take_up(fixture, runner, record).parked_due(record)
+        keys_from_the_watcher = list(runner.typed)
+        outcome = self.take_up(fixture, runner, record).resume()
+
+        self.assertEqual((record['site'], due, keys_from_the_watcher), ('resume', True, []))
+        self.assertEqual((outcome, runner.chosen, runner.typed),
+                         ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
 
     def test_a_wait_the_watcher_cannot_take_goes_on_here_until_it_can(self):
         """감시가 맡긴 기다림을 받지 못하는 동안(옛 감시이거나 감시가 없다) 도우미는 PARK_SECONDS를 넘겨도 스스로 30초마다 보며 기다리고, 받을 수 있게 된 뒤 다음 확인을 마치고 같은 기한으로 맡긴다(12-01 2회차 리뷰 W5)."""

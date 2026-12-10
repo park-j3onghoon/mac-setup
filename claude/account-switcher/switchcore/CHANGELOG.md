@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 1.1.1 (2026-12-10)
+
+- Claude 전환기: 계정을 묻는 창의 선택은 재시작과 이어하기 도우미만 한다. 감시(watcher)는 키를 넣지 않고 그 창이 뜬 세션의 도우미를 깨우며, 관리 실행기(managed_session)의 준비 확인은 창을 건드리지 않는다.
+
 ### 1.1.0 (2026-12-10)
 
 - Claude 전환기: 세션을 시작한 계정과 저장된 로그인이 달라 Claude Code가 보내지 않은 턴(`stored_login_refused`)을 이어서 하게 하고, 어느 계정으로 이어 갈지 묻는 창에서 「Continue, and don't ask again」만 고른다. 그 선택지가 없으면 아무것도 고르지 않고 `resume_skipped:session_owner`나 `restart_refused:session_owner`를 남긴다.

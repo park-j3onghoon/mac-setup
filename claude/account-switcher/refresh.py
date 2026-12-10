@@ -86,7 +86,7 @@ OPEN_DIALOG = 'dialog open'
 # The user's rule (2026-12-10): take only this choice, after which Claude Code asks no more for the same move of
 # accounts; with the account names after it, so the choice is found by its start.
 DONT_ASK_AGAIN = "Continue, and don't ask again for "
-DOWN_KEY, UP_KEY = '\x1b[B', '\x1b[A'
+DOWN_KEY = '\x1b[B'
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
@@ -1160,11 +1160,12 @@ class SelfRestart:
         except SessionEnded as ended:
             return f'session_ended:{ended}'
         except OwnerChoiceMissing:
-            # The receipt ends too, or the sweep would start a helper for the wait it holds every minute.
+            # A receipt still waiting ends too, or the sweep would start a helper for it every minute.
+            outcome, since = 'restart_refused:session_owner', switch_pending(self.state, self.clock())
             receipt = self.state.load_record(self.receipt)
-            if receipt.get('since') is not None:
-                self.finish(receipt, 'restart_refused:session_owner')
-            return self.gave_up('restart_refused:session_owner')
+            if waits_for_restart(receipt, since) or waits_to_continue(receipt, since):
+                self.finish(receipt, outcome)
+            return self.gave_up(outcome)
 
     def _run(self):
         relaunching = self.state.load_record(self.relaunching)
@@ -1283,7 +1284,7 @@ class SelfRestart:
 
         if not needs_continuation():
             outcome = 'restarted'
-        elif (self.wait(self.ready, RESTART_TIMEOUT_SECONDS)
+        elif (self.wait(self.after_owner_question(self.ready), RESTART_TIMEOUT_SECONDS)
               and self.type(CONTINUE_PROMPT, only_if=needs_continuation, once_for=pending.get('unfinished'))):
             outcome = 'restarted_and_continued'
         else:
@@ -1582,7 +1583,7 @@ class SelfRestart:
         """The session not answering, with an empty prompt; a dialog such as a permission prompt
         replaces the prompt. Unlike `/restart`, a prompt does not stop background tasks."""
         session = self.session()
-        if not session or session.get('status') == 'busy' or self.answered_owner(session):
+        if not session or session.get('status') == 'busy':
             return None
         return session if self.input_empty() else None
 
@@ -1724,7 +1725,7 @@ class SelfRestart:
             self.terminal.type_keys(self.pane, BACKSPACE * len(command))
             self.last_failure = 'input_queued'
             return False
-        shown = self.drawn_input(lambda text: command in text)
+        shown = self.drawn(self.read_input, lambda text: text is not None and command in text)
         if shown != command:
             self.take_back(command, shown, drawn=False)
             if unconfirmed and not shown:
@@ -1770,8 +1771,8 @@ class SelfRestart:
             return
         self.terminal.type_keys(self.pane, BACKSPACE * len(command))
         # A frame on the way still shows the keys in front with the start of the command.
-        left = self.drawn_input(lambda text: text == kept or not (
-            text.startswith(kept) and command.startswith(text[len(kept):])))
+        left = self.drawn(self.read_input, lambda text: text is not None and (text == kept or not (
+            text.startswith(kept) and command.startswith(text[len(kept):]))))
         if left != kept:
             self.last_failure = 'input_touched'
         elif kept:
@@ -1779,19 +1780,22 @@ class SelfRestart:
         elif not drawn:
             self.last_failure = 'input_slow'
 
-    def drawn_input(self, done):
-        """The input box's text once done(text) holds, or as it stands after DRAW_SECONDS; None when no input box
-        shows. Claude Code draws keys a frame or more after they arrive, keys the user typed just before them first
-        (12-07 round-3 review S6)."""
+    def drawn(self, read, done):
+        """read()'s look at the screen once done(look) holds, or as it stands after DRAW_SECONDS. Claude Code draws keys
+        a frame or more after they arrive, keys the user typed just before them first (12-07 round-3 review S6)."""
         deadline = self.monotonic() + DRAW_SECONDS
         while True:
-            shown = self.retry(self.read_input)
-            if shown is not None and done(shown) or self.monotonic() >= deadline:
+            shown = self.retry(read)
+            if done(shown) or self.monotonic() >= deadline:
                 return shown
             self.sleep(DRAW_STEP_SECONDS)
 
     def read_input(self):
+        """The input box's text, None when no input box shows."""
         return input_text(self.terminal.read_screen(self.pane, QUESTION_LINES))
+
+    def read_question(self):
+        return owner_question(self.terminal.read_screen(self.pane, QUESTION_LINES))
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
@@ -1839,7 +1843,7 @@ class SelfRestart:
     def wait_or_park(self, site, args, timeout, step=WAIT_STEP_SECONDS):
         """wait() for the check of the long wait at site with args, which this helper may leave to the
         watcher."""
-        return self.wait(self.parked_check(site, args), timeout, step, park=(site, args))
+        return self.wait(self.after_owner_question(self.parked_check(site, args)), timeout, step, park=(site, args))
 
     def resuming(self, park):
         """True when this helper took up the parked wait park (site, args) and has not reached it yet."""
@@ -1865,8 +1869,8 @@ class SelfRestart:
         if self.monotonic() >= record['deadline']:
             return True
         try:
-            return bool(self.parked_check(record['site'], record['args'])())
-        except (SessionEnded, WindowPassed, OwnerChoiceMissing):
+            return bool(self.parked_check(record['site'], record['args'])()) or self.owner_asking()
+        except (SessionEnded, WindowPassed):
             return True
         except TRANSIENT:
             return False
@@ -1924,7 +1928,7 @@ class SelfRestart:
         at the latest turn end of this process decides, and a refusal of `/restart` for running work
         stands until the model answers again; without a report the session's processes tell."""
         session = self.session()
-        if not session or self.answered_owner(session):
+        if not session:
             return None
         if session.get('status') != 'idle' and not self.limited():
             return None
@@ -1935,36 +1939,45 @@ class SelfRestart:
             return None
         return session
 
-    def answered_owner(self, session):
+    def after_owner_question(self, check):
+        """check, made once the helper answered Claude Code's question about the account the session goes on with when
+        it shows; a look that answered it leaves the session to the next look."""
+        return lambda: None if self.answered_owner() else check()
+
+    def owner_asking(self):
+        """True while the session waits on Claude Code's question about its account; only a helper answers it, so the
+        watcher wakes the helper of a parked wait for it."""
+        session = self.session()
+        return bool(session and session.get('waitingFor') == OPEN_DIALOG and self.retry(self.read_question))
+
+    def answered_owner(self):
         """True once the helper took 「Continue, and don't ask again」 on Claude Code's question about the account the
-        session goes on with, which only a session waiting on a dialog shows; the next look finds the session as
-        that choice left it. The focus moves one line a key, each move seen drawn before the next, and Enter goes
-        only on that choice. OwnerChoiceMissing when the question does not offer it."""
-        if session.get('waitingFor') != OPEN_DIALOG:
+        session goes on with, which only a session waiting on a dialog shows, moving the focus down a line a key and
+        seeing each move drawn. OwnerChoiceMissing when the question does not offer that choice. A session the
+        registry does not show now is left to the check, which tells what that means for its wait."""
+        try:
+            session = self.session()
+        except (SessionEnded, SessionUnavailable):
+            return False
+        if not session or session.get('waitingFor') != OPEN_DIALOG:
             return False
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
-            question = owner_question(self.terminal.read_screen(self.pane, QUESTION_LINES))
-            if question and question[1] is None:
+            question = self.retry(self.read_question)
+            if not question:
+                return False
+            focused, remembered = question
+            if remembered is None:
                 raise OwnerChoiceMissing
-            while question and None not in question and question[0] != question[1]:
-                focused = question[0]
-                self.terminal.type_keys(self.pane, DOWN_KEY if focused < question[1] else UP_KEY)
-                question = self.drawn_question(lambda shown: not shown or shown[0] != focused)
-                if question and question[0] == focused:
-                    return False  # the key did not move the focus
-            if not question or None in question:
+            while focused is not None and focused < remembered:
+                self.terminal.type_keys(self.pane, DOWN_KEY)
+                moved = self.drawn(self.read_question, lambda shown: not shown or shown[0] != focused)
+                if not moved or moved[0] == focused:
+                    return False  # answered meanwhile, or the key did not move the focus
+                focused = moved[0]
+            if focused != remembered:
                 return False
             self.terminal.press_enter(self.pane)
             return True
-
-    def drawn_question(self, done):
-        """owner_question() of the screen once done(question) holds, or as it stands after DRAW_SECONDS."""
-        deadline = self.monotonic() + DRAW_SECONDS
-        while True:
-            question = owner_question(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
-            if done(question) or self.monotonic() >= deadline:
-                return question
-            self.sleep(DRAW_STEP_SECONDS)
 
     def reported_tasks(self, session):
         record = self.state.load_record('tasks-' + session_key(self.session_id))

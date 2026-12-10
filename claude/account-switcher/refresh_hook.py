@@ -58,7 +58,8 @@ WOKEN = 'CLAUDE_SWITCHER_PARKED'
 # Claude Code 2.1.333 StopFailure `error` values a resend can get past, and `unknown`: sleep or a lost
 # connection is server_error. invalid_request (prompt_too_long, image_error), billing and model errors fail
 # the same way again: 19 of 25 resume helpers of 2026-11-25~30 found no error entry to continue. Of
-# invalid_request only a login the Keychain refused to store is resumed (resumable_failure).
+# invalid_request only a login the Keychain refused to store and a login other than the account the session
+# started on are resumed (resumable_failure).
 RESUMABLE_FAILURES = frozenset({'server_error', LOGIN_ENDED, 'unknown'})
 
 
