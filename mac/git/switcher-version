@@ -38,7 +38,8 @@ def version_at(revision):
         return None
     match = re.search(r"^SWITCHER_VERSION = '(\d+\.\d+\.\d+)'$", text, re.MULTILINE)
     if match is None:
-        sys.exit(f"switcher-version: no SWITCHER_VERSION = 'x.y.z' line in {VERSION_FILE} at '{revision}'")
+        sys.exit(f"switcher-version: no SWITCHER_VERSION = 'x.y.z' line in {VERSION_FILE}"
+                 f" at {revision or 'the index'}")
     return match.group(1)
 
 

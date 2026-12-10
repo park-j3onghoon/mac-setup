@@ -29,7 +29,7 @@ class SwitcherVersionHookTests(unittest.TestCase):
             shutil.copy2(HERE / name, self.repo / 'mac/git' / name)
         self.write_version('1.0.0')
         for path in SERVICE_CODE + ('claude/account-switcher/README.md',
-                                    'claude/account-switcher/tests/test_switcher.py',
+                                    'claude/account-switcher/tests/helpers.py',
                                     'codex/account-switcher/test_runtime.py'):
             self.write(path, 'first\n')
         self.git('add', '.')
@@ -80,6 +80,24 @@ class SwitcherVersionHookTests(unittest.TestCase):
             'hook.switcher-version-pre-merge-commit.event pre-merge-commit',
         ])
 
+    def test_installs_the_main_tree_hook_from_a_worktree_and_refuses_while_the_main_tree_lacks_it(self):
+        """worktree에서 설치해도 공통 config에 메인 트리의 훅 경로를 적어, 그 worktree를 지워도 훅이 남는다.
+        메인 트리에 훅 파일이 아직 없으면(main에 합치기 전) 모든 커밋을 막는 설정을 걸지 않고 거부한다."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        worktree = Path(temporary.name) / 'wt'
+        self.git('worktree', 'add', '-q', worktree)
+        installer = ['bash', worktree / 'mac/git/install-switcher-version.sh']
+
+        subprocess.run(installer, env=self.env, check=True)
+        commands = self.git('config', '--get-regexp', r'^hook\..*\.command$').stdout
+        (self.repo / 'mac/git/switcher-version').unlink()
+        missing = subprocess.run(installer, env=self.env, capture_output=True, text=True)
+
+        self.assertEqual(commands.count(f'{self.repo.resolve()}/mac/git/switcher-version '), 3, commands)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('mac/git/switcher-version', missing.stderr)
+
     def test_refuses_service_code_without_raising_the_version(self):
         """두 전환기의 실행 코드(switchcore는 claude 쪽 실제 경로)를 바꾸고 버전을 그대로 두면 커밋을 막고,
         어긴 제약과 고칠 두 파일, 번호 기준 위치를 알린다."""
@@ -105,13 +123,15 @@ class SwitcherVersionHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.tags(), {'account-switcher-v1.1.0': self.head()})
 
-    def test_commits_readme_or_tests_alone_without_a_version_or_tag(self):
-        """README나 테스트만 바꾼 커밋은 버전을 그대로 두어도 통과하고 태그가 붙지 않는다."""
+    def test_commits_readme_tests_or_code_outside_the_switchers_without_a_version_or_tag(self):
+        """README, 테스트(tests 폴더의 도우미와 test_ 파일)나 두 전환기 폴더 밖의 코드만 바꾼 커밋은
+        버전을 그대로 두어도 통과하고 태그가 붙지 않는다."""
         results = [self.commit('claude/account-switcher/README.md'),
-                   self.commit('claude/account-switcher/tests/test_switcher.py',
-                               'codex/account-switcher/test_runtime.py')]
+                   self.commit('claude/account-switcher/tests/helpers.py',
+                               'codex/account-switcher/test_runtime.py'),
+                   self.commit('mac/git/tool.py')]
 
-        self.assertEqual([result.returncode for result in results], [0, 0],
+        self.assertEqual([result.returncode for result in results], [0, 0, 0],
                          [result.stderr for result in results])
         self.assertEqual(self.tags(), {})
 
