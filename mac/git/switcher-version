@@ -5,8 +5,7 @@ install-switcher-version.sh registers it as git hooks for this repository only.
                refuse service code that differs from a parent unless SWITCHER_VERSION goes above
                that parent's and the top CHANGELOG entry is the new version
   post-commit  warns about a commit that broke that rule without the check (git revert, git
-               cherry-pick, --no-verify), and tags a commit that raised SWITCHER_VERSION as
-               account-switcher-v<version>
+               cherry-pick, --no-verify)
 When and by how much the version goes up: claude/account-switcher/switchcore/CHANGELOG.md.
 """
 import re
@@ -17,7 +16,6 @@ SWITCHER_DIRS = ('claude/account-switcher/', 'codex/account-switcher/')
 CODE_SUFFIXES = ('.py', '.sh', '.rb')
 VERSION_FILE = 'claude/account-switcher/switchcore/version.py'
 CHANGELOG = 'claude/account-switcher/switchcore/CHANGELOG.md'
-TAG_PREFIX = 'account-switcher-v'
 FIX = (f'Raise SWITCHER_VERSION in {VERSION_FILE} by the rules in {CHANGELOG}#올리는-때와-번호\n'
        'and add "### <version> (<date>)" at the top of its 기록 section')
 
@@ -101,18 +99,6 @@ def post_commit():
     if problems:
         report(paths, problems, f'git revert, git cherry-pick and --no-verify skip the pre-commit check.\n'
                                 f'{FIX} in a new commit.')
-        return 0
-    new = version_at('HEAD')
-    if new is None or new in {version_at(parent) for parent in parents}:
-        return 0
-    tag = TAG_PREFIX + new
-    existing = git('rev-parse', '-q', '--verify', f'refs/tags/{tag}^{{commit}}', check=False)
-    if existing.returncode == 0:
-        print(f'switcher-version: tag {tag} already points to {existing.stdout[:7]}; left it and did not tag'
-              f' this commit. Raise SWITCHER_VERSION again if this commit should get its own version.',
-              file=sys.stderr)
-        return 0
-    git('tag', tag)
     return 0
 
 

@@ -10,12 +10,12 @@
 - minor: 새 화면이나 새 동작을 더한다.
 - patch: 동작을 더하지 않고 버그를 고친다.
 
-`install.sh`가 이 repo에만 거는 git 훅 [`mac/git/switcher-version`](../../../mac/git/switcher-version)이 `git commit`과 `git merge`에서 이 규칙을 어긴 커밋을 막는다. merge 커밋은 실행 코드가 다른 부모마다 그 부모의 버전보다 높아야 한다. `git revert`, `git cherry-pick`이나 `--no-verify`로 만든 커밋은 막지 못하고 경고만 하니, 새 커밋에서 올린다. 버전을 올린 커밋에는 훅이 태그 `account-switcher-v<버전>`을 단다.
+`install.sh`가 이 repo에만 거는 git 훅 [`mac/git/switcher-version`](../../../mac/git/switcher-version)이 `git commit`과 `git merge`에서 이 규칙을 어긴 커밋을 막는다. merge 커밋은 실행 코드가 다른 부모마다 그 부모의 버전보다 높아야 한다. `git revert`, `git cherry-pick`이나 `--no-verify`로 만든 커밋은 막지 못하고 경고만 하니, 새 커밋에서 올린다. 버전을 올린 커밋은 `git log -S"SWITCHER_VERSION = '<버전>'"`로 찾는다.
 
 ## 반영 순서
 
 1. 실행 코드를 바꾸는 커밋에서 `version.py`의 `SWITCHER_VERSION`을 올리고 「기록」 맨 위에 그 버전의 항목을 더한다. `tests/test_version.py`가 둘이 같은지 본다.
-2. [테스트](README.md#테스트)를 돌리고 커밋한다. 훅이 그 커밋에 태그를 단다. 다른 브랜치가 같은 번호의 태그를 먼저 달았으면 경고만 하니, 다른 코드에 같은 번호가 남지 않게 다시 올린다.
+2. [테스트](README.md#테스트)를 돌리고 커밋한다.
 3. 그 커밋을 `~/git/mac-setup`의 main에 합친다. 두 서비스는 이 체크아웃의 파일을 직접 실행한다.
 4. 두 서비스를 [설정을 바꾼 뒤](README.md#설정을-바꾼-뒤)의 `launchctl kickstart -k` 두 줄로 다시 띄운다. 이미 설치된 Claude 서비스는 `service-install`을 다시 실행해도 다시 뜨지 않는다.
 5. 도는 버전을 각 전환기 README가 적은 상태 명령으로 확인한다.
