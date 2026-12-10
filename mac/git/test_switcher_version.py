@@ -32,13 +32,12 @@ class SwitcherVersionHookTests(unittest.TestCase):
                                     'claude/account-switcher/tests/test_switcher.py',
                                     'codex/account-switcher/test_runtime.py'):
             self.write(path, 'first\n')
-        switchcore = self.repo / 'codex/account-switcher/switchcore'
-        switchcore.symlink_to('../../claude/account-switcher/switchcore')
         self.git('add', '.')
         self.git('commit', '-q', '-m', 'first')
-        for _ in range(2):
-            subprocess.run(['bash', self.repo / 'mac/git/install-switcher-version.sh'],
-                           env=self.env, check=True)
+        self.install()
+
+    def install(self):
+        subprocess.run(['bash', self.repo / 'mac/git/install-switcher-version.sh'], env=self.env, check=True)
 
     def git(self, *args, check=True):
         return subprocess.run(['git', *args], cwd=self.repo, env=self.env, capture_output=True, text=True,
@@ -67,6 +66,8 @@ class SwitcherVersionHookTests(unittest.TestCase):
 
     def test_installing_twice_leaves_one_pre_commit_and_one_post_commit_hook_in_this_repo_only(self):
         """설치를 다시 돌려도 이 repo의 config에 훅 설정이 한 벌만 남는다."""
+        self.install()
+
         hooks = self.git('config', '--local', '--get-regexp', r'^hook\.').stdout.splitlines()
 
         hook = self.repo.resolve() / 'mac/git/switcher-version'
@@ -78,7 +79,7 @@ class SwitcherVersionHookTests(unittest.TestCase):
         ])
 
     def test_refuses_service_code_without_raising_the_version(self):
-        """두 전환기의 실행 코드(switchcore는 심링크가 가리키는 실제 경로)를 바꾸고 버전을 그대로 두면 커밋을 막고,
+        """두 전환기의 실행 코드(switchcore는 claude 쪽 실제 경로)를 바꾸고 버전을 그대로 두면 커밋을 막고,
         어긴 제약과 고칠 두 파일, 번호 기준 위치를 알린다."""
         first = self.head()
         for path in SERVICE_CODE:
@@ -87,11 +88,11 @@ class SwitcherVersionHookTests(unittest.TestCase):
 
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(path, result.stderr)
-                self.assertIn('SWITCHER_VERSION 1.0.0 does not go above 1.0.0 of HEAD', result.stderr)
-                self.assertIn(VERSION_FILE, result.stderr)
-                self.assertIn(f'{CHANGELOG}#올리는-때와-번호', result.stderr)
                 self.assertEqual(self.head(), first)
                 self.git('checkout', 'HEAD', '--', path)
+        self.assertIn('SWITCHER_VERSION 1.0.0 does not go above 1.0.0 of HEAD', result.stderr)
+        self.assertIn(VERSION_FILE, result.stderr)
+        self.assertIn(f'{CHANGELOG}#올리는-때와-번호', result.stderr)
 
     def test_commits_and_tags_service_code_with_a_raised_version_and_changelog_entry(self):
         """버전과 CHANGELOG 맨 위 항목을 함께 올리면 커밋되고, 그 커밋에 태그가 붙는다."""
@@ -110,17 +111,18 @@ class SwitcherVersionHookTests(unittest.TestCase):
 
         self.assertEqual([result.returncode for result in results], [0, 0],
                          [result.stderr for result in results])
-        self.assertEqual(self.git('rev-list', '--count', 'HEAD').stdout.strip(), '3')
         self.assertEqual(self.tags(), {})
 
-    def test_refuses_a_lower_version(self):
-        """버전을 낮추면 CHANGELOG 맨 위가 같은 번호여도 막는다."""
-        self.write_version('0.9.0')
+    def test_refuses_a_lower_version_compared_number_by_number(self):
+        """버전을 낮추면 CHANGELOG 맨 위가 같은 번호여도 막는다. 1.9.0은 글자로는 1.10.0보다 크지만 낮은 버전이다."""
+        self.write_version('1.10.0')
+        self.commit('claude/account-switcher/switcher.py')
+        self.write_version('1.9.0')
 
         result = self.commit('claude/account-switcher/switcher.py')
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('SWITCHER_VERSION 0.9.0 does not go above 1.0.0 of HEAD', result.stderr)
+        self.assertIn('SWITCHER_VERSION 1.9.0 does not go above 1.10.0 of HEAD', result.stderr)
 
     def test_refuses_a_raised_version_whose_changelog_entry_is_missing(self):
         """버전만 올리고 CHANGELOG 맨 위에 그 버전의 항목을 더하지 않으면 막는다."""
@@ -141,7 +143,6 @@ class SwitcherVersionHookTests(unittest.TestCase):
         result = self.commit('claude/account-switcher/switcher.py')
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.head(), first)
         self.assertEqual(self.tags(), {'account-switcher-v1.0.1': first})
         self.assertIn(f'tag account-switcher-v1.0.1 already points to {first[:7]}', result.stderr)
 

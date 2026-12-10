@@ -10,7 +10,7 @@
 - minor: 새 화면이나 새 동작을 더한다.
 - patch: 동작을 더하지 않고 버그를 고친다.
 
-`install.sh`가 이 repo에만 거는 git 훅 [`mac/git/switcher-version`](../../../mac/git/switcher-version)이 이 규칙을 지킨다. pre-commit은 실행 코드를 바꾸면서 버전을 HEAD보다 올리지 않았거나 「기록」 맨 위 항목이 새 버전이 아닌 커밋을 막는다. post-commit은 버전을 바꾼 커밋에 태그 `account-switcher-v<버전>`을 단다. 같은 이름의 태그가 이미 있으면 옮기지 않고 경고한다.
+`install.sh`가 이 repo에만 거는 git 훅 [`mac/git/switcher-version`](../../../mac/git/switcher-version)이 이 규칙을 어긴 커밋을 막고, 버전을 올린 커밋에 태그 `account-switcher-v<버전>`을 단다.
 
 ## 반영 순서
 

@@ -237,8 +237,7 @@ fi
 log "개인 repo 회사 이름 차단 훅"
 bash "$REPO_DIR/mac/git/install-company-guard.sh" && ok "company-guard: ~/.config/git/personal.gitconfig"
 
-# 이 repo에만, 계정 전환기의 실행 코드를 바꾸는 커밋이 버전을 올리게 하고 올린 커밋에 태그를 다는 훅을 건다.
-# 기준은 claude/account-switcher/switchcore/CHANGELOG.md.
+# 이 repo에만 계정 전환기 버전 훅을 건다. 규칙은 claude/account-switcher/switchcore/CHANGELOG.md.
 bash "$REPO_DIR/mac/git/install-switcher-version.sh" && ok "switcher-version: 이 repo의 .git/config"
 
 # ---- 8. 마무리 안내 ----
