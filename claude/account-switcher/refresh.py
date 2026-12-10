@@ -1,5 +1,5 @@
 """Restart existing, unmanaged Claude sessions after an account change on their own terminal pane,
-and continue turns that sleep, a lost connection or an ended login cut.
+and continue turns that sleep, a lost connection, an ended login or a login other than the session's own cut.
 
 The helper types `/restart` only into an empty input box and leaves a draft alone: the turn the
 user ends by sending it runs the hook again. Keep the receipt until Claude publishes its new
@@ -74,6 +74,19 @@ LOGIN_UNSAVED = 'oauth_refresh_store_refused'
 # Its StopFailure gives only error invalid_request, as for a request that fails again, and one of two
 # texts that both hold this (「Could not refresh your login: can't save to the Keychain · …」).
 LOGIN_UNSAVED_TEXT = "can't save to the Keychain"
+# Claude Code 2.1.337~2.1.341 keeps a session with the account it started on (the transcript's `session-owner`
+# record). While the stored login is another account it sends nothing and ends the turn with this apiError and a
+# text that starts with OWNER_TEXT (StopFailure error invalid_request); the same apiError also ends turns that
+# need the user, such as an unreadable Keychain. The session then asks which account to go on with, under the
+# title OWNER_TEXT, its registration waiting on a dialog: 2026-12-10 10:00, a session that answered a question it
+# had asked before the 03:02 switch stopped so, and its process `/restart` started asked at once.
+OWNER_REFUSED = 'stored_login_refused'
+OWNER_TEXT = 'This session belongs to another account'
+OPEN_DIALOG = 'dialog open'
+# The user's rule (2026-12-10): take only this choice, after which Claude Code asks no more for the same move of
+# accounts; with the account names after it, so the choice is found by its start.
+DONT_ASK_AGAIN = "Continue, and don't ask again for "
+DOWN_KEY, UP_KEY = '\x1b[B', '\x1b[A'
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
 RESUME_GAP_SECONDS = 30
@@ -336,6 +349,19 @@ def lists_scheduled_task(screen):
     return any(line.startswith((SCHEDULED_TASK, HIDDEN_ITEMS)) for line in lines[start:])
 
 
+def owner_question(screen):
+    """(focused line, 「Continue, and don't ask again」 line) of Claude Code's question about the account the session
+    goes on with while it ends the screen, the second None when the question does not offer it; None while no
+    such question shows. Lines above its title (a prompt the user sent) are not its choices."""
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    if not (lines and lines[-1].lower().startswith('enter to confirm') and OWNER_TEXT in lines):
+        return None
+    body = lines[len(lines) - lines[::-1].index(OWNER_TEXT):-1]
+    focused = next((i for i, line in enumerate(body) if line.startswith('❯')), None)
+    remembered = next((i for i, line in enumerate(body) if line.removeprefix('❯').strip().startswith(DONT_ASK_AGAIN)), None)
+    return focused, remembered
+
+
 def message_text(entry):
     message = entry.get('message')
     content = message.get('content') if isinstance(message, dict) else None
@@ -458,10 +484,11 @@ def is_api_error(entry):
 
 
 def is_interruption(entry):
-    """Sleep, a lost connection (Claude Code 2.1.330 `apiError`, 2026-11-23), a timeout or a login
-    that ended or could not be saved cut the turn."""
+    """Sleep, a lost connection (Claude Code 2.1.330 `apiError`, 2026-11-23), a timeout, a login
+    that ended or could not be saved, or a login other than the account the session started on cut the turn."""
     return is_api_error(entry) and (
         entry.get('apiError') in INTERRUPTIONS or waits_for_login(entry)
+        or entry.get('apiError') == OWNER_REFUSED and message_text(entry).startswith(OWNER_TEXT)
         or not entry.get('apiError') and message_text(entry).startswith(REQUEST_TIMED_OUT))
 
 
@@ -990,6 +1017,11 @@ class SessionEnded(Exception):
     registers it ('unregistered'), or the user went on from its limit stop ('user_continued')."""
 
 
+class OwnerChoiceMissing(Exception):
+    """Claude Code asks which account the session goes on with and offers no 「Continue, and don't ask again」;
+    the user's rule leaves every other choice to the user."""
+
+
 class WindowPassed(Exception):
     """REFRESH_WINDOW_SECONDS passed since the switch: the session's own token has expired."""
 
@@ -1127,6 +1159,12 @@ class SelfRestart:
                     return outcome
         except SessionEnded as ended:
             return f'session_ended:{ended}'
+        except OwnerChoiceMissing:
+            # The receipt ends too, or the sweep would start a helper for the wait it holds every minute.
+            receipt = self.state.load_record(self.receipt)
+            if receipt.get('since') is not None:
+                self.finish(receipt, 'restart_refused:session_owner')
+            return self.gave_up('restart_refused:session_owner')
 
     def _run(self):
         relaunching = self.state.load_record(self.relaunching)
@@ -1441,6 +1479,8 @@ class SelfRestart:
             return self._resume()
         except SessionEnded as ended:
             return f'session_ended:{ended}'
+        except OwnerChoiceMissing:
+            return self.gave_up('resume_skipped:session_owner')
 
     def _resume(self):
         # The hook starts this helper as the turn fails, before Claude Code writes the error
@@ -1542,7 +1582,7 @@ class SelfRestart:
         """The session not answering, with an empty prompt; a dialog such as a permission prompt
         replaces the prompt. Unlike `/restart`, a prompt does not stop background tasks."""
         session = self.session()
-        if not session or session.get('status') == 'busy':
+        if not session or session.get('status') == 'busy' or self.answered_owner(session):
             return None
         return session if self.input_empty() else None
 
@@ -1826,7 +1866,7 @@ class SelfRestart:
             return True
         try:
             return bool(self.parked_check(record['site'], record['args'])())
-        except (SessionEnded, WindowPassed):
+        except (SessionEnded, WindowPassed, OwnerChoiceMissing):
             return True
         except TRANSIENT:
             return False
@@ -1884,7 +1924,7 @@ class SelfRestart:
         at the latest turn end of this process decides, and a refusal of `/restart` for running work
         stands until the model answers again; without a report the session's processes tell."""
         session = self.session()
-        if not session:
+        if not session or self.answered_owner(session):
             return None
         if session.get('status') != 'idle' and not self.limited():
             return None
@@ -1894,6 +1934,37 @@ class SelfRestart:
         if tasks is None and background_work(session, self.children(), self.projects, self.clock()):
             return None
         return session
+
+    def answered_owner(self, session):
+        """True once the helper took 「Continue, and don't ask again」 on Claude Code's question about the account the
+        session goes on with, which only a session waiting on a dialog shows; the next look finds the session as
+        that choice left it. The focus moves one line a key, each move seen drawn before the next, and Enter goes
+        only on that choice. OwnerChoiceMissing when the question does not offer it."""
+        if session.get('waitingFor') != OPEN_DIALOG:
+            return False
+        with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
+            question = owner_question(self.terminal.read_screen(self.pane, QUESTION_LINES))
+            if question and question[1] is None:
+                raise OwnerChoiceMissing
+            while question and None not in question and question[0] != question[1]:
+                focused = question[0]
+                self.terminal.type_keys(self.pane, DOWN_KEY if focused < question[1] else UP_KEY)
+                question = self.drawn_question(lambda shown: not shown or shown[0] != focused)
+                if question and question[0] == focused:
+                    return False  # the key did not move the focus
+            if not question or None in question:
+                return False
+            self.terminal.press_enter(self.pane)
+            return True
+
+    def drawn_question(self, done):
+        """owner_question() of the screen once done(question) holds, or as it stands after DRAW_SECONDS."""
+        deadline = self.monotonic() + DRAW_SECONDS
+        while True:
+            question = owner_question(self.retry(lambda: self.terminal.read_screen(self.pane, QUESTION_LINES)))
+            if done(question) or self.monotonic() >= deadline:
+                return question
+            self.sleep(DRAW_STEP_SECONDS)
 
     def reported_tasks(self, session):
         record = self.state.load_record('tasks-' + session_key(self.session_id))

@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE,  # noqa: E402
-                     LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, PARK_SECONDS, PARKED,
+                     LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, OWNER_TEXT, PARK_SECONDS, PARKED,
                      REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
                      helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
                      note_turn_end, process_children, stuck_sessions, switch_pending)
@@ -201,10 +201,12 @@ def last_turn_entry(projects, session_id, hint):
 
 def resumable_failure(payload):
     """True when the StopFailure is one a resend gets past. 2.1.333 reports a refreshed login the Keychain
-    refused to store as invalid_request (12-01 review 7), which the sweep took up only a minute later."""
+    refused to store as invalid_request (12-01 review 7), which the sweep took up only a minute later, and
+    2.1.340 so a turn it kept from sending for a login other than the account the session started on."""
     error, text = payload.get('error', 'unknown'), payload.get('last_assistant_message')
-    unsaved_login = error == 'invalid_request' and isinstance(text, str) and LOGIN_UNSAVED_TEXT in text
-    return error in RESUMABLE_FAILURES or unsaved_login
+    resendable = (error == 'invalid_request' and isinstance(text, str)
+                  and (LOGIN_UNSAVED_TEXT in text or text.startswith(OWNER_TEXT)))
+    return error in RESUMABLE_FAILURES or resendable
 
 
 def parent_registration(session_id):

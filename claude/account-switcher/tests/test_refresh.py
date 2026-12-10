@@ -116,6 +116,34 @@ def timed_out(uuid='e0'):
                         'content': [{'type': 'text', 'text': 'Request timed out'}]}}
 
 
+def owner_refused(uuid='e0', text='This session belongs to another account, so nothing was sent. Send a message to '
+                                  'choose which account to use.'):
+    """The error Claude Code 2.1.340 writes when it sends nothing for a session that started as another account than
+    the stored login (2026-12-10 10:00:19: an answer to a question the session had asked before the 03:02 switch)."""
+    return {'type': 'assistant', 'uuid': uuid, 'isApiErrorMessage': True, 'error': 'invalid_request',
+            'apiError': 'stored_login_refused', 'message': {
+                'model': '<synthetic>', 'stop_reason': 'stop_sequence', 'content': [{'type': 'text', 'text': text}]}}
+
+
+STARTED_AS, LOGGED_IN_AS = 'alice@example.com', 'bob@example.com'
+DONT_ASK_AGAIN = f"Continue, and don't ask again for {STARTED_AS} → {LOGGED_IN_AS}"
+OWNER_CHOICES = ('Exit Claude Code', 'Change login', f'Copy to {LOGGED_IN_AS} and continue', DONT_ASK_AGAIN)
+DOWN, UP = '\x1b[B', '\x1b[A'
+
+
+def owner_question(choices=OWNER_CHOICES, focus=0):
+    """What Claude Code 2.1.341 shows over a session that started as another account than the stored login, as the
+    process the helper's `/restart` started opened it (2026-12-10 10:00:52), under the notice of the turn it kept
+    from sending."""
+    lines = ['⏺ This session belongs to another account, so nothing was sent. Send a message to',
+             '  choose which account to use.', '', '❯ /restart',
+             '  ⎿  Successfully updated from 2.1.340 to version 2.1.341', '▔' * 40,
+             '  This session belongs to another account', '', f'  Started as    {STARTED_AS}',
+             f'  Logged in as  {LOGGED_IN_AS}', '']
+    lines += [('  ❯ ' if i == focus else '    ') + choice for i, choice in enumerate(choices)]
+    return '\n'.join([*lines, '', '', '  enter to confirm · esc to exit'])
+
+
 def stored_login(access_token):
     """`security find-generic-password -w` output for Claude's login item; 2.1.332 empties the
     tokens when it rejects a login."""
@@ -199,10 +227,10 @@ class SessionFixture:
         self.clock = Clock(SWITCHED_AT + 60)
         self.register(status, started_at)
 
-    def register(self, status, started_at, pid=101):
+    def register(self, status, started_at, pid=101, **waiting):
         (self.home / 'sessions' / f'{pid}.json').write_text(json.dumps({
             'pid': pid, 'sessionId': SESSION, 'kind': 'interactive', 'procStart': STARTED,
-            'status': status, 'startedAt': int(started_at * 1000)}))
+            'status': status, 'startedAt': int(started_at * 1000), **waiting}))
 
     def started_at(self, pid=101):
         return json.loads((self.home / 'sessions' / f'{pid}.json').read_text())['startedAt'] / 1000
@@ -359,6 +387,45 @@ class TaskStoppingRunner(RefusingRunner):
             self.screen_text = self.question
             return
         super().entered(text)
+
+
+class OwnerQuestionRunner(FakeRunner):
+    """Claude Code 2.1.341 asking which account a session goes on with, its registration waiting on the dialog: the
+    arrow keys move the focus, Enter takes the focused choice (chosen), and 「Continue, and don't ask again」 leaves the
+    session idle with an empty input box. at_restart asks only once `/restart` started the process again."""
+
+    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
+        super().__init__(fixture)
+        self.choices, self.at_restart, self.focus, self.chosen = choices, at_restart, 0, []
+        self.asking = False
+        if not at_restart:
+            self.ask()
+
+    def ask(self):
+        self.asking = True
+        self.fixture.register('waiting', self.fixture.started_at(), waitingFor='dialog open')
+        self.screen_text = owner_question(self.choices, self.focus)
+
+    def __call__(self, argv, **kwargs):
+        keys = typed_keys(argv)
+        if self.asking and keys in (DOWN, UP):
+            self.typed.append(keys)
+            self.focus = max(0, min(len(self.choices) - 1, self.focus + (1 if keys == DOWN else -1)))
+            self.screen_text = owner_question(self.choices, self.focus)
+            return Mock(returncode=0, stdout=json.dumps({'queued': False, 'surface_id': SURFACE}))
+        if self.asking and argv[1:2] == ['send-key']:
+            self.chosen.append(self.choices[self.focus])
+            if self.choices[self.focus] == DONT_ASK_AGAIN:
+                self.asking = False
+                self.fixture.register('idle', self.fixture.started_at())
+                self.screen_text = screen()
+            return Mock(returncode=0, stdout='OK\n')
+        return super().__call__(argv, **kwargs)
+
+    def entered(self, text):
+        super().entered(text)
+        if text == '/restart' and self.at_restart:
+            self.ask()
 
 
 class FakeTerminal:
@@ -955,6 +1022,28 @@ class SelfRestartTests(unittest.TestCase):
                 outcome = fixture.restart(runner).run()
 
                 self.assertEqual((outcome, runner.typed), ('restarted', ['/restart']))
+
+    def test_a_restarted_session_asked_which_account_takes_dont_ask_again_and_then_the_continue(self):
+        """12-10 10:00: 03:02 전환 전 계정으로 시작한 세션이 보내지 못한 턴 뒤 `/restart`로 다시 뜨자 Claude Code 2.1.341이 어느 계정으로 이어 갈지 묻는 창을 띄우고 멈췄다. 도우미는 그 창에서 「Continue, and don't ask again」만 골라 두고 보내지 못한 턴을 이어 가게 한다."""
+        fixture = self.fixture()
+        fixture.transcript(user_text('작업해 줘'), owner_refused())
+        runner = OwnerQuestionRunner(fixture, at_restart=True)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.typed),
+                         ('restarted_and_continued', [DONT_ASK_AGAIN], ['/restart', DOWN, DOWN, DOWN, CONTINUE_PROMPT]))
+
+    def test_a_restarted_session_whose_question_offers_no_dont_ask_again_is_left_to_the_user(self):
+        """창에 「Continue, and don't ask again」이 없으면 다른 선택지를 고르지 않고 이유를 결과와 진행 기록에 남기며, 1분 점검도 그 세션에 도우미를 다시 띄우지 않는다."""
+        fixture = self.fixture()
+        fixture.transcript(user_text('작업해 줘'), owner_refused())
+        runner = OwnerQuestionRunner(fixture, choices=OWNER_CHOICES[:3], at_restart=True)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.typed), ('restart_refused:session_owner', [], ['/restart']))
+        self.assertEqual(found_by_sweep(fixture), [])
 
     def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -1985,14 +2074,37 @@ class ResumeTests(unittest.TestCase):
         return fixture
 
     def test_only_interruptions_are_resumed_and_limits_or_credits_are_left_to_the_user(self):
-        """잠자기, 연결 실패, 무응답, 요청 시간 초과, 스트림 멈춤, 로그인 만료, 로그인 저장 실패만 이어서 하고 한도나 크레딧 오류는 사람에게 둔다."""
+        """잠자기, 연결 실패, 무응답, 요청 시간 초과, 스트림 멈춤, 로그인 만료, 로그인 저장 실패, 세션을 시작한 계정과 로그인이 달라 보내지 않은 턴만 이어서 하고 한도나 크레딧 오류, 같은 오류 값의 다른 거절은 사람에게 둔다."""
         for kind in ('computer_slept', 'connection_failed', 'no_response', 'request_timeout', 'stream_idle_timeout'):
             self.assertTrue(is_interruption(interruption(kind)), kind)
-        for entry in (timed_out(), login_expired(), login_unsaved()):
+        for entry in (timed_out(), login_expired(), login_unsaved(), owner_refused()):
             self.assertTrue(is_interruption(entry), entry)
         for kind in ('usage_limit_reached', 'model_requires_usage_credits'):
             self.assertFalse(is_interruption(interruption(kind)), kind)
         self.assertFalse(is_interruption(tool_call()))
+        self.assertFalse(is_interruption(owner_refused(text="Nothing was sent: can't read the Mac keychain. Run "
+                                                           'security unlock-keychain in another terminal, then send again.')))
+
+    def test_a_turn_the_owner_check_kept_from_sending_takes_dont_ask_again_and_is_continued(self):
+        """2.1.340은 세션을 시작한 계정과 저장된 로그인이 다르면 아무것도 보내지 않고 턴을 끝낸다. 그 세션이 어느 계정으로 이어 갈지 묻는 창에 멈춰 있으면 1분 점검이 찾은 도우미가 「Continue, and don't ask again」만 골라 두고 이어하기 문구를 넣는다."""
+        fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+        runner = OwnerQuestionRunner(fixture)
+        found = found_by_sweep(fixture)
+
+        outcome = fixture.restart(runner).resume()
+
+        self.assertEqual(found, [(SESSION, SURFACE, 101, '--resume')])
+        self.assertEqual((outcome, runner.chosen, runner.typed), ('resumed', [DONT_ASK_AGAIN], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+
+    def test_a_question_without_dont_ask_again_is_left_to_the_user_and_logged_once(self):
+        """「Continue, and don't ask again」이 없는 창(Claude Code가 그 선택을 기억할 수 없을 때)에서는 아무것도 고르지 않고 이유를 결과에 남기며, 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""
+        fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+        runner = OwnerQuestionRunner(fixture, choices=OWNER_CHOICES[:3])
+
+        outcome = fixture.restart(runner).resume()
+
+        self.assertEqual((outcome, runner.chosen, runner.typed), ('resume_skipped:session_owner', [], []))
+        self.assertEqual(found_by_sweep(fixture), [])
 
     def test_a_turn_whose_login_the_keychain_refused_to_save_is_continued_once_it_can_save(self):
         """2.1.333은 갱신한 로그인을 키체인이 저장하지 못하면(잠김) 턴을 끝낸다. 도우미는 키체인이 풀려 저장된 로그인을 읽을 수 있을 때까지 기다렸다가 이어하기 문구를 넣는다."""

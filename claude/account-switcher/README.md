@@ -394,7 +394,8 @@ halt나 같은 오류의 반복(blocked)으로 조회가 멈추면 서비스는 
 없을 때만 `--resume` 도우미를 띄운다. `invalid_request`(긴 프롬프트, 이미지 오류), 결제와 모델 오류는
 다시 보내도 같은 오류라 띄우지 않는다(2026-11-25~30 이어하기 도우미 25개 중 19개가 이어 갈 오류 항목을
 찾지 못했다). 다만 `invalid_request` 가운데 2.1.333이 갱신한 로그인을 키체인에 저장하지 못해 끝낸 턴(메시지에
-「can't save to the Keychain」)은 띄운다. 한도 멈춤은 재시작 도우미가 맡는다(아래 「한도 멈춤 판정」).
+「can't save to the Keychain」)과 세션을 시작한 계정과 로그인이 달라 보내지 못한 턴(아래 「세션을 시작한
+계정」 문단)은 띄운다. 한도 멈춤은 재시작 도우미가 맡는다(아래 「한도 멈춤 판정」).
 도우미는 30초 뒤 기록을 보고,
 위 오류이며 Mac이 완전히 깨어 있고(뚜껑을 닫은 채 잠깐 깬 상태가 아님) 세션이 응답 중이 아니며
 입력창이 비었을 때 이어하기 문구(`RESUME_PROMPT`)를 한 번 넣는다. `pmset`이 전원 상태를 알려 주지 않으면
@@ -418,6 +419,23 @@ halt나 같은 오류의 반복(blocked)으로 조회가 멈추면 서비스는 
 턴(`apiError` `oauth_refresh_store_refused`, 「can't save to the Keychain」)도 같은 조건을 기다린다. 잠긴
 키체인은 `security`가 암호를 물을 것이라 로그인이 없는 것으로 본다. 로그인이 없다고 본 뒤에는 키체인 파일
 (`~/Library/Keychains/login.keychain-db`)이 바뀌었거나 10분이 지났을 때만 다시 읽는다.
+
+세션을 시작한 계정과 저장된 로그인이 달라 보내지 못한 턴도 이어서 하게 한다. Claude Code 2.1.337~2.1.341은
+세션마다 시작한 계정을 대화 기록의 `session-owner` 항목에 남긴다. 전환으로 저장된 로그인이 다른 계정이 되면 그
+세션의 다음 요청은 아무것도 보내지 않고 `apiError`가 `stored_login_refused`인 「This session belongs to another
+account, so nothing was sent.」 항목으로 끝난다(StopFailure의 `error`는 `invalid_request`). 같은 `apiError`라도
+이 문장으로 시작하지 않는 거절(키체인을 읽지 못함 등)은 사용자에게 둔다. 이 세션은 요청을 보내려 하면 어느
+계정으로 이어 갈지 묻는 창(「This session belongs to another account」, 등록 파일의 `waitingFor`가
+`dialog open`)을 띄운다. 2026-12-10 03:02 회사 계정에서 개인 계정으로 바꿀 때 질문에 답을 기다리던 회사 계정
+세션은 빈 입력창이 아니라 그때 재시작되지 않았다. 10:00에 사용자가 답하자 그 답이 이렇게 끝났고, 도우미가
+`/restart`로 다시 띄운 2.1.341 프로세스는 시작하자마자 이 창을 띄우고 멈췄다. 같은 전환 때 빈 입력창이던 세션
+4개는 03:02에 재시작됐고 그중 3개는 개인 계정으로 시작한 세션이었다. 도우미는 등록 파일이 이 창을 기다릴 때 화면을
+읽어 「Continue, and don't ask again for <시작 계정> → <로그인 계정>」으로 아래 화살표를 한 줄씩 옮기고, 옮겨진
+것을 화면에서 확인한 뒤 그 선택지에서만 Enter를 누른다(2026-12-10 사용자 결정). 그 뒤 Claude Code는 같은 방향의
+계정 이동을 다시 묻지 않는다. 다른 선택지(Exit, Change login, Copy)는 고르지 않는다. 그 선택지가 없는 창에는
+아무 키도 넣지 않고 결과를 `resume_skipped:session_owner`(이어하기 도우미)나 `restart_refused:session_owner`(재시작
+도우미)로 남긴 뒤 같은 멈춤에 도우미를 다시 띄우지 않는다. 창을 고른 뒤에는 위의 이어하기 문구나 재시작 뒤
+이어하기 지시를 빈 입력창에 넣는다.
 
 ```sh
 python3 "$tool" status             # 저장된 상태만 확인
@@ -711,7 +729,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`. 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없음). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |

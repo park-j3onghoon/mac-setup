@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 1.1.0 (2026-12-10)
+
+- Claude 전환기: 세션을 시작한 계정과 저장된 로그인이 달라 Claude Code가 보내지 않은 턴(`stored_login_refused`)을 이어서 하게 하고, 어느 계정으로 이어 갈지 묻는 창에서 「Continue, and don't ask again」만 고른다. 그 선택지가 없으면 아무것도 고르지 않고 `resume_skipped:session_owner`나 `restart_refused:session_owner`를 남긴다.
+
 ### 1.0.0 (2026-12-10)
 
 - 버전 관리 시작.
