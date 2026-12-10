@@ -703,8 +703,7 @@ class ServiceTests(unittest.TestCase):
         # given
         app = self.app
         config = read_json(app.live.config)
-        config['approvedAccountMoves'] = {'login:other:>login:another:': True,
-                                          'login:uuid-work@example.com:>login:uuid-personal@example.com:': True}
+        config['approvedAccountMoves'] = {'login:other:>login:another:': True}
         write_json(app.live.config, config)
         # when
         app.tick(apply=True, now=NOW)
