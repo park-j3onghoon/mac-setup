@@ -16,9 +16,9 @@ from helpers import NOW, make_app
 from macos import KeychainError, NativeKeychain, TransientKeychainError
 from service import validate_config
 from storage import LockBusy, State, SwitcherError, directory_lock
-from switchcore import VERSION
 from switchcore.policy import PriorityPolicy
 from switchcore.quota import Window, Usage
+from switchcore.version import SWITCHER_VERSION
 import storage
 import switcher
 
@@ -134,9 +134,9 @@ class AuthStabilityTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as status:
             switcher.main(['--state-dir', str(self.state.root), 'status'])
 
-        self.assertEqual(self.state.load('service_settings')['switcher_version'], VERSION)
-        self.assertIn(VERSION, [json.loads(line).get('switcher_version') for line in log.getvalue().splitlines()])
-        self.assertEqual(json.loads(status.getvalue())['service_settings']['switcher_version'], VERSION)
+        self.assertEqual(self.state.load('service_settings')['switcher_version'], SWITCHER_VERSION)
+        self.assertIn(SWITCHER_VERSION, [json.loads(line).get('switcher_version') for line in log.getvalue().splitlines()])
+        self.assertEqual(json.loads(status.getvalue())['service_settings']['switcher_version'], SWITCHER_VERSION)
 
     def test_init_can_refresh_only_the_claude_executable(self):
         """init --refresh-executable은 기존 설정에서 Claude 실행 파일 경로만 다시 찾아 고친다."""

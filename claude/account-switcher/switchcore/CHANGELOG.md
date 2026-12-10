@@ -1,6 +1,6 @@
 # 계정 전환기 변경 기록
 
-[Claude 전환기](../README.md)와 [Codex 전환기](../../../codex/account-switcher/README.md)는 버전 하나를 함께 쓴다. Codex 전환기가 이 폴더(switchcore)를 함께 쓰기 때문이다. 버전의 정본은 `__init__.py`의 `VERSION`이다.
+[Claude 전환기](../README.md)와 [Codex 전환기](../../../codex/account-switcher/README.md)는 버전 하나를 함께 쓴다. Codex 전환기가 이 폴더(switchcore)를 함께 쓰기 때문이다. 버전의 정본은 `version.py`의 `SWITCHER_VERSION`이다.
 
 ## 올리는 때와 번호
 
@@ -12,7 +12,7 @@
 
 ## 반영 순서
 
-1. `__init__.py`의 `VERSION`을 올리고 「기록」 맨 위에 그 버전의 항목을 더한다. `tests/test_version.py`가 둘이 같은지 본다.
+1. `version.py`의 `SWITCHER_VERSION`을 올리고 「기록」 맨 위에 그 버전의 항목을 더한다. `tests/test_version.py`가 둘이 같은지 본다.
 2. [테스트](README.md#테스트)를 돌리고 커밋한다.
 3. 그 커밋에 태그 `account-switcher-v<버전>`을 단다.
 

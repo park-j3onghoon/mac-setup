@@ -22,9 +22,9 @@ if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).
     os.ftruncate(2, 0)
 
 from base import DRAIN_REPORT
-from switchcore import VERSION
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
+from switchcore.version import SWITCHER_VERSION
 from policy import UsageUnavailable, choose, is_available
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts, usage_account)
@@ -736,8 +736,8 @@ def main():
         state = recover_state(STATE_FILE)
         # 저장소 코드가 바뀌어도 실행 중인 감독은 옛 코드로 돈다. 상태 명령이 비교하고 보일 수 있게 그 코드를 남긴다.
         files = loaded_sources()
-        state.update(source_files=files, source_revision=source_revision(files), switcher_version=VERSION)
-        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Supervisor {VERSION} started", file=sys.stderr)
+        state.update(source_files=files, source_revision=source_revision(files), switcher_version=SWITCHER_VERSION)
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Supervisor {SWITCHER_VERSION} started", file=sys.stderr)
         try:
             settings = load_settings()
         except UsageUnavailable as error:

@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 import unittest
 
-from switchcore import VERSION
+from switchcore.version import SWITCHER_VERSION
 
 
 class VersionTests(unittest.TestCase):
@@ -12,5 +12,5 @@ class VersionTests(unittest.TestCase):
 
         latest = re.search(r'^### (\S+)', changelog.read_text(), re.MULTILINE)
 
-        self.assertRegex(VERSION, r'^\d+\.\d+\.\d+$')
-        self.assertEqual(latest.group(1), VERSION)
+        self.assertRegex(SWITCHER_VERSION, r'^\d+\.\d+\.\d+$')
+        self.assertEqual(latest.group(1), SWITCHER_VERSION)

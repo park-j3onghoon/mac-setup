@@ -26,8 +26,8 @@ from state import accounts_to_read, file_identity, load, poll_delay, record, sav
 import service
 import supervisor
 from supervisor import monitor
-from switchcore import VERSION
 from switchcore.policy import StrictPriorityPolicy
+from switchcore.version import SWITCHER_VERSION
 
 
 def usage(percent, resets, observed):
@@ -2410,8 +2410,8 @@ class MonitorTest(unittest.TestCase):
 
         self.assertLessEqual({'supervisor.py', 'runtime.py', 'state.py', 'switchcore/policy.py'}, set(state['source_files']))
         self.assertEqual(state['source_revision'], service.source_revision(state['source_files']))
-        self.assertEqual(state['switcher_version'], VERSION)
-        self.assertIn(f'Supervisor {VERSION} started', log.getvalue())
+        self.assertEqual(state['switcher_version'], SWITCHER_VERSION)
+        self.assertIn(f'Supervisor {SWITCHER_VERSION} started', log.getvalue())
 
     def test_supervisor_log_is_trimmed_before_its_imports(self):
         """감독 코드가 import 단계에서 실패해 10초마다 다시 떠도 launchd가 덧붙이는 stderr 로그는 1MiB를 넘겨 쌓이지 않는다."""
