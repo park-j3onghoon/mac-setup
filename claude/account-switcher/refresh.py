@@ -389,9 +389,10 @@ def question(screen):
 
 
 def questions_at(site):
-    """The questions the long wait at site answers: while a helper waits for a switch the usage-limit menu stays with
-    the user."""
-    return OWNER_QUESTIONS if site == 'switch' else QUESTIONS
+    """The questions the long wait at site answers. The usage-limit menu stays with the user while a helper waits for a
+    switch, a resume of a cut turn or a continue put off after the restart: none of them changes the account that hit
+    the limit, and the next switch's restart takes the menu."""
+    return OWNER_QUESTIONS if site in ('switch', 'resume', 'deferred') else QUESTIONS
 
 
 def message_text(entry):

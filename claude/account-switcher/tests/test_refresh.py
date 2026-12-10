@@ -1543,6 +1543,22 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((keys_before_the_switch, outcome, runner.pressed, runner.typed),
                          ([], 'restarted_and_continued', ['enter'], ['/restart', CONTINUE_PROMPT]))
 
+    def test_a_limit_menu_over_a_cut_turn_or_a_put_off_continue_stays_with_the_user(self):
+        """끊긴 턴의 이어하기 도우미와 재시작 뒤 미룬 이어하기를 기다리는 도우미는 전환 없이 기다리므로 한도 선택창을 사용자에게 둔다. 고르고 닫아도 한도에 걸린 계정 그대로라 이어 갈 수 없고, 그 창은 다음 전환의 재시작 도우미가 고른다."""
+        for case, expected in (('resume', 'resume_not_ready'), ('deferred', 'continuation_deferred')):
+            with self.subTest(case):
+                if case == 'resume':
+                    fixture = SessionFixture(Path(self.tmp.name) / case)
+                    fixture.transcript(user_text('작업해 줘'), interruption())
+                else:
+                    fixture = deferred_continue_fixture(Path(self.tmp.name) / case)
+                runner = LimitMenuRunner(fixture)
+                helper = fixture.restart(runner)
+
+                outcome = helper.resume() if case == 'resume' else helper.run()
+
+                self.assertEqual((outcome, runner.pressed, runner.typed), (expected, [], []))
+
     def test_session_stopped_at_a_limit_before_the_switch_waits_for_it(self):
         """다음 전환보다 먼저 한도에 멈춘 세션은 전환기가 다음 조회(최대 9분 뒤)에서 계정을 바꿀 때까지 기다렸다가 다시 띄우고 이어서 넣는다."""
         # given

@@ -446,12 +446,14 @@ conversation in a new account shares its history …」로 한 번 더 묻고 �
 한도에 닿은 세션은 2.1.337~2.1.341에서 한도 선택창(「What do you want to do?」, 등록 파일의 `waitingFor`가
 `dialog open`)을 띄운다. 2026-12-10 15:00:03 개인 계정으로 바꾼 뒤 세 세션이 이 창에 멈춰 다시 뜨지 않았다. 두
 세션은 백그라운드 에이전트를 기다리다 그 에이전트가 한도에 걸려 이 창이 떴다. 15:09에 「1. Stop and wait for limit
-to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 모두 다시 띄우고 이어 갔다. 재시작과 이어하기
-도우미는 이 창에서 「Stop and wait for limit to reset」만 고르고, 사용 크레딧(「Switch to usage credits」), 업그레이드,
+to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 모두 다시 띄우고 이어 갔다. 재시작 도우미는 이 창에서
+「Stop and wait for limit to reset」만 고르고, 사용 크레딧(「Switch to usage credits」), 업그레이드,
 「Wait here, then continue automatically」는 고르지 않는다(2026-12-10 사용자 규칙, 월 구독만 쓴다). 이어 가기는
-도우미가 맡는다. 전환을 기다리는 동안에는 이 창을 사용자에게 두고, 전환 뒤 재시작이나 이어하기를 기다릴 때만 고른다.
-감시도 그때만 도우미를 깨운다. 그 선택지가 없는 창에는 아무 키도 넣지 않고 `restart_refused:limit_options`나
-`resume_skipped:limit_options`를 남긴다. 같은 제목의 다른 창(체험 종료 등)도 그 선택지가 없어 이렇게 끝난다.
+도우미가 맡는다. 전환 뒤 재시작을 기다릴 때, 다시 띄운 뒤 이어하기 지시를 넣기 전, 한도 멈춤을 재시작 없이 이어 가기를
+기다릴 때만 고른다. 전환을 기다리는 동안, 끊긴 턴의 이어하기 도우미와 재시작 뒤 미룬 이어하기를 기다리는 동안에는 이
+창을 사용자에게 둔다. 이 기다림들은 한도에 걸린 계정을 바꾸지 않아 창을 닫아도 이어 갈 수 없고, 다음 전환의 재시작
+도우미가 이 창을 고른다. 감시도 고르는 기다림에서만 도우미를 깨운다. 그 선택지가 없는 창에는 아무 키도 넣지 않고
+`restart_refused:limit_options`를 남긴다. 같은 제목의 다른 창(체험 종료 등)도 그 선택지가 없어 이렇게 끝난다.
 
 두 창 모두 초점은 cmux `send-key`의 키 이름(`down`, `up`, `enter`)으로 한 키씩 옮긴다. 2026-12-10에 계정 창에서
 손으로 확인한 방법이다(키마다 초점이 한 줄씩 옮겨졌고 Esc로 읽히지 않았다). 1.1.0~1.2.1이 보내던 화살표의 escape
