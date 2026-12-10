@@ -221,7 +221,7 @@ BACKSPACE = '\x7f'
 # still show the input box as it was.
 DRAW_SECONDS = 3
 DRAW_STEP_SECONDS = 0.1
-# How many keys in a row a helper presses on the same look at a question while none moves its focus, before it leaves
+# How many keys a helper presses on the same look at a question that none of them moves the focus of, before it leaves
 # the question to the user: without a limit a helper pressed one on every look of its 8-hour wait (12-10 review).
 KEY_TRIES = 3
 # How long the helper waits after its input for the prompt hook (prompt_hook.py) to pass or block it: Claude Code runs
@@ -2006,7 +2006,7 @@ class SelfRestart:
         """True once the helper took the one choice the user's rules allow on a question of kinds, and on the question
         that answer brought up, pressing Enter only on that choice once the screen draws the focus there and not again
         while the screen still shows the question it took; only a session waiting on a dialog shows one. ChoiceMissing
-        when a question does not offer that choice, or after KEY_TRIES keys in a row did not move its focus."""
+        when a question does not offer that choice, or once KEY_TRIES keys on the same look did not move its focus."""
         try:
             session = self.session()
         except (SessionEnded, SessionUnavailable):
