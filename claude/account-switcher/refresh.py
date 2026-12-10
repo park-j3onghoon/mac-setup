@@ -396,7 +396,7 @@ def questions_at(site):
     """The questions the long wait at site answers. The usage-limit menu stays with the user while a helper waits for a
     switch, a resume of a cut turn or a continue put off after the restart: none of them changes the account that hit
     the limit, and the restart helper of the switch under way, or of the next one, takes the menu. A session
-    managed_session.py runs gets no restart helper, so the menu stays with the user there."""
+    managed_session.py runs gets no restart helper; its handoff takes QUESTIONS after the switch instead."""
     return OWNER_QUESTIONS if site in ('switch', 'resume', 'deferred') else QUESTIONS
 
 

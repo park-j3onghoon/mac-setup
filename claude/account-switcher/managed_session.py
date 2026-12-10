@@ -14,8 +14,9 @@ from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from launch_options import resume_options
-from refresh import (ALTERNATE_PROFILE_ENV, CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, WAIT_STEP_SECONDS, SelfRestart,
-                     SessionEnded, background_work, completed, latest_message, process_children, transcript_lines)
+from refresh import (ALTERNATE_PROFILE_ENV, CONTINUE_PROMPT, LIMIT_WAIT_STEP_SECONDS, QUESTIONS, WAIT_STEP_SECONDS,
+                     ChoiceMissing, SelfRestart, SessionEnded, background_work, completed, latest_message,
+                     process_children, transcript_lines)
 from refresh_hook import configured_terminal, state_dir
 from switchcore.choices import TERMINALS, pick
 from storage import State, SwitcherError, read_json
@@ -340,12 +341,19 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                         if pane:
                             handoff = SelfRestart(state, config_home, restart.sid, pane, terminal)
                             handoff.registry_hint = {'pid': child.pid}
+                            handoff.require_foreground, questions = True, QUESTIONS
                         notice('계정이 바뀌었습니다. 작업과 초안을 마치면 같은 대화를 이어갑니다. '
                                '직접 준비를 마쳤다면 /exit 해도 됩니다.')
                     # ps, lsof and a screen read: back off as the helpers do while work or a draft remains.
                     if handoff and not exit_requested and time.monotonic() >= check_at:
                         check_at, step = time.monotonic() + step, min(step * 2, LIMIT_WAIT_STEP_SECONDS)
-                        if handoff.ready() and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
+                        # The dialogs the helpers answer stop this session too: the managed sessions are no helper's,
+                        # so the handoff takes the same one choice before it looks for an empty input box (12-11).
+                        try:
+                            ready = handoff.after_questions(handoff.ready, questions)()
+                        except ChoiceMissing:
+                            questions, ready = (), None  # left to the user, as a helper leaves it
+                        if ready and child.poll() is None and os.tcgetpgrp(0) == os.getpgrp():
                             # A send cmux did not confirm is tried again: the next check types only into an
                             # empty input box, which a /exit still there or being run does not leave.
                             exit_requested = handoff.type('/exit')

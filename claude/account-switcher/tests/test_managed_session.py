@@ -12,10 +12,17 @@ from unittest.mock import Mock, patch
 
 from managed_session import (Handoff, claim_continuation, finish_receipt, main, receipt_in_history, recovery_message,
                              run_session, resume_options, switch_target, wait_exit)
-from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS
+from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS, QUESTIONS, ChoiceMissing
 from switchcore.cmux import CmuxTerminal
 from storage import State, read_json
-from test_refresh import LimitMenuRunner, OwnerQuestionRunner, SessionFixture, limit_error, user_text
+from test_refresh import STOP_AND_WAIT, LimitMenuRunner, OwnerQuestionRunner, SessionFixture, limit_error, user_text
+
+
+def handoff_ui():
+    """A SelfRestart stand-in for the handoff whose question look answers nothing and makes the look it wraps."""
+    ui = Mock()
+    ui.after_questions.side_effect = lambda check, kinds: check
+    return ui
 
 
 class ManagedSessionTests(unittest.TestCase):
@@ -241,7 +248,7 @@ class ManagedSessionTests(unittest.TestCase):
             handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid, 100_000)
             (root / 'sessions').mkdir()
             (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
-            ui = Mock()
+            ui = handoff_ui()
             ui.ready.side_effect = [None, True]
             with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
                  patch('managed_session.wait_exit', side_effect=exit_code), \
@@ -258,8 +265,68 @@ class ManagedSessionTests(unittest.TestCase):
             ui.type.assert_called_once_with('/exit')
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
+    def test_the_handoff_takes_the_one_allowed_choice_then_waits_for_the_input_box(self):
+        """관리 세션은 도우미가 맡지 않으므로, 전환 뒤 인계 확인이 도우미와 같은 규칙으로 한도 선택창에서 「Stop and wait」만 고른다. 고른 확인은 `/exit`를 넣지 않고 다음 확인에 넘긴다."""
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = SessionFixture(directory)
+            fixture.transcript(user_text('작업해 줘'), limit_error())
+            runner = LimitMenuRunner(fixture, focus=1)
+            helper = fixture.restart(runner)
+
+            ready = helper.after_questions(helper.ready, QUESTIONS)()
+
+            self.assertEqual((ready, runner.pressed, runner.chosen, runner.typed),
+                             (None, ['up', 'enter'], [STOP_AND_WAIT], []))
+
+    def test_a_handoff_question_without_the_allowed_choice_is_left_to_the_user(self):
+        """인계 확인이 고를 선택지가 없는 창을 만나면 관리 실행기는 끝나지 않고, 그 뒤로는 창을 고르지 않은 채 입력창이 빌 때 `/exit`를 넣는다. 확인은 키를 막는 foreground 검사를 켠 채 한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = State(root / 'state')
+            child, resumed = Mock(pid=4242), Mock(pid=4224)
+            child.poll.return_value = None
+            steps = iter(['draft', 'ready', 'exiting', 'exit'])
+            clock = [0.0]
+            def exit_code(process, timeout):
+                if process is resumed:
+                    return 0
+                clock[0] += LIMIT_WAIT_STEP_SECONDS  # past the next readiness check
+                step = next(steps)
+                if step == 'draft':
+                    state.save('session_refresh', {'since': 120})
+                return 0 if step == 'exit' else None
+            handoff = Handoff('test-session', root, True, 'previous', 120, True, child.pid, 100_000)
+            (root / 'sessions').mkdir()
+            (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
+            asked = []
+            def after_questions(check, kinds):
+                asked.append(kinds)
+                if len(asked) > 1:
+                    return check
+                def missing():
+                    raise ChoiceMissing('limit_options')
+                return missing
+            ui = Mock()
+            ui.after_questions.side_effect = after_questions
+            ui.ready.return_value = True
+            with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
+                 patch('managed_session.wait_exit', side_effect=exit_code), \
+                 patch('managed_session.time.monotonic', lambda: clock[0]), \
+                 patch('managed_session.subprocess.Popen', side_effect=[child, resumed]) as launch, \
+                 patch('managed_session.switch_target', return_value=handoff), \
+                 patch('managed_session.latest_message', return_value={'type': 'assistant', 'uuid': 'done',
+                       'message': {'stop_reason': 'end_turn'}}), \
+                 patch('managed_session.process_children', return_value={}), \
+                 patch('managed_session.background_work', return_value=False), \
+                 patch('managed_session.SelfRestart', return_value=ui), \
+                 patch('managed_session.os.tcgetpgrp', return_value=os.getpgrp()), patch('managed_session.notice'):
+                self.assertEqual(run_session(sys.executable, [], [], state, CmuxTerminal(), root, .1), 0)
+            self.assertEqual((asked, ui.require_foreground), ([QUESTIONS, ()], True))
+            ui.type.assert_called_once_with('/exit')
+            self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
+
     def test_the_readiness_look_before_the_handoff_presses_no_key_on_a_question(self):
-        """관리 실행기는 전환 뒤 SelfRestart.ready()로 `/exit`를 넣을 때를 본다. 한도에 멈춘 세션에 계정 창이나 한도 선택창이 떠 있으면 그 확인은 화면을 읽고 준비되지 않은 것으로 볼 뿐 화살표도 Enter도 넣지 않는다."""
+        """SelfRestart.ready() 자체는 계정 창이나 한도 선택창이 떠 있으면 화면을 읽고 준비되지 않은 것으로 볼 뿐 화살표도 Enter도 넣지 않는다. 창을 고르는 것은 인계 확인이 감싼 after_questions뿐이다."""
         for name, ask in (('owner', OwnerQuestionRunner), ('limit', LimitMenuRunner)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 fixture = SessionFixture(directory)
@@ -296,7 +363,7 @@ class ManagedSessionTests(unittest.TestCase):
             handoff = Handoff('test-session', root, False, 'previous', 120, False, child.pid, int(time.time() * 1000))
             (root / 'sessions').mkdir()
             (root / 'sessions' / f'{child.pid}.json').write_text(json.dumps({'pid': child.pid, 'sessionId': 'test-session'}))
-            ui = Mock()
+            ui = handoff_ui()
             ui.ready.return_value = True
             with patch.dict(os.environ, CMUX_SURFACE_ID='test-pane'), \
                  patch('managed_session.wait_exit', side_effect=exit_code), \
@@ -403,7 +470,7 @@ class ManagedSessionTests(unittest.TestCase):
                 self.register(root, status='idle')
                 since = time.time()
                 switch = lambda: state.save('session_refresh', {'since': since})
-                ui = Mock()
+                ui = handoff_ui()
                 ui.ready.return_value = {'pid': 4242}
                 ui.type.side_effect = [first, True]
                 handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
@@ -422,7 +489,7 @@ class ManagedSessionTests(unittest.TestCase):
             since = time.time()
             switch = lambda: state.save('session_refresh', {'since': since})
             tear = lambda: (state.root / 'session_refresh.json').write_text('')
-            ui = Mock()
+            ui = handoff_ui()
             ui.ready.return_value = {'pid': 4242}
             ui.type.return_value = True
             handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
@@ -440,7 +507,7 @@ class ManagedSessionTests(unittest.TestCase):
             self.register(root, status='idle')
             since = time.time()
             switch = lambda: state.save('session_refresh', {'since': since})
-            ui = Mock()
+            ui = handoff_ui()
             ui.ready.return_value = None
             handoff = Handoff('test-session', root, False, 'previous', since, False, 4242, 100_000)
 
