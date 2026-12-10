@@ -458,7 +458,9 @@ to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 �
 
 두 창 모두 초점은 cmux `send-key`의 키 이름(`down`, `up`, `enter`)으로 한 키씩 옮긴다. 2026-12-10에 계정 창에서
 손으로 확인한 방법이다(키마다 초점이 한 줄씩 옮겨졌고 Esc로 읽히지 않았다). 1.1.0~1.2.1이 보내던 화살표의 escape
-문자열(`\x1b[B`)이 이 창에서 통하는지는 확인하지 않았다. Enter 뒤에도 같은 창이 같은 초점으로 보이면(Claude Code가
+문자열(`\x1b[B`)이 이 창에서 통하는지는 확인하지 않았다. 키를 눌러도 초점이 옮겨지지 않으면 같은 창에 세 번까지만
+누르고, 그 창을 사용자에게 둔 채 `<결과>:<창>:focus_unmoved`(`restart_refused:limit_options:focus_unmoved` 등)를 남긴 뒤 같은
+멈춤에 도우미를 다시 띄우지 않는다. Enter 뒤에도 같은 창이 같은 초점으로 보이면(Claude Code가
 답을 늦게 그림) 그 도우미는 화면이 한 번 바뀌기 전까지 그 창에 Enter를 다시 누르지 않는다. 늦게 닫힌 창 아래 입력창의
 초안을 보낼 수 있어서다.
 
@@ -767,7 +769,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음). 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), 그 둘 뒤의 `:focus_unmoved`(키를 세 번 눌러도 창의 초점이 옮겨지지 않음). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |

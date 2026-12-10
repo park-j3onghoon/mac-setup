@@ -221,6 +221,9 @@ BACKSPACE = '\x7f'
 # still show the input box as it was.
 DRAW_SECONDS = 3
 DRAW_STEP_SECONDS = 0.1
+# How many keys in a row a helper presses on the same look at a question while none moves its focus, before it leaves
+# the question to the user: without a limit a helper pressed one on every look of its 8-hour wait (12-10 review).
+KEY_TRIES = 3
 # How long the helper waits after its input for the prompt hook (prompt_hook.py) to pass or block it: Claude Code runs
 # the hook as it takes the Enter, and its run took about 40 ms (2026-12-07). A slash command that went through as a
 # command never reaches the hook, so after one the whole wait passes.
@@ -1052,8 +1055,9 @@ class SessionEnded(Exception):
 
 
 class ChoiceMissing(Exception):
-    """Claude Code asks a question from QUESTIONS that lacks the one choice the user's rules let a helper take; every
-    other choice is the user's. Its message is the question's name for the outcome."""
+    """Claude Code asks a question from QUESTIONS that lacks the one choice the user's rules let a helper take, or whose
+    focus the helper's keys do not move; every other choice is the user's. Its message is the question's name for the
+    outcome, with 「:focus_unmoved」 for the latter."""
 
 
 class WindowPassed(Exception):
@@ -1100,10 +1104,11 @@ class SelfRestart:
         # Type only while the session's process holds its terminal's foreground: a switch helper, which the watcher
         # starts for a session that did not end a turn, and a plugin reload.
         self.require_foreground = False
-        # The look at a question (question()) the helper pressed Enter on, until a look finds anything else: Claude Code
-        # may draw the answer seconds late, and Enter on the question still shown then reaches what the answer brings up,
-        # such as a draft in the input box under the question (12-10 review).
+        # The look at a question (question()) the helper pressed Enter on, until a look finds anything else: Claude
+        # Code may draw the answer seconds late, and Enter on the question still shown then reaches what the answer
+        # brings up, such as a draft in the input box under the question (12-10 review).
         self.entered = None
+        self.unmoved = (None, 0)  # the look at a question whose focus the helper's last keys did not move, and how many
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -2000,7 +2005,8 @@ class SelfRestart:
     def answered_question(self, kinds):
         """True once the helper took the one choice the user's rules allow on a question of kinds, and on the question
         that answer brought up, pressing Enter only on that choice once the screen draws the focus there and not again
-        while the screen still shows the question it took; only a session waiting on a dialog shows one. ChoiceMissing when a question does not offer that choice."""
+        while the screen still shows the question it took; only a session waiting on a dialog shows one. ChoiceMissing
+        when a question does not offer that choice, or after KEY_TRIES keys in a row did not move its focus."""
         try:
             session = self.session()
         except (SessionEnded, SessionUnavailable):
@@ -2023,6 +2029,11 @@ class SelfRestart:
                 while focused != taken:
                     self.terminal.press_key(self.pane, key)
                     moved = self.drawn(read, lambda look: not look or look[1] != focused)
+                    if moved == (kind, focused, taken):
+                        tries = self.unmoved[1] + 1 if self.unmoved[0] == moved else 1
+                        if tries >= KEY_TRIES:
+                            raise ChoiceMissing(f'{kind[2]}:focus_unmoved')
+                        self.unmoved = (moved, tries)
                     if moved != (kind, focused + step, taken):
                         return answered  # answered or drawn again meanwhile, or the key did not move the focus a choice
                     focused += step

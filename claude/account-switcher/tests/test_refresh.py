@@ -515,6 +515,19 @@ class RedrawnLimitMenuRunner(LimitMenuRunner):
         return super().__call__(argv, **kwargs)
 
 
+class StuckFocusLimitMenuRunner(LimitMenuRunner):
+    """The usage-limit menu focused on its last choice, whose focus no down or up key moves."""
+
+    def __init__(self, fixture):
+        super().__init__(fixture, focus=2)
+
+    def __call__(self, argv, **kwargs):
+        if self.page is not None and sends_key(argv) and argv[-1] in ('down', 'up'):
+            self.pressed.append(argv[-1])
+            return Mock(returncode=0, stdout='OK\n')
+        return super().__call__(argv, **kwargs)
+
+
 class LateDrawingLimitMenuRunner(LimitMenuRunner):
     """The usage-limit menu that Claude Code draws away, and whose dialog it unregisters, only late seconds after Enter took
     「Stop and wait for limit to reset」: looks until then find the same menu with the same focus, and keys sent meanwhile
@@ -1555,6 +1568,18 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_question_whose_focus_the_keys_do_not_move_is_left_to_the_user_after_three_tries(self):
+        """키를 눌러도 창의 초점이 옮겨지지 않으면 같은 창에 세 번까지만 누르고 그 창을 사용자에게 둔 뒤 이유를 남긴다. 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다. 상한이 없으면 8시간 기다림 내내 확인마다 키를 눌렀다(12-10 리뷰: 874번)."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
+        runner = StuckFocusLimitMenuRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('restart_refused:limit_options:focus_unmoved', [], ['up'] * 3, []))
+        self.assertEqual(found_by_sweep(fixture), [])
 
     def test_a_switch_helper_answers_a_question_only_while_the_session_holds_the_foreground(self):
         """감시가 띄운 전환 도우미는 세션 프로세스가 터미널의 앞에 있을 때만 창에 키를 넣는다. Claude Code가 멈춰(Ctrl-Z) 셸이 앞에 있으면 아래 키와 Enter가 셸 기록의 명령을 실행할 수 있어 아무 키도 넣지 않는다."""
