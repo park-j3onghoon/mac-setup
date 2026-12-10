@@ -86,19 +86,20 @@ OPEN_DIALOG = 'dialog open'
 # The user's rule (2026-12-10): take only this choice, after which Claude Code asks no more for the same move of
 # accounts. The account names follow 「… for」 and a narrow pane wraps the line before them, so the choice is found
 # by this start. 2.1.341 then asks once more whether the conversation may go to that account, focused on 「Go Back」:
-# its 「Continue」 is part of the same rule.
+# its 「Continue」, the whole choice and not one that only starts so, is part of the same rule.
 DONT_ASK_AGAIN = "Continue, and don't ask again"
 OWNER_CONFIRM_TEXT = 'Continuing this conversation in a new account'
-# The questions a helper answers: (title, start of the one choice it takes, the question's name in an outcome when the
-# choice is missing, the starts of all its choices). Claude Code 2.1.337~2.1.341 asks the last one at a usage limit
-# (`rate_limit_options_menu`), its registration waiting on a dialog; the user's rule (2026-12-10): take only 「Stop and
-# wait for limit to reset」, never usage credits, an upgrade or 「Wait here, then continue automatically」 (README의 한도
-# 선택창 문단). A narrow pane wraps a choice onto lines under it, so each choice is found by its start.
-OWNER_QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner',
+# The questions a helper answers: (title, pattern matching the start of the one choice it takes, the question's name
+# in an outcome when the choice is missing, the starts of all its choices). Claude Code asks the last one at a usage
+# limit (`rate_limit_options_menu`; seen in 2.1.325 on 2026-11-16 and 2.1.341 on 2026-12-10), 2.1.341 with its
+# registration waiting on a dialog; the user's rule (2026-12-10): take only 「Stop and wait for limit to reset」, never
+# usage credits, an upgrade or 「Wait here, then continue automatically」 (README의 한도 선택창 문단). A narrow pane
+# wraps a choice onto lines under it, so each choice is found by its start.
+OWNER_QUESTIONS = ((OWNER_TEXT, re.compile(re.escape(DONT_ASK_AGAIN)), 'session_owner',
                     ('Exit Claude Code', 'Change login', 'Copy to ', DONT_ASK_AGAIN)),
-                   (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner', ('Continue', 'Go Back')))
+                   (OWNER_CONFIRM_TEXT, re.compile('Continue$'), 'session_owner', ('Continue', 'Go Back')))
 # 「Stop and wait for limit to reset」 is found by its first words, which a narrow pane keeps on its first line.
-QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait', 'limit_options',
+QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', re.compile('Stop and wait'), 'limit_options',
                                 ('Stop and wait', 'Wait here', 'Switch to usage credits', 'Upgrade your plan')))
 # The focus mark and the number in front of a choice (「❯ 1. Stop and wait for limit to reset」).
 CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
@@ -384,7 +385,7 @@ def question(screen):
     focus = [i for i, line in enumerate(body) if line.startswith('❯')]
     if len(focus) != 1 or focus[0] not in starts:
         return None
-    taken = next((n for n, i in enumerate(starts) if texts[i].startswith(kind[1])), None)
+    taken = next((n for n, i in enumerate(starts) if kind[1].match(texts[i])), None)
     return kind, starts.index(focus[0]), taken
 
 

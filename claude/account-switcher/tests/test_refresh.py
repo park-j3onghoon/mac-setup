@@ -2329,6 +2329,18 @@ class ResumeTests(unittest.TestCase):
                                  ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
                 self.assertEqual(refresh.question(owner_question(focus=3, width=width))[1:], (3, 3))
 
+    def test_the_confirmation_takes_only_the_choice_that_is_exactly_continue(self):
+        """확인 창에서는 「Continue」 전체와 같은 선택지만 고른다. 「Continue」로 시작하는 다른 선택지(대화 기록 없이 이어 가기 같은)가 앞에 있어도 그것은 고르지 않는다."""
+        choices = ('Continue without its history', 'Continue', 'Go Back')
+        fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+        runner = QuestionRunner(fixture, [(owner_question, OWNER_CHOICES, 0, DONT_ASK_AGAIN_CHOICE),
+                                          (owner_confirmation, choices, 2, 'Continue')])
+
+        outcome = fixture.restart(runner).resume()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
+
     def test_a_copy_of_the_question_printed_above_another_dialog_gets_no_keys(self):
         """세션 출력에 도우미가 고르는 창(계정 창, 그 뒤 확인 창, 한도 선택창)의 글자가 찍혀 있고 그 아래에서 다른 창이 Enter를 기다리면, 도우미는 그 출력을 그 창으로 읽지 않아 다른 창에 화살표도 Enter도 넣지 않는다."""
         printed = {'owner': lambda focus: owner_question(focus=focus),
