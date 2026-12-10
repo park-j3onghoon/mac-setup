@@ -88,18 +88,12 @@ OPEN_DIALOG = 'dialog open'
 # the conversation may go to that account, focused on 「Go Back」: its 「Continue」 is part of the same rule.
 DONT_ASK_AGAIN = "Continue, and don't ask again for "
 OWNER_CONFIRM_TEXT = 'Continuing this conversation in a new account'
-# Claude Code 2.1.337~2.1.341 asks under this title at a usage limit (`rate_limit_options_menu`), its registration
-# waiting on a dialog. 2026-12-10 15:00: three sessions stayed on it after the switch, two of them waiting for a
-# background agent that hit the limit, until Enter on this choice closed it and their restart helpers went on within
-# seconds. The user's rule (2026-12-10): take only this choice, never usage credits, an upgrade or 「Wait here, then
-# continue automatically」; the helpers continue the stop.
-LIMIT_MENU_TITLE = 'What do you want to do?'
-STOP_AND_WAIT = 'Stop and wait for limit to reset'
 # The questions a helper answers: (title, start of the one choice it takes, the question's name in an outcome when the
-# choice is missing).
-LIMIT_MENU = (LIMIT_MENU_TITLE, STOP_AND_WAIT, 'limit_options')
-QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner'), (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner'),
-             LIMIT_MENU)
+# choice is missing). Claude Code 2.1.337~2.1.341 asks the last one at a usage limit (`rate_limit_options_menu`), its
+# registration waiting on a dialog; the user's rule (2026-12-10): take only 「Stop and wait for limit to reset」, never
+# usage credits, an upgrade or 「Wait here, then continue automatically」 (README의 한도 선택창 문단).
+OWNER_QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner'), (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner'))
+QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait for limit to reset', 'limit_options'))
 # The focus mark and the number in front of a choice (「❯ 1. Stop and wait for limit to reset」).
 CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
@@ -377,14 +371,14 @@ def question(screen):
     start, kind = titles[-1]
     body = lines[start + 1:-1]
     focused = next((i for i, line in enumerate(body) if line.startswith('❯')), None)
-    taken = next((i for i, line in enumerate(body) if line[CHOICE_MARKS.match(line).end():].startswith(kind[1])), None)
+    taken = next((i for i, line in enumerate(body) if CHOICE_MARKS.sub('', line, count=1).startswith(kind[1])), None)
     return kind, focused, taken
 
 
-def answers_limit_menu(site):
-    """True when the long wait at site answers the usage-limit menu: a wait for the session to take a restart or a
-    continue. While a helper waits for a switch the menu stays with the user."""
-    return site != 'switch'
+def questions_at(site):
+    """The questions the long wait at site answers: while a helper waits for a switch the usage-limit menu stays with
+    the user."""
+    return OWNER_QUESTIONS if site == 'switch' else QUESTIONS
 
 
 def message_text(entry):
@@ -1309,7 +1303,7 @@ class SelfRestart:
 
         if not needs_continuation():
             outcome = 'restarted'
-        elif (self.wait(self.after_questions(self.ready), RESTART_TIMEOUT_SECONDS)
+        elif (self.wait(self.after_questions(self.ready, QUESTIONS), RESTART_TIMEOUT_SECONDS)
               and self.type(CONTINUE_PROMPT, only_if=needs_continuation, once_for=pending.get('unfinished'))):
             outcome = 'restarted_and_continued'
         else:
@@ -1819,10 +1813,10 @@ class SelfRestart:
         """The input box's text, None when no input box shows."""
         return input_text(self.terminal.read_screen(self.pane, QUESTION_LINES))
 
-    def read_question(self, limit_menu):
-        """The question question() reads on the screen; None for the usage-limit menu unless limit_menu."""
+    def read_question(self, kinds):
+        """The question question() reads on the screen when it is one of kinds, else None."""
         shown = question(self.terminal.read_screen(self.pane, QUESTION_LINES))
-        return shown if shown and (limit_menu or shown[0] != LIMIT_MENU) else None
+        return shown if shown and shown[0] in kinds else None
 
     def retry(self, call):
         """call() again for RETRY_SECONDS while it fails in a way a later try may not."""
@@ -1870,7 +1864,7 @@ class SelfRestart:
     def wait_or_park(self, site, args, timeout, step=WAIT_STEP_SECONDS):
         """wait() for the check of the long wait at site with args, which this helper may leave to the
         watcher."""
-        return self.wait(self.after_questions(self.parked_check(site, args), answers_limit_menu(site)), timeout, step,
+        return self.wait(self.after_questions(self.parked_check(site, args), questions_at(site)), timeout, step,
                          park=(site, args))
 
     def resuming(self, park):
@@ -1898,7 +1892,7 @@ class SelfRestart:
             return True
         try:
             return (bool(self.parked_check(record['site'], record['args'])())
-                    or self.asking(answers_limit_menu(record['site'])))
+                    or self.asking(questions_at(record['site'])))
         except (SessionEnded, WindowPassed):
             return True
         except TRANSIENT:
@@ -1968,53 +1962,49 @@ class SelfRestart:
             return None
         return session
 
-    def after_questions(self, check, limit_menu=True):
-        """check, made once the helper answered a question Claude Code asks over the session (answered_question()) when
-        one shows; a look that answered one leaves the session to the next look."""
-        return lambda: None if self.answered_question(limit_menu) else check()
+    def after_questions(self, check, kinds):
+        """check, made once the helper answered a question of kinds Claude Code asks over the session
+        (answered_question()) when one shows; a look that answered one leaves the session to the next look."""
+        return lambda: None if self.answered_question(kinds) else check()
 
-    def asking(self, limit_menu):
-        """True while the session waits on a question a helper answers; only a helper answers it, so the watcher wakes
-        the helper of a parked wait for it."""
+    def asking(self, kinds):
+        """True while the session waits on a question of kinds; only a helper answers it, so the watcher wakes the
+        helper of a parked wait for it."""
         session = self.session()
-        return bool(session and session.get('waitingFor') == OPEN_DIALOG and self.retry(lambda: self.read_question(limit_menu)))
+        return bool(session and session.get('waitingFor') == OPEN_DIALOG
+                    and self.retry(functools.partial(self.read_question, kinds)))
 
-    def answered_question(self, limit_menu):
-        """True once the helper took the one choice the user's rules allow on a question from QUESTIONS, which only a
-        session waiting on a dialog shows, and on the question that answer brought up; the usage-limit menu only when
-        limit_menu. It moves the focus a line a key with the terminal's arrow keys, sees each move drawn and presses
-        Enter only on that choice. ChoiceMissing when a question does not offer it. A session the registry does not
-        show now is left to the check, which tells what that means for its wait."""
+    def answered_question(self, kinds):
+        """True once the helper took the one choice the user's rules allow on a question of kinds, and on the question
+        that answer brought up, pressing Enter only on that choice once the screen draws the focus there; only a session
+        waiting on a dialog shows one. ChoiceMissing when a question does not offer that choice."""
         try:
             session = self.session()
         except (SessionEnded, SessionUnavailable):
-            return False
+            return False  # left to the check, which tells what that means for its wait
         if not session or session.get('waitingFor') != OPEN_DIALOG:
             return False
-
-        def read():
-            return self.read_question(limit_menu)
-
+        read = functools.partial(self.read_question, kinds)
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
             shown, answered = self.retry(read), False
             while shown:
                 kind, focused, taken = shown
                 if taken is None:
                     raise ChoiceMissing(kind[2])
-                while focused not in (None, taken):
-                    step = 1 if focused < taken else -1
-                    self.terminal.press_key(self.pane, 'down' if step > 0 else 'up')
+                if focused is None:
+                    return answered
+                step, key = (1, 'down') if focused < taken else (-1, 'up')
+                while focused != taken:
+                    self.terminal.press_key(self.pane, key)
                     moved = self.drawn(read, lambda look: not look or look[1] != focused)
                     if not moved or moved[:2] != (kind, focused + step):
                         return answered  # answered meanwhile, or the key did not move the focus a line
                     focused += step
-                if focused != taken:
-                    return answered
                 self.terminal.press_enter(self.pane)
                 answered = True
                 shown = self.drawn(read, lambda look: look != (kind, taken, taken))
                 if shown == (kind, taken, taken):
-                    return True  # not drawn yet: Enter again could take a choice the next question focuses
+                    break  # not drawn yet: Enter again could take a choice the next question focuses
             return answered
 
     def reported_tasks(self, session):

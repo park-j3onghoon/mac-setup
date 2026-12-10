@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 1.3.1 (2026-12-10)
+
+- Claude 전환기: 동작을 바꾸지 않고 1.3.0의 창 고르기 코드를 정리한다. 기다림마다 고를 창의 목록을 넘기고 같은 화면 읽기를 한 번 정의한다.
+
 ### 1.3.0 (2026-12-10)
 
 - Claude 전환기: 재시작과 이어하기 도우미가 한도 선택창(「What do you want to do?」)에서 「Stop and wait for limit to reset」만 골라 닫고 재시작과 이어하기를 이어 간다. 사용 크레딧, 업그레이드, 「Wait here, then continue automatically」는 고르지 않고, 그 선택지가 없으면 `restart_refused:limit_options`나 `resume_skipped:limit_options`를 남긴다. 전환을 기다리는 동안에는 창을 사용자에게 둔다. 다시 뜬 세션을 가린 한도 선택창을 사용자에게 두던 동작은 이것으로 바뀐다.

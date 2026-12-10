@@ -37,10 +37,9 @@ if TYPE_CHECKING:
             the key; another OSError when it may have taken it unconfirmed."""
 
         def press_key(self, pane: str, key: str) -> None:
-            """Press one named key ('down', 'up', 'enter') as a key event: in Claude Code 2.1.341's account question
-            cmux's down and up moved the focus a line each and were not read as Esc (2026-12-10, by hand).
-            TerminalUnavailable when the terminal refused the key; another OSError when it may have taken it
-            unconfirmed."""
+            """Press one named key ('down', 'up', 'enter') as a key event, to move the focus of a Claude Code question
+            and take its choice. TerminalUnavailable when the terminal refused the key; another OSError when it may
+            have taken it unconfirmed."""
 
         def type_keys(self, pane: str, keys: str) -> bool:
             """Send keys as typed, control characters included and without bracketed paste, in one
