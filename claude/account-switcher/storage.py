@@ -509,16 +509,13 @@ class LiveClaude:
         that started on either go on with the other without asking (account_moves)."""
         config = read_json(self.config)
         if approve_move:
-            config['approvedAccountMoves'] = {**config.get('approvedAccountMoves', {}),
-                                              **account_moves(config['oauthAccount'], account)}
+            config.setdefault('approvedAccountMoves', {}).update(account_moves(config['oauthAccount'], account))
         config['oauthAccount'] = account
         write_json(self.config, config)
 
 
 def account_moves(first, second):
-    """Claude Code's 「Continue, and don't ask again」 for sessions moving from either account to the other, as
-    2.1.337 keys it in ~/.claude.json's approvedAccountMoves: `via:accountUuid:organizationUuid` of the account the
-    session started on, `>`, the same of the login now; 2.1.341 honours it (2026-12-10). Without it a session started
-    on the other account sends nothing after a swap and asks which account to go on with (2026-12-10 03:02)."""
+    """approvedAccountMoves entries, as Claude Code 2.1.337 keys them, for sessions moving either way between first
+    and second; 2.1.341 honours them (README, 2026-12-10)."""
     first_key, second_key = (f"login:{a['accountUuid']}:{a.get('organizationUuid') or ''}" for a in (first, second))
     return {f'{first_key}>{second_key}': True, f'{second_key}>{first_key}': True}

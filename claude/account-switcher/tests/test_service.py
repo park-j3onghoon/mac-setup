@@ -736,6 +736,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(app.vault.active['claudeAiOauth']['accessToken'], 'token-personal')
         self.assertEqual(read_json(app.live.config)['oauthAccount']['emailAddress'],
                          'personal@example.com')
+        self.assertNotIn('approvedAccountMoves', read_json(app.live.config))
 
     def test_process_death_is_recovered_from_keychain_journal(self):
         """프로세스가 인증 쓰기 직후 죽어도 다음 실행이 전환을 마무리한다."""

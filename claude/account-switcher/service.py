@@ -633,7 +633,7 @@ class Switcher:
         if (current == target['oauth'].get('accessToken')
                 and self.account_key(current_account['emailAddress']) in self.accounts):
             self.vault.write_active(dict(current_blob, claudeAiOauth=before['oauth']))
-            self.live.write_account(before['account'], approve_move=True)
+            self.live.write_account(before['account'])
             self.clear_journal()
         elif current == before['oauth'].get('accessToken') and current_account == before['account']:
             self.clear_journal()
