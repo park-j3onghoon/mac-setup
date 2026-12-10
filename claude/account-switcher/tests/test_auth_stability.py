@@ -16,6 +16,7 @@ from helpers import NOW, make_app
 from macos import KeychainError, NativeKeychain, TransientKeychainError
 from service import validate_config
 from storage import LockBusy, State, SwitcherError, directory_lock
+from switchcore import VERSION
 from switchcore.policy import PriorityPolicy
 from switchcore.quota import Window, Usage
 import storage
@@ -120,6 +121,22 @@ class AuthStabilityTests(unittest.TestCase):
         self.assertEqual(self.state.load('service_settings')['config_warnings'],
                          ['Invalid switcher setting: terminal=tmux (choose from: cmux)'])
         self.assertIn('config_warnings', output.getvalue())
+
+    def test_service_records_its_switcher_version_and_status_shows_it(self):
+        """서비스는 시작할 때 전환기 버전을 시작 기록과 service.log(stdout)에 남겨, 문제가 난 실행이 어느 버전이었는지
+        보인다. status는 그 시작 기록을 그대로 보인다."""
+        stop = Mock()
+        stop.is_set.return_value = True
+
+        with patch('switcher.Event', return_value=stop), patch('switcher.signal.signal'), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            switcher.run(self.app, True)
+        with contextlib.redirect_stdout(io.StringIO()) as status:
+            switcher.main(['--state-dir', str(self.state.root), 'status'])
+
+        self.assertEqual(self.state.load('service_settings')['switcher_version'], VERSION)
+        self.assertIn(VERSION, [json.loads(line).get('switcher_version') for line in log.getvalue().splitlines()])
+        self.assertEqual(json.loads(status.getvalue())['service_settings']['switcher_version'], VERSION)
 
     def test_init_can_refresh_only_the_claude_executable(self):
         """init --refresh-executable은 기존 설정에서 Claude 실행 파일 경로만 다시 찾아 고친다."""

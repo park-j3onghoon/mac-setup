@@ -27,6 +27,7 @@ from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredenti
                    UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
                      fingerprint, read_json)
+from switchcore import VERSION
 
 
 AUDITED_VERSION = '2.1.323'
@@ -684,10 +685,11 @@ def run(app, apply):
                 json.dump({'state_dir': str(app.state.root.resolve()), 'pid': os.getpid()}, stream)
         next_lock_cleanup = 0
         warnings = config_warnings(app.config)
+        log_line(switcher_version=VERSION)
         if warnings:
             print(json.dumps({'config_warnings': warnings}), flush=True)
         app.state.save('service_settings' if apply else 'observer_settings', {
-            'loaded_at': time.time(), 'threshold': app.config['threshold'],
+            'loaded_at': time.time(), 'switcher_version': VERSION, 'threshold': app.config['threshold'],
             'mode': 'apply' if apply else 'observe',
             'poll_seconds': app.config['poll_seconds'],
             'supported_version': app.config['supported_version'], 'config_warnings': warnings})

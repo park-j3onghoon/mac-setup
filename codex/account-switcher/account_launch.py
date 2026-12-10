@@ -108,6 +108,8 @@ def show_status(settings=DEFAULT_SETTINGS):
     if not is_running and status not in ('failed', 'not started'):
         status = 'stopped'
     print(f"selected: {selected}; service: {status}")
+    if state.get('switcher_version'):
+        print(f"switcher version: {state['switcher_version']}")
     try:
         registration = service_plist().with_suffix('.reload-pending').read_text().strip()
     except FileNotFoundError:

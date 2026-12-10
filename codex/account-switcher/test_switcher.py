@@ -160,6 +160,19 @@ class LauncherTest(unittest.TestCase):
 
                 self.assertEqual('launchctl kickstart -k' in output.getvalue(), shown)
 
+    def test_status_shows_the_switcher_version_the_supervisor_recorded(self):
+        """상태 명령은 감독이 시작할 때 남긴 전환기 버전을 보인다. 버전을 남기기 전의 감독이면 그 줄이 없다."""
+        for recorded, expected in (({'switcher_version': '1.2.3'}, ['switcher version: 1.2.3']), ({}, [])):
+            with self.subTest(recorded=recorded):
+                output = StringIO()
+                state = {"active": "company", "status": "ready", **recorded}
+                with patch("service.running", return_value=True), \
+                        patch.object(account_launch, "load", return_value=state), redirect_stdout(output):
+                    account_launch.show_status()
+
+                shown = [line for line in output.getvalue().splitlines() if line.startswith('switcher version')]
+                self.assertEqual(shown, expected)
+
     def test_status_names_the_login_to_sign_in_again(self):
         """감독이 다시 로그인해야 한다고 본 계정은 상태 명령에 로그인 명령과 함께 보인다."""
         output = StringIO()

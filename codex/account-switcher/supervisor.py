@@ -22,6 +22,7 @@ if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).
     os.ftruncate(2, 0)
 
 from base import DRAIN_REPORT
+from switchcore import VERSION
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
 from policy import UsageUnavailable, choose, is_available
@@ -733,6 +734,8 @@ def main():
         except BlockingIOError:
             return 1
         state = recover_state(STATE_FILE)
+        state['switcher_version'] = VERSION
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Supervisor {VERSION} started", file=sys.stderr)
         try:
             settings = load_settings()
         except UsageUnavailable as error:

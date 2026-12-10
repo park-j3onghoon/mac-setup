@@ -26,6 +26,7 @@ from state import accounts_to_read, file_identity, load, poll_delay, record, sav
 import service
 import supervisor
 from supervisor import monitor
+from switchcore import VERSION
 from switchcore.policy import StrictPriorityPolicy
 
 
@@ -2394,19 +2395,23 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in stop.sleep.call_args_list if call.args[0] != 25], [0, 10, 30])
 
     def test_supervisor_records_the_code_it_runs(self):
-        """감독은 시작할 때 자기가 불러온 전환기 코드 파일과 그 해시를 상태에 남겨, 저장소 코드가 바뀌었는지 비교할 수 있다."""
+        """감독은 시작할 때 자기가 불러온 전환기 코드 파일과 그 해시를 상태에 남겨, 저장소 코드가 바뀌었는지 비교할 수 있다.
+        전환기 버전은 상태와 감독 로그(stderr)에 남아, 문제가 난 실행이 어느 버전이었는지 보인다."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch('supervisor.RUNTIME', root), patch('supervisor.STATE_FILE', root / 'account-switcher.json'), \
                     patch('supervisor.save', side_effect=lambda value, *_, **__: save(value, root / 'account-switcher.json')), \
                     patch('supervisor.load_settings', return_value=DEFAULT_SETTINGS), \
                     patch('supervisor.registered_accounts', side_effect=UsageUnavailable('fixture stop')), \
-                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'):
+                    patch('supervisor.Wakeup', return_value=Mock()), patch('supervisor.signal.signal'), \
+                    redirect_stderr(StringIO()) as log:
                 supervisor.main()
             state = load(root / 'account-switcher.json')
 
         self.assertLessEqual({'supervisor.py', 'runtime.py', 'state.py', 'switchcore/policy.py'}, set(state['source_files']))
         self.assertEqual(state['source_revision'], service.source_revision(state['source_files']))
+        self.assertEqual(state['switcher_version'], VERSION)
+        self.assertIn(f'Supervisor {VERSION} started', log.getvalue())
 
     def test_supervisor_log_is_trimmed_before_its_imports(self):
         """감독 코드가 import 단계에서 실패해 10초마다 다시 떠도 launchd가 덧붙이는 stderr 로그는 1MiB를 넘겨 쌓이지 않는다."""

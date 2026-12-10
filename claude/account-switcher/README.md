@@ -429,6 +429,10 @@ python3 "$tool" resume             # 키체인 오류로 멈춘 halt 해제
 python3 "$tool" service-uninstall  # 백그라운드 서비스 중지·제거
 ```
 
+전환기 버전은 Codex 전환기와 함께 쓰는 하나다. 서비스에 반영할 때 올리고 태그 `account-switcher-v<버전>`을 단다.
+번호 기준과 반영 순서는 [switchcore/CHANGELOG.md](switchcore/CHANGELOG.md)에 있다. 서비스는 시작할 때 버전을
+`service.log`와 시작 기록 `service_settings.json`의 `switcher_version`에 남기고, `status`가 그 시작 기록을 보인다.
+
 동일 상태 디렉터리에서는 하나의 데몬만 실행한다. 서비스가 도는 동안 `migrate-vault`,
 `migrate-vault-security`, `measure-once`는 서비스를 먼저 멈추라는 안내(`service-uninstall`, 끝나면
 `service-install`)와 함께 거부된다. `authorize`, `capture`, `enroll`, `restore-enrollment`는 서비스
