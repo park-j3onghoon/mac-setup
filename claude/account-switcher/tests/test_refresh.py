@@ -64,6 +64,19 @@ def limit_menu(choices=LIMIT_CHOICES, focus=0):
     return '\n'.join([*lines, '', '  enter to confirm · esc to cancel'])
 
 
+MODEL_CHOICES = ('Default (recommended)', 'Opus')
+
+
+def model_picker_under_a_quoted_limit_menu(choices=MODEL_CHOICES, focus=0):
+    """Claude Code's model picker over a session whose last reply quotes the usage-limit menu, as a session working on the
+    switcher shows it: the picker shares the menu's footer and draws its own top border."""
+    lines = ['⏺ 15:00에 멈춘 세션의 화면입니다.', '', '  What do you want to do?', '']
+    lines += choice_lines(LIMIT_CHOICES, 0, numbered=True)
+    lines += ['', '❯ /model', '▔' * 40, '  Select model', '']
+    lines += choice_lines(choices, focus, numbered=True)
+    return '\n'.join([*lines, '', '  enter to confirm · esc to exit'])
+
+
 def stop_tasks_question(*items):
     """What Claude Code 2.1.332 shows on `/exit` while a background shell runs (2026-11-30 14:40);
     2.1.333 lists scheduled tasks after the work."""
@@ -485,6 +498,21 @@ class LimitMenuRunner(QuestionRunner):
 
     def __init__(self, fixture, choices=LIMIT_CHOICES, focus=0, at_restart=False):
         super().__init__(fixture, [(limit_menu, choices, focus, STOP_AND_WAIT)], at_restart)
+
+
+class RedrawnLimitMenuRunner(LimitMenuRunner):
+    """The usage-limit menu focused on its second choice, which Claude Code draws again without 「Stop and wait for limit
+    to reset」 as the first key arrives: the focus lands on the line that choice held."""
+
+    def __init__(self, fixture):
+        super().__init__(fixture, focus=1)
+        self.redrawn = False
+
+    def __call__(self, argv, **kwargs):
+        if not self.redrawn and self.page is not None and sends_key(argv):
+            self.redrawn = True
+            self.pages = [(limit_menu, LIMIT_CHOICES[2:] + LIMIT_CHOICES[1:2], 1, STOP_AND_WAIT)]
+        return super().__call__(argv, **kwargs)
 
 
 class OtherDialogRunner(FakeRunner):
@@ -1473,6 +1501,32 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed), ('restart_refused:limit_options', [], [], []))
         self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_another_question_under_a_quoted_limit_menu_gets_no_key(self):
+        """대화에 한도 선택창을 옮겨 적은 세션이 다른 창(모델 선택)을 띄우면 그 창에는 아무 키도 넣지 않는다. 옮겨 적은 「❯ 1. Stop and wait for limit to reset」과 그 창의 초점 줄이 함께 보여 초점 줄이 하나가 아니다."""
+        fixture = self.fixture(status='waiting')
+        runner = QuestionRunner(fixture, [(model_picker_under_a_quoted_limit_menu, MODEL_CHOICES, 0, None)])
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed), ('not_ready', [], [], []))
+
+    def test_a_limit_menu_drawn_again_without_stop_and_wait_after_a_key_gets_no_enter(self):
+        """초점을 옮기는 사이 한도 선택창이 다시 그려져 「Stop and wait for limit to reset」이 사라지면, 초점이 그 자리로 왔어도 Enter를 누르지 않는다. 그 자리는 이제 「Switch to usage credits」다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
+        runner = RedrawnLimitMenuRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed), ('restart_refused:limit_options', [], ['up']))
+
+    def test_a_limit_menu_a_narrow_pane_wraps_still_takes_stop_and_wait(self):
+        """좁은 창이 「Stop and wait for limit to reset」을 접어 그려도 첫 줄로 그 선택지를 찾는다."""
+        screen = '\n'.join(['▔' * 40, '  What do you want to do?', '',
+                            *choice_lines(LIMIT_CHOICES, 1, numbered=True, width=20), '', '  enter to confirm · esc to cancel'])
+
+        self.assertEqual(refresh.question(screen)[1:], (1, 0))
 
     def test_the_limit_menu_stays_with_the_user_until_a_switch_comes(self):
         """전환보다 먼저 한도에 멈춰 선택창이 뜬 세션은 전환을 기다리는 동안 선택창을 사용자에게 두고, 전환이 온 뒤에야 「Stop and wait for limit to reset」을 골라 다시 띄운다."""

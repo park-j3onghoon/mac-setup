@@ -97,9 +97,9 @@ OWNER_CONFIRM_TEXT = 'Continuing this conversation in a new account'
 OWNER_QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner',
                     ('Exit Claude Code', 'Change login', 'Copy to ', DONT_ASK_AGAIN)),
                    (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner', ('Continue', 'Go Back')))
-QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait for limit to reset', 'limit_options',
-                                ('Stop and wait for limit to reset', 'Wait here', 'Switch to usage credits',
-                                 'Upgrade your plan')))
+# 「Stop and wait for limit to reset」 is found by its first words, which a narrow pane keeps on its first line.
+QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait', 'limit_options',
+                                ('Stop and wait', 'Wait here', 'Switch to usage credits', 'Upgrade your plan')))
 # The focus mark and the number in front of a choice (「❯ 1. Stop and wait for limit to reset」).
 CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
@@ -2008,8 +2008,8 @@ class SelfRestart:
                 while focused != taken:
                     self.terminal.press_key(self.pane, key)
                     moved = self.drawn(read, lambda look: not look or look[1] != focused)
-                    if not moved or moved[:2] != (kind, focused + step):
-                        return answered  # answered meanwhile, or the key did not move the focus a line
+                    if moved != (kind, focused + step, taken):
+                        return answered  # answered or drawn again meanwhile, or the key did not move the focus a choice
                     focused += step
                 self.terminal.press_enter(self.pane)
                 answered = True
