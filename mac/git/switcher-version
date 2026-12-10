@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Makes every commit that changes code the account switcher services run raise SWITCHER_VERSION.
+install-switcher-version.sh registers it as git hooks for this repository only.
+  pre-commit   refuses staged service code unless SWITCHER_VERSION goes above HEAD's and the top
+               CHANGELOG entry is the new version
+  post-commit  tags a commit that changed SWITCHER_VERSION as account-switcher-v<version>
+When and by how much the version goes up: claude/account-switcher/switchcore/CHANGELOG.md.
+"""
+import re
+import subprocess
+import sys
+
+SWITCHER_DIRS = ('claude/account-switcher/', 'codex/account-switcher/')
+CODE_SUFFIXES = ('.py', '.sh', '.rb')
+VERSION_FILE = 'claude/account-switcher/switchcore/version.py'
+CHANGELOG = 'claude/account-switcher/switchcore/CHANGELOG.md'
+TAG_PREFIX = 'account-switcher-v'
+
+
+def git(*args):
+    return subprocess.run(['git', *args], capture_output=True, text=True, check=True).stdout
+
+
+def blob(revision, path):
+    """revision이 ''이면 index의 파일. 없는 파일(버전 관리 전 브랜치, 첫 커밋의 부모)은 None."""
+    result = subprocess.run(['git', 'cat-file', 'blob', f'{revision}:{path}'], capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else None
+
+
+def version_at(revision):
+    text = blob(revision, VERSION_FILE)
+    if text is None:
+        return None
+    match = re.search(r"^SWITCHER_VERSION = '(\d+\.\d+\.\d+)'$", text, re.MULTILINE)
+    if match is None:
+        sys.exit(f"switcher-version: no SWITCHER_VERSION = 'x.y.z' line in {VERSION_FILE} at '{revision}'")
+    return match.group(1)
+
+
+def number(version):
+    return tuple(int(part) for part in version.split('.'))
+
+
+def is_service_code(path):
+    return (path.startswith(SWITCHER_DIRS) and path.endswith(CODE_SUFFIXES)
+            and '/tests/' not in path and not path.rsplit('/', 1)[-1].startswith('test_'))
+
+
+def pre_commit():
+    staged = git('diff', '--cached', '--name-only', '--no-renames', '-z').split('\0')
+    code = [path for path in staged if is_service_code(path)]
+    new = version_at('')
+    if not code or new is None:
+        return 0
+    old = version_at('HEAD')
+    latest = re.search(r'^### (\S+)', blob('', CHANGELOG) or '', re.MULTILINE)
+    top = latest.group(1) if latest else 'missing'
+    problems = []
+    if old is not None and number(new) <= number(old):
+        problems.append(f'SWITCHER_VERSION {new} does not go above {old} of HEAD')
+    if top != new:
+        problems.append(f'the top entry of {CHANGELOG} is {top}, not {new}')
+    if not problems:
+        return 0
+    print('switcher-version: this commit changes code the account switcher services run:', file=sys.stderr)
+    print(''.join(f'  {path}\n' for path in code), end='', file=sys.stderr)
+    print(''.join(f'but {problem}.\n' for problem in problems), end='', file=sys.stderr)
+    print(f'Raise SWITCHER_VERSION in {VERSION_FILE} by the rules in {CHANGELOG}#올리는-때와-번호,\n'
+          f'add "### <version> (<date>)" at the top of its 기록 section, and stage both files.',
+          file=sys.stderr)
+    return 1
+
+
+def post_commit():
+    new = version_at('HEAD')
+    if new is None or new == version_at('HEAD^'):
+        return 0
+    tag = TAG_PREFIX + new
+    existing = subprocess.run(['git', 'rev-parse', '-q', '--verify', f'refs/tags/{tag}^{{commit}}'],
+                              capture_output=True, text=True)
+    if existing.returncode == 0:
+        print(f'switcher-version: tag {tag} already points to {existing.stdout[:7]}; left it and did not tag'
+              f' this commit. Raise SWITCHER_VERSION again if this commit should get its own version.',
+              file=sys.stderr)
+        return 0
+    git('tag', tag)
+    return 0
+
+
+HOOKS = {'pre-commit': pre_commit, 'post-commit': post_commit}
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2 or sys.argv[1] not in HOOKS:
+        sys.exit('usage: switcher-version pre-commit | post-commit')
+    sys.exit(HOOKS[sys.argv[1]]())
