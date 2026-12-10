@@ -114,6 +114,15 @@ class SwitcherVersionHookTests(unittest.TestCase):
         self.assertIn(VERSION_FILE, result.stderr)
         self.assertIn(f'{CHANGELOG}#올리는-때와-번호', result.stderr)
 
+    def test_refuses_moving_service_code_out_of_the_switchers_without_raising_the_version(self):
+        """실행 코드를 전환기 폴더 밖으로 옮기면 서비스에서 그 코드가 빠지므로, 이름 바꾸기로 묶어 넘기지 않고 막는다."""
+        self.git('mv', 'claude/account-switcher/switcher.py', 'mac/switcher.py')
+
+        result = self.git('commit', '-m', 'move', check=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('claude/account-switcher/switcher.py', result.stderr)
+
     def test_commits_and_tags_service_code_with_a_raised_version_and_changelog_entry(self):
         """버전과 CHANGELOG 맨 위 항목을 함께 올리면 커밋되고, 그 커밋에 태그가 붙는다."""
         self.write_version('1.1.0')
