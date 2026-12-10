@@ -1099,6 +1099,10 @@ class SelfRestart:
         # Type only while the session's process holds its terminal's foreground: a switch helper, which the watcher
         # starts for a session that did not end a turn, and a plugin reload.
         self.require_foreground = False
+        # The look at a question (question()) the helper pressed Enter on, until a look finds anything else: Claude Code
+        # may draw the answer seconds late, and Enter on the question still shown then reaches what the answer brings up,
+        # such as a draft in the input box under the question (12-10 review).
+        self.entered = None
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -1990,18 +1994,21 @@ class SelfRestart:
 
     def answered_question(self, kinds):
         """True once the helper took the one choice the user's rules allow on a question of kinds, and on the question
-        that answer brought up, pressing Enter only on that choice once the screen draws the focus there; only a session
-        waiting on a dialog shows one. ChoiceMissing when a question does not offer that choice."""
+        that answer brought up, pressing Enter only on that choice once the screen draws the focus there and not again
+        while the screen still shows the question it took; only a session waiting on a dialog shows one. ChoiceMissing when a question does not offer that choice."""
         try:
             session = self.session()
         except (SessionEnded, SessionUnavailable):
             return False  # left to the check, which tells what that means for its wait
         if not session or session.get('waitingFor') != OPEN_DIALOG:
+            self.entered = None
             return False
         read = functools.partial(self.read_question, kinds)
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
             shown, answered = self.retry(read), False
-            while shown:
+            if shown != self.entered:
+                self.entered = None
+            while shown and shown != self.entered:
                 kind, focused, taken = shown
                 if taken is None:
                     raise ChoiceMissing(kind[2])
@@ -2013,10 +2020,8 @@ class SelfRestart:
                         return answered  # answered or drawn again meanwhile, or the key did not move the focus a choice
                     focused += step
                 self.terminal.press_enter(self.pane)
-                answered = True
-                shown = self.drawn(read, lambda look: look != (kind, taken, taken))
-                if shown == (kind, taken, taken):
-                    break  # not drawn yet: Enter again could take a choice the next question focuses
+                answered, self.entered = True, (kind, taken, taken)
+                shown = self.drawn(read, lambda look: look != self.entered)
             return answered
 
     def reported_tasks(self, session):

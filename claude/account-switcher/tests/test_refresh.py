@@ -515,6 +515,30 @@ class RedrawnLimitMenuRunner(LimitMenuRunner):
         return super().__call__(argv, **kwargs)
 
 
+class LateDrawingLimitMenuRunner(LimitMenuRunner):
+    """The usage-limit menu that Claude Code draws away, and whose dialog it unregisters, only late seconds after Enter took
+    「Stop and wait for limit to reset」: looks until then find the same menu with the same focus, and keys sent meanwhile
+    still reach the session (pressed)."""
+
+    def __init__(self, fixture, late):
+        super().__init__(fixture)
+        self.late, self.drawn_at = late, None
+
+    def __call__(self, argv, **kwargs):
+        if self.drawn_at is not None and self.fixture.clock() >= self.drawn_at:
+            self.drawn_at, self.screen_text = None, screen()
+            self.fixture.register('idle', self.fixture.started_at())
+        if self.drawn_at is not None and sends_key(argv):
+            self.pressed.append(argv[-1])
+            return Mock(returncode=0, stdout='OK\n')
+        if self.page is not None and sends_key(argv) and argv[-1] == 'enter':
+            menu, result = self.screen_text, super().__call__(argv, **kwargs)
+            self.drawn_at, self.screen_text = self.fixture.clock() + self.late, menu
+            self.fixture.register('waiting', self.fixture.started_at(), waitingFor='dialog open')
+            return result
+        return super().__call__(argv, **kwargs)
+
+
 class OtherDialogRunner(FakeRunner):
     """A session whose registration waits on a dialog other than the questions a helper answers, under the screen
     text; it records the keys sent by name (pressed), Enter among them."""
@@ -1520,6 +1544,17 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
 
         self.assertEqual((outcome, runner.chosen, runner.pressed), ('restart_refused:limit_options', [], ['up']))
+
+    def test_a_limit_menu_drawn_away_late_after_enter_gets_no_second_enter(self):
+        """Enter 뒤 Claude Code가 창을 7초 늦게 지우면 그사이의 다음 확인도 같은 창, 같은 초점을 읽는다. 그 화면에 Enter를 다시 누르면 창이 닫힌 뒤 입력창의 초안을 보낼 수 있어, 같은 화면에는 다시 누르지 않고 창이 사라진 뒤 다시 띄운다(12-10 리뷰 실험: 7초 지연에서 두 번째 Enter가 초안을 보냄)."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LateDrawingLimitMenuRunner(fixture, late=7)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
 
     def test_a_limit_menu_a_narrow_pane_wraps_still_takes_stop_and_wait(self):
         """좁은 창이 「Stop and wait for limit to reset」을 접어 그려도 첫 줄로 그 선택지를 찾는다."""
