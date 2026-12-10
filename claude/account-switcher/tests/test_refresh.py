@@ -38,14 +38,17 @@ def screen(prompt_line='❯', footer='  ⏵⏵ auto mode on (shift+tab to cycle)
     return '\n'.join(['⏺ 작업을 마쳤습니다.', '', RULE, prompt_line, RULE, '  work', footer])
 
 
-def limit_choices():
-    """Claude Code 2.1.325's usage-limit choices over a restarted session (2026-11-16 11:35)."""
-    return '\n'.join(['  (send a prompt then to continue)', '▔' * 40,
-                      '   What do you want to do?', '',
-                      '   ❯ 1. Stop and wait for limit to reset',
-                      '     2. Wait here, then continue automatically at 1:50pm',
-                      '     3. Switch to usage credits', '     4. Upgrade your plan', '',
-                      '   Enter to confirm · Esc to cancel'])
+STOP_AND_WAIT = 'Stop and wait for limit to reset'
+LIMIT_CHOICES = (STOP_AND_WAIT, 'Wait here, then continue automatically at Dec 13 at 8pm', 'Switch to usage credits')
+
+
+def limit_menu(choices=LIMIT_CHOICES, focus=0):
+    """What Claude Code 2.1.341 asks at a usage limit, its registration waiting on the dialog (2026-12-10 15:00: three
+    sessions, two of them waiting for background agents one of which hit the limit)."""
+    lines = ["  ⎿  You've hit your weekly limit · resets Dec 13 at 8pm (Asia/Seoul)", '▔' * 40,
+             '  What do you want to do?', '']
+    lines += [('  ❯ ' if i == focus else '    ') + f'{i + 1}. {choice}' for i, choice in enumerate(choices)]
+    return '\n'.join([*lines, '', '  enter to confirm · esc to cancel'])
 
 
 def stop_tasks_question(*items):
@@ -128,7 +131,9 @@ def owner_refused(uuid='e0', text='This session belongs to another account, so n
 STARTED_AS, LOGGED_IN_AS = 'alice@example.com', 'bob@example.com'
 DONT_ASK_AGAIN_CHOICE = f"Continue, and don't ask again for {STARTED_AS} → {LOGGED_IN_AS}"
 OWNER_CHOICES = ('Exit Claude Code', 'Change login', f'Copy to {LOGGED_IN_AS} and continue', DONT_ASK_AGAIN_CHOICE)
-DOWN = '\x1b[B'
+CONFIRM_CHOICES = ('Continue', 'Go Back')
+# cmux send-key presses on the owner question (focus on its first choice) and then its confirmation (focus on Go Back).
+OWNER_KEYS = ['down', 'down', 'down', 'enter', 'up', 'enter']
 
 
 def owner_question(choices=OWNER_CHOICES, focus=0):
@@ -142,6 +147,17 @@ def owner_question(choices=OWNER_CHOICES, focus=0):
              f'  Logged in as  {LOGGED_IN_AS}', '']
     lines += [('  ❯ ' if i == focus else '    ') + choice for i, choice in enumerate(choices)]
     return '\n'.join([*lines, '', '', '  enter to confirm · esc to exit'])
+
+
+def owner_confirmation(choices=CONFIRM_CHOICES, focus=1):
+    """What Claude Code 2.1.341 asks after 「Continue, and don't ask again」, focused on 「Go Back」 (2026-12-10, a session
+    answered by hand)."""
+    lines = ['▔' * 40,
+             '  Continuing this conversation in a new account shares its history, including the files that',
+             "  Claude read, with that account. You won't be asked again about sessions started as",
+             f"  {STARTED_AS} while you're logged in as {LOGGED_IN_AS}.", '']
+    lines += [('  ❯ ' if i == focus else '    ') + choice for i, choice in enumerate(choices)]
+    return '\n'.join([*lines, '', '  enter to confirm · esc to cancel'])
 
 
 def stored_login(access_token):
@@ -281,12 +297,11 @@ def typed_keys(argv):
 class FakeRunner:
     """Answers ps and cmux like the real tools and records typed text. Keys typed into the input box show
     there, and Enter or a paste with its submit key sends the box (sent) past the prompt hook, which may block it
-    (blocked); `/restart` re-registers the session with a new startedAt, as Claude Code's exec restart does, and can
-    bring up the usage-limit choices."""
+    (blocked); `/restart` re-registers the session with a new startedAt, as Claude Code's exec restart does."""
 
-    def __init__(self, fixture, children='', restarts=True, ps_timeouts=0, choices=False):
+    def __init__(self, fixture, children='', restarts=True, ps_timeouts=0):
         self.fixture, self.children, self.restarts = fixture, children, restarts
-        self.ps_timeouts, self.choices = ps_timeouts, choices
+        self.ps_timeouts = ps_timeouts
         self.screen_text = screen()
         self.typed, self.sent, self.blocked = [], [], []
 
@@ -328,8 +343,6 @@ class FakeRunner:
         """What Claude Code does with text sent from its input box."""
         if text == '/restart' and self.restarts:
             self.fixture.register('idle', self.fixture.clock() + 1)
-            if self.choices:
-                self.screen_text = limit_choices()
 
 
 class RefusingRunner(FakeRunner):
@@ -389,40 +402,68 @@ class TaskStoppingRunner(RefusingRunner):
         super().entered(text)
 
 
-class OwnerQuestionRunner(FakeRunner):
-    """Claude Code 2.1.341 asking which account a session goes on with, its registration waiting on the dialog: the
-    down arrow moves the focus, Enter takes the focused choice (chosen), and 「Continue, and don't ask again」 leaves the
-    session idle with an empty input box. at_restart asks only once `/restart` started the process again."""
+class QuestionRunner(FakeRunner):
+    """Claude Code asking questions in turn over a session, its registration waiting on the dialog: cmux's down and up
+    keys move the focus a line (keys), Enter takes the focused choice (chosen), and keys typed as text move nothing.
+    pages are (draw(choices, focus), choices, first focus, the choice that leads on): that choice shows the next page,
+    on the last page leaving the session idle with an empty input box. at_restart asks only once `/restart` started the
+    process again."""
 
-    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
+    def __init__(self, fixture, pages, at_restart=False):
         super().__init__(fixture)
-        self.choices, self.at_restart, self.focus, self.chosen, self.asking = choices, at_restart, 0, [], False
+        self.pages, self.at_restart, self.page, self.focus, self.chosen, self.keys = pages, at_restart, None, 0, [], []
         if not at_restart:
             self.ask()
 
-    def ask(self):
-        self.asking = True
+    def ask(self, page=0):
+        self.page, self.focus = page, self.pages[page][2]
         self.fixture.register('waiting', self.fixture.started_at(), waitingFor='dialog open')
-        self.screen_text = owner_question(self.choices, self.focus)
+        self.draw()
+
+    def draw(self):
+        draw, choices = self.pages[self.page][:2]
+        self.screen_text = draw(choices, self.focus)
 
     def __call__(self, argv, **kwargs):
-        if self.asking and before_enter(argv):
-            self.chosen.append(self.choices[self.focus])
-            if self.choices[self.focus] == DONT_ASK_AGAIN_CHOICE:
-                self.asking = False
+        if self.page is None or argv[1:2] != ['send-key']:
+            return super().__call__(argv, **kwargs)
+        key, (_, choices, _, leads_on) = argv[-1], self.pages[self.page]
+        self.keys.append(key)
+        if key in ('down', 'up'):
+            self.focus = max(0, min(len(choices) - 1, self.focus + (1 if key == 'down' else -1)))
+            self.draw()
+        elif key == 'enter':
+            self.chosen.append(choices[self.focus])
+            if choices[self.focus] != leads_on:
+                self.page = None
+            elif self.page + 1 < len(self.pages):
+                self.ask(self.page + 1)
+            else:
+                self.page = None
                 self.fixture.register('idle', self.fixture.started_at())
                 self.screen_text = screen()
-            return Mock(returncode=0, stdout='OK\n')
-        result = super().__call__(argv, **kwargs)
-        if self.asking and typed_keys(argv) == DOWN:
-            self.focus = min(len(self.choices) - 1, self.focus + 1)
-            self.screen_text = owner_question(self.choices, self.focus)
-        return result
+        return Mock(returncode=0, stdout='OK\n')
 
     def entered(self, text):
         super().entered(text)
         if text == '/restart' and self.at_restart:
             self.ask()
+
+
+class OwnerQuestionRunner(QuestionRunner):
+    """Claude Code 2.1.341 asking which account a session goes on with, and after 「Continue, and don't ask again」
+    whether to share the conversation with that account."""
+
+    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
+        super().__init__(fixture, [(owner_question, choices, 0, DONT_ASK_AGAIN_CHOICE),
+                                   (owner_confirmation, CONFIRM_CHOICES, 1, 'Continue')], at_restart)
+
+
+class LimitMenuRunner(QuestionRunner):
+    """Claude Code 2.1.341 asking what to do at a usage limit, focused on focus."""
+
+    def __init__(self, fixture, choices=LIMIT_CHOICES, focus=0, at_restart=False):
+        super().__init__(fixture, [(limit_menu, choices, focus, STOP_AND_WAIT)], at_restart)
 
 
 class FakeTerminal:
@@ -1028,8 +1069,9 @@ class SelfRestartTests(unittest.TestCase):
 
         outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.chosen, runner.typed),
-                         ('restarted_and_continued', [DONT_ASK_AGAIN_CHOICE], ['/restart', DOWN, DOWN, DOWN, CONTINUE_PROMPT]))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('restarted_and_continued', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS,
+                          ['/restart', CONTINUE_PROMPT]))
 
     def test_a_restarted_session_whose_question_offers_no_dont_ask_again_is_left_to_the_user(self):
         """창에 「Continue, and don't ask again」이 없으면 다른 선택지를 고르지 않고 이유를 결과와 진행 기록에 남기며, 1분 점검도 그 세션에 도우미를 다시 띄우지 않는다."""
@@ -1039,7 +1081,8 @@ class SelfRestartTests(unittest.TestCase):
 
         outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.chosen, runner.typed), ('restart_refused:session_owner', [], ['/restart']))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('restart_refused:session_owner', [], [], ['/restart']))
         self.assertEqual(found_by_sweep(fixture), [])
 
     def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
@@ -1361,16 +1404,53 @@ class SelfRestartTests(unittest.TestCase):
         # then
         self.assertEqual(runner.typed, ['/restart', CONTINUE_PROMPT])
 
-    def test_limit_choices_over_the_restarted_session_remain_with_the_user(self):
-        """다시 뜬 세션의 입력창을 한도 선택창이 가리면 선택창은 사용자에게 두고 이어하기를 넣지 않는다."""
+    def test_a_session_left_at_the_limit_menu_takes_stop_and_wait_and_is_restarted_and_continued(self):
+        """12-10 15:00 전환 뒤 세 세션이 2.1.341 한도 선택창에 멈춰 다시 뜨지 않았다. 재시작을 기다리는 도우미는 그 창에서 「Stop and wait for limit to reset」만 골라 닫고, 다시 띄운 뒤 이어하기 지시를 넣는다."""
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), limit_error())
-        runner = FakeRunner(fixture, choices=True)
+        runner = LimitMenuRunner(fixture)
 
         outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.typed), ('restarted_continuation_deferred', ['/restart']))
-        self.assertEqual(runner.screen_text, limit_choices())
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
+
+    def test_the_limit_menu_over_the_restarted_session_moves_up_to_stop_and_wait_and_then_continues(self):
+        """다시 뜬 세션을 한도 선택창이 가리고 초점이 다른 선택지에 있으면 cmux의 위 키로 한 줄씩 옮겨 「Stop and wait for limit to reset」에서만 Enter를 누르고 이어하기 지시를 넣는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LimitMenuRunner(fixture, focus=2, at_restart=True)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('restarted_and_continued', [STOP_AND_WAIT], ['up', 'up', 'enter'], ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_limit_menu_without_stop_and_wait_is_left_to_the_user_and_logged_once(self):
+        """한도 선택창에 「Stop and wait for limit to reset」이 없으면(사용 크레딧, 자동 이어 가기만 있음) 아무 키도 넣지 않고 이유를 결과에 남기며, 1분 점검도 그 세션에 도우미를 다시 띄우지 않는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
+        runner = LimitMenuRunner(fixture, choices=LIMIT_CHOICES[1:])
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed), ('restart_refused:limit_options', [], [], []))
+        self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_the_limit_menu_stays_with_the_user_until_a_switch_comes(self):
+        """전환보다 먼저 한도에 멈춰 선택창이 뜬 세션은 전환을 기다리는 동안 선택창을 사용자에게 두고, 전환이 온 뒤에야 「Stop and wait for limit to reset」을 골라 다시 띄운다."""
+        fixture = self.fixture(status='waiting', started_at=SWITCHED_AT + 30)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LimitMenuRunner(fixture)
+        next_switch = fixture.clock() + 9 * 60
+        keys_before_the_switch = []
+        fixture.clock.at(next_switch - 1, lambda: keys_before_the_switch.extend(runner.keys))
+        fixture.clock.at(next_switch, lambda: record_switch(fixture.state, next_switch))
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((keys_before_the_switch, outcome, runner.keys, runner.typed),
+                         ([], 'restarted_and_continued', ['enter'], ['/restart', CONTINUE_PROMPT]))
 
     def test_session_stopped_at_a_limit_before_the_switch_waits_for_it(self):
         """다음 전환보다 먼저 한도에 멈춘 세션은 전환기가 다음 조회(최대 9분 뒤)에서 계정을 바꿀 때까지 기다렸다가 다시 띄우고 이어서 넣는다."""
@@ -2091,7 +2171,8 @@ class ResumeTests(unittest.TestCase):
         outcome = fixture.restart(runner).resume()
 
         self.assertEqual(found, [(SESSION, SURFACE, 101, '--resume')])
-        self.assertEqual((outcome, runner.chosen, runner.typed), ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
 
     def test_a_question_without_dont_ask_again_is_left_to_the_user_and_logged_once(self):
         """「Continue, and don't ask again」이 없는 창(Claude Code가 그 선택을 기억할 수 없을 때)에서는 아무것도 고르지 않고 이유를 결과에 남기며, 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""
@@ -2100,7 +2181,7 @@ class ResumeTests(unittest.TestCase):
 
         outcome = fixture.restart(runner).resume()
 
-        self.assertEqual((outcome, runner.chosen, runner.typed), ('resume_skipped:session_owner', [], []))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed), ('resume_skipped:session_owner', [], [], []))
         self.assertEqual(found_by_sweep(fixture), [])
 
     def test_a_turn_whose_login_the_keychain_refused_to_save_is_continued_once_it_can_save(self):
@@ -2442,12 +2523,43 @@ class ParkingTests(unittest.TestCase):
         record = self.park(helper, helper.resume)
         runner.ask()
         due = self.take_up(fixture, runner, record).parked_due(record)
-        keys_from_the_watcher = list(runner.typed)
+        keys_from_the_watcher = runner.typed + runner.keys
         outcome = self.take_up(fixture, runner, record).resume()
 
         self.assertEqual((record['site'], due, keys_from_the_watcher), ('resume', True, []))
-        self.assertEqual((outcome, runner.chosen, runner.typed),
-                         ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
+
+    def test_the_watcher_wakes_a_restart_wait_for_the_limit_menu_and_leaves_the_answer_to_the_helper(self):
+        """재시작을 맡긴 기다림 중에 한도 선택창이 뜨면 감시는 키를 넣지 않고 도우미를 깨우고, 깨운 도우미가 「Stop and wait for limit to reset」을 고른 뒤 `/restart`를 넣는다."""
+        fixture = SessionFixture(self.tmp.name, status='busy')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'))
+        runner = LimitMenuRunner(fixture, at_restart=True)
+        helper = fixture.restart(runner)
+
+        record = self.park(helper, helper.run)
+        runner.ask()
+        due = self.take_up(fixture, runner, record).parked_due(record)
+        keys_from_the_watcher = runner.typed + runner.keys
+        outcome = self.take_up(fixture, runner, record).run()
+
+        self.assertEqual((record['site'], due, keys_from_the_watcher), ('ready', True, []))
+        self.assertEqual((outcome, runner.chosen, runner.keys, runner.typed),
+                         ('restarted', [STOP_AND_WAIT], ['enter'], ['/restart']))
+
+    def test_the_watcher_leaves_a_wait_for_the_switch_parked_under_the_limit_menu(self):
+        """전환을 기다리며 맡긴 기다림은 한도 선택창이 떠도 깨우지 않는다. 전환 전의 선택창은 사용자에게 둔다."""
+        fixture = SessionFixture(self.tmp.name, status='waiting', started_at=SWITCHED_AT + 30)
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LimitMenuRunner(fixture)
+        helper = fixture.restart(runner)
+
+        record = self.park(helper, helper.run)
+        due = self.take_up(fixture, runner, record).parked_due(record)
+
+        self.assertEqual((record['site'], due, runner.keys), ('switch', False, []))
 
     def test_a_wait_the_watcher_cannot_take_goes_on_here_until_it_can(self):
         """감시가 맡긴 기다림을 받지 못하는 동안(옛 감시이거나 감시가 없다) 도우미는 PARK_SECONDS를 넘겨도 스스로 30초마다 보며 기다리고, 받을 수 있게 된 뒤 다음 확인을 마치고 같은 기한으로 맡긴다(12-01 2회차 리뷰 W5)."""

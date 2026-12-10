@@ -36,6 +36,12 @@ if TYPE_CHECKING:
             command typed before once the input box shows it. TerminalUnavailable when the terminal refused
             the key; another OSError when it may have taken it unconfirmed."""
 
+        def press_key(self, pane: str, key: str) -> None:
+            """Press one named key ('down', 'up', 'enter') as a key event: in Claude Code 2.1.341's account question
+            cmux's down and up moved the focus a line each and were not read as Esc (2026-12-10, by hand).
+            TerminalUnavailable when the terminal refused the key; another OSError when it may have taken it
+            unconfirmed."""
+
         def type_keys(self, pane: str, keys: str) -> bool:
             """Send keys as typed, control characters included and without bracketed paste, in one
             request: a shell's line editor reads them, and Claude Code's input box takes a slash command

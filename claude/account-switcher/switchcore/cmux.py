@@ -43,7 +43,10 @@ class CmuxTerminal:
             raise OSError('cmux accepted the paste without confirming submission')
 
     def press_enter(self, pane):
-        self._send('send-key', '--surface', pane, 'enter')
+        self.press_key(pane, 'enter')
+
+    def press_key(self, pane, key):
+        self._send('send-key', '--surface', pane, key)
 
     def type_keys(self, pane, keys):
         # 0.64.22 answers {"queued": true} when it holds the keys for a surface whose terminal has not started

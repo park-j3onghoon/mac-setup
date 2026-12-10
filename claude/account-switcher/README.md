@@ -430,13 +430,29 @@ account, so nothing was sent.」 항목으로 끝난다(StopFailure의 `error`�
 세션은 빈 입력창이 아니라 그때 재시작되지 않았다. 10:00에 사용자가 답하자 그 답이 이렇게 끝났고, 도우미가
 `/restart`로 다시 띄운 2.1.341 프로세스는 시작하자마자 이 창을 띄우고 멈췄다. 같은 전환 때 빈 입력창이던 세션
 4개는 03:02에 재시작됐고 그중 3개는 개인 계정으로 시작한 세션이었다. 도우미는 등록 파일이 이 창을 기다릴 때 화면을
-읽어 「Continue, and don't ask again for <시작 계정> → <로그인 계정>」으로 아래 화살표를 한 줄씩 옮기고, 옮겨진
-것을 화면에서 확인한 뒤 그 선택지에서만 Enter를 누른다(2026-12-10 사용자 결정). 그 뒤 Claude Code는 같은 방향의
+읽어 「Continue, and don't ask again for <시작 계정> → <로그인 계정>」으로 초점을 한 줄씩 옮기고, 옮겨진
+것을 화면에서 확인한 뒤 그 선택지에서만 Enter를 누른다(2026-12-10 사용자 결정). 2.1.341은 그 뒤 「Continuing this
+conversation in a new account shares its history …」로 한 번 더 묻고 초점을 「Go Back」에 둔다. 도우미는 같은 잠금
+안에서 위로 한 줄 옮겨 「Continue」에서 Enter를 누른다. 이것도 같은 결정의 일부다. 그 뒤 Claude Code는 같은 방향의
 계정 이동을 다시 묻지 않는다. 고르는 것은 재시작과 이어하기 도우미뿐이다. 기다림을 맡은 감시는 키를 넣지 않고 그
-창이 뜬 세션의 도우미를 깨운다. 다른 선택지(Exit, Change login, Copy)는 고르지 않는다. 그 선택지가 없는 창에는
+창이 뜬 세션의 도우미를 깨운다. 다른 선택지(Exit, Change login, Copy, Go Back)는 고르지 않는다. 그 선택지가 없는 창에는
 아무 키도 넣지 않고 결과를 `resume_skipped:session_owner`(이어하기 도우미)나 `restart_refused:session_owner`(재시작
 도우미)로 남긴 뒤 같은 멈춤에 도우미를 다시 띄우지 않는다. 창을 고른 뒤에는 위의 이어하기 문구나 재시작 뒤
 이어하기 지시를 빈 입력창에 넣는다.
+
+한도에 닿은 세션은 2.1.337~2.1.341에서 한도 선택창(「What do you want to do?」, 등록 파일의 `waitingFor`가
+`dialog open`)을 띄운다. 2026-12-10 15:00:03 개인 계정으로 바꾼 뒤 세 세션이 이 창에 멈춰 다시 뜨지 않았다. 두
+세션은 백그라운드 에이전트를 기다리다 그 에이전트가 한도에 걸려 이 창이 떴다. 15:09에 「1. Stop and wait for limit
+to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 모두 다시 띄우고 이어 갔다. 재시작과 이어하기
+도우미는 이 창에서 「Stop and wait for limit to reset」만 고르고, 사용 크레딧(「Switch to usage credits」), 업그레이드,
+「Wait here, then continue automatically」는 고르지 않는다(2026-12-10 사용자 규칙, 월 구독만 쓴다). 이어 가기는
+도우미가 맡는다. 전환을 기다리는 동안에는 이 창을 사용자에게 두고, 전환 뒤 재시작이나 이어하기를 기다릴 때만 고른다.
+감시도 그때만 도우미를 깨운다. 그 선택지가 없는 창에는 아무 키도 넣지 않고 `restart_refused:limit_options`나
+`resume_skipped:limit_options`를 남긴다. 같은 제목의 다른 창(체험 종료 등)도 그 선택지가 없어 이렇게 끝난다.
+
+두 창 모두 초점은 cmux `send-key`의 키 이름(`down`, `up`, `enter`)으로 한 키씩 옮긴다. 2026-12-10에 계정 창에서
+손으로 확인한 방법이다(키마다 초점이 한 줄씩 옮겨졌고 Esc로 읽히지 않았다). 1.1.0~1.2.1이 보내던 화살표의 escape
+문자열(`\x1b[B`)이 이 창에서 통하는지는 확인하지 않았다.
 
 이 창이 처음부터 뜨지 않게 전환기는 두 계정 사이에서 `~/.claude.json`의 `oauthAccount`를 바꿀 때(교체와
 중단된 교체 복구) 같은 쓰기에서 `approvedAccountMoves`에 두 방향의 이동을 미리 기록한다(2026-12-10 사용자 결정).
@@ -657,7 +673,7 @@ Claude Code 2.1.333이 자기 재시작에서 지키는 옵션을 따르되 다�
   보이는 「Original prompt」에 남는다. Claude Code 2.1.335~2.1.337은 명령으로 실행되는 `/restart`와 `/exit`에는 이
   훅을 돌리지 않는다. 훅이 없거나 1초 넘게 늦게 돌면 섞인 글이 모델에 갈 수 있어서 이어하기 지시 끝에
   「직전 프롬프트가 부족하거나 이상하면 질문하고 이어서 해」를 붙인다. 다시 뜬 세션을 한도 선택창이
-  가리면 선택창은 사용자에게 두고 이어하기 지시를 넣지 않는다. cmux CLI는 도우미 환경의
+  가리면 위의 한도 선택창 규칙대로 고른 뒤 이어하기 지시를 넣는다. cmux CLI는 도우미 환경의
   `CMUX_BUNDLED_CLI_PATH`를 먼저 쓴다. cmux 0.64.22가 자기 터미널에 넣는 앱 안 CLI 경로라
   `/Applications` 밖에 둔 앱도 찾는다. 느리거나 거부된 ps나 cmux 호출 하나는 30초 동안 다시 시도한다.
   2026-11-30 12:21 전환에서 화면 읽기 한 번에 포기한 도우미의 세션은 옛 계정에 2.6시간 남았다.
@@ -740,7 +756,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없음). 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |
@@ -794,7 +810,7 @@ python3 -m unittest discover -s tests -v
 중복 사용률 조회 제거와 토큰 변경 시 재검증, 교체 시각 기록과 턴 끝 재시작
 (작업 중·백그라운드 셸·서브에이전트·입력 중 글이 있으면 넣지 않음, 이름 붙은 세션의
 입력창 테두리, 한도 오류 뒤 이어서 입력과 작업 알림 무시, 교체보다 먼저 온 한도의
-교체 대기·`no_switch`, 한도 멈춤 세션의 백그라운드 작업 10분 대기와 그 뒤 작업 정지, 한도 선택창은 사용자에게 둠,
+교체 대기·`no_switch`, 한도 멈춤 세션의 백그라운드 작업 10분 대기와 그 뒤 작업 정지, 2026-12-10부터는 한도 선택창의 「Stop and wait」 선택,
 이름과 상관없이(셸로 감싼 설정 포함) stdio MCP 서버 자식 제외, `finished` 표시와 프로세스 시작 시각으로 본 하위
 에이전트, 정리 답 뒤 한도 안내, 입력창 아래 한도 안내, 대기 기록을 이어받은 한도 멈춤 세션의 작업
 정지, 모드 뒤 상태 항목, `<defunct>` 자식, `/restart` 거부 뒤 `/exit`와 `--resume`, 다른 프로세스

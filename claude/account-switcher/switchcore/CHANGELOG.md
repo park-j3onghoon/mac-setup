@@ -22,6 +22,12 @@
 
 ## 기록
 
+### 1.3.0 (2026-12-10)
+
+- Claude 전환기: 재시작과 이어하기 도우미가 한도 선택창(「What do you want to do?」)에서 「Stop and wait for limit to reset」만 골라 닫고 재시작과 이어하기를 이어 간다. 사용 크레딧, 업그레이드, 「Wait here, then continue automatically」는 고르지 않고, 그 선택지가 없으면 `restart_refused:limit_options`나 `resume_skipped:limit_options`를 남긴다. 전환을 기다리는 동안에는 창을 사용자에게 둔다. 다시 뜬 세션을 가린 한도 선택창을 사용자에게 두던 동작은 이것으로 바뀐다.
+- Claude 전환기: 계정 창에서 「Continue, and don't ask again」을 고른 뒤 뜨는 확인 창에서 「Continue」를 고른다.
+- 공용: 터미널에 이름 붙은 키 하나를 누르는 `press_key`를 더하고, 도우미는 창의 초점을 화살표 escape 문자열 대신 cmux `send-key`의 `down`과 `up`으로 옮긴다.
+
 ### 1.2.1 (2026-12-10)
 
 - Claude 전환기: 실패한 교체를 되돌릴 때는 계정 이동을 기록하지 않는다. 1.2.0은 이때 시작 계정과 로그인 계정이 같은 쓸모없는 기록을 남겼다.
