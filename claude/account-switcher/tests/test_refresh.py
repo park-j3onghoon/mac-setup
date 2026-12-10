@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
@@ -42,10 +43,16 @@ STOP_AND_WAIT = 'Stop and wait for limit to reset'
 LIMIT_CHOICES = (STOP_AND_WAIT, 'Wait here, then continue automatically at Dec 13 at 8pm', 'Switch to usage credits')
 
 
-def choice_lines(choices, focus, numbered=False):
-    """A Claude Code question's choices, the focused one marked with ❯."""
-    return [('  ❯ ' if i == focus else '    ') + (f'{i + 1}. ' if numbered else '') + choice
-            for i, choice in enumerate(choices)]
+def choice_lines(choices, focus, numbered=False, width=None):
+    """A Claude Code question's choices, the focused one marked with ❯. width wraps each choice at a word end onto
+    lines two columns further in, as a pane that narrow does (2.1.337 draws a choice's later lines in a box with
+    paddingLeft 2)."""
+    lines = []
+    for i, choice in enumerate(choices):
+        first, *rest = textwrap.wrap(choice, width) if width else [choice]
+        lines += [('  ❯ ' if i == focus else '    ') + (f'{i + 1}. ' if numbered else '') + first,
+                  *('      ' + part for part in rest)]
+    return lines
 
 
 def limit_menu(choices=LIMIT_CHOICES, focus=0):
@@ -142,16 +149,17 @@ CONFIRM_CHOICES = ('Continue', 'Go Back')
 OWNER_KEYS = ['down', 'down', 'down', 'enter', 'up', 'enter']
 
 
-def owner_question(choices=OWNER_CHOICES, focus=0):
+def owner_question(choices=OWNER_CHOICES, focus=0, width=None):
     """What Claude Code 2.1.341 shows over a session that started as another account than the stored login, as the
     process the helper's `/restart` started opened it (2026-12-10 10:00:52), under the notice of the turn it kept
-    from sending."""
+    from sending. width wraps each choice at a word end onto lines two columns further in, as a pane that narrow
+    does (2.1.337 draws a choice's later lines in a box with paddingLeft 2)."""
     lines = ['⏺ This session belongs to another account, so nothing was sent. Send a message to',
              '  choose which account to use.', '', '❯ /restart',
              '  ⎿  Successfully updated from 2.1.340 to version 2.1.341', '▔' * 40,
              '  This session belongs to another account', '', f'  Started as    {STARTED_AS}',
              f'  Logged in as  {LOGGED_IN_AS}', '']
-    lines += choice_lines(choices, focus)
+    lines += choice_lines(choices, focus, width=width)
     return '\n'.join([*lines, '', '', '  enter to confirm · esc to exit'])
 
 
@@ -164,6 +172,13 @@ def owner_confirmation(choices=CONFIRM_CHOICES, focus=1):
              f"  {STARTED_AS} while you're logged in as {LOGGED_IN_AS}.", '']
     lines += choice_lines(choices, focus)
     return '\n'.join([*lines, '', '  enter to confirm · esc to cancel'])
+
+
+def question_above_another_dialog(printed):
+    """A screen whose output above shows a copy of a question (its screen printed, without the hint under it) while
+    another dialog waits below it for Enter."""
+    return '\n'.join([printed.rsplit('\n', 1)[0], '▔' * 40, '  Session paused', '',
+                      '  ❯ 1. Keep going on usage credits', '    2. Switch models', '', '  Enter to confirm · Esc to cancel'])
 
 
 def stored_login(access_token):
@@ -456,10 +471,12 @@ class QuestionRunner(FakeRunner):
 
 class OwnerQuestionRunner(QuestionRunner):
     """Claude Code 2.1.341 asking which account a session goes on with, and after 「Continue, and don't ask again」
-    whether to share the conversation with that account."""
+    whether to share the conversation with that account; width wraps the first question's choices as a pane that
+    narrow does."""
 
-    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
-        super().__init__(fixture, [(owner_question, choices, 0, DONT_ASK_AGAIN_CHOICE),
+    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False, width=None):
+        super().__init__(fixture, [(lambda shown, focus: owner_question(shown, focus, width), choices, 0,
+                                    DONT_ASK_AGAIN_CHOICE),
                                    (owner_confirmation, CONFIRM_CHOICES, 1, 'Continue')], at_restart)
 
 
@@ -468,6 +485,22 @@ class LimitMenuRunner(QuestionRunner):
 
     def __init__(self, fixture, choices=LIMIT_CHOICES, focus=0, at_restart=False):
         super().__init__(fixture, [(limit_menu, choices, focus, STOP_AND_WAIT)], at_restart)
+
+
+class OtherDialogRunner(FakeRunner):
+    """A session whose registration waits on a dialog other than the questions a helper answers, under the screen
+    text; it records the keys sent by name (pressed), Enter among them."""
+
+    def __init__(self, fixture, text):
+        super().__init__(fixture)
+        self.screen_text, self.pressed = text, []
+        fixture.register('waiting', fixture.started_at(), waitingFor='dialog open')
+
+    def __call__(self, argv, **kwargs):
+        if sends_key(argv):
+            self.pressed.append(argv[-1])
+            return Mock(returncode=0, stdout='OK\n')
+        return super().__call__(argv, **kwargs)
 
 
 class FakeTerminal:
@@ -2177,6 +2210,33 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(found, [(SESSION, SURFACE, 101, '--resume')])
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
+
+    def test_a_question_a_narrow_pane_wraps_still_takes_dont_ask_again(self):
+        """좁은 창이 선택지를 단어 끝에서 접어(「… don't ask again for」 뒤, 그 앞) 그리면 접힌 줄을 앞 선택지의 이어진 글자로 읽어 「Continue, and don't ask again」을 찾고, 창 폭이 바뀌어도 몇 번째 선택지인지는 같다."""
+        for width in (30, 40):
+            with self.subTest(width=width):
+                fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+                runner = OwnerQuestionRunner(fixture, width=width)
+
+                outcome = fixture.restart(runner).resume()
+
+                self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                                 ('resumed', [DONT_ASK_AGAIN_CHOICE, 'Continue'], OWNER_KEYS, [RESUME_PROMPT]))
+                self.assertEqual(refresh.question(owner_question(focus=3, width=width))[1:], (3, 3))
+
+    def test_a_copy_of_the_question_printed_above_another_dialog_gets_no_keys(self):
+        """세션 출력에 도우미가 고르는 창(계정 창, 그 뒤 확인 창, 한도 선택창)의 글자가 찍혀 있고 그 아래에서 다른 창이 Enter를 기다리면, 도우미는 그 출력을 그 창으로 읽지 않아 다른 창에 화살표도 Enter도 넣지 않는다."""
+        printed = {'owner': lambda focus: owner_question(focus=focus),
+                   'confirmation': lambda focus: owner_confirmation(focus=focus),
+                   'limit': lambda focus: limit_menu(focus=focus)}
+        for (name, draw), focus in ((item, focus) for item in printed.items() for focus in (0, 1, None)):
+            with self.subTest(question=name, focus=focus):
+                fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+                runner = OtherDialogRunner(fixture, question_above_another_dialog(draw(focus)))
+
+                fixture.restart(runner).resume()
+
+                self.assertEqual((runner.typed, runner.pressed), ([], []))
 
     def test_a_question_without_dont_ask_again_is_left_to_the_user_and_logged_once(self):
         """「Continue, and don't ask again」이 없는 창(Claude Code가 그 선택을 기억할 수 없을 때)에서는 아무것도 고르지 않고 이유를 결과에 남기며, 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""

@@ -84,16 +84,22 @@ OWNER_REFUSED = 'stored_login_refused'
 OWNER_TEXT = 'This session belongs to another account'
 OPEN_DIALOG = 'dialog open'
 # The user's rule (2026-12-10): take only this choice, after which Claude Code asks no more for the same move of
-# accounts; with the account names after it, so the choice is found by its start. 2.1.341 then asks once more whether
-# the conversation may go to that account, focused on 「Go Back」: its 「Continue」 is part of the same rule.
-DONT_ASK_AGAIN = "Continue, and don't ask again for "
+# accounts. The account names follow 「… for」 and a narrow pane wraps the line before them, so the choice is found
+# by this start. 2.1.341 then asks once more whether the conversation may go to that account, focused on 「Go Back」:
+# its 「Continue」 is part of the same rule.
+DONT_ASK_AGAIN = "Continue, and don't ask again"
 OWNER_CONFIRM_TEXT = 'Continuing this conversation in a new account'
 # The questions a helper answers: (title, start of the one choice it takes, the question's name in an outcome when the
-# choice is missing). Claude Code 2.1.337~2.1.341 asks the last one at a usage limit (`rate_limit_options_menu`), its
-# registration waiting on a dialog; the user's rule (2026-12-10): take only 「Stop and wait for limit to reset」, never
-# usage credits, an upgrade or 「Wait here, then continue automatically」 (README의 한도 선택창 문단).
-OWNER_QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner'), (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner'))
-QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait for limit to reset', 'limit_options'))
+# choice is missing, the starts of all its choices). Claude Code 2.1.337~2.1.341 asks the last one at a usage limit
+# (`rate_limit_options_menu`), its registration waiting on a dialog; the user's rule (2026-12-10): take only 「Stop and
+# wait for limit to reset」, never usage credits, an upgrade or 「Wait here, then continue automatically」 (README의 한도
+# 선택창 문단). A narrow pane wraps a choice onto lines under it, so each choice is found by its start.
+OWNER_QUESTIONS = ((OWNER_TEXT, DONT_ASK_AGAIN, 'session_owner',
+                    ('Exit Claude Code', 'Change login', 'Copy to ', DONT_ASK_AGAIN)),
+                   (OWNER_CONFIRM_TEXT, 'Continue', 'session_owner', ('Continue', 'Go Back')))
+QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', 'Stop and wait for limit to reset', 'limit_options',
+                                ('Stop and wait for limit to reset', 'Wait here', 'Switch to usage credits',
+                                 'Upgrade your plan')))
 # The focus mark and the number in front of a choice (「❯ 1. Stop and wait for limit to reset」).
 CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
@@ -359,9 +365,12 @@ def lists_scheduled_task(screen):
 
 
 def question(screen):
-    """(question from QUESTIONS, focused line, line of the choice to take) of the question that ends the screen, the
-    last None when the question does not offer that choice; None while none shows. The title drawn last tells the
-    question, and lines above it (a prompt the user sent, an earlier question) are not its choices."""
+    """(question from QUESTIONS, focused choice, choice to take) of the question that ends the screen, counted among
+    its choices, the last None when the question does not offer that choice; None while none shows. The title drawn
+    last tells the question, and lines above it (a prompt the user sent, an earlier question) are not its choices. The
+    one focus line under the title is one of its choices, each found by its start among the lines a narrow pane wrapped
+    it onto: a copy of a question in the output above another dialog, whose own focus line is no choice, is not it
+    (12-10 review)."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
     if not (lines and lines[-1].lower().startswith('enter to confirm')):
         return None
@@ -370,9 +379,13 @@ def question(screen):
         return None
     start, kind = titles[-1]
     body = lines[start + 1:-1]
-    focused = next((i for i, line in enumerate(body) if line.startswith('❯')), None)
-    taken = next((i for i, line in enumerate(body) if CHOICE_MARKS.sub('', line, count=1).startswith(kind[1])), None)
-    return kind, focused, taken
+    texts = [CHOICE_MARKS.sub('', line, count=1) for line in body]
+    starts = [i for i, text in enumerate(texts) if text.startswith(kind[3])]
+    focus = [i for i, line in enumerate(body) if line.startswith('❯')]
+    if len(focus) != 1 or focus[0] not in starts:
+        return None
+    taken = next((n for n, i in enumerate(starts) if texts[i].startswith(kind[1])), None)
+    return kind, starts.index(focus[0]), taken
 
 
 def questions_at(site):
@@ -1991,8 +2004,6 @@ class SelfRestart:
                 kind, focused, taken = shown
                 if taken is None:
                     raise ChoiceMissing(kind[2])
-                if focused is None:
-                    return answered
                 step, key = (1, 'down') if focused < taken else (-1, 'up')
                 while focused != taken:
                     self.terminal.press_key(self.pane, key)
