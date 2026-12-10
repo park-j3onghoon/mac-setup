@@ -1114,6 +1114,47 @@ class ReviewBotTest(unittest.TestCase):
         self.assertTrue(self.entry()['verifiedAt'])
         self.assertEqual(len(json.loads((run / 'review.json').read_text())['comments']), 1)
 
+    def test_my_approval_on_any_commit_after_the_request_settles_a_draft(self):
+        self.draft = {**self.draft, 'event': 'COMMENT'}
+        self.result_line = '초안 · COMMENT · CRITICAL 1 · INFO 0'
+        self.run_bot()
+        approved = {'id': 11, 'html_url': REVIEW_URL, 'commit_id': NEW_HEAD, 'user': {'login': 'me'},
+                    'state': 'APPROVED', 'submitted_at': review_bot.now_utc(), 'body': '수정 확인했습니다.'}
+        for change in ({'user': {'login': 'other'}}, {'state': 'COMMENTED'}, {'submitted_at': '2020-01-01T00:00:00Z'}):
+            self.remote_reviews = [{**approved, **change}]
+            self.run_bot()
+            self.assertFalse(self.entry().get('verifiedAt'))
+        self.remote_reviews = [approved]
+
+        self.run_bot()
+
+        entry = self.entry()
+        self.assertEqual((entry['status'], entry['event'], entry['reviewUrl']), ('posted', 'APPROVE', REVIEW_URL))
+        self.assertTrue(entry['verifiedAt'])
+
+    def test_draft_of_a_closed_pull_request_is_closed_and_not_read_again(self):
+        self.run_bot()
+        views = self.patch('view_pull_request', mock.Mock(side_effect=lambda repo, number: dict(self.pulls[number])))
+        self.run_bot()
+        self.assertEqual(self.entry()['status'], 'draft')
+        self.pulls[7]['state'] = 'MERGED'
+
+        self.run_bot()
+        self.run_bot()
+
+        self.assertEqual((self.entry()['status'], self.entry()['note']), ('closed', 'PR MERGED'))
+        self.assertEqual(views.call_count, 2)
+
+    def test_closed_pull_request_keeps_a_draft_whose_submission_waits_for_verification(self):
+        self.run_bot()
+        run = Path(self.entry()['runDir'])
+        (run / 'submission.json').write_text((run / 'review.json').read_text())
+        self.pulls[7]['state'] = 'MERGED'
+
+        self.run_bot()
+
+        self.assertEqual(self.entry()['status'], 'draft')
+
     def test_verify_command_checks_only_the_chosen_comment_and_the_returned_review_id(self):
         self.run_bot()
         run = Path(self.entry()['runDir'])
