@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from helpers import NOW, FakeSecurity, make_app
-from storage import SwitcherError, read_json, write_json
+from storage import SwitcherError, account_moves, read_json, write_json
 from switchcore.policy import StrictPriorityPolicy
 
 
@@ -698,6 +698,22 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(read_json(app.live.config)['mcpServers'],
                          {'existing': {'command': 'keep-me'}})
 
+    def test_switch_approves_account_moves_both_ways(self):
+        """계정을 바꾸면 두 계정 사이 양쪽 이동을 Claude Code가 다시 묻지 않게 기록하고, 다른 이동 기록은 둔다."""
+        # given
+        app = self.app
+        config = read_json(app.live.config)
+        config['approvedAccountMoves'] = {'login:other:>login:another:': True,
+                                          'login:uuid-work@example.com:>login:uuid-personal@example.com:': True}
+        write_json(app.live.config, config)
+        # when
+        app.tick(apply=True, now=NOW)
+        # then
+        self.assertEqual(read_json(app.live.config)['approvedAccountMoves'], {
+            'login:other:>login:another:': True,
+            'login:uuid-work@example.com:>login:uuid-personal@example.com:': True,
+            'login:uuid-personal@example.com:>login:uuid-work@example.com:': True})
+
     def test_switch_saves_latest_outgoing_token(self):
         """처음 등록한 값이 아닌 현재 Claude가 갱신한 토큰을 보관한다."""
         # given
@@ -735,6 +751,9 @@ class ServiceTests(unittest.TestCase):
                          'work@example.com')
         self.assertIsNone(app.vault.read('__transaction__'))
         self.assertEqual(app.state.load('runtime')['active'], 'work@example.com')
+        self.assertEqual(set(read_json(app.live.config)['approvedAccountMoves']), {
+            'login:uuid-personal@example.com:>login:uuid-work@example.com:',
+            'login:uuid-work@example.com:>login:uuid-personal@example.com:'})
 
     def test_recovery_does_not_overwrite_a_newer_login(self):
         """중단 이후 다른 로그인이 생겼으면 오래된 복구 기록으로 덮어쓰지 않는다."""
@@ -1084,6 +1103,19 @@ class ServiceTests(unittest.TestCase):
         # then
         self.assertFalse(report['switched'])
         self.assertGreaterEqual(app.next_delay(NOW), 300)
+
+
+class AccountMovesTests(unittest.TestCase):
+    def test_key_names_each_account_with_its_organization(self):
+        """이동 기록의 키는 Claude Code처럼 계정마다 `login:계정:조직`이고, 조직이 없으면 빈 칸이다."""
+        # given
+        first = {'accountUuid': 'account-a', 'organizationUuid': 'org-a'}
+        second = {'accountUuid': 'account-b', 'organizationUuid': None}
+        # when
+        moves = account_moves(first, second)
+        # then
+        self.assertEqual(moves, {'login:account-a:org-a>login:account-b:': True,
+                                 'login:account-b:>login:account-a:org-a': True})
 
 
 if __name__ == '__main__':

@@ -504,7 +504,21 @@ class LiveClaude:
             self.parsed_config = (raw, config.get('oauthAccount'))
         return copy.deepcopy(self.parsed_config[1])
 
-    def write_account(self, account):
+    def write_account(self, account, *, approve_move=False):
+        """approve_move: the replaced account and this one are both roster accounts, so Claude Code's sessions
+        that started on either go on with the other without asking (account_moves)."""
         config = read_json(self.config)
+        if approve_move:
+            config['approvedAccountMoves'] = {**config.get('approvedAccountMoves', {}),
+                                              **account_moves(config['oauthAccount'], account)}
         config['oauthAccount'] = account
         write_json(self.config, config)
+
+
+def account_moves(first, second):
+    """Claude Code's 「Continue, and don't ask again」 for sessions moving from either account to the other, as
+    2.1.337 keys it in ~/.claude.json's approvedAccountMoves: `via:accountUuid:organizationUuid` of the account the
+    session started on, `>`, the same of the login now; 2.1.341 honours it (2026-12-10). Without it a session started
+    on the other account sends nothing after a swap and asks which account to go on with (2026-12-10 03:02)."""
+    first_key, second_key = (f"login:{a['accountUuid']}:{a.get('organizationUuid') or ''}" for a in (first, second))
+    return {f'{first_key}>{second_key}': True, f'{second_key}>{first_key}': True}

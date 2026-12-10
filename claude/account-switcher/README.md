@@ -438,6 +438,15 @@ account, so nothing was sent.」 항목으로 끝난다(StopFailure의 `error`�
 도우미)로 남긴 뒤 같은 멈춤에 도우미를 다시 띄우지 않는다. 창을 고른 뒤에는 위의 이어하기 문구나 재시작 뒤
 이어하기 지시를 빈 입력창에 넣는다.
 
+이 창이 처음부터 뜨지 않게 전환기는 두 계정 사이에서 `~/.claude.json`의 `oauthAccount`를 바꿀 때(교체, 교체 되돌리기,
+중단된 교체 복구) 같은 쓰기에서 `approvedAccountMoves`에 두 방향의 이동을 미리 기록한다(2026-12-10 사용자 결정).
+「Continue, and don't ask again」을 고르면 Claude Code가 남기는 것과 같은 기록이다. 키는
+`login:<시작 계정 accountUuid>:<그 organizationUuid>>login:<로그인 계정 accountUuid>:<그 organizationUuid>`이고 값은
+`true`다(2.1.337 실행 파일에서 확인). 2026-12-10 2.1.341에서 회사 계정으로 시작한 대화 기록의 사본을 개인 계정 로그인으로
+`--resume`했을 때 이 기록이 없으면 창이 떴고, 두 방향을 기록한 뒤에는 창 없이 보낸 요청에 답했다. 개인 계정으로 시작한
+세션이 회사 계정 로그인으로 가는 방향은 실제 로그인을 바꾸지 않아 확인하지 못했다. 등록 계정 밖의 로그인을 되돌리는
+등록 복구(`restore-enrollment`)는 기록하지 않는다. 위의 창 고르기는 기록이 통하지 않을 때를 위해 남긴다.
+
 ```sh
 python3 "$tool" status             # 저장된 상태만 확인
 python3 "$tool" measure-status     # 주기별 토큰·한도 사용률 측정 결과

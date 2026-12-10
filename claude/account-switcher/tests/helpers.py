@@ -155,11 +155,11 @@ class TestSwitcher(Switcher):
 class FaultyLive(LiveClaude):
     fail_next_config_write = False
 
-    def write_account(self, account):
+    def write_account(self, account, **options):
         if self.fail_next_config_write:
             self.fail_next_config_write = False
             raise OSError('injected disk failure')
-        super().write_account(account)
+        super().write_account(account, **options)
 
 
 def make_app(directory):

@@ -549,7 +549,7 @@ class Switcher:
             recovered_email = self.account_key(recovered['emailAddress'])
             self.backup_active(recovered_email, {'oauth': oauth, 'account': recovered})
             if account != recovered:
-                self.live.write_account(recovered)
+                self.live.write_account(recovered, approve_move=True)
             runtime = self.state.load('runtime')
             runtime.update(active=recovered_email, verified_active=recovered_email,
                            settle_until=time.time() + self.config['settle_seconds'])
@@ -608,7 +608,7 @@ class Switcher:
             patched['claudeAiOauth'] = target['oauth']
             try:
                 self.vault.write_active(patched)
-                self.live.write_account(target['account'])
+                self.live.write_account(target['account'], approve_move=True)
             except Exception as original:
                 try:
                     self.rollback_swap(before, target)
@@ -633,7 +633,7 @@ class Switcher:
         if (current == target['oauth'].get('accessToken')
                 and self.account_key(current_account['emailAddress']) in self.accounts):
             self.vault.write_active(dict(current_blob, claudeAiOauth=before['oauth']))
-            self.live.write_account(before['account'])
+            self.live.write_account(before['account'], approve_move=True)
             self.clear_journal()
         elif current == before['oauth'].get('accessToken') and current_account == before['account']:
             self.clear_journal()
