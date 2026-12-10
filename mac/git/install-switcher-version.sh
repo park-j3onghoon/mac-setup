@@ -8,7 +8,7 @@ common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-
 REPO_DIR=$(dirname "$common")
 HOOK="$REPO_DIR/mac/git/switcher-version"
 
-for event in pre-commit post-commit; do
+for event in pre-commit pre-merge-commit post-commit; do
   git -C "$REPO_DIR" config --local --replace-all "hook.switcher-version-$event.event" "$event"
   git -C "$REPO_DIR" config --local --replace-all "hook.switcher-version-$event.command" "$HOOK $event"
 done

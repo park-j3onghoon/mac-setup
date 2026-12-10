@@ -13,7 +13,7 @@ SERVICE_CODE = ('claude/account-switcher/switcher.py', 'claude/account-switcher/
 
 
 class SwitcherVersionHookTests(unittest.TestCase):
-    """install-switcher-version.sh로 임시 repo에 건 훅이 실제 `git commit`에서 막고 태그를 다는지 본다."""
+    """install-switcher-version.sh로 임시 repo에 건 훅이 실제 `git commit`과 `git merge`에서 막고 태그를 다는지 본다."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -64,7 +64,7 @@ class SwitcherVersionHookTests(unittest.TestCase):
         refs = self.git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/tags').stdout
         return dict(line.split() for line in refs.splitlines())
 
-    def test_installing_twice_leaves_one_pre_commit_and_one_post_commit_hook_in_this_repo_only(self):
+    def test_installing_twice_leaves_one_hook_per_event_in_this_repo_only(self):
         """설치를 다시 돌려도 이 repo의 config에 훅 설정이 한 벌만 남는다."""
         self.install()
 
@@ -76,6 +76,8 @@ class SwitcherVersionHookTests(unittest.TestCase):
             'hook.switcher-version-post-commit.event post-commit',
             f'hook.switcher-version-pre-commit.command {hook} pre-commit',
             'hook.switcher-version-pre-commit.event pre-commit',
+            f'hook.switcher-version-pre-merge-commit.command {hook} pre-merge-commit',
+            'hook.switcher-version-pre-merge-commit.event pre-merge-commit',
         ])
 
     def test_refuses_service_code_without_raising_the_version(self):
@@ -146,14 +148,91 @@ class SwitcherVersionHookTests(unittest.TestCase):
         self.assertEqual(self.tags(), {'account-switcher-v1.0.1': first})
         self.assertIn(f'tag account-switcher-v1.0.1 already points to {first[:7]}', result.stderr)
 
-    def test_does_not_check_a_branch_without_the_version_file(self):
-        """버전 관리를 들이기 전에 갈라진 브랜치처럼 index에 version.py가 없으면 검사하지 않는다."""
+    def test_refuses_deleting_the_version_file_but_does_not_check_a_branch_without_it(self):
+        """version.py를 지우는 커밋은 막는다. 버전 관리를 들이기 전에 갈라진 브랜치처럼 HEAD에도 index에도
+        version.py가 없으면 검사하지 않는다."""
         self.git('rm', '-q', VERSION_FILE)
+        deleting = self.git('commit', '-m', 'delete', check=False)
+        self.git('commit', '-q', '--no-verify', '-m', 'like a branch from before versioning')
 
         result = self.commit('claude/account-switcher/switcher.py')
 
+        self.assertNotEqual(deleting.returncode, 0)
+        self.assertIn(f'it deletes {VERSION_FILE}', deleting.stderr)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.tags(), {})
+
+    def test_refuses_a_merge_that_brings_other_service_code_under_the_same_version(self):
+        """두 브랜치가 서로 다른 실행 코드에 같은 번호 1.0.1을 붙이면 충돌 없이 합쳐지지만(pre-merge-commit),
+        합친 코드는 HEAD의 1.0.1과 달라서 막는다."""
+        self.git('checkout', '-q', '-b', 'side')
+        self.write_version('1.0.1')
+        self.commit('codex/account-switcher/supervisor.py')
+        self.git('checkout', '-q', 'main')
+        self.write_version('1.0.1')
+        self.commit('claude/account-switcher/switcher.py')
+        main = self.head()
+
+        result = self.git('merge', '--no-edit', 'side', check=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SWITCHER_VERSION 1.0.1 does not go above 1.0.1 of HEAD', result.stderr)
+        self.assertEqual(self.head(), main)
+
+    def test_refuses_a_merge_commit_that_keeps_the_other_parents_version_for_different_code(self):
+        """main(1.1.0)을 side(1.0.1)에 합치며 충돌한 version.py를 main 쪽으로 풀면, side의 코드가 1.1.0이라는
+        이름으로 들어가므로 막는다. 두 부모보다 올리면 커밋되고 그 번호의 태그가 붙는다."""
+        self.write_version('1.1.0')
+        self.commit('claude/account-switcher/switcher.py')
+        self.git('checkout', '-q', '-b', 'side', 'HEAD^')
+        self.write_version('1.0.1')
+        self.commit('codex/account-switcher/supervisor.py')
+        self.git('merge', 'main', check=False)
+        self.git('checkout', '--theirs', VERSION_FILE, CHANGELOG)
+        self.git('add', VERSION_FILE, CHANGELOG)
+
+        refused = self.git('commit', '--no-edit', check=False)
+        self.write_version('1.1.1')
+        self.git('add', VERSION_FILE, CHANGELOG)
+        raised = self.git('commit', '--no-edit', check=False)
+
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('SWITCHER_VERSION 1.1.0 does not go above 1.1.0 of MERGE_HEAD', refused.stderr)
+        self.assertEqual(raised.returncode, 0, raised.stderr)
+        self.assertEqual(self.tags()['account-switcher-v1.1.1'], self.head())
+
+    def test_commits_a_merge_whose_service_code_is_the_other_parents_without_a_tag_or_warning(self):
+        """README만 바꾼 side에 main(1.1.0)을 합치고 README 충돌을 풀면, 실행 코드가 main과 같아서 1.1.0 그대로
+        커밋되고 새 태그도 경고도 없다."""
+        self.write('claude/account-switcher/README.md', 'main\n')
+        self.write_version('1.1.0')
+        self.commit('claude/account-switcher/switcher.py')
+        self.git('checkout', '-q', '-b', 'side', 'HEAD^')
+        self.write('claude/account-switcher/README.md', 'side\n')
+        self.commit()
+        self.git('merge', 'main', check=False)
+        self.write('claude/account-switcher/README.md', 'both\n')
+        self.git('add', 'claude/account-switcher/README.md')
+
+        result = self.git('commit', '--no-edit', check=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('switcher-version', result.stderr)
+        self.assertEqual(list(self.tags()), ['account-switcher-v1.1.0'])
+
+    def test_warns_without_tagging_after_a_revert_lowers_the_version(self):
+        """git revert는 pre-commit을 거치지 않아 버전을 1.0.1에서 1.0.0으로 낮춘 커밋이 남는다. 그 커밋에
+        1.0.0 태그를 달지 않고, 어긴 제약과 새 커밋에서 올리라는 안내를 낸다."""
+        self.write_version('1.0.1')
+        self.commit('claude/account-switcher/switcher.py')
+        tags = self.tags()
+
+        result = self.git('revert', '--no-edit', 'HEAD', check=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tags(), tags)
+        self.assertIn('SWITCHER_VERSION 1.0.0 does not go above 1.0.1 of HEAD^1', result.stderr)
+        self.assertIn('in a new commit', result.stderr)
 
 
 if __name__ == '__main__':

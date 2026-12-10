@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Makes every commit that changes code the account switcher services run raise SWITCHER_VERSION.
 install-switcher-version.sh registers it as git hooks for this repository only.
-  pre-commit   refuses staged service code unless SWITCHER_VERSION goes above HEAD's and the top
-               CHANGELOG entry is the new version
-  post-commit  tags a commit that changed SWITCHER_VERSION as account-switcher-v<version>
+  pre-commit, pre-merge-commit
+               refuse service code that differs from a parent unless SWITCHER_VERSION goes above
+               that parent's and the top CHANGELOG entry is the new version
+  post-commit  warns about a commit that broke that rule without the check (git revert, git
+               cherry-pick, --no-verify), and tags a commit that raised SWITCHER_VERSION as
+               account-switcher-v<version>
 When and by how much the version goes up: claude/account-switcher/switchcore/CHANGELOG.md.
 """
 import re
@@ -15,6 +18,8 @@ CODE_SUFFIXES = ('.py', '.sh', '.rb')
 VERSION_FILE = 'claude/account-switcher/switchcore/version.py'
 CHANGELOG = 'claude/account-switcher/switchcore/CHANGELOG.md'
 TAG_PREFIX = 'account-switcher-v'
+FIX = (f'Raise SWITCHER_VERSION in {VERSION_FILE} by the rules in {CHANGELOG}#올리는-때와-번호\n'
+       'and add "### <version> (<date>)" at the top of its 기록 section')
 
 
 def git(*args, check=True):
@@ -46,36 +51,58 @@ def is_service_code(path):
             and '/tests/' not in path and not path.rsplit('/', 1)[-1].startswith('test_'))
 
 
-def pre_commit():
-    staged = git('diff', '--cached', '--name-only', '--no-renames', '-z').stdout.split('\0')
-    code = [path for path in staged if is_service_code(path)]
-    if not code:
-        return 0
-    new = version_at('')
+def changed_code(base, revision):
+    target = [base, revision] if revision else ['--cached', base]
+    names = git('diff', '--name-only', '--no-renames', '-z', *target).stdout.split('\0')
+    return [path for path in names if is_service_code(path)]
+
+
+def check(revision, bases):
+    """revision(''이면 index)에서 bases와 다른 실행 코드 경로와 어긴 규칙.
+    version.py가 없는 base는 버전 관리 전 브랜치라 아래 한도가 없다."""
+    code = {base: changed_code(base, revision) for base in bases}
+    paths = sorted({path for changed in code.values() for path in changed})
+    if not paths:
+        return [], []
+    olds = {base: version_at(base) for base in bases if code[base]}
+    olds = {base: old for base, old in olds.items() if old is not None}
+    new = version_at(revision)
     if new is None:
-        return 0
-    old = version_at('HEAD')
-    latest = re.search(r'^### (\S+)', blob('', CHANGELOG) or '', re.MULTILINE)
+        return paths, [f'it deletes {VERSION_FILE}'] if olds else []
+    problems = [f'SWITCHER_VERSION {new} does not go above {old} of {base}'
+                for base, old in olds.items() if number(new) <= number(old)]
+    latest = re.search(r'^### (\S+)', blob(revision, CHANGELOG) or '', re.MULTILINE)
     top = latest.group(1) if latest else 'missing'
-    problems = []
-    if old is not None and number(new) <= number(old):
-        problems.append(f'SWITCHER_VERSION {new} does not go above {old} of HEAD')
     if top != new:
         problems.append(f'the top entry of {CHANGELOG} is {top}, not {new}')
+    return paths, problems
+
+
+def report(paths, problems, fix):
+    print('\n'.join(['switcher-version: this commit changes code the account switcher services run:',
+                     *(f'  {path}' for path in paths), *(f'but {problem}.' for problem in problems), fix]),
+          file=sys.stderr)
+
+
+def pre_commit():
+    """pre-merge-commit은 git이 MERGE_HEAD를 쓰기 전에 돌아서, 충돌 없는 merge는 HEAD와만 비교한다."""
+    merging = git('rev-parse', '-q', '--verify', 'MERGE_HEAD', check=False).returncode == 0
+    paths, problems = check('', ['HEAD', 'MERGE_HEAD'] if merging else ['HEAD'])
     if not problems:
         return 0
-    print('\n'.join(['switcher-version: this commit changes code the account switcher services run:',
-                     *(f'  {path}' for path in code),
-                     *(f'but {problem}.' for problem in problems),
-                     f'Raise SWITCHER_VERSION in {VERSION_FILE} by the rules in {CHANGELOG}#올리는-때와-번호,',
-                     'add "### <version> (<date>)" at the top of its 기록 section, and stage both files.']),
-          file=sys.stderr)
+    report(paths, problems, f'{FIX}, and stage both files.')
     return 1
 
 
 def post_commit():
+    parents = [f'HEAD^{n}' for n in range(1, len(git('rev-parse', 'HEAD^@').stdout.split()) + 1)]
+    paths, problems = check('HEAD', parents)
+    if problems:
+        report(paths, problems, f'git revert, git cherry-pick and --no-verify skip the pre-commit check.\n'
+                                f'{FIX} in a new commit.')
+        return 0
     new = version_at('HEAD')
-    if new is None or new == version_at('HEAD^'):
+    if new is None or new in {version_at(parent) for parent in parents}:
         return 0
     tag = TAG_PREFIX + new
     existing = git('rev-parse', '-q', '--verify', f'refs/tags/{tag}^{{commit}}', check=False)
@@ -88,9 +115,9 @@ def post_commit():
     return 0
 
 
-HOOKS = {'pre-commit': pre_commit, 'post-commit': post_commit}
+HOOKS = {'pre-commit': pre_commit, 'pre-merge-commit': pre_commit, 'post-commit': post_commit}
 
 if __name__ == '__main__':
     if len(sys.argv) != 2 or sys.argv[1] not in HOOKS:
-        sys.exit('usage: switcher-version pre-commit | post-commit')
+        sys.exit('usage: switcher-version pre-commit | pre-merge-commit | post-commit')
     sys.exit(HOOKS[sys.argv[1]]())
