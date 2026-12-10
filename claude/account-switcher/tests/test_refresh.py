@@ -1556,6 +1556,27 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
 
+    def test_a_switch_helper_answers_a_question_only_while_the_session_holds_the_foreground(self):
+        """감시가 띄운 전환 도우미는 세션 프로세스가 터미널의 앞에 있을 때만 창에 키를 넣는다. Claude Code가 멈춰(Ctrl-Z) 셸이 앞에 있으면 아래 키와 Enter가 셸 기록의 명령을 실행할 수 있어 아무 키도 넣지 않는다."""
+        for state, expected in (('T', ('not_ready', [], [])), ('S+', ('restarted', OWNER_KEYS, ['/restart']))):
+            with self.subTest(state=state):
+                fixture = SessionFixture(Path(self.tmp.name) / state)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                runner = OwnerQuestionRunner(fixture)
+
+                def run(argv, **kwargs):
+                    if argv[:3] == ['/bin/ps', '-o', 'stat=,comm=']:
+                        return Mock(returncode=0, stdout=f'{state} claude\n')
+                    return runner(argv, **kwargs)
+
+                helper = fixture.restart(run)
+                helper.require_foreground = True
+
+                outcome = helper.run()
+
+                self.assertEqual((outcome, runner.pressed, runner.typed), expected)
+
     def test_a_limit_menu_a_narrow_pane_wraps_still_takes_stop_and_wait(self):
         """좁은 창이 「Stop and wait for limit to reset」을 접어 그려도 첫 줄로 그 선택지를 찾는다."""
         screen = '\n'.join(['▔' * 40, '  What do you want to do?', '',

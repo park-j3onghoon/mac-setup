@@ -1700,13 +1700,17 @@ class SelfRestart:
         holds its terminal's foreground when require_foreground, and a last look finds the input box empty; else False.
         Every input a helper makes into a session goes through this look."""
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
-            if not due():
+            if not due() or not self.in_foreground():
                 return False
-            if self.require_foreground:
-                session = self.session()
-                if not session or '+' not in process_state(session['pid'], self.runner)[0]:
-                    return False
             return self.input_empty() and send()
+
+    def in_foreground(self):
+        """False when require_foreground and the session's process does not hold its terminal's foreground: keys
+        would go to the shell in front, such as after Ctrl-Z."""
+        if not self.require_foreground:
+            return True
+        session = self.session()
+        return bool(session) and '+' in process_state(session['pid'], self.runner)[0]
 
     def type_now(self, text, key, once_for):
         """Type text with a mark for the prompt hook: a slash command as enter_command() does, other text with Enter
@@ -2006,6 +2010,8 @@ class SelfRestart:
             return False
         read = functools.partial(self.read_question, kinds)
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
+            if not self.in_foreground():
+                return False
             shown, answered = self.retry(read), False
             if shown != self.entered:
                 self.entered = None
