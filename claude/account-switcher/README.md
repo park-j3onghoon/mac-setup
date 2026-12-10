@@ -451,18 +451,28 @@ to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 �
 「Wait here, then continue automatically」는 고르지 않는다(2026-12-10 사용자 규칙, 월 구독만 쓴다). 이어 가기는
 도우미가 맡는다. 전환 뒤 재시작을 기다릴 때, 다시 띄운 뒤 이어하기 지시를 넣기 전, 한도 멈춤을 재시작 없이 이어 가기를
 기다릴 때만 고른다. 전환을 기다리는 동안, 끊긴 턴의 이어하기 도우미와 재시작 뒤 미룬 이어하기를 기다리는 동안에는 이
-창을 사용자에게 둔다. 이 기다림들은 한도에 걸린 계정을 바꾸지 않아 창을 닫아도 이어 갈 수 없고, 다음 전환의 재시작
-도우미가 이 창을 고른다. 감시도 고르는 기다림에서만 도우미를 깨운다. 그 선택지가 없는 창에는 아무 키도 넣지 않고
-`restart_refused:limit_options`를 남긴다. 같은 제목의 다른 창(체험 종료 등)이 있는지와 그 선택지는 화면으로 확인하지
-않았다. 그런 창에 「Stop and wait」로 시작하는 선택지가 없으면 코드는 이렇게 끝낸다.
+창을 사용자에게 둔다. 이 기다림들은 한도에 걸린 계정을 바꾸지 않아 창을 닫아도 이어 갈 수 없고, 전환 뒤 재시작을
+기다리는 도우미(진행 중인 전환이 없으면 다음 전환의 도우미)가 이 창을 고른다. zsh 관리 실행기(`claude`, `cl`)로 연
+세션은 전환 분배와 1분 점검이 건너뛰어 재시작 도우미가 없으므로, 이 창은 사용자에게 남고 관리 실행기의 `/exit` 인계도
+그동안 기다린다. 감시도 고르는 기다림에서만 도우미를 깨운다. 초점이 이 창의 네 선택지(「Stop and wait」, 「Wait here」,
+「Switch to usage credits」, 「Upgrade your plan」으로 시작) 중 하나에 있는데 「Stop and wait」로 시작하는 선택지가
+없으면 아무 키도 넣지 않고 `restart_refused:limit_options`를 남긴다. 초점이 그 밖의 줄에 있는 창은 이 창으로 읽지 않아
+키도 결과도 남기지 않는다. 같은 제목의 다른 창(체험 종료 등)이 있는지와 그 선택지는 화면으로 확인하지 않았다.
 
 두 창 모두 초점은 cmux `send-key`의 키 이름(`down`, `up`, `enter`)으로 한 키씩 옮긴다. 2026-12-10에 계정 창에서
 손으로 확인한 방법이다(키마다 초점이 한 줄씩 옮겨졌고 Esc로 읽히지 않았다). 1.1.0~1.2.1이 보내던 화살표의 escape
-문자열(`\x1b[B`)이 이 창에서 통하는지는 확인하지 않았다. 키를 눌러도 초점이 옮겨지지 않으면 같은 창에 세 번까지만
-누르고, 그 창을 사용자에게 둔 채 `<결과>:<창>:focus_unmoved`(`restart_refused:limit_options:focus_unmoved` 등)를 남긴 뒤 같은
-멈춤에 도우미를 다시 띄우지 않는다. Enter 뒤에도 같은 창이 같은 초점으로 보이면(Claude Code가
-답을 늦게 그림) 그 도우미는 화면이 한 번 바뀌기 전까지 그 창에 Enter를 다시 누르지 않는다. 늦게 닫힌 창 아래 입력창의
-초안을 보낼 수 있어서다.
+문자열(`\x1b[B`)이 이 창에서 통하는지는 확인하지 않았다. 도우미는 키 하나를 누를 때마다 그 키가 한 일을 화면이 그릴
+때까지 최대 30초(`UNDRAWN_SECONDS`) 동안 창의 키 잠금(`restart-input-<창>`)을 쥐고 기다린다. 그동안 그 도우미도 같은 창의
+다른 도우미(재시작과 이어하기, 감시가 깨운 도우미)도 그 창에 키를 누르지 않고, 키를 누른 도우미는 기다림을 감시에 맡기지
+않는다. Claude
+Code는 키를 차례로 받되 늦게 그릴 수 있어, 아직 그려지지 않은 화면에 누른 두 번째 키는 첫 키가 그려진 뒤의 화면에 닿는다.
+화살표면 초점이 고를 선택지를 지나친 뒤 Enter가 들어가 다른 선택지(사용 크레딧 등)를 고를 수 있고, 계정 창의 Enter면 확인
+창의 「Go Back」을, 마지막 창의 Enter면 닫힌 창 아래 입력창의 초안을 보낼 수 있다(2026-12-10 리뷰: 가짜 cmux에서 키를 7초
+늦게 그리게 해 재현). 잠금을 기다리던 도우미는 잠금을 얻은 뒤 세션이 아직 창을 띄웠는지 다시 본다. cmux가 제때 답하지
+않은 키(`it may have been typed`)도 들어갔을 수 있어 누른 키로 보고 같은 방법으로 기다린다. 30초 안에 화면이 바뀌지
+않으면 그 창을 사용자에게 둔 채 `<결과>:<창>:focus_unmoved`(화살표 뒤, `restart_refused:limit_options:focus_unmoved` 등)나
+`<결과>:<창>:enter_undrawn`(Enter 뒤)을 남긴 뒤 같은 멈춤에 도우미를 다시 띄우지 않는다. 30초 넘게 그리지 못한 키 뒤에
+같은 창의 다른 도우미가 잠금을 얻으면 그 도우미는 옛 화면에 키를 누를 수 있다.
 
 이 창이 처음부터 뜨지 않게 전환기는 두 계정 사이에서 `~/.claude.json`의 `oauthAccount`를 바꿀 때(교체와
 중단된 교체 복구) 같은 쓰기에서 `approvedAccountMoves`에 두 방향의 이동을 미리 기록한다(2026-12-10 사용자 결정).
@@ -769,7 +779,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), 그 둘 뒤의 `:focus_unmoved`(키를 세 번 눌러도 창의 초점이 옮겨지지 않음). 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), 그 둘 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |

@@ -15,7 +15,7 @@ from managed_session import (Handoff, claim_continuation, finish_receipt, main, 
 from refresh import ALTERNATE_PROFILE_ENV, LIMIT_WAIT_STEP_SECONDS
 from switchcore.cmux import CmuxTerminal
 from storage import State, read_json
-from test_refresh import LimitMenuRunner, OwnerQuestionRunner, SessionFixture, limit_error, owner_refused, user_text
+from test_refresh import LimitMenuRunner, OwnerQuestionRunner, SessionFixture, limit_error, user_text
 
 
 class ManagedSessionTests(unittest.TestCase):
@@ -259,16 +259,19 @@ class ManagedSessionTests(unittest.TestCase):
             self.assertEqual(launch.call_args.args[0], [sys.executable, '--resume', 'test-session'])
 
     def test_the_readiness_look_before_the_handoff_presses_no_key_on_a_question(self):
-        """관리 실행기는 전환 뒤 SelfRestart.ready()로 `/exit`를 넣을 때를 본다. 계정 창이나 한도 선택창이 떠 있으면 그 확인은 준비되지 않은 것으로 볼 뿐 화살표도 Enter도 넣지 않는다. 창은 재시작과 이어하기 도우미만 고른다."""
-        for name, ask, stop in (('owner', OwnerQuestionRunner, owner_refused()), ('limit', LimitMenuRunner, limit_error())):
+        """관리 실행기는 전환 뒤 SelfRestart.ready()로 `/exit`를 넣을 때를 본다. 한도에 멈춘 세션에 계정 창이나 한도 선택창이 떠 있으면 그 확인은 화면을 읽고 준비되지 않은 것으로 볼 뿐 화살표도 Enter도 넣지 않는다."""
+        for name, ask in (('owner', OwnerQuestionRunner), ('limit', LimitMenuRunner)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 fixture = SessionFixture(directory)
-                fixture.transcript(user_text('작업해 줘'), stop)
+                fixture.transcript(user_text('작업해 줘'), limit_error())
                 runner = ask(fixture)
+                reads = []
+                helper = fixture.restart(lambda argv, **kwargs: reads.append(argv[1]) or runner(argv, **kwargs))
 
-                ready = fixture.restart(runner).ready()
+                ready = helper.ready()
 
                 self.assertEqual((ready, runner.pressed, runner.typed), (None, [], []))
+                self.assertIn('read-screen', reads)
 
     def test_an_agent_cut_off_with_an_earlier_process_does_not_make_the_handoff_continue(self):
         """전환 뒤 /exit로 넘긴 대화는 이번 프로세스 전에 끊긴 하위 에이전트 기록이 남아도 끝난 대화로 보고 이어하기 지시 없이 다시 연다."""

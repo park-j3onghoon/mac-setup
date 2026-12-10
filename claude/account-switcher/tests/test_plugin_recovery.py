@@ -49,6 +49,7 @@ class PluginRecoveryTests(unittest.TestCase):
         """The session's helper with the real look before its input over a stubbed session, screen and terminal."""
         restart = Mock(state=self.state, session_id=self.sid, pane='pane', config_home=self.config)
         restart.send_when_ready.side_effect = lambda due, send: SelfRestart.send_when_ready(restart, due, send)
+        restart.foreground_allows_input.side_effect = lambda: SelfRestart.foreground_allows_input(restart)
         return restart
 
     def failure(self):
@@ -164,6 +165,21 @@ class PluginRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state.load(recovery.REPORT)['status'], 'unconfirmed')
         same_version = dict(self.failure(), relative_file='scripts/another.py')
         self.assertEqual(recovery.schedule(self.state, self.registration, 'pane', same_version), (False, False))
+
+    def test_a_reload_types_nothing_while_the_session_does_not_hold_its_terminal(self):
+        """Claude Code가 멈춰(Ctrl-Z) 셸이 터미널 앞에 있으면 다시 읽기 키를 넣지 않는다. 키가 셸에 들어가기 때문이다."""
+        self.append(self.missing_root())
+        recovery.schedule(self.state, self.registration, 'pane', self.failure())
+        recovery.install_binding(self.config)
+        os.utime(self.config / 'keybindings.json', (1, 1))
+        restart = self.helper()
+        restart.session.return_value = self.registration
+        restart.transcript_path.return_value = self.history
+        restart.input_empty.return_value = True
+        restart.wait.side_effect = lambda check, timeout: check()
+        with patch('refresh.process_state', return_value=('T', 'claude')):
+            recovery.reload_session(restart)
+        restart.terminal.type_keys.assert_not_called()
 
     def test_submitted_incident_resumes_verification_without_another_key(self):
         self.append(self.missing_root())

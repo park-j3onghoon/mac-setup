@@ -552,6 +552,77 @@ class LateDrawingLimitMenuRunner(LimitMenuRunner):
         return super().__call__(argv, **kwargs)
 
 
+class LateDrawnKeys:
+    """A question runner whose session takes each down, up or Enter key in order but shows what the key did, on its
+    screen and in its registration, only late seconds after it: keys sent meanwhile wait for the ones before them, and
+    one after the last answer reaches the input box under the question (pressed)."""
+
+    def __init__(self, fixture, *args, late, **kwargs):
+        super().__init__(fixture, *args, **kwargs)
+        self.late, self.frames = late, []
+
+    def __call__(self, argv, **kwargs):
+        registration = self.fixture.home / 'sessions' / '101.json'
+        while self.frames and self.frames[0][0] <= self.fixture.clock():
+            _, self.screen_text, registered = self.frames.pop(0)
+            registration.write_text(registered)
+        if self.page is None and self.frames and sends_key(argv):
+            self.pressed.append(argv[-1])
+            return Mock(returncode=0, stdout='OK\n')
+        if self.page is not None and sends_key(argv):
+            shown, registered = self.screen_text, registration.read_text()
+            result = super().__call__(argv, **kwargs)
+            self.frames.append((self.fixture.clock() + self.late, self.screen_text, registration.read_text()))
+            self.screen_text = shown
+            registration.write_text(registered)
+            return result
+        return super().__call__(argv, **kwargs)
+
+
+class LateDrawnKeysLimitMenuRunner(LateDrawnKeys, LimitMenuRunner):
+    """The usage-limit menu, each key drawn late seconds after it."""
+
+
+class LateDrawnKeysOwnerQuestionRunner(LateDrawnKeys, OwnerQuestionRunner):
+    """The account question and its confirmation, each key drawn late seconds after it."""
+
+
+class TimedOutEnterLimitMenuRunner(LimitMenuRunner):
+    """The usage-limit menu whose first Enter cmux delivers, taken or not, without answering before its timeout."""
+
+    def __init__(self, fixture, taken):
+        super().__init__(fixture)
+        self.taken, self.timed_out = taken, False
+
+    def __call__(self, argv, **kwargs):
+        if self.timed_out or self.page is None or not sends_key(argv) or argv[-1] != 'enter':
+            return super().__call__(argv, **kwargs)
+        self.timed_out = True
+        if self.taken:
+            super().__call__(argv, **kwargs)
+        else:
+            self.pressed.append('lost enter')
+        raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+
+
+class LimitMenuAskedAgainRunner(LimitMenuRunner):
+    """The usage-limit menu asked once more right after Enter took 「Stop and wait for limit to reset」: one screen read
+    finds it gone, the next the same menu with the same focus, which the next Enter on that choice closes."""
+
+    def __init__(self, fixture):
+        super().__init__(fixture)
+        self.again = None
+
+    def __call__(self, argv, **kwargs):
+        result = super().__call__(argv, **kwargs)
+        if self.again is None and self.chosen:
+            self.again = True
+        elif self.again and argv[1] == 'read-screen':
+            self.again = False
+            self.ask()
+        return result
+
+
 class OtherDialogRunner(FakeRunner):
     """A session whose registration waits on a dialog other than the questions a helper answers, under the screen
     text; it records the keys sent by name (pressed), Enter among them."""
@@ -1569,8 +1640,8 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
 
-    def test_a_question_whose_focus_the_keys_do_not_move_is_left_to_the_user_after_three_tries(self):
-        """키를 눌러도 창의 초점이 옮겨지지 않으면 같은 창에 세 번까지만 누르고 그 창을 사용자에게 둔 뒤 이유를 남긴다. 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다. 상한이 없으면 8시간 기다림 내내 확인마다 키를 눌렀다(12-10 리뷰: 874번)."""
+    def test_a_question_whose_focus_a_key_does_not_move_gets_no_second_key_and_is_left_to_the_user(self):
+        """화살표를 눌러도 창의 초점이 30초 안에 옮겨지지 않으면 키를 다시 누르지 않고 그 창을 사용자에게 둔 뒤 이유를 남긴다. 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다. 상한이 없던 1.3.7은 가짜 cmux에서 전환 뒤 16시간(재시작 기다림과 이어 가기 기다림) 동안 키를 1744번 눌렀다."""
         fixture = self.fixture(status='waiting')
         fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
         runner = StuckFocusLimitMenuRunner(fixture)
@@ -1578,8 +1649,105 @@ class SelfRestartTests(unittest.TestCase):
         outcome = fixture.restart(runner).run()
 
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
-                         ('restart_refused:limit_options:focus_unmoved', [], ['up'] * 3, []))
+                         ('restart_refused:limit_options:focus_unmoved', [], ['up'], []))
         self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_keys_drawn_late_get_no_second_key_that_would_pass_stop_and_wait(self):
+        """Claude Code가 키를 순서대로 받되 늦게 그려도, 도우미는 키가 그려질 때까지 그 창에 다음 키를 누르지 않아 「Stop and wait for limit to reset」만 고른다. 옮기기 전 화면에 위 키를 또 누르면 그 위의 선택지(「Switch to usage credits」)가 초점을 받고 Enter가 그것을 골랐다(12-10 Codex 교차 검증 재현: 7초). 25초 늦게 그려도 30초 안이라 창을 사용자에게 넘기지 않는다."""
+        for late in (7, 25):
+            with self.subTest(late=late):
+                fixture = SessionFixture(Path(self.tmp.name) / str(late), status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                fixture.transcript(user_text('작업해 줘'), limit_error())
+                runner = LateDrawnKeysLimitMenuRunner(
+                    fixture, choices=(LIMIT_CHOICES[2], STOP_AND_WAIT, LIMIT_CHOICES[1]), focus=2, late=late)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                                 ('restarted_and_continued', [STOP_AND_WAIT], ['up', 'enter'],
+                                  ['/restart', CONTINUE_PROMPT]))
+
+    def test_another_helper_of_the_pane_presses_no_key_on_a_question_before_the_first_helpers_key_is_drawn(self):
+        """같은 창의 두 도우미(재시작과 이어하기 등)는 창의 키 잠금으로 차례를 지킨다. 앞 도우미는 자기 키가 그려질 때까지 잠금을 쥐어, 뒤 도우미가 아직 그려지지 않은 화면에 키를 누르지 않는다. 1.3.5~1.3.9는 앞 도우미가 3초 뒤 잠금을 놓아, 계정 창의 Enter가 7초 늦게 그려지면 뒤 도우미가 옛 계정 창에 Enter를 눌러 확인 창의 「Go Back」을 골랐고, 한도 선택창이면 닫힌 창 아래 입력창에 Enter를 넣었다(12-10 관점 리뷰 재현)."""
+        cases = (('owner', LateDrawnKeysOwnerQuestionRunner, OWNER_KEYS, [DONT_ASK_AGAIN_CHOICE, 'Continue']),
+                 ('limit', LateDrawnKeysLimitMenuRunner, ['enter'], [STOP_AND_WAIT]))
+        for name, make, keys, chosen in cases:
+            with self.subTest(question=name):
+                fixture = SessionFixture(Path(self.tmp.name) / name)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                runner = make(fixture, late=7)
+                first, second = fixture.restart(runner), fixture.restart(runner)
+                looks, sleep = [], first.sleep
+
+                def first_sleeps(seconds):
+                    sleep(seconds)
+                    if not fixture.state.lock_held('restart-input-' + refresh.session_key(SURFACE)):
+                        looks.append(second.answered_question(refresh.QUESTIONS))
+
+                first.sleep = first_sleeps
+
+                first.run()
+
+                self.assertEqual((runner.pressed, runner.chosen), (keys, chosen))
+                self.assertNotIn(True, looks)
+
+    def test_a_limit_menu_asked_again_after_the_first_one_closed_takes_stop_and_wait_again(self):
+        """Enter 뒤 한도 선택창이 사라진 화면을 본 뒤 같은 모양의 창이 다시 뜨면 그것은 새 창이라 「Stop and wait for limit to reset」을 다시 고르고 재시작과 이어하기를 이어 간다. 1.3.5~1.3.9는 사라진 화면을 보고도 앞 창을 기억해 새 창을 건너뛰었다(12-10 Codex 교차 검증 재현)."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LimitMenuAskedAgainRunner(fixture)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('restarted_and_continued', [STOP_AND_WAIT] * 2, ['enter'] * 2, ['/restart', CONTINUE_PROMPT]))
+
+    def test_an_enter_drawn_late_is_waited_for_before_the_wait_can_be_left_to_the_watcher(self):
+        """Enter가 20초 늦게 그려져도 도우미는 그 사이 기다림을 감시에 맡기지 않고 창이 사라질 때까지 기다린 뒤 재시작하고 이어하기를 넣는다. 맡겼다면 감시가 띄운 새 도우미가 그 Enter를 모른 채 아직 지워지지 않은 창에 Enter를 다시 눌러 입력창의 초안을 보낼 수 있었다(12-10 리뷰)."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), limit_error())
+        runner = LateDrawingLimitMenuRunner(fixture, late=20)
+        helper, undrawn_at_park = fixture.restart(runner), []
+        helper.can_park = lambda waited: undrawn_at_park.append(runner.drawn_at is not None)
+
+        outcome = helper.run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('restarted_and_continued', [STOP_AND_WAIT], ['enter'], ['/restart', CONTINUE_PROMPT]))
+        self.assertNotIn(True, undrawn_at_park)
+
+    def test_an_enter_not_drawn_within_thirty_seconds_gets_no_second_enter_and_is_left_to_the_user(self):
+        """Enter 뒤 30초가 지나도 창이 그대로면 Enter를 다시 누르지 않고 그 창을 사용자에게 둔 뒤 이유를 남긴다. 다시 누르면 늦게 그려질 창이 닫힌 뒤 그 Enter가 입력창의 초안을 보낼 수 있다. 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""
+        fixture = self.fixture(status='waiting')
+        fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
+        runner = LateDrawingLimitMenuRunner(fixture, late=refresh.PARK_SECONDS + 60)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                         ('restart_refused:limit_options:enter_undrawn', [STOP_AND_WAIT], ['enter'], []))
+        self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_an_enter_cmux_did_not_confirm_counts_as_pressed(self):
+        """cmux가 Enter에 제때 답하지 않으면 그 Enter는 들어갔을 수 있다. 도우미는 그 Enter를 누른 것으로 보고 화면이 그릴 때까지 기다린다. 들어갔으면 재시작과 이어하기를 이어 가고, 30초 안에 화면이 그대로면 그 창을 사용자에게 둔다. 1.3.9까지는 도우미가 error:OSError로 끝나 1분 점검이 띄운 새 도우미가 아직 그려지지 않은 창에 Enter를 다시 누를 수 있었다(12-10 관점 리뷰 재현: 확인 창의 「Go Back」)."""
+        for taken, expected in ((True, ('restarted_and_continued', [STOP_AND_WAIT], ['enter'],
+                                        ['/restart', CONTINUE_PROMPT])),
+                                (False, ('restart_refused:limit_options:enter_undrawn', [], ['lost enter'], []))):
+            with self.subTest(taken=taken):
+                fixture = SessionFixture(Path(self.tmp.name) / str(taken), status='waiting')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('정리해 줘'))
+                fixture.transcript(user_text('작업해 줘'), dict(limit_error(), uuid='e0'))
+                runner = TimedOutEnterLimitMenuRunner(fixture, taken)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed), expected)
+                if not taken:
+                    self.assertEqual(found_by_sweep(fixture), [])
 
     def test_a_switch_helper_answers_a_question_only_while_the_session_holds_the_foreground(self):
         """감시가 띄운 전환 도우미는 세션 프로세스가 터미널의 앞에 있을 때만 창에 키를 넣는다. Claude Code가 멈춰(Ctrl-Z) 셸이 앞에 있으면 아래 키와 Enter가 셸 기록의 명령을 실행할 수 있어 아무 키도 넣지 않는다."""

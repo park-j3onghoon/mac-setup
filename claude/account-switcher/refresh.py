@@ -221,9 +221,9 @@ BACKSPACE = '\x7f'
 # still show the input box as it was.
 DRAW_SECONDS = 3
 DRAW_STEP_SECONDS = 0.1
-# How many keys a helper presses on the same look at a question that none of them moves the focus of, before it leaves
-# the question to the user: without a limit a helper pressed one on every look of its 8-hour wait (12-10 review).
-KEY_TRIES = 3
+# How long a helper keeps the pane's keys (restart-input-<pane>) after it pressed one on a question, for Claude Code to
+# draw what the key did, before it leaves the question to the user: as long as it tries a failing cmux call again.
+UNDRAWN_SECONDS = RETRY_SECONDS
 # How long the helper waits after its input for the prompt hook (prompt_hook.py) to pass or block it: Claude Code runs
 # the hook as it takes the Enter, and its run took about 40 ms (2026-12-07). A slash command that went through as a
 # command never reaches the hook, so after one the whole wait passes.
@@ -395,7 +395,8 @@ def question(screen):
 def questions_at(site):
     """The questions the long wait at site answers. The usage-limit menu stays with the user while a helper waits for a
     switch, a resume of a cut turn or a continue put off after the restart: none of them changes the account that hit
-    the limit, and the next switch's restart takes the menu."""
+    the limit, and the restart helper of the switch under way, or of the next one, takes the menu. A session
+    managed_session.py runs gets no restart helper, so the menu stays with the user there."""
     return OWNER_QUESTIONS if site in ('switch', 'resume', 'deferred') else QUESTIONS
 
 
@@ -1055,9 +1056,9 @@ class SessionEnded(Exception):
 
 
 class ChoiceMissing(Exception):
-    """Claude Code asks a question from QUESTIONS that lacks the one choice the user's rules let a helper take, or whose
-    focus the helper's keys do not move; every other choice is the user's. Its message is the question's name for the
-    outcome, with 「:focus_unmoved」 for the latter."""
+    """Claude Code asks a question from QUESTIONS that lacks the one choice the user's rules let a helper take, or does
+    not draw a key of the helper on it in time (answered_question()); every other choice is the user's. Its message is
+    the question's name for the outcome, with 「:focus_unmoved」 or 「:enter_undrawn」 for the latter."""
 
 
 class WindowPassed(Exception):
@@ -1104,11 +1105,6 @@ class SelfRestart:
         # Type only while the session's process holds its terminal's foreground: a switch helper, which the watcher
         # starts for a session that did not end a turn, and a plugin reload.
         self.require_foreground = False
-        # The look at a question (question()) the helper pressed Enter on, until a look finds anything else: Claude
-        # Code may draw the answer seconds late, and Enter on the question still shown then reaches what the answer
-        # brings up, such as a draft in the input box under the question (12-10 review).
-        self.entered = None
-        self.unmoved = (None, 0)  # the look at a question whose focus the helper's last keys did not move, and how many
 
     def session(self):
         session = live_session(self.config_home, self.session_id, self.runner,
@@ -1703,13 +1699,14 @@ class SelfRestart:
     def send_when_ready(self, due, send):
         """send()'s result when, while this helper holds the pane's input lock, due() still holds, the session's process
         holds its terminal's foreground when require_foreground, and a last look finds the input box empty; else False.
-        Every input a helper makes into a session goes through this look."""
+        Every input a helper makes into a session's input box goes through this look; keys on a question go through
+        answered_question() under the same lock and foreground rule."""
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
-            if not due() or not self.in_foreground():
+            if not due() or not self.foreground_allows_input():
                 return False
             return self.input_empty() and send()
 
-    def in_foreground(self):
+    def foreground_allows_input(self):
         """False when require_foreground and the session's process does not hold its terminal's foreground: keys
         would go to the shell in front, such as after Ctrl-Z."""
         if not self.require_foreground:
@@ -1827,10 +1824,10 @@ class SelfRestart:
         elif not drawn:
             self.last_failure = 'input_slow'
 
-    def drawn(self, read, done):
-        """read()'s look at the screen once done(look) holds, or as it stands after DRAW_SECONDS. Claude Code draws keys
-        a frame or more after they arrive, keys the user typed just before them first (12-07 round-3 review S6)."""
-        deadline = self.monotonic() + DRAW_SECONDS
+    def drawn(self, read, done, seconds=DRAW_SECONDS):
+        """read()'s look at the screen once done(look) holds, or as it stands after seconds. Claude Code draws keys a
+        frame or more after they arrive, keys the user typed just before them first (12-07 round-3 review S6)."""
+        deadline = self.monotonic() + seconds
         while True:
             shown = self.retry(read)
             if done(shown) or self.monotonic() >= deadline:
@@ -2004,43 +2001,63 @@ class SelfRestart:
 
     def answered_question(self, kinds):
         """True once the helper took the one choice the user's rules allow on a question of kinds, and on the question
-        that answer brought up, pressing Enter only on that choice once the screen draws the focus there and not again
-        while the screen still shows the question it took; only a session waiting on a dialog shows one. ChoiceMissing
-        when a question does not offer that choice, or once KEY_TRIES keys on the same look did not move its focus."""
-        try:
-            session = self.session()
-        except (SessionEnded, SessionUnavailable):
-            return False  # left to the check, which tells what that means for its wait
-        if not session or session.get('waitingFor') != OPEN_DIALOG:
-            self.entered = None
+        that answer brought up, pressing Enter only on that choice once the screen draws the focus there; only a session
+        waiting on a dialog shows one. After each key the helper keeps the pane's keys until the screen draws what the
+        key did: Claude Code takes keys in order but may draw them seconds late, and a second key, of this helper or
+        another one of the pane, on the screen as it was reaches what the first one brought up: the choice past the one
+        an arrow reaches, 「Go Back」 under the account question, or a draft in the input box under the last question
+        (12-10 review). ChoiceMissing when a question does not offer that choice, or when the screen did not draw a key
+        within UNDRAWN_SECONDS: 「:focus_unmoved」 after an arrow, 「:enter_undrawn」 after Enter."""
+        if not self.waits_on_dialog():
             return False
         read = functools.partial(self.read_question, kinds)
         with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
-            if not self.in_foreground():
+            # The helper that held the pane's keys until its key was drawn may have closed the dialog meanwhile.
+            if not self.waits_on_dialog() or not self.foreground_allows_input():
                 return False
             shown, answered = self.retry(read), False
-            if shown != self.entered:
-                self.entered = None
-            while shown and shown != self.entered:
+            while shown:
                 kind, focused, taken = shown
                 if taken is None:
                     raise ChoiceMissing(kind[2])
                 step, key = (1, 'down') if focused < taken else (-1, 'up')
                 while focused != taken:
-                    self.terminal.press_key(self.pane, key)
-                    moved = self.drawn(read, lambda look: not look or look[1] != focused)
-                    if moved == (kind, focused, taken):
-                        tries = self.unmoved[1] + 1 if self.unmoved[0] == moved else 1
-                        if tries >= KEY_TRIES:
-                            raise ChoiceMissing(f'{kind[2]}:focus_unmoved')
-                        self.unmoved = (moved, tries)
+                    self.press(key)
+                    moved = self.drawn(read, lambda look: look != shown, UNDRAWN_SECONDS)
+                    if moved == shown:
+                        raise ChoiceMissing(f'{kind[2]}:focus_unmoved')
                     if moved != (kind, focused + step, taken):
                         return answered  # answered or drawn again meanwhile, or the key did not move the focus a choice
-                    focused += step
-                self.terminal.press_enter(self.pane)
-                answered, self.entered = True, (kind, taken, taken)
-                shown = self.drawn(read, lambda look: look != self.entered)
+                    focused, shown = focused + step, moved
+                self.press('enter')
+                answered = True
+                shown = self.drawn(read, lambda look: look != (kind, taken, taken), UNDRAWN_SECONDS)
+                if shown == (kind, taken, taken):
+                    raise ChoiceMissing(f'{kind[2]}:enter_undrawn')
             return answered
+
+    def press(self, key):
+        """Press key, a cmux key name, on a question. A key cmux did not confirm in time may still have gone in
+        (CmuxTerminal._send), so the helper looks for the screen to draw it as after one it confirmed, rather than end
+        and leave the screen as it was to a later helper's key (12-10 review); one cmux refused typed nothing."""
+        try:
+            if key == 'enter':
+                self.terminal.press_enter(self.pane)
+            else:
+                self.terminal.press_key(self.pane, key)
+        except TerminalUnavailable:
+            raise
+        except OSError:
+            pass
+
+    def waits_on_dialog(self):
+        """True while the session's registration waits on a dialog; a session that ended or cannot be read is left to
+        the check, which tells what that means for its wait."""
+        try:
+            session = self.session()
+        except (SessionEnded, SessionUnavailable):
+            return False
+        return bool(session) and session.get('waitingFor') == OPEN_DIALOG
 
     def reported_tasks(self, session):
         record = self.state.load_record('tasks-' + session_key(self.session_id))
