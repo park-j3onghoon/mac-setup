@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
@@ -131,17 +132,28 @@ OWNER_CHOICES = ('Exit Claude Code', 'Change login', f'Copy to {LOGGED_IN_AS} an
 DOWN = '\x1b[B'
 
 
-def owner_question(choices=OWNER_CHOICES, focus=0):
+def owner_question(choices=OWNER_CHOICES, focus=0, width=None):
     """What Claude Code 2.1.341 shows over a session that started as another account than the stored login, as the
     process the helper's `/restart` started opened it (2026-12-10 10:00:52), under the notice of the turn it kept
-    from sending."""
+    from sending. width wraps each choice at a word end onto lines two columns further in, as a pane that narrow
+    does (2.1.337 draws a choice's later lines in a box with paddingLeft 2)."""
     lines = ['⏺ This session belongs to another account, so nothing was sent. Send a message to',
              '  choose which account to use.', '', '❯ /restart',
              '  ⎿  Successfully updated from 2.1.340 to version 2.1.341', '▔' * 40,
              '  This session belongs to another account', '', f'  Started as    {STARTED_AS}',
              f'  Logged in as  {LOGGED_IN_AS}', '']
-    lines += [('  ❯ ' if i == focus else '    ') + choice for i, choice in enumerate(choices)]
+    for i, choice in enumerate(choices):
+        first, *rest = textwrap.wrap(choice, width) if width else [choice]
+        lines += [('  ❯ ' if i == focus else '    ') + first, *('      ' + part for part in rest)]
     return '\n'.join([*lines, '', '', '  enter to confirm · esc to exit'])
+
+
+def owner_question_above_another_dialog(focus):
+    """A screen whose output above shows a copy of the question about the account, under the title and focused on
+    focus (None: on no choice), while another dialog waits below it for Enter."""
+    printed = owner_question(focus=focus).rsplit('\n', 1)[0]
+    return '\n'.join([printed, '▔' * 40, '  Session paused', '', '  ❯ 1. Keep going on usage credits',
+                      '    2. Switch models', '', '  Enter to confirm · Esc to cancel'])
 
 
 def stored_login(access_token):
@@ -392,18 +404,20 @@ class TaskStoppingRunner(RefusingRunner):
 class OwnerQuestionRunner(FakeRunner):
     """Claude Code 2.1.341 asking which account a session goes on with, its registration waiting on the dialog: the
     down arrow moves the focus, Enter takes the focused choice (chosen), and 「Continue, and don't ask again」 leaves the
-    session idle with an empty input box. at_restart asks only once `/restart` started the process again."""
+    session idle with an empty input box. at_restart asks only once `/restart` started the process again; width
+    wraps the choices as a pane that narrow does."""
 
-    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False):
+    def __init__(self, fixture, choices=OWNER_CHOICES, at_restart=False, width=None):
         super().__init__(fixture)
         self.choices, self.at_restart, self.focus, self.chosen, self.asking = choices, at_restart, 0, [], False
+        self.width = width
         if not at_restart:
             self.ask()
 
     def ask(self):
         self.asking = True
         self.fixture.register('waiting', self.fixture.started_at(), waitingFor='dialog open')
-        self.screen_text = owner_question(self.choices, self.focus)
+        self.screen_text = owner_question(self.choices, self.focus, self.width)
 
     def __call__(self, argv, **kwargs):
         if self.asking and before_enter(argv):
@@ -416,13 +430,29 @@ class OwnerQuestionRunner(FakeRunner):
         result = super().__call__(argv, **kwargs)
         if self.asking and typed_keys(argv) == DOWN:
             self.focus = min(len(self.choices) - 1, self.focus + 1)
-            self.screen_text = owner_question(self.choices, self.focus)
+            self.screen_text = owner_question(self.choices, self.focus, self.width)
         return result
 
     def entered(self, text):
         super().entered(text)
         if text == '/restart' and self.at_restart:
             self.ask()
+
+
+class OtherDialogRunner(FakeRunner):
+    """A session whose registration waits on a dialog other than the question about the account, under the screen
+    text; it records the keys sent by name (pressed), Enter among them."""
+
+    def __init__(self, fixture, text):
+        super().__init__(fixture)
+        self.screen_text, self.pressed = text, []
+        fixture.register('waiting', fixture.started_at(), waitingFor='dialog open')
+
+    def __call__(self, argv, **kwargs):
+        if before_enter(argv):
+            self.pressed.append(argv[-1])
+            return Mock(returncode=0, stdout='OK\n')
+        return super().__call__(argv, **kwargs)
 
 
 class FakeTerminal:
@@ -2092,6 +2122,30 @@ class ResumeTests(unittest.TestCase):
 
         self.assertEqual(found, [(SESSION, SURFACE, 101, '--resume')])
         self.assertEqual((outcome, runner.chosen, runner.typed), ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+
+    def test_a_question_a_narrow_pane_wraps_still_takes_dont_ask_again(self):
+        """좁은 창이 선택지를 단어 끝에서 접어(「… don't ask again for」 뒤, 그 앞) 그리면 접힌 줄을 앞 선택지의 이어진 글자로 읽어 「Continue, and don't ask again」을 찾고, 창 폭이 바뀌어도 몇 번째 선택지인지는 같다."""
+        for width in (30, 40):
+            with self.subTest(width=width):
+                fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+                runner = OwnerQuestionRunner(fixture, width=width)
+
+                outcome = fixture.restart(runner).resume()
+
+                self.assertEqual((outcome, runner.chosen, runner.typed),
+                                 ('resumed', [DONT_ASK_AGAIN_CHOICE], [DOWN, DOWN, DOWN, RESUME_PROMPT]))
+                self.assertEqual(refresh.owner_question(owner_question(focus=3, width=width)), (3, 3))
+
+    def test_a_copy_of_the_question_printed_above_another_dialog_gets_no_keys(self):
+        """세션 출력에 계정을 묻는 창의 글자가 찍혀 있고 그 아래에서 다른 창이 Enter를 기다리면, 도우미는 그 출력을 계정 창으로 읽지 않아 다른 창에 화살표도 Enter도 넣지 않는다."""
+        for focus in (0, 3, None):
+            with self.subTest(focus=focus):
+                fixture = self.fixture(user_text('작업해 줘'), owner_refused())
+                runner = OtherDialogRunner(fixture, owner_question_above_another_dialog(focus))
+
+                fixture.restart(runner).resume()
+
+                self.assertEqual((runner.typed, runner.pressed), ([], []))
 
     def test_a_question_without_dont_ask_again_is_left_to_the_user_and_logged_once(self):
         """「Continue, and don't ask again」이 없는 창(Claude Code가 그 선택을 기억할 수 없을 때)에서는 아무것도 고르지 않고 이유를 결과에 남기며, 1분 점검도 그 멈춤에 도우미를 다시 띄우지 않는다."""

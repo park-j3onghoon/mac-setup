@@ -84,8 +84,11 @@ OWNER_REFUSED = 'stored_login_refused'
 OWNER_TEXT = 'This session belongs to another account'
 OPEN_DIALOG = 'dialog open'
 # The user's rule (2026-12-10): take only this choice, after which Claude Code asks no more for the same move of
-# accounts; with the account names after it, so the choice is found by its start.
-DONT_ASK_AGAIN = "Continue, and don't ask again for "
+# accounts. The account names follow 「… for」 and a narrow pane wraps the line before them, so the choice is found
+# by this start.
+DONT_ASK_AGAIN = "Continue, and don't ask again"
+# The question's choices in 2.1.337 by their starts; a narrow pane wraps a choice onto lines under it.
+OWNER_CHOICES = ('Exit Claude Code', 'Change login', 'Copy to ', DONT_ASK_AGAIN)
 DOWN_KEY = '\x1b[B'
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
 # 10 in all until a turn ends normally.
@@ -350,16 +353,22 @@ def lists_scheduled_task(screen):
 
 
 def owner_question(screen):
-    """(focused line, 「Continue, and don't ask again」 line) of Claude Code's question about the account the session
-    goes on with while it ends the screen, the second None when the question does not offer it; None while no
-    such question shows. Lines above its title (a prompt the user sent) are not its choices."""
+    """(focused choice, 「Continue, and don't ask again」 choice) of Claude Code's question about the account the
+    session goes on with while it ends the screen, counted among its choices, the second None when the question does
+    not offer it; None while no such question shows. The one focus line under its title is one of its choices, each
+    found by its start among the lines a narrow pane wrapped it onto: a copy of the question in the output above
+    another dialog, whose own focus line is no choice, is not it (12-10 review), nor are lines above its title."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
     if not (lines and lines[-1].lower().startswith('enter to confirm') and OWNER_TEXT in lines):
         return None
     body = lines[len(lines) - lines[::-1].index(OWNER_TEXT):-1]
-    focused = next((i for i, line in enumerate(body) if line.startswith('❯')), None)
-    remembered = next((i for i, line in enumerate(body) if line.removeprefix('❯').strip().startswith(DONT_ASK_AGAIN)), None)
-    return focused, remembered
+    texts = [line.removeprefix('❯').strip() for line in body]
+    starts = [i for i, text in enumerate(texts) if text.startswith(OWNER_CHOICES)]
+    focus = [i for i, line in enumerate(body) if line.startswith('❯')]
+    if len(focus) != 1 or focus[0] not in starts:
+        return None
+    remembered = next((n for n, i in enumerate(starts) if texts[i].startswith(DONT_ASK_AGAIN)), None)
+    return starts.index(focus[0]), remembered
 
 
 def message_text(entry):
