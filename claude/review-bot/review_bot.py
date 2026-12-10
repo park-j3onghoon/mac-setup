@@ -246,7 +246,7 @@ def poll(args, state_dir):
         recover(state, login, state_dir)
         for key, entry in state['prs'].items():
             if entry['status'] in (Status.DRAFT, Status.POSTED) and not entry.get('verifiedAt'):
-                if try_verify_submission(key, entry, login, state_dir):
+                if try_verify_submission(key, entry, login, state_dir) or try_close_draft(key, entry, state_dir):
                     save_state(state_dir, state)
         seen = set()
 
@@ -795,6 +795,23 @@ def try_verify_submission(key, entry, login, state_dir):
         return False
 
 
+def try_close_draft(key, entry, state_dir):
+    """올리지 않은 초안의 PR이 닫혔으면 closed로 적어 다음 실행부터 GitHub에서 다시 읽지 않는다."""
+    run = Path(entry['runDir'])
+    if entry['status'] != Status.DRAFT or (run / 'submission.json').exists() or (run / 'posted.json').exists():
+        return False
+    repo, number = key.rsplit('#', 1)
+    try:
+        pull = view_pull_request(repo, int(number))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        log(state_dir, f'{key} PR 상태 확인 실패: {type(error).__name__}')
+        return False
+    if pull['state'] == 'OPEN':
+        return False
+    entry.update(status=Status.CLOSED.value, note=f'PR {pull["state"]}')
+    return True
+
+
 def verify_submission(key, entry, login, expected_plan=None):
     """Read back a submitted review and all its inline comments before taking it off the dashboard."""
     run = Path(entry['runDir'])
@@ -807,7 +824,8 @@ def verify_submission(key, entry, login, expected_plan=None):
     state = {'APPROVE': 'APPROVED', 'COMMENT': 'COMMENTED'}[draft['event']]
     pinned = entry.get('reviewUrl') or receipt.get('html_url')
     comments = None
-    for review in reversed(github_review_rows(endpoint)):
+    reviews = github_review_rows(endpoint)
+    for review in reversed(reviews):
         if (review['user']['login'].casefold() != login.casefold() or review['state'] != state
                 or not review.get('submitted_at') or review['commit_id'] != draft['commit_id']
                 or (pinned and review['html_url'] != pinned)
@@ -822,18 +840,26 @@ def verify_submission(key, entry, login, expected_plan=None):
             comments = github_review_rows(f'repos/{repo}/pulls/{number}/comments')
         actual = comment_positions(c for c in comments if c.get('pull_request_review_id') == review['id']
                                    and not c.get('in_reply_to_id'))
-        same = body == draft['body'].replace('\r\n', '\n') and actual == expected
-        # A person can also approve directly on GitHub without a locally saved selection.
-        manual_approval = (expected_plan is None and not selection.exists() and not pinned and state == 'APPROVED'
-                           and not body and not actual)
-        if same or manual_approval:
+        if body == draft['body'].replace('\r\n', '\n') and actual == expected:
             if expected_plan is not None and not selection.exists():
                 write_json(selection, expected_plan)
-            append_url_log(review['html_url'])
-            entry.update(status=Status.POSTED.value, event=draft['event'], reviewUrl=review['html_url'], verifiedAt=now_utc(),
-                         submittedAt=review['submitted_at'])
+            settle(entry, review, draft['event'])
+            return True
+    if expected_plan is None and not selection.exists() and not pinned:
+        # An approval I gave on GitHub answers the request, on any commit and whatever the draft said.
+        approval = next((review for review in reversed(reviews)
+                         if review['user']['login'].casefold() == login.casefold() and review['state'] == 'APPROVED'
+                         and review.get('submitted_at') and review['submitted_at'] >= (entry.get('request') or '')), None)
+        if approval:
+            settle(entry, approval, 'APPROVE')
             return True
     return False
+
+
+def settle(entry, review, event):
+    append_url_log(review['html_url'])
+    entry.update(status=Status.POSTED.value, event=event, reviewUrl=review['html_url'], verifiedAt=now_utc(),
+                 submittedAt=review['submitted_at'])
 
 
 def start_running(state, state_dir, key, run_dir, session, provider):
