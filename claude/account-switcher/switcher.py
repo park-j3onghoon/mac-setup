@@ -685,9 +685,7 @@ def run(app, apply):
                 json.dump({'state_dir': str(app.state.root.resolve()), 'pid': os.getpid()}, stream)
         next_lock_cleanup = 0
         warnings = config_warnings(app.config)
-        log_line(switcher_version=SWITCHER_VERSION)
-        if warnings:
-            print(json.dumps({'config_warnings': warnings}), flush=True)
+        log_line(switcher_version=SWITCHER_VERSION, config_warnings=warnings)
         app.state.save('service_settings' if apply else 'observer_settings', {
             'loaded_at': time.time(), 'switcher_version': SWITCHER_VERSION, 'threshold': app.config['threshold'],
             'mode': 'apply' if apply else 'observe',

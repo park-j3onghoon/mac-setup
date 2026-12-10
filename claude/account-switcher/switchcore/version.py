@@ -1,3 +1,3 @@
-"""The one version of both account switchers; CHANGELOG.md in this folder says when and how it goes up."""
+"""CHANGELOG.md in this folder says when and how SWITCHER_VERSION goes up."""
 
 SWITCHER_VERSION = '1.0.0'

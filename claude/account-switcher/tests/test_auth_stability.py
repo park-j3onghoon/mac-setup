@@ -135,7 +135,7 @@ class AuthStabilityTests(unittest.TestCase):
             switcher.main(['--state-dir', str(self.state.root), 'status'])
 
         self.assertEqual(self.state.load('service_settings')['switcher_version'], SWITCHER_VERSION)
-        self.assertIn(SWITCHER_VERSION, [json.loads(line).get('switcher_version') for line in log.getvalue().splitlines()])
+        self.assertIn(SWITCHER_VERSION, {json.loads(line).get('switcher_version') for line in log.getvalue().splitlines()})
         self.assertEqual(json.loads(status.getvalue())['service_settings']['switcher_version'], SWITCHER_VERSION)
 
     def test_init_can_refresh_only_the_claude_executable(self):

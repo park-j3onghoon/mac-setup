@@ -52,10 +52,9 @@ CODEX_ACCOUNT=company codex      # 회사 고정, 자동 전환 없음
 CODEX_ACCOUNT=personal codex     # 개인 고정, 자동 전환 없음
 ```
 
-전환기 버전은 Claude 전환기와 함께 쓰는 하나다. 서비스에 반영할 때 올리고 태그 `account-switcher-v<버전>`을 단다.
-번호 기준과 반영 순서는 [switchcore/CHANGELOG.md](switchcore/CHANGELOG.md)에 있다. 감독은 시작할 때 버전을
-`supervisor.log`와 `account-switcher.json`의 `switcher_version`에 남기고, `codex --account-status`가
-`switcher version:` 줄로 보인다.
+전환기 버전과 올리는 때, 반영 순서는 [공용 코드의 CHANGELOG](../../claude/account-switcher/switchcore/CHANGELOG.md)에
+있다. 감독은 시작할 때 버전을 `supervisor.log`와 `account-switcher.json`의 `switcher_version`에 남기고,
+`codex --account-status`가 `switcher version:` 줄로 보인다.
 
 ## 전환과 초기화
 

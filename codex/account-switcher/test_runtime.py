@@ -2430,17 +2430,20 @@ class MonitorTest(unittest.TestCase):
             self.assertIn(b'ModuleNotFoundError', log.read_bytes())
 
     def test_invalid_settings_stop_the_supervisor_with_the_reason_in_its_status(self):
-        """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다."""
+        """launchd가 감독의 출력을 버리므로 설정 오류는 상태 파일에 남기고 서버를 띄우지 않는다. 그 기록에는 지난 실행이
+        아니라 이번 실행의 전환기 버전이 남는다."""
         reason = "Invalid switcher setting: threshold (a number from 1 to 100)"
         saved = []
         with tempfile.TemporaryDirectory() as directory, \
-                patch("supervisor.RUNTIME", Path(directory)), patch("supervisor.recover_state", return_value={}), \
+                patch("supervisor.RUNTIME", Path(directory)), \
+                patch("supervisor.recover_state", return_value={"switcher_version": "0.9.0"}), \
                 patch("supervisor.save", side_effect=saved.append), \
                 patch("supervisor.load_settings", side_effect=UsageUnavailable(reason)), \
                 patch("supervisor.run_runtimes") as start:
             code = supervisor.main()
 
         self.assertEqual((code, saved[-1]["status"], saved[-1]["settings_error"]), (0, "failed", reason))
+        self.assertEqual(saved[-1]["switcher_version"], SWITCHER_VERSION)
         start.assert_not_called()
 
     def test_fixed_settings_stop_showing_the_old_settings_error(self):

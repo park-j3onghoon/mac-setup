@@ -14,20 +14,15 @@
 
 1. `version.py`의 `SWITCHER_VERSION`을 올리고 「기록」 맨 위에 그 버전의 항목을 더한다. `tests/test_version.py`가 둘이 같은지 본다.
 2. [테스트](README.md#테스트)를 돌리고 커밋한다.
-3. 그 커밋에 태그 `account-switcher-v<버전>`을 단다.
+3. 그 커밋을 `~/git/mac-setup`의 main에 합친다. 두 서비스는 이 체크아웃의 파일을 직접 실행한다.
+4. `~/git/mac-setup`의 HEAD에 태그 `account-switcher-v<버전>`을 단다.
 
    ```sh
    git -C "$HOME/git/mac-setup" tag account-switcher-v1.0.0
    ```
 
-4. 두 서비스를 다시 띄운다. 이미 설치된 Claude 서비스에 `service-install`을 다시 실행하면 다시 띄우지 않고 끝난다.
-
-   ```sh
-   launchctl kickstart -k "gui/$(id -u)/local.claude-account-switcher"
-   launchctl kickstart -k "gui/$(id -u)/local.codex-account-switcher"
-   ```
-
-5. 도는 버전을 각 전환기 README가 적은 상태 명령으로 확인한다.
+5. 두 서비스를 [설정을 바꾼 뒤](README.md#설정을-바꾼-뒤)의 `launchctl kickstart -k` 두 줄로 다시 띄운다. 이미 설치된 Claude 서비스는 `service-install`을 다시 실행해도 다시 뜨지 않는다.
+6. 도는 버전을 각 전환기 README가 적은 상태 명령으로 확인한다.
 
 ## 기록
 
