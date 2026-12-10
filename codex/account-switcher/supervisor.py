@@ -734,7 +734,9 @@ def main():
         except BlockingIOError:
             return 1
         state = recover_state(STATE_FILE)
-        state['switcher_version'] = VERSION
+        # 저장소 코드가 바뀌어도 실행 중인 감독은 옛 코드로 돈다. 상태 명령이 비교하고 보일 수 있게 그 코드를 남긴다.
+        files = loaded_sources()
+        state.update(source_files=files, source_revision=source_revision(files), switcher_version=VERSION)
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} Supervisor {VERSION} started", file=sys.stderr)
         try:
             settings = load_settings()
@@ -761,10 +763,8 @@ def main():
             remove_orphan_temporaries(RUNTIME)
             if 'active' in state:
                 state.setdefault('last_observed_active', state['active'])
-            # 저장소 코드가 바뀌어도 실행 중인 감독은 옛 코드로 돈다. 상태 명령이 비교할 수 있게 그 코드를 남긴다.
-            files = loaded_sources()
             state.update(status="starting", active=None, pid=os.getpid(), pid_start=process_start(os.getpid()),
-                         source_files=files, source_revision=source_revision(files), updated_at=time.time())
+                         updated_at=time.time())
             save(state)
             heartbeat_path.touch(mode=0o600)
             pulse.start()

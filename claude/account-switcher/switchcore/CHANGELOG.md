@@ -27,7 +27,7 @@
    launchctl kickstart -k "gui/$(id -u)/local.codex-account-switcher"
    ```
 
-5. 도는 버전을 확인한다. Claude는 `switcher.py status`의 `service_settings.switcher_version`, Codex는 `codex --account-status`의 `switcher version:` 줄이다. 두 서비스는 시작할 때마다 버전을 Claude 상태 폴더의 `service.log`와 Codex 상태 폴더의 `supervisor.log`에도 남긴다.
+5. 도는 버전을 각 전환기 README가 적은 상태 명령으로 확인한다.
 
 ## 기록
 
