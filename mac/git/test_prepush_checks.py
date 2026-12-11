@@ -68,6 +68,20 @@ class PrepushChecksHookTests(unittest.TestCase):
     def records(self):
         return self.record.read_text().splitlines() if self.record.exists() else []
 
+    def check_worktree(self):
+        return self.repo / '.git/prepush-checks/worktree'
+
+    def run_checks(self, revision):
+        return subprocess.Popen([self.tool / 'mac/git/prepush-checks', 'run', revision], cwd=self.repo, env=self.env,
+                                stderr=subprocess.PIPE, text=True)
+
+    def wait_for(self, path):
+        for _ in range(100):
+            if path.exists():
+                return
+            time.sleep(0.1)
+        self.fail(f'{path} never appeared')
+
     def remote_sha(self, branch):
         return self.git(self.origin, 'rev-parse', '--verify', '--quiet', branch, check=False).stdout.strip()
 
@@ -151,41 +165,67 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line.split()[2] for line in self.records()][1:], [other])
 
-    def test_two_checks_of_the_same_commit_at_once_both_pass(self):
-        """두 세션이 같은 커밋을 스탬프가 생기기 전에 함께 검사해도 둘 다 통과한다. 검사 파일은 두 검사가 모두
-        시작할 때까지 기다려 두 실행이 반드시 겹치게 한다."""
+    def test_two_checks_of_the_same_commit_at_once_both_pass_and_run_the_checks_once(self):
+        """두 세션이 같은 커밋을 함께 검사하면 뒤 검사는 앞 검사가 끝나기를 기다렸다가 그 스탬프로 통과한다."""
         started = self.root / 'started'
-        started.mkdir()
-        self.write_checks(f'touch {started}/$$\n'
-                          f'for i in $(seq 100); do [ "$(ls {started} | wc -l)" -ge 2 ] && exit 0; sleep 0.1; done\n'
-                          'exit 9')
+        self.write_checks(f'echo run >> {self.record}\ntouch {started}\nsleep 1')
         self.commit('second')
 
-        runs = [subprocess.Popen([self.tool / 'mac/git/prepush-checks', 'run'], cwd=self.repo, env=self.env,
-                                 stderr=subprocess.PIPE, text=True) for _ in range(2)]
-        results = [(run.wait(), run.stderr.read()) for run in runs]
+        first = self.run_checks('HEAD')
+        self.wait_for(started)
+        second = self.run_checks('HEAD')
+        results = [(run.wait(timeout=30), run.stderr.read()) for run in (first, second)]
 
         self.assertEqual([code for code, _ in results], [0, 0], results)
+        self.assertEqual(self.records(), ['run'])
+        self.assertIn('waiting for another check of this repo', results[1][1])
 
-    def test_refuses_when_the_worktree_changes_while_the_checks_run_in_it(self):
-        """작업 트리 그 자리에서 검사하는 동안 그 트리가 바뀌면 검사가 push하는 커밋을 본 것이 아니므로 거부하고,
-        스탬프를 남기지 않아 다음 push에서 다시 검사한다."""
-        self.write_checks('echo edited > file')
+    def test_two_checks_of_the_repo_at_once_take_turns_in_its_check_worktree(self):
+        """같은 repo의 다른 커밋 검사가 함께 시작되면 하나씩 돈다. 검사 파일은 겹쳐 돌면 실패한다."""
+        busy = self.root / 'busy'
+        started = self.root / 'started'
+        self.write_checks(f'mkdir {busy} || exit 7\ntouch {started}\nsleep 1\nrmdir {busy}')
+        older = self.commit('second')
+        newer = self.commit('third')
+
+        first = self.run_checks(older)
+        self.wait_for(started)
+        second = self.run_checks(newer)
+        results = [(run.wait(timeout=30), run.stderr.read()) for run in (first, second)]
+
+        self.assertEqual([code for code, _ in results], [0, 0], results)
+        self.assertIn('waiting for another check of this repo', results[1][1])
+
+    def test_a_file_the_checks_left_is_gone_before_the_next_check(self):
+        """앞 검사가 check worktree에 남긴 파일(git이 무시하는 파일 포함)은 다음 검사 전에 지워져, 검사는 늘 커밋 그대로를 본다."""
+        (self.repo / '.gitignore').write_text('local\n')
+        self.git(self.repo, 'add', '.gitignore')
+        self.write_checks(f'ls -A >> {self.record}\ntouch local junk')
         self.commit('second')
-        before = self.remote_sha('main')
+        self.push('main')
+        self.commit('third')
 
-        first = self.push('main')
-        self.git(self.repo, 'checkout', '--', 'file')
-        again = self.push('main')
+        result = self.push('main')
 
-        self.assertNotEqual(first.returncode, 0)
-        self.assertIn('changed while the checks ran', first.stderr)
-        self.assertNotEqual(again.returncode, 0)
-        self.assertEqual(self.remote_sha('main'), before)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records(), ['.git', '.gitignore', 'file'] * 2)
 
-    def test_checks_a_pushed_commit_other_than_head_in_a_temporary_worktree_from_the_merge_base(self):
-        """HEAD가 아닌 커밋을 push하면 그 커밋을 꺼낸 임시 worktree에서 origin 기본 브랜치와의 merge-base를 받아
-        검사하고, 끝나면 그 worktree를 지운다."""
+    def test_recreates_the_check_worktree_when_its_directory_was_removed(self):
+        """check worktree 디렉터리를 누가 지웠어도 다음 검사가 다시 만든다."""
+        self.record_checks()
+        self.commit('second')
+        self.push('main')
+        shutil.rmtree(self.check_worktree())
+        pushed = self.commit('third')
+
+        result = self.push('main')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records()[1].split()[1:], [str(self.check_worktree()), pushed])
+
+    def test_checks_a_pushed_commit_other_than_head_in_the_check_worktree_from_the_merge_base(self):
+        """HEAD가 아닌 커밋을 push해도 그 커밋을 꺼낸 repo의 check worktree에서 origin 기본 브랜치와의 merge-base를
+        받아 검사하고, 작업 트리의 변경은 보지 않는다."""
         self.git(self.repo, 'switch', '-q', '-c', 'feature')
         pushed = self.commit('feature')
         self.git(self.repo, 'switch', '-q', 'main')
@@ -198,10 +238,7 @@ class PrepushChecksHookTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         base, directory, head = self.records()[0].split()
-        self.assertEqual((base, head), (self.first, pushed))
-        self.assertNotEqual(directory, str(self.repo))
-        self.assertFalse(Path(directory).exists())
-        self.assertEqual(len(self.git(self.repo, 'worktree', 'list').stdout.splitlines()), 1)
+        self.assertEqual((base, directory, head), (self.first, str(self.check_worktree()), pushed))
 
     def test_git_inside_the_checks_sees_the_checkout_when_the_push_names_the_git_dir(self):
         """`git --git-dir`는 훅에 GIT_DIR를 넘기는데, 검사 안의 git은 그래도 push하는 커밋의 checkout을 본다."""
@@ -216,19 +253,23 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.records()[0].split()[2], pushed)
 
-    def test_checks_in_place_when_the_worktree_is_clean_at_the_pushed_commit(self):
-        """작업 트리가 push하는 커밋에 변경 없이 있으면 그 자리에서 검사한다(빌드 캐시를 그대로 쓴다)."""
+    def test_checks_every_commit_in_the_same_check_worktree_even_when_the_worktree_is_clean_at_it(self):
+        """작업 트리가 push하는 커밋에 깨끗이 있어도 repo마다 하나인 고정 경로의 check worktree에서 검사해, 경로가 같아
+        빌드 캐시를 다시 쓴다."""
         self.record_checks()
-        pushed = self.commit('second')
+        older = self.commit('second')
+        self.push('main')
+        newer = self.commit('third')
 
         result = self.push('main')
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        _, directory, head = self.records()[0].split()
-        self.assertEqual((directory, head), (str(self.repo), pushed))
+        self.assertEqual([line.split()[1:] for line in self.records()],
+                         [[str(self.check_worktree()), older], [str(self.check_worktree()), newer]])
 
-    def test_a_check_stopped_by_sigterm_or_sighup_ends_what_the_checks_started_and_removes_its_worktree(self):
-        """세션을 닫거나 실행기가 끝내서 훅이 SIGTERM이나 SIGHUP을 받아도 검사가 띄운 프로세스까지 끝내고 임시 worktree를 지운다."""
+    def test_a_check_stopped_by_sigterm_or_sighup_ends_what_the_checks_started_and_lets_the_next_check_run(self):
+        """세션을 닫거나 실행기가 끝내서 훅이 SIGTERM이나 SIGHUP을 받아도 검사가 띄운 프로세스까지 끝내고, repo의 잠금을
+        놓아 다음 검사가 기다리지 않고 돈다."""
         self.git(self.repo, 'switch', '-q', '-c', 'feature')
         pushed = self.commit('feature')
         self.git(self.repo, 'switch', '-q', 'main')
@@ -249,9 +290,13 @@ class PrepushChecksHookTests(unittest.TestCase):
                 run.send_signal(signum)
 
                 self.assertEqual(run.wait(timeout=10), 128 + signum)
-                self.assertEqual(len(self.git(self.repo, 'worktree', 'list').stdout.splitlines()), 1)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child, 0)
+
+        self.write_checks('exit 0')
+        after = self.run_checks(pushed)
+        self.assertEqual(after.wait(timeout=30), 0)
+        self.assertNotIn('waiting', after.stderr.read())
 
     def test_refuses_with_the_reason_when_the_base_commit_is_unknown(self):
         """기준 커밋을 정할 수 없으면(origin/HEAD가 없거나 기본 브랜치와 공통 조상이 없으면) 이유와 함께 거부한다."""
@@ -290,7 +335,7 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
 
     def test_checks_a_pushed_branch_from_a_worktree_with_no_commit_yet(self):
-        """커밋이 아직 없는 브랜치(unborn HEAD)에서 다른 브랜치를 push하면 임시 worktree에서 검사한다."""
+        """커밋이 아직 없는 브랜치(unborn HEAD)에서도 다른 브랜치를 push하면 check worktree에서 검사한다."""
         self.record_checks()
         self.git(self.repo, 'switch', '-q', '-c', 'feature')
         pushed = self.commit('feature')

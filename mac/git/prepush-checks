@@ -5,13 +5,14 @@ install-prepush-checks.sh registers it as a global git hook (hook.prepush-checks
   run [<rev>]              check <rev> (default HEAD) before pushing
 The checks for a repository live outside git in private/git/prepush-checks/<repo>, where <repo> is the
 last part of its origin URL: an executable that gets the base commit (the merge base with origin's
-default branch) as $1 and runs at the root of a checkout of the commit, which it must leave unchanged.
-That checkout is the worktree itself when it is clean at the commit, so files git ignores (local
-config) may be there.
+default branch) as $1 and runs at the root of the repo's check worktree: a checkout of the commit, with no
+other file, at a fixed path under the git directory, so that caches keyed by path (the Go build cache)
+are used again. Checks of one repo take turns there.
 A commit that passed the same checks file is not checked again. A repository without one is pushed
 with a warning.
 """
 from contextlib import contextmanager, suppress
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -20,22 +21,21 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 
 CHECKS_DIR = Path(__file__).resolve().parents[2] / 'private/git/prepush-checks'
 TAIL_LINES = 60
 USAGE = 'usage: prepush-checks pre-push <remote> <url> | run [<rev>]'
 
 
-def git(*args, check=True):
-    result = subprocess.run(['git', *args], capture_output=True, text=True)
+def git(*args, check=True, cwd=None, env=None):
+    result = subprocess.run(['git', *args], capture_output=True, text=True, cwd=cwd, env=env)
     if check and result.returncode:
         sys.exit(f'prepush-checks: git {" ".join(args)} failed: {result.stderr.strip()}; push refused.')
     return result
 
 
 def main(argv):
-    for signum in (signal.SIGTERM, signal.SIGHUP):  # a closed session or tab: still remove the temporary worktree
+    for signum in (signal.SIGTERM, signal.SIGHUP):  # a closed session or tab: still end what the checks started
         signal.signal(signum, lambda signum, _: sys.exit(128 + signum))
     if argv[1:2] == ['pre-push']:
         # git sends "<local ref> <local sha> <remote ref> <remote sha>"; a deleted branch has an all-zero local sha.
@@ -80,14 +80,35 @@ def check(revision, checks):
     stamp = state / f'{commit}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
     if stamp.exists():
         return 0
+    with repo_lock(state):
+        if stamp.exists():  # another check of the commit passed while this one waited
+            return 0
+        return run_checks(checks, commit, state, stamp)
+
+
+@contextmanager
+def repo_lock(state):
+    lock_path = state / 'lock'
+    with lock_path.open('w') as lock:  # closing it, even when the process dies, lets the next check in
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f'prepush-checks: waiting for another check of this repo to finish ({lock_path})', file=sys.stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def run_checks(checks, commit, state, stamp):
     base = base_commit(commit)
-    log = state / f'{stamp.name}-{os.getpid()}.log'  # its own log, so another push checking it at once keeps theirs
-    with checkout(commit) as directory, log.open('w') as output:
+    env = env_outside_this_repo()
+    directory = check_worktree(state, commit, env)
+    log = state / f'{stamp.name}-{os.getpid()}.log'  # its own log, so a later check of the commit keeps this one
+    with log.open('w') as output:
         print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
               file=sys.stderr)
         # Its own process group, so a signal or Ctrl-C that stops this hook also ends what the checks started.
         run = subprocess.Popen([checks, base], cwd=directory, stdin=subprocess.DEVNULL, stdout=output,
-                               stderr=subprocess.STDOUT, env=env_outside_this_repo(), start_new_session=True)
+                               stderr=subprocess.STDOUT, env=env, start_new_session=True)
         try:
             code = run.wait()
         finally:
@@ -118,28 +139,17 @@ def base_commit(commit):
     return base.stdout.strip()
 
 
-@contextmanager
-def checkout(commit):
-    """작업 트리가 그 커밋에 변경 없이 있으면 그 자리(빌드 캐시가 그대로 맞는다), 아니면 임시 worktree."""
-    top = git('rev-parse', '--show-toplevel', check=False).stdout.strip()
-    if top and clean_at(commit):
-        yield top
-        if not clean_at(commit):
-            sys.exit(f'prepush-checks: {top} changed while the checks ran in it, so they did not check {commit[:12]};'
-                     ' push refused. Push again while nothing else edits that worktree.')
-        return
-    directory = tempfile.mkdtemp(prefix='prepush-checks-')
-    try:
-        git('worktree', 'add', '--quiet', '--detach', directory, commit)
-        yield directory
-    finally:
-        git('worktree', 'remove', '--force', directory, check=False)
-        shutil.rmtree(directory, ignore_errors=True)  # left when worktree add failed part way
-
-
-def clean_at(commit):
-    head = git('rev-parse', '--verify', '--quiet', 'HEAD', check=False).stdout.strip()  # empty on a branch with no commit
-    return head == commit and not git('status', '--porcelain').stdout
+def check_worktree(state, commit, env):
+    """repo의 check worktree를 그 커밋으로 맞추고 앞 검사가 남긴 파일을 지운다. 없거나 망가졌으면 다시 만든다."""
+    directory = state / 'worktree'
+    if directory.is_dir() and not git('checkout', '--quiet', '--force', '--detach', commit, check=False,
+                                      cwd=directory, env=env).returncode:
+        git('clean', '--quiet', '-ffdx', cwd=directory, env=env)
+        return directory
+    shutil.rmtree(directory, ignore_errors=True)
+    git('worktree', 'prune')
+    git('worktree', 'add', '--quiet', '--detach', str(directory), commit)
+    return directory
 
 
 def env_outside_this_repo():
