@@ -21,11 +21,24 @@ deny() {
 
 # git 과 하위 명령 사이의 전역 옵션(-C <경로>, -c <키>=<값>, --git-dir=<경로>, --no-pager 등)을 건너뛴다.
 ARG=$'("[^"]*"|\'[^\']*\'|[^[:space:]"\'|;&])+'
-GIT='git([[:space:]]+(-[Cc]|--(git-dir|work-tree|namespace|config-env|attr-source))[[:space:]]+'"$ARG"'|[[:space:]]+-'"$ARG"')*[[:space:]]+'
+OPT='([[:space:]]+(-[Cc]|--(git-dir|work-tree|namespace|config-env|attr-source))[[:space:]]+'"$ARG"'|[[:space:]]+-'"$ARG"')'
+GIT='git'"$OPT"'*[[:space:]]+'
+# 명령의 첫 단어 자리(줄 처음, ; & | ( 뒤, $( 안)에서 변수 대입과 env 같은 감싸는 명령을 건너뛴다. 따옴표 안의 글은 맞추지 않는다.
+START='(^|[;&|(`]|\$\()[[:space:]]*(([A-Za-z_][A-Za-z0-9_]*='"$ARG"'|env|command|exec|nohup|time)[[:space:]]+)*'
 
 # force push (--force, -f, --force-with-lease, +refspec)
 if printf '%s' "$CMD" | grep -qE "$GIT"'push([[:space:]]+[^|;&]*)?([[:space:]]--force([[:space:]]|=|$)|[[:space:]]--force-with-lease|[[:space:]]-f([[:space:]]|$)|[[:space:]]\+[A-Za-z0-9._/-]+:)'; then
   deny "force push 는 실행하지 않습니다. 필요하면 명령과 절차를 안내할 테니 사용자가 '! <명령>' 으로 직접 실행하세요."
+fi
+
+# push 전 검사 훅(mac/git/prepush-checks, 전역 설정 hook.prepush-checks)과 repo 자체 훅을 건너뛰는 push:
+# --no-verify, 훅 설정을 바꾸는 -c·--config-env, 전역 설정을 바꾸는 환경 변수
+PUSH="$START$GIT"'push([[:space:]]|$)'
+if printf '%s' "$CMD" | grep -qE "$START$GIT"'push([[:space:]]+[^|;&]*)?[[:space:]]--no-verify([[:space:]]|$)' ||
+   printf '%s' "$CMD" | grep -iqE "${START}git$OPT*"'[[:space:]]+(-c[[:space:]]+|--config-env[=[:space:]])["'\'']?(core\.hookspath|hook\.)[^[:space:]]*'"$OPT*"'[[:space:]]+push([[:space:]]|$)' ||
+   { printf '%s' "$CMD" | grep -qE "$PUSH" &&
+     printf '%s' "$CMD" | grep -qE '(^|[^A-Za-z0-9_])(GIT_CONFIG_(GLOBAL|COUNT|PARAMETERS)|HOME)='; }; then
+  deny "push 전 검사 훅(prepush-checks)을 건너뛰는 push 는 실행하지 않습니다. 검사가 실패하면 원인을 고친 뒤 다시 push 하세요. 건너뛰어야 하면 사용자가 '! <명령>' 으로 직접 실행하세요."
 fi
 
 # 커밋되지 않은 작업을 지우는 명령
