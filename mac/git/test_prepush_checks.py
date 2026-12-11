@@ -22,8 +22,10 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.checks = self.tool / 'private/git/prepush-checks/repo'
         self.record = self.root / 'record'
+        self.home = self.root / 'home'  # check worktrees go under its Library/Caches, not the real one
+        self.home.mkdir()
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-        self.env.update(GIT_CONFIG_GLOBAL=str(self.root / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1',
+        self.env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL=str(self.root / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1',
                         GIT_AUTHOR_NAME='alice', GIT_AUTHOR_EMAIL='alice@example.com',
                         GIT_COMMITTER_NAME='alice', GIT_COMMITTER_EMAIL='alice@example.com')
         (self.tool / 'mac/git').mkdir(parents=True)
@@ -69,7 +71,10 @@ class PrepushChecksHookTests(unittest.TestCase):
         return self.record.read_text().splitlines() if self.record.exists() else []
 
     def check_worktree(self):
-        return self.repo / '.git/prepush-checks/worktree'
+        """repo의 check worktree. 검사가 한 번 돈 뒤에 HOME의 Library/Caches/prepush-checks 아래 하나 있다."""
+        worktrees = list((self.home / 'Library/Caches/prepush-checks').iterdir())
+        self.assertEqual(len(worktrees), 1, worktrees)
+        return worktrees[0]
 
     def run_checks(self, revision):
         """`prepush-checks run`을 띄우고, 끝나기 전에도 읽을 수 있게 stderr를 받는 파일과 함께 돌려준다."""
@@ -202,6 +207,19 @@ class PrepushChecksHookTests(unittest.TestCase):
         release.touch()
 
         self.assertEqual([first.wait(timeout=30), second.wait(timeout=30)], [0, 0], waiting.read_text())
+
+    def test_tools_that_look_in_parent_directories_find_no_file_of_the_working_tree(self):
+        """check worktree는 작업 트리 밖에 있어, 위 디렉터리를 거슬러 찾는 도구(go.work, node_modules)가 작업 트리에만
+        있는 파일을 읽지 않는다. 검사 파일은 위 디렉터리마다 go.work를 찾아 적는다."""
+        (self.repo / 'go.work').write_text('go 1.22\n')
+        self.write_checks(f'd=$PWD\nwhile [ "$d" != / ]; do d=$(dirname "$d"); [ -e "$d/go.work" ] && echo "$d" >> {self.record}; done\n'
+                          'exit 0')
+        self.commit('second')
+
+        result = self.push('main')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records(), [])
 
     def test_a_file_the_checks_left_is_gone_before_the_next_check(self):
         """앞 검사가 check worktree에 남긴 파일(git이 무시하는 파일 포함)은 다음 검사 전에 지워져, 검사는 늘 커밋 그대로를 본다."""
