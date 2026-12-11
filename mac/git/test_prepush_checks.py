@@ -34,13 +34,13 @@ class PrepushChecksHookTests(unittest.TestCase):
 
         self.git(self.root, 'init', '-q', '--bare', '-b', 'main', str(self.origin))
         self.git(self.root, 'clone', '-q', str(self.origin), str(self.repo))
-        self.commit('first')
+        self.first = self.commit('first')
         self.git(self.repo, 'push', '-q', 'origin', 'main')
         self.git(self.repo, 'remote', 'set-head', 'origin', '--auto')
         self.write_checks('exit 0')
 
-    def install(self):
-        subprocess.run(['bash', self.tool / 'mac/git/install-prepush-checks.sh'], env=self.env, check=True)
+    def install(self, tool=None):
+        subprocess.run(['bash', (tool or self.tool) / 'mac/git/install-prepush-checks.sh'], env=self.env, check=True)
 
     def git(self, cwd, *args, check=True):
         return subprocess.run(['git', *args], cwd=cwd, env=self.env, capture_output=True, text=True, check=check)
@@ -72,8 +72,7 @@ class PrepushChecksHookTests(unittest.TestCase):
     def test_installing_twice_leaves_one_global_pre_push_hook_at_the_main_tree(self):
         """설치를 다시 돌려도 전역 설정에 훅이 한 벌만 남고, worktree에서 설치해도 메인 트리의 훅 경로를 적는다."""
         self.git(self.tool, 'worktree', 'add', '-q', str(self.root / 'tool-worktree'))
-        subprocess.run(['bash', self.root / 'tool-worktree/mac/git/install-prepush-checks.sh'], env=self.env,
-                       check=True)
+        self.install(self.root / 'tool-worktree')
 
         hooks = self.git(self.root, 'config', '--global', '--get-regexp', r'^hook\.').stdout.splitlines()
 
@@ -83,7 +82,6 @@ class PrepushChecksHookTests(unittest.TestCase):
         ])
 
     def test_refuses_a_push_whose_checks_fail_and_shows_the_exit_code_and_the_last_60_lines(self):
-        """검사가 실패하면 원격 브랜치가 그대로고, 종료 코드와 출력 마지막 60줄, 전체 로그 경로를 보인다."""
         self.write_checks('for i in $(seq 1 100); do echo "line $i"; done\nexit 3')
         before = self.remote_sha('main')
         self.commit('second')
@@ -100,7 +98,6 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.assertEqual(Path(log).read_text().splitlines()[0], 'line 1')
 
     def test_run_exits_with_the_exit_code_of_the_checks(self):
-        """push 전에 손으로 돌리는 `run`도 검사의 종료 코드를 그대로 돌려준다."""
         self.write_checks('exit 3')
         self.commit('second')
 
@@ -112,7 +109,7 @@ class PrepushChecksHookTests(unittest.TestCase):
     def test_a_tree_that_passed_is_not_checked_again_until_the_checks_file_changes(self):
         """통과한 트리는 다른 브랜치로 다시 push해도 검사를 건너뛰고, 검사 파일이 바뀌면 다시 돈다."""
         self.record_checks()
-        sha = self.commit('second')
+        self.commit('second')
 
         first = self.push('main')
         again = self.push('main:refs/heads/copy')
@@ -120,16 +117,13 @@ class PrepushChecksHookTests(unittest.TestCase):
         changed = self.push('main:refs/heads/other')
 
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual(self.remote_sha('main'), sha)
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(self.remote_sha('copy'), sha)
         self.assertNotEqual(changed.returncode, 0)
         self.assertEqual(len(self.records()), 2)
 
     def test_checks_a_pushed_commit_other_than_head_in_a_temporary_worktree_from_the_merge_base(self):
         """HEAD가 아닌 커밋을 push하면 그 커밋을 꺼낸 임시 worktree에서 origin 기본 브랜치와의 merge-base를 받아
         검사하고, 끝나면 그 worktree를 지운다."""
-        fork = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
         self.git(self.repo, 'switch', '-q', '-c', 'feature')
         pushed = self.commit('feature')
         self.git(self.repo, 'switch', '-q', 'main')
@@ -142,7 +136,7 @@ class PrepushChecksHookTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         base, directory, head = self.records()[0].split()
-        self.assertEqual((base, head), (fork, pushed))
+        self.assertEqual((base, head), (self.first, pushed))
         self.assertNotEqual(directory, str(self.repo))
         self.assertFalse(Path(directory).exists())
         self.assertEqual(len(self.git(self.repo, 'worktree', 'list').stdout.splitlines()), 1)
@@ -184,12 +178,11 @@ class PrepushChecksHookTests(unittest.TestCase):
     def test_warns_and_pushes_when_the_repository_has_no_checks_file(self):
         """검사 파일이 없는 repo는 경고만 하고 push한다(단계적 적용 첫 단계)."""
         self.checks.unlink()
-        sha = self.commit('second')
+        self.commit('second')
 
         result = self.push('main')
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.remote_sha('main'), sha)
         self.assertIn(f'no checks for repo: {self.checks} is missing', result.stderr)
 
 

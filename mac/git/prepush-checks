@@ -29,7 +29,7 @@ def git(*args, check=True):
 def main(argv):
     if argv[1:2] == ['pre-push']:
         # git sends "<local ref> <local sha> <remote ref> <remote sha>"; a deleted branch has an all-zero local sha.
-        revisions = [line.split()[1] for line in sys.stdin if set(line.split()[1]) != {'0'}]
+        revisions = [sha for _, sha, _, _ in map(str.split, sys.stdin) if sha.strip('0')]
     elif argv[1:2] == ['run'] and len(argv) <= 3:
         revisions = argv[2:] or ['HEAD']
     else:
@@ -44,7 +44,7 @@ def main(argv):
     if not os.access(checks, os.X_OK):
         print(f'prepush-checks: {checks} is not executable; run chmod +x {checks}', file=sys.stderr)
         return 1
-    for revision in dict.fromkeys(revisions):
+    for revision in revisions:
         code = check(revision, checks)
         if code:
             return code
@@ -58,15 +58,14 @@ def checks_file():
 
 
 def check(revision, checks):
-    commit = git('rev-parse', '--verify', f'{revision}^{{commit}}').stdout.strip()
-    tree = git('rev-parse', f'{commit}^{{tree}}').stdout.strip()
+    commit, tree = git('rev-parse', f'{revision}^{{commit}}', f'{revision}^{{tree}}').stdout.split()
     state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()) / 'prepush-checks'
     state.mkdir(exist_ok=True)
     stamp = state / f'{tree}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
     if stamp.exists():
         return 0
     base = base_commit(commit)
-    log = stamp.with_name(stamp.name + '.log')
+    log = stamp.with_suffix('.log')
     with checkout(commit) as directory, log.open('w') as output:
         print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
               file=sys.stderr)

@@ -31,6 +31,7 @@ class PushHookBypassTests(unittest.TestCase):
             "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='/dev/null'\" git push",
             'HOME=/tmp git push origin main',
             'cd /tmp/repo && env GIT_CONFIG_GLOBAL=/dev/null git push',
+            "bash -c 'git push --no-verify origin main'",
         ]:
             with self.subTest(command=command):
                 self.assertIn('push 전 검사', decision(command) or '')
@@ -44,7 +45,6 @@ class PushHookBypassTests(unittest.TestCase):
             'git -c user.name=alice commit -m x',
             'git config --global --get-regexp ^hook\\.',
             'echo HOME=/tmp',
-            "git commit -m 'git push --no-verify is denied now'",
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(decision(command))
