@@ -212,13 +212,13 @@ class PrepushChecksHookTests(unittest.TestCase):
         _, directory, head = self.records()[0].split()
         self.assertEqual((directory, head), (str(self.repo), pushed))
 
-    def test_a_check_stopped_by_sigterm_or_sighup_removes_its_temporary_worktree(self):
-        """세션을 닫거나 실행기가 끝내서 훅이 SIGTERM이나 SIGHUP을 받아도 임시 worktree를 지우고 끝난다."""
+    def test_a_check_stopped_by_sigterm_or_sighup_ends_what_the_checks_started_and_removes_its_worktree(self):
+        """세션을 닫거나 실행기가 끝내서 훅이 SIGTERM이나 SIGHUP을 받아도 검사가 띄운 프로세스까지 끝내고 임시 worktree를 지운다."""
         self.git(self.repo, 'switch', '-q', '-c', 'feature')
         pushed = self.commit('feature')
         self.git(self.repo, 'switch', '-q', 'main')
         started = self.root / 'started'
-        self.write_checks(f'touch {started}\nexec sleep 30')
+        self.write_checks(f'sleep 30 &\necho $! > {started}\nwait')
 
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum.name):
@@ -229,10 +229,14 @@ class PrepushChecksHookTests(unittest.TestCase):
                     if started.exists():
                         break
                     time.sleep(0.1)
+                time.sleep(0.2)  # the checks write the pid before it is complete
+                child = int(started.read_text())
                 run.send_signal(signum)
 
                 self.assertEqual(run.wait(timeout=10), 128 + signum)
                 self.assertEqual(len(self.git(self.repo, 'worktree', 'list').stdout.splitlines()), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
 
     def test_refuses_with_the_reason_when_the_base_commit_is_unknown(self):
         """기준 커밋을 정할 수 없으면(origin/HEAD가 없거나 기본 브랜치와 공통 조상이 없으면) 이유와 함께 거부한다."""
@@ -247,6 +251,41 @@ class PrepushChecksHookTests(unittest.TestCase):
         self.assertNotEqual(no_head.returncode, 0)
         self.assertIn('origin/HEAD is not set', no_head.stderr)
         self.assertEqual(self.remote_sha('pages'), '')
+
+    def test_refuses_with_what_git_said_when_a_git_command_fails(self):
+        result = subprocess.run([self.tool / 'mac/git/prepush-checks', 'run', 'nosuchrev'], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('git rev-parse nosuchrev^{commit} failed', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_refuses_with_the_reason_when_it_cannot_record_the_result_in_the_git_directory(self):
+        """sandbox처럼 .git에 쓸 수 없으면 traceback 대신 이유를 보이고 거부한다."""
+        self.commit('second')
+        git_dir = self.repo / '.git'
+        git_dir.chmod(0o555)
+        self.addCleanup(git_dir.chmod, 0o755)
+
+        result = subprocess.run([self.tool / 'mac/git/prepush-checks', 'run'], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f'cannot write {git_dir}/prepush-checks', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_checks_a_pushed_branch_from_a_worktree_with_no_commit_yet(self):
+        """커밋이 아직 없는 브랜치(unborn HEAD)에서 다른 브랜치를 push하면 임시 worktree에서 검사한다."""
+        self.record_checks()
+        self.git(self.repo, 'switch', '-q', '-c', 'feature')
+        pushed = self.commit('feature')
+        self.git(self.repo, 'switch', '-q', '--orphan', 'empty')
+
+        result = self.push('feature')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records()[0].split()[2], pushed)
+        self.assertEqual(self.remote_sha('feature'), pushed)
 
     def test_refuses_when_the_checks_file_is_not_executable(self):
         self.checks.chmod(0o644)

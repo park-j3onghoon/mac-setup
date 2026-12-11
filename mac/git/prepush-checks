@@ -5,14 +5,18 @@ install-prepush-checks.sh registers it as a global git hook (hook.prepush-checks
   run [<rev>]              check <rev> (default HEAD) before pushing
 The checks for a repository live outside git in private/git/prepush-checks/<repo>, where <repo> is the
 last part of its origin URL: an executable that gets the base commit (the merge base with origin's
-default branch) as $1 and runs at the root of a checkout of the commit. A commit that passed the same
-checks file is not checked again. A repository without one is pushed with a warning.
+default branch) as $1 and runs at the root of a checkout of the commit, which it must leave unchanged.
+That checkout is the worktree itself when it is clean at the commit, so files git ignores (local
+config) may be there.
+A commit that passed the same checks file is not checked again. A repository without one is pushed
+with a warning.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,7 +28,10 @@ USAGE = 'usage: prepush-checks pre-push <remote> <url> | run [<rev>]'
 
 
 def git(*args, check=True):
-    return subprocess.run(['git', *args], capture_output=True, text=True, check=check)
+    result = subprocess.run(['git', *args], capture_output=True, text=True)
+    if check and result.returncode:
+        sys.exit(f'prepush-checks: git {" ".join(args)} failed: {result.stderr.strip()}; push refused.')
+    return result
 
 
 def main(argv):
@@ -64,7 +71,11 @@ def checks_file():
 def check(revision, checks):
     commit = git('rev-parse', f'{revision}^{{commit}}').stdout.strip()
     state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()) / 'prepush-checks'
-    state.mkdir(exist_ok=True)
+    try:
+        state.mkdir(exist_ok=True)
+    except OSError as error:
+        sys.exit(f'prepush-checks: cannot write {state} ({error.strerror}), so it cannot record the result;'
+                 ' push refused. In a sandbox that keeps .git read-only, run it with write access to .git.')
     # A pass covers the commit, not its tree: the checks also read the history from the base commit.
     stamp = state / f'{commit}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
     if stamp.exists():
@@ -74,8 +85,16 @@ def check(revision, checks):
     with checkout(commit) as directory, log.open('w') as output:
         print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
               file=sys.stderr)
-        code = subprocess.run([checks, base], cwd=directory, stdin=subprocess.DEVNULL, stdout=output,
-                              stderr=subprocess.STDOUT, env=env_outside_this_repo()).returncode
+        # Its own process group, so a signal or Ctrl-C that stops this hook also ends what the checks started.
+        run = subprocess.Popen([checks, base], cwd=directory, stdin=subprocess.DEVNULL, stdout=output,
+                               stderr=subprocess.STDOUT, env=env_outside_this_repo(), start_new_session=True)
+        try:
+            code = run.wait()
+        finally:
+            if run.poll() is None:
+                with suppress(ProcessLookupError):  # it may end between the two lines
+                    os.killpg(run.pid, signal.SIGTERM)
+                run.wait()
     if code:
         tail = ''.join(log.read_text(errors='replace').splitlines(keepends=True)[-TAIL_LINES:])
         print(f'prepush-checks: {checks} failed with exit code {code} on {commit[:12]}; push refused.\n'
@@ -89,8 +108,9 @@ def check(revision, checks):
 def base_commit(commit):
     default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD', check=False)
     if default.returncode:
-        sys.exit('prepush-checks: origin/HEAD is not set, so the base commit is unknown;'
-                 ' run `git remote set-head origin --auto` and push again')
+        sys.exit('prepush-checks: origin/HEAD is not set, so the base commit is unknown; push refused.'
+                 ' Run `git remote set-head origin --auto` and push again. An empty remote has no default branch'
+                 ' yet: the user can push its first branch with --no-verify.')
     base = git('merge-base', default.stdout.strip(), commit, check=False)
     if base.returncode:
         sys.exit(f'prepush-checks: {commit[:12]} has no common ancestor with {default.stdout.strip()}, so the base commit'
@@ -109,15 +129,17 @@ def checkout(commit):
                      ' push refused. Push again while nothing else edits that worktree.')
         return
     directory = tempfile.mkdtemp(prefix='prepush-checks-')
-    git('worktree', 'add', '--quiet', '--detach', directory, commit)
     try:
+        git('worktree', 'add', '--quiet', '--detach', directory, commit)
         yield directory
     finally:
-        git('worktree', 'remove', '--force', directory)
+        git('worktree', 'remove', '--force', directory, check=False)
+        shutil.rmtree(directory, ignore_errors=True)  # left when worktree add failed part way
 
 
 def clean_at(commit):
-    return git('rev-parse', 'HEAD').stdout.strip() == commit and not git('status', '--porcelain').stdout
+    head = git('rev-parse', '--verify', '--quiet', 'HEAD', check=False).stdout.strip()  # empty on a branch with no commit
+    return head == commit and not git('status', '--porcelain').stdout
 
 
 def env_outside_this_repo():
