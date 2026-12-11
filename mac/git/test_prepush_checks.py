@@ -83,6 +83,21 @@ class PrepushChecksHookTests(unittest.TestCase):
             'hook.prepush-checks.event pre-push',
         ])
 
+    def test_install_refuses_and_keeps_the_settings_when_the_main_tree_has_no_hook_file(self):
+        """메인 트리에 훅 파일이 없으면(합치기 전) 걸지 않는다. 없는 훅을 걸면 모든 repo의 push가 막힌다."""
+        other = self.root / 'other-tool'
+        (other / 'mac/git').mkdir(parents=True)
+        shutil.copy2(HERE / 'install-prepush-checks.sh', other / 'mac/git')
+        self.git(other, 'init', '-q', '-b', 'main')
+
+        result = subprocess.run(['bash', other / 'mac/git/install-prepush-checks.sh'], env=self.env,
+                                capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f'훅 파일이 없다: {other}/mac/git/prepush-checks', result.stderr)
+        self.assertEqual(self.git(self.root, 'config', '--global', 'hook.prepush-checks.command').stdout.strip(),
+                         f'{self.tool}/mac/git/prepush-checks pre-push')
+
     def test_refuses_a_push_whose_checks_fail_and_shows_the_exit_code_and_the_last_60_lines(self):
         self.write_checks('for i in $(seq 1 100); do echo "line $i"; done\nexit 3')
         before = self.remote_sha('main')
