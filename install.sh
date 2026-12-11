@@ -240,6 +240,9 @@ bash "$REPO_DIR/mac/git/install-company-guard.sh" && ok "company-guard: ~/.confi
 # 이 repo에만 계정 전환기 버전 훅을 건다. 규칙은 claude/account-switcher/switchcore/CHANGELOG.md.
 bash "$REPO_DIR/mac/git/install-switcher-version.sh" && ok "switcher-version: 이 repo의 .git/config"
 
+# 모든 repo의 push 전에 그 repo CI의 린트와 테스트를 돌린다. repo별 명령은 private/git/prepush-checks/<repo 이름>.
+bash "$REPO_DIR/mac/git/install-prepush-checks.sh" && ok "prepush-checks: ~/.gitconfig"
+
 # ---- 8. 마무리 안내 ----
 cat <<'EOF'
 

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Runs a repository's CI lint and tests on each commit a push sends, before git sends it.
+install-prepush-checks.sh registers it as a global git hook (hook.prepush-checks.command).
+  pre-push <remote> <url>  check each commit git is about to send; a failure refuses the push
+  run [<rev>]              check <rev> (default HEAD) before pushing
+The checks for a repository live outside git in private/git/prepush-checks/<repo>, where <repo> is the
+last part of its origin URL: an executable that gets the base commit (the merge base with origin's
+default branch) as $1 and runs at the root of a checkout of the commit. A tree that passed the same
+checks file is not checked again. A repository without one is pushed with a warning.
+"""
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+CHECKS_DIR = Path(__file__).resolve().parents[2] / 'private/git/prepush-checks'
+TAIL_LINES = 60
+USAGE = 'usage: prepush-checks pre-push <remote> <url> | run [<rev>]'
+
+
+def git(*args, check=True):
+    return subprocess.run(['git', *args], capture_output=True, text=True, check=check)
+
+
+def main(argv):
+    if argv[1:2] == ['pre-push']:
+        # git sends "<local ref> <local sha> <remote ref> <remote sha>"; a deleted branch has an all-zero local sha.
+        revisions = [line.split()[1] for line in sys.stdin if set(line.split()[1]) != {'0'}]
+    elif argv[1:2] == ['run'] and len(argv) <= 3:
+        revisions = argv[2:] or ['HEAD']
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    checks = checks_file()
+    if not checks.is_file():
+        print(f'prepush-checks: no checks for repo: {checks} is missing; pushing without them.\n'
+              'To check this repo, add an executable there that runs its CI lint and tests. It gets the base'
+              ' commit as $1 and runs at the root of a checkout of the pushed commit.', file=sys.stderr)
+        return 0
+    if not os.access(checks, os.X_OK):
+        print(f'prepush-checks: {checks} is not executable; run chmod +x {checks}', file=sys.stderr)
+        return 1
+    for revision in dict.fromkeys(revisions):
+        code = check(revision, checks)
+        if code:
+            return code
+    return 0
+
+
+def checks_file():
+    origin = git('remote', 'get-url', 'origin', check=False).stdout.strip()
+    repo = re.split(r'[/:]', origin.rstrip('/'))[-1].removesuffix('.git') or '<origin repo name>'
+    return CHECKS_DIR / repo
+
+
+def check(revision, checks):
+    commit = git('rev-parse', '--verify', f'{revision}^{{commit}}').stdout.strip()
+    tree = git('rev-parse', f'{commit}^{{tree}}').stdout.strip()
+    state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()) / 'prepush-checks'
+    state.mkdir(exist_ok=True)
+    stamp = state / f'{tree}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
+    if stamp.exists():
+        return 0
+    base = base_commit(commit)
+    log = stamp.with_name(stamp.name + '.log')
+    with checkout(commit) as directory, log.open('w') as output:
+        print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
+              file=sys.stderr)
+        code = subprocess.run([checks, base], cwd=directory, stdin=subprocess.DEVNULL, stdout=output,
+                              stderr=subprocess.STDOUT, env=env_outside_this_repo()).returncode
+    if code:
+        tail = ''.join(log.read_text(errors='replace').splitlines(keepends=True)[-TAIL_LINES:])
+        print(f'prepush-checks: {checks} failed with exit code {code} on {commit[:12]}; push refused.\n'
+              f'--- last {TAIL_LINES} lines ---\n{tail}--- full log: {log}', file=sys.stderr)
+        return code
+    log.unlink()
+    stamp.touch()
+    return 0
+
+
+def base_commit(commit):
+    default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD', check=False)
+    if default.returncode:
+        sys.exit('prepush-checks: origin/HEAD is not set, so the base commit is unknown;'
+                 ' run `git remote set-head origin --auto` and push again')
+    return git('merge-base', default.stdout.strip(), commit).stdout.strip()
+
+
+@contextmanager
+def checkout(commit):
+    """작업 트리가 그 커밋에 변경 없이 있으면 그 자리(빌드 캐시가 그대로 맞는다), 아니면 임시 worktree."""
+    top = git('rev-parse', '--show-toplevel', check=False).stdout.strip()
+    if top and git('rev-parse', 'HEAD').stdout.strip() == commit and not git('status', '--porcelain').stdout:
+        yield top
+        return
+    directory = tempfile.mkdtemp(prefix='prepush-checks-')
+    git('worktree', 'add', '--quiet', '--detach', directory, commit)
+    try:
+        yield directory
+    finally:
+        git('worktree', 'remove', '--force', directory)
+
+
+def env_outside_this_repo():
+    """git이 훅에 넘긴 이 repo의 변수(GIT_DIR 등)를 빼서, 검사 안의 git이 검사하는 checkout을 보게 한다."""
+    local = set(git('rev-parse', '--local-env-vars').stdout.split())
+    return {key: value for key, value in os.environ.items() if key not in local}
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
