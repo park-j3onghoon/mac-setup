@@ -9,6 +9,7 @@ default branch) as $1 and runs at the root of the clone's check worktree: a chec
 other file, at a fixed path per clone under ~/Library/Caches/prepush-checks. A fixed path lets caches keyed
 by path (the Go build cache) be used again, and being outside the working tree keeps tools that look in
 parent directories (go.work, node_modules) from reading its files. Checks of one clone take turns there.
+It is a cache: the next check makes it again when it is removed, and nothing removes it when the clone goes.
 A commit that passed the same checks file is not checked again. A repository without one is pushed
 with a warning.
 """
@@ -78,24 +79,28 @@ def check(revision, checks):
     except OSError as error:
         sys.exit(f'prepush-checks: cannot write {state} ({error.strerror}), so it cannot record the result;'
                  ' push refused. In a sandbox that keeps .git read-only, run it with write access to .git.')
-    # A pass covers the commit, not its tree: the checks also read the history from the base commit.
-    stamp = state / f'{commit}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
-    if stamp.exists():
+    if stamp_of(state, commit, checks).exists():
         return 0
-    with repo_lock(state):
+    with clone_lock(state):
+        stamp = stamp_of(state, commit, checks)  # again: the checks file may have changed while this one waited
         if stamp.exists():  # another check of the commit passed while this one waited
             return 0
         return run_checks(checks, commit, state, stamp)
 
 
+def stamp_of(state, commit, checks):
+    # A pass covers the commit, not its tree: the checks also read the history from the base commit.
+    return state / f'{commit}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
+
+
 @contextmanager
-def repo_lock(state):
+def clone_lock(state):
     lock_path = state / 'lock'
     with lock_path.open('w') as lock:  # closing it, even when the process dies, lets the next check in
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(f'prepush-checks: waiting for another check of this repo to finish ({lock_path})', file=sys.stderr)
+            print(f'prepush-checks: waiting for another check of this clone to finish ({lock_path})', file=sys.stderr)
             fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -103,21 +108,21 @@ def repo_lock(state):
 def run_checks(checks, commit, state, stamp):
     base = base_commit(commit)
     env = env_outside_this_repo()
-    directory = check_worktree(state, commit, env)
+    directory = prepare_check_worktree(state, commit, env)
     log = state / f'{stamp.name}-{os.getpid()}.log'  # its own log, so a later check of the commit keeps this one
+    print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})', file=sys.stderr)
     with log.open('w') as output:
-        print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
-              file=sys.stderr)
         # Its own process group, so a signal or Ctrl-C that stops this hook also ends what the checks started.
         run = subprocess.Popen([checks, base], cwd=directory, stdin=subprocess.DEVNULL, stdout=output,
                                stderr=subprocess.STDOUT, env=env, start_new_session=True)
-        try:
-            code = run.wait()
-        finally:
-            if run.poll() is None:
-                with suppress(ProcessLookupError):  # it may end between the two lines
-                    os.killpg(run.pid, signal.SIGTERM)
-                run.wait()
+    try:
+        code = run.wait()
+    finally:
+        # Also what the checks left running in the background, which would touch the next check's checkout.
+        # The id stays the group's while any of it runs, so this reaches no other process.
+        with suppress(ProcessLookupError):  # none of the group runs
+            os.killpg(run.pid, signal.SIGTERM)
+        run.wait()
     if code:
         tail = ''.join(log.read_text(errors='replace').splitlines(keepends=True)[-TAIL_LINES:])
         print(f'prepush-checks: {checks} failed with exit code {code} on {commit[:12]}; push refused.\n'
@@ -141,19 +146,34 @@ def base_commit(commit):
     return base.stdout.strip()
 
 
-def check_worktree(state, commit, env):
-    """clone의 check worktree를 그 커밋으로 맞추고 앞 검사가 남긴 파일을 지운다. 없거나 망가졌으면 다시 만든다."""
+def prepare_check_worktree(state, commit, env):
+    """clone의 check worktree를 그 커밋으로 맞추고 앞 검사나 훅이 남긴 파일을 지운다. 없거나 망가졌으면 다시 만든다."""
     common = state.parent
     name = common.parent.name if common.name == '.git' else common.name
-    directory = CHECK_WORKTREES / f'{name}-{hashlib.sha256(str(common).encode()).hexdigest()[:12]}'
-    if directory.is_dir() and not git('checkout', '--quiet', '--force', '--detach', commit, check=False,
-                                      cwd=directory, env=env).returncode:
-        git('clean', '--quiet', '-ffdx', cwd=directory, env=env)
-        return directory
-    shutil.rmtree(directory, ignore_errors=True)
-    git('worktree', 'prune')
-    git('worktree', 'add', '--quiet', '--detach', str(directory), commit)
+    directory = CHECK_WORKTREES.resolve() / f'{name}-{hashlib.sha256(str(common).encode()).hexdigest()[:12]}'
+    if not is_worktree_of(directory, common, env) or git('checkout', '--quiet', '--force', '--detach', commit,
+                                                         check=False, cwd=directory, env=env).returncode:
+        shutil.rmtree(directory, ignore_errors=True)
+        # --force twice: also over the registration of this path that a removed or interrupted worktree left.
+        # Not `worktree prune`, which would also drop other worktrees whose directory is away for a while.
+        git(f'--git-dir={common}', 'worktree', 'add', '--quiet', '--force', '--force', '--detach', str(directory),
+            commit, env=env)
+    cleaned = git('clean', '--quiet', '-ffdx', check=False, cwd=directory, env=env)
+    if cleaned.returncode:
+        sys.exit(f'prepush-checks: cannot remove what an earlier check left in {directory} ({cleaned.stderr.strip()});'
+                 f' push refused. Checks must leave only files they can remove: run `chmod -R u+w {directory}` and'
+                 ' push again.')
     return directory
+
+
+def is_worktree_of(directory, common, env):
+    """directory가 그 clone에 등록된 worktree의 루트인지. 아니면(심링크, .git 파일이 없음) 그 안의 git이 다른 checkout을
+    고친다."""
+    if not directory.is_dir():
+        return False
+    found = git('rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel', check=False,
+                cwd=directory, env=env)
+    return not found.returncode and found.stdout.split('\n')[:2] == [str(common), str(directory)]
 
 
 def env_outside_this_repo():
