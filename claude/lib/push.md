@@ -2,7 +2,7 @@
 
 ## push
 
-`~/.claude/lib/pr-rules.md`를 Read하고 그 문서의 push 전 확인(테스트·빌드)을 먼저 한다. 그다음 사람 리뷰를 받은 PR인지 본다. 사람 리뷰는 PR 리뷰 가운데 계정 `type`이 `User`이고 PR 작성자가 아니며 사내 AI 리뷰 봇이 사람 계정으로 단 리뷰가 아닌 리뷰다. `~/.claude/lib/review-bots/index.md`가 있으면 Read하고 그 문서 봇 리뷰 판별 절의 명령으로 사람 리뷰 계정을 센다. 파일이 없으면 아래 명령으로 센다.
+먼저 `~/git/mac-setup/mac/git/prepush-checks run`을 작업 디렉토리에서 Bash 기한 600000ms로 돌린다. 그 레포 CI의 린트와 테스트를 push할 커밋에 돌리는 명령이고, push 훅도 같은 검사를 돌려 실패하면 push를 거부한다. 통과한 트리는 다시 돌리지 않는다. 10분을 넘길 레포는 `run_in_background`로 돌리고 끝난 알림을 기다린다. 실패하면 출력에 보인 실패를 고쳐 새 커밋을 만들고 다시 돌린다. `no checks for repo` 경고가 나오면 그 레포는 아직 검사 설정이 없으니 `~/.claude/lib/pr-rules.md`를 Read하고 그 문서의 push 전 확인(테스트·빌드)을 직접 한다. 그다음 사람 리뷰를 받은 PR인지 본다. 사람 리뷰는 PR 리뷰 가운데 계정 `type`이 `User`이고 PR 작성자가 아니며 사내 AI 리뷰 봇이 사람 계정으로 단 리뷰가 아닌 리뷰다. `~/.claude/lib/review-bots/index.md`가 있으면 Read하고 그 문서 봇 리뷰 판별 절의 명령으로 사람 리뷰 계정을 센다. 파일이 없으면 아래 명령으로 센다.
 
 ```bash
 gh api repos/{owner}/{repo}/pulls/{번호}/reviews --paginate \
