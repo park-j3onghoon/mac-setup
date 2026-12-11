@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Runs a repository's CI lint and tests on each commit a push sends, before git sends it.
+"""Runs a repository's CI lint and tests on the commit each pushed ref points to, before git sends it.
 install-prepush-checks.sh registers it as a global git hook (hook.prepush-checks.command).
-  pre-push <remote> <url>  check each commit git is about to send; a failure refuses the push
+  pre-push <remote> <url>  check the commit of each ref git is about to send; a failure refuses the push
   run [<rev>]              check <rev> (default HEAD) before pushing
 The checks for a repository live outside git in private/git/prepush-checks/<repo>, where <repo> is the
 last part of its origin URL: an executable that gets the base commit (the merge base with origin's
-default branch) as $1 and runs at the root of a checkout of the commit. A tree that passed the same
+default branch) as $1 and runs at the root of a checkout of the commit. A commit that passed the same
 checks file is not checked again. A repository without one is pushed with a warning.
 """
 from contextlib import contextmanager
@@ -13,6 +13,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,9 +28,13 @@ def git(*args, check=True):
 
 
 def main(argv):
+    for signum in (signal.SIGTERM, signal.SIGHUP):  # a closed session or tab: still remove the temporary worktree
+        signal.signal(signum, lambda signum, _: sys.exit(128 + signum))
     if argv[1:2] == ['pre-push']:
         # git sends "<local ref> <local sha> <remote ref> <remote sha>"; a deleted branch has an all-zero local sha.
         revisions = [sha for _, sha, _, _ in map(str.split, sys.stdin) if sha.strip('0')]
+        if not revisions:
+            return 0
     elif argv[1:2] == ['run'] and len(argv) <= 3:
         revisions = argv[2:] or ['HEAD']
     else:
@@ -37,9 +42,8 @@ def main(argv):
         return 2
     checks = checks_file()
     if not checks.is_file():
-        print(f'prepush-checks: no checks for repo: {checks} is missing; pushing without them.\n'
-              'To check this repo, add an executable there that runs its CI lint and tests. It gets the base'
-              ' commit as $1 and runs at the root of a checkout of the pushed commit.', file=sys.stderr)
+        print(f'prepush-checks: no checks for repo: {checks} is missing, so nothing was checked;'
+              ' run its CI lint and tests yourself before pushing.', file=sys.stderr)
         return 0
     if not os.access(checks, os.X_OK):
         print(f'prepush-checks: {checks} is not executable; run chmod +x {checks}', file=sys.stderr)
@@ -58,14 +62,15 @@ def checks_file():
 
 
 def check(revision, checks):
-    commit, tree = git('rev-parse', f'{revision}^{{commit}}', f'{revision}^{{tree}}').stdout.split()
+    commit = git('rev-parse', f'{revision}^{{commit}}').stdout.strip()
     state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()) / 'prepush-checks'
     state.mkdir(exist_ok=True)
-    stamp = state / f'{tree}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
+    # A pass covers the commit, not its tree: the checks also read the history from the base commit.
+    stamp = state / f'{commit}-{hashlib.sha256(checks.read_bytes()).hexdigest()[:16]}'
     if stamp.exists():
         return 0
     base = base_commit(commit)
-    log = stamp.with_suffix('.log')
+    log = state / f'{stamp.name}-{os.getpid()}.log'  # its own log, so another push checking it at once keeps theirs
     with checkout(commit) as directory, log.open('w') as output:
         print(f'prepush-checks: running {checks} {base} on {commit[:12]} in {directory} (log: {log})',
               file=sys.stderr)
@@ -86,15 +91,22 @@ def base_commit(commit):
     if default.returncode:
         sys.exit('prepush-checks: origin/HEAD is not set, so the base commit is unknown;'
                  ' run `git remote set-head origin --auto` and push again')
-    return git('merge-base', default.stdout.strip(), commit).stdout.strip()
+    base = git('merge-base', default.stdout.strip(), commit, check=False)
+    if base.returncode:
+        sys.exit(f'prepush-checks: {commit[:12]} has no common ancestor with {default.stdout.strip()}, so the base commit'
+                 ' is unknown; push refused. If the branch needs no checks, the user can push it with --no-verify.')
+    return base.stdout.strip()
 
 
 @contextmanager
 def checkout(commit):
     """작업 트리가 그 커밋에 변경 없이 있으면 그 자리(빌드 캐시가 그대로 맞는다), 아니면 임시 worktree."""
     top = git('rev-parse', '--show-toplevel', check=False).stdout.strip()
-    if top and git('rev-parse', 'HEAD').stdout.strip() == commit and not git('status', '--porcelain').stdout:
+    if top and clean_at(commit):
         yield top
+        if not clean_at(commit):
+            sys.exit(f'prepush-checks: {top} changed while the checks ran in it, so they did not check {commit[:12]};'
+                     ' push refused. Push again while nothing else edits that worktree.')
         return
     directory = tempfile.mkdtemp(prefix='prepush-checks-')
     git('worktree', 'add', '--quiet', '--detach', directory, commit)
@@ -102,6 +114,10 @@ def checkout(commit):
         yield directory
     finally:
         git('worktree', 'remove', '--force', directory)
+
+
+def clean_at(commit):
+    return git('rev-parse', 'HEAD').stdout.strip() == commit and not git('status', '--porcelain').stdout
 
 
 def env_outside_this_repo():
