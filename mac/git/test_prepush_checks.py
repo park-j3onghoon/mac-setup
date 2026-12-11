@@ -72,15 +72,23 @@ class PrepushChecksHookTests(unittest.TestCase):
         return self.repo / '.git/prepush-checks/worktree'
 
     def run_checks(self, revision):
-        return subprocess.Popen([self.tool / 'mac/git/prepush-checks', 'run', revision], cwd=self.repo, env=self.env,
-                                stderr=subprocess.PIPE, text=True)
+        """`prepush-checks run`을 띄우고, 끝나기 전에도 읽을 수 있게 stderr를 받는 파일과 함께 돌려준다."""
+        stderr = self.root / f'run-{time.monotonic_ns()}.err'
+        with stderr.open('w') as output:
+            run = subprocess.Popen([self.tool / 'mac/git/prepush-checks', 'run', revision], cwd=self.repo,
+                                   env=self.env, stderr=output)
+        return run, stderr
 
-    def wait_for(self, path):
+    def wait_until(self, condition, what):
         for _ in range(100):
-            if path.exists():
+            if condition():
                 return
             time.sleep(0.1)
-        self.fail(f'{path} never appeared')
+        self.fail(f'{what} never happened')
+
+    def hold_until(self, release):
+        """검사 파일 본문에 넣는 줄: release 파일이 생길 때까지(최대 30초) 기다린다."""
+        return f'for i in $(seq 300); do [ -e {release} ] && break; sleep 0.1; done'
 
     def remote_sha(self, branch):
         return self.git(self.origin, 'rev-parse', '--verify', '--quiet', branch, check=False).stdout.strip()
@@ -167,34 +175,33 @@ class PrepushChecksHookTests(unittest.TestCase):
 
     def test_two_checks_of_the_same_commit_at_once_both_pass_and_run_the_checks_once(self):
         """두 세션이 같은 커밋을 함께 검사하면 뒤 검사는 앞 검사가 끝나기를 기다렸다가 그 스탬프로 통과한다."""
-        started = self.root / 'started'
-        self.write_checks(f'echo run >> {self.record}\ntouch {started}\nsleep 1')
+        started, release = self.root / 'started', self.root / 'release'
+        self.write_checks(f'echo run >> {self.record}\ntouch {started}\n{self.hold_until(release)}')
         self.commit('second')
 
-        first = self.run_checks('HEAD')
-        self.wait_for(started)
-        second = self.run_checks('HEAD')
-        results = [(run.wait(timeout=30), run.stderr.read()) for run in (first, second)]
+        first, _ = self.run_checks('HEAD')
+        self.wait_until(started.exists, 'the first check')
+        second, waiting = self.run_checks('HEAD')
+        self.wait_until(lambda: 'waiting for another check of this repo' in waiting.read_text(), 'the second wait')
+        release.touch()
 
-        self.assertEqual([code for code, _ in results], [0, 0], results)
+        self.assertEqual([first.wait(timeout=30), second.wait(timeout=30)], [0, 0], waiting.read_text())
         self.assertEqual(self.records(), ['run'])
-        self.assertIn('waiting for another check of this repo', results[1][1])
 
     def test_two_checks_of_the_repo_at_once_take_turns_in_its_check_worktree(self):
         """같은 repo의 다른 커밋 검사가 함께 시작되면 하나씩 돈다. 검사 파일은 겹쳐 돌면 실패한다."""
-        busy = self.root / 'busy'
-        started = self.root / 'started'
-        self.write_checks(f'mkdir {busy} || exit 7\ntouch {started}\nsleep 1\nrmdir {busy}')
+        busy, started, release = self.root / 'busy', self.root / 'started', self.root / 'release'
+        self.write_checks(f'mkdir {busy} || exit 7\ntouch {started}\n{self.hold_until(release)}\nrmdir {busy}')
         older = self.commit('second')
         newer = self.commit('third')
 
-        first = self.run_checks(older)
-        self.wait_for(started)
-        second = self.run_checks(newer)
-        results = [(run.wait(timeout=30), run.stderr.read()) for run in (first, second)]
+        first, _ = self.run_checks(older)
+        self.wait_until(started.exists, 'the first check')
+        second, waiting = self.run_checks(newer)
+        self.wait_until(lambda: 'waiting for another check of this repo' in waiting.read_text(), 'the second wait')
+        release.touch()
 
-        self.assertEqual([code for code, _ in results], [0, 0], results)
-        self.assertIn('waiting for another check of this repo', results[1][1])
+        self.assertEqual([first.wait(timeout=30), second.wait(timeout=30)], [0, 0], waiting.read_text())
 
     def test_a_file_the_checks_left_is_gone_before_the_next_check(self):
         """앞 검사가 check worktree에 남긴 파일(git이 무시하는 파일 포함)은 다음 검사 전에 지워져, 검사는 늘 커밋 그대로를 본다."""
@@ -294,9 +301,9 @@ class PrepushChecksHookTests(unittest.TestCase):
                     os.kill(child, 0)
 
         self.write_checks('exit 0')
-        after = self.run_checks(pushed)
+        after, stderr = self.run_checks(pushed)
         self.assertEqual(after.wait(timeout=30), 0)
-        self.assertNotIn('waiting', after.stderr.read())
+        self.assertNotIn('waiting', stderr.read_text())
 
     def test_refuses_with_the_reason_when_the_base_commit_is_unknown(self):
         """기준 커밋을 정할 수 없으면(origin/HEAD가 없거나 기본 브랜치와 공통 조상이 없으면) 이유와 함께 거부한다."""
