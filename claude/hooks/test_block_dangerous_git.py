@@ -42,6 +42,15 @@ class PushHookBypassTests(unittest.TestCase):
             'git -c include.path=/tmp/hooks-off.gitconfig push',
             '/usr/bin/git push origin main',
             'xcrun git push',
+            "git -c 'hook.prepush-checks.command=echo skipped' push origin main",
+            'git -c "core.hooksPath=/tmp/no hooks" push',
+            'GIT_CONFIG_SYSTEM=/tmp/off.gitconfig git push',
+            'XDG_CONFIG_HOME=/tmp/cfg git push',
+            'PATH=/usr/bin:/bin git push',
+            'env -i PATH="$PATH" git push',
+            'env -u HOME git push origin main',
+            'env --unset=HOME git push',
+            'unset HOME; git push',
         ]:
             with self.subTest(command=command):
                 self.assertIn('push 전 검사', decision(command) or '')
@@ -60,6 +69,10 @@ class PushHookBypassTests(unittest.TestCase):
             'git config user.name alice',
             '/opt/homebrew/bin/git push origin main',
             'echo HOME=/tmp',
+            'HOME=/tmp ./push-docs.sh',
+            'GOPATH=/tmp/go git push origin main',
+            'env GIT_TRACE=1 git push -u origin main',
+            'git push --follow-tags origin main',
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(decision(command))
@@ -83,6 +96,33 @@ class PushHookBypassTests(unittest.TestCase):
         ]:
             with self.subTest(command=command):
                 self.assertIn('훅 설정', decision(command) or '')
+
+
+class ForcePushTests(unittest.TestCase):
+    def test_denies_force_pushes(self):
+        for command in [
+            'git push --force',
+            'git push -f origin main',
+            'git push -fu origin main',
+            'git push -uf origin main',
+            'git push --force-with-lease origin main',
+            'git push origin +main',
+            'git push origin "+HEAD:refs/heads/main"',
+            'git push origin +abc123:main',
+            'git push --mirror origin',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn('force push', decision(command) or '')
+
+    def test_allows_pushes_that_do_not_force(self):
+        for command in [
+            'git push -u origin teddy/fix-flag',
+            'git push origin feature-fix',
+            'git push --follow-tags origin main',
+            'git push origin main && echo +1',
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(decision(command))
 
 
 if __name__ == '__main__':

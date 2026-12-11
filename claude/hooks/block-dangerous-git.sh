@@ -23,24 +23,28 @@ deny() {
 ARG=$'("[^"]*"|\'[^\']*\'|[^[:space:]"\'|;&])+'
 OPT='([[:space:]]+(-[Cc]|--(git-dir|work-tree|namespace|config-env|attr-source))[[:space:]]+'"$ARG"'|[[:space:]]+-'"$ARG"')'
 GIT='git'"$OPT"'*[[:space:]]+'
-HOOK_OPT='[[:space:]]+(-c[[:space:]]+|--config-env[=[:space:]])["'\'']?(core\.hookspath|hook\.|include(if)?\.)[^[:space:]]*'
+# push 전 검사 훅을 끄는 설정 키. -c 값은 따옴표 안에 공백이 있어도 한 덩어리로 본다.
+HOOK_KEY='(core\.hookspath|hook\.|include(if)?\.)'
+HOOK_OPT='[[:space:]]+(-c[[:space:]]+|--config-env[=[:space:]])("'"$HOOK_KEY"'[^"]*"|'"'$HOOK_KEY[^']*'"'|'"$HOOK_KEY"'[^[:space:]]*)'
+# git 이 읽는 전역 설정을 바꾸는 환경(같은 명령에 git push 가 있을 때만 본다)
+CONFIG_VAR='(GIT_CONFIG_(GLOBAL|SYSTEM|COUNT|PARAMETERS)|XDG_CONFIG_HOME|HOME|PATH)'
 PUSH='push([^[:alnum:]_-]|$)'
 
 # printf | grep -q 는 pipefail 에서 큰 명령(64KB 넘음)의 앞쪽이 맞으면 printf 가 SIGPIPE 로 끝나 거짓이 되므로 here-string 으로 넘긴다.
 case $CMD in *push*)
-  # force push (--force, -f, --force-with-lease, +refspec)
-  if grep -qE "$GIT"'push([[:space:]]+[^|;&]*)?([[:space:]]--force([[:space:]]|=|$)|[[:space:]]--force-with-lease|[[:space:]]-f([[:space:]]|$)|[[:space:]]\+[A-Za-z0-9._/-]+:)' <<<"$CMD"; then
+  # force push (--force, --force-with-lease, -f 와 -fu 같은 묶음, +refspec, --mirror)
+  if grep -qE "$GIT"'push([[:space:]]+[^|;&]*)?([[:space:]]--force([[:space:]]|=|$)|[[:space:]]--force-with-lease|[[:space:]]--mirror([[:space:]]|$)|[[:space:]]-[A-Za-z]*f[A-Za-z]*([[:space:]]|$)|[[:space:]]["'\'']?\+[^[:space:]|;&])' <<<"$CMD"; then
     deny "force push 는 실행하지 않습니다. 필요하면 명령과 절차를 안내할 테니 사용자가 '! <명령>' 으로 직접 실행하세요."
   fi
 
   # push 전 검사 훅(mac/git/prepush-checks, 전역 설정 hook.prepush-checks)과 repo 자체 훅을 건너뛰는 push:
-  # --no-verify(git 이 받는 줄임 --no-veri 포함), 훅 설정을 바꾸는 -c·--config-env, 전역 설정을 바꾸는 환경 변수,
+  # --no-verify(git 이 받는 줄임 --no-veri 포함), 훅 설정을 바꾸는 -c·--config-env, 전역 설정을 바꾸는 환경 변수(env -i, -u, unset 포함),
   # 설정 훅을 돌리지 않는 Apple git(/usr/bin/git, xcrun git)
   if grep -qE "$GIT"'push([[:space:]]+[^|;&]*)?[[:space:]]["'\'']?--no-veri(f|fy)?([^[:alnum:]-]|$)' <<<"$CMD" ||
      grep -iqE 'git'"$OPT*$HOOK_OPT$OPT*"'[[:space:]]+'"$PUSH" <<<"$CMD" ||
      grep -qE '(/usr/bin/|xcrun[[:space:]]+)'"$GIT$PUSH" <<<"$CMD" ||
      { grep -qE "$GIT$PUSH" <<<"$CMD" &&
-       grep -qE '(^|[^A-Za-z0-9_])(GIT_CONFIG_(GLOBAL|COUNT|PARAMETERS)|HOME)=' <<<"$CMD"; }; then
+       grep -qE '(^|[^A-Za-z0-9_])('"$CONFIG_VAR"'=|env[[:space:]]+([^|;&]*[[:space:]])?(-i([[:space:]]|$)|--ignore-environment|(-u|--unset)[=[:space:]]*'"$CONFIG_VAR"'([^A-Za-z0-9_]|$))|unset[[:space:]]+([^|;&]*[[:space:]])?'"$CONFIG_VAR"'([^A-Za-z0-9_]|$))' <<<"$CMD"; }; then
     deny "push 전 검사 훅(prepush-checks)을 건너뛰는 push 는 실행하지 않습니다. 검사가 실패하면 원인을 고친 뒤 다시 push 하세요. 건너뛰어야 하면 사용자가 '! <명령>' 으로 직접 실행하세요. 이 형태가 명령 글자 어디에 있어도 막으니, 커밋 메시지나 PR 본문의 글이면 Write 도구로 파일에 쓰고 git commit -F 나 --body-file 로 넘기세요."
   fi
   ;;
@@ -48,8 +52,8 @@ esac
 
 # push 전 검사 훅을 끄는 설정 저장(git config 의 hook.*, core.hooksPath, include 키 쓰기). --get, --list 같은 읽기는 통과한다.
 case $CMD in *config*)
-  if grep -iqE "$GIT"'config([[:space:]]+[^|;&]*)?[[:space:]](--unset(-all)?|--add|--replace-all|--(rename|remove)-section|set|unset|(rename|remove)-section)[[:space:]]+([^|;&]*[[:space:]])?["'\'']?(core\.hookspath|hook\.|include(if)?\.)' <<<"$CMD" ||
-     grep -iqE "$GIT"'config([[:space:]]+[^|;&]*)?[[:space:]]["'\'']?(core\.hookspath|hook\.|include(if)?\.)[^[:space:]|;&]*[[:space:]]+[^[:space:]|;&]' <<<"$CMD"; then
+  if grep -iqE "$GIT"'config([[:space:]]+[^|;&]*)?[[:space:]](--unset(-all)?|--add|--replace-all|--(rename|remove)-section|set|unset|(rename|remove)-section)[[:space:]]+([^|;&]*[[:space:]])?["'\'']?'"$HOOK_KEY" <<<"$CMD" ||
+     grep -iqE "$GIT"'config([[:space:]]+[^|;&]*)?[[:space:]]["'\'']?'"$HOOK_KEY"'[^[:space:]|;&]*[[:space:]]+[^[:space:]|;&]' <<<"$CMD"; then
     deny "훅 설정(hook.*, core.hooksPath, include)을 저장하는 git config 는 실행하지 않습니다. push 전 검사 훅(prepush-checks)이 꺼질 수 있습니다. 바꿔야 하면 사용자가 '! <명령>' 으로 직접 실행하세요."
   fi
   ;;
