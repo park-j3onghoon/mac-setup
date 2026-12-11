@@ -32,6 +32,16 @@ class PushHookBypassTests(unittest.TestCase):
             'HOME=/tmp git push origin main',
             'cd /tmp/repo && env GIT_CONFIG_GLOBAL=/dev/null git push',
             "bash -c 'git push --no-verify origin main'",
+            "bash -c 'git push --no-verify'",
+            'git push "--no-verify"',
+            'git push origin main --no-verify;true',
+            'git push --no-verify|cat',
+            '(git push --no-verify)',
+            'git push --no-verif origin main',
+            'bash -c "git -c core.hooksPath=/dev/null push"',
+            'git -c include.path=/tmp/hooks-off.gitconfig push',
+            '/usr/bin/git push origin main',
+            'xcrun git push',
         ]:
             with self.subTest(command=command):
                 self.assertIn('push 전 검사', decision(command) or '')
@@ -44,10 +54,35 @@ class PushHookBypassTests(unittest.TestCase):
             'git commit --no-verify -m wip',
             'git -c user.name=alice commit -m x',
             'git config --global --get-regexp ^hook\\.',
+            'git config --get hook.prepush-checks.command',
+            'git config hook.prepush-checks.command',
+            'git config --global --list',
+            'git config user.name alice',
+            '/opt/homebrew/bin/git push origin main',
             'echo HOME=/tmp',
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(decision(command))
+
+    def test_denies_a_long_command_whose_push_skips_the_hooks(self):
+        """64KB를 넘는 명령(긴 heredoc이 붙은 push)도 앞쪽의 우회 push를 막는다."""
+        command = 'git push --no-verify origin main\n' + 'x' * 100000
+
+        self.assertIn('push 전 검사', decision(command) or '')
+
+    def test_denies_git_config_that_stores_settings_turning_the_hooks_off(self):
+        for command in [
+            'git config hook.prepush-checks.command true',
+            'git config --global hook.prepush-checks.enabled false',
+            'git config --local core.hooksPath /dev/null',
+            'git config --global --unset-all hook.prepush-checks.command',
+            'git config set --global hook.pre-push.enabled false',
+            'git config --global --remove-section hook.prepush-checks',
+            'git -C /tmp/repo config include.path /tmp/hooks-off.gitconfig',
+            'git config hook.prepush-checks.event "" && git push',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn('훅 설정', decision(command) or '')
 
 
 if __name__ == '__main__':
