@@ -1,7 +1,8 @@
 """쓰는 앱은 그대로 두고 패키지 이름만 다른 사본을 옆에 깔아 접근성 서비스를 하나씩 켠다.
 
-기기 일련번호와 앱 데이터 내용은 출력하지 않는다. 앱 데이터는 폰 안에서만 사본으로 옮기고, 되돌린 뒤 견줄 백업만
-산출물 폴더에 둔다.
+기기 일련번호와 앱 데이터 내용은 출력하지 않는다. 쓰는 앱이 debuggable이면 앱 데이터는 폰 안에서만 사본으로 옮기고,
+되돌린 뒤 견줄 백업만 산출물 폴더에 둔다. 쓰는 앱이 debuggable이 아니면(Play 배포판) 데이터를 읽지 못하므로 백업과
+데이터 해시 비교 대신 버전과 설치 시각으로 전후를 견주고, 사본에는 --settings로 준 파일만 넣는다.
 """
 import argparse
 import hashlib
@@ -33,6 +34,8 @@ def main():
     install = commands.add_parser('install', help='사본을 깔거나 이미 깔린 같은 빌드를 두고 쓰는 앱 데이터를 옮긴다')
     install.add_argument('name')
     install.add_argument('apk', type=Path)
+    install.add_argument('--settings', type=Path, action='append', default=[],
+                         help='쓰는 앱이 debuggable이 아닐 때 사본에 넣을 파일(이름이 --data 파일 이름과 같아야 한다)')
     use = commands.add_parser('use', help=f'사본 하나나 쓰는 앱({USER_APP})의 접근성 서비스만 켠다')
     use.add_argument('name')
     remove = commands.add_parser('remove', help='--keep에 없는 사본을 지운다')
@@ -47,7 +50,7 @@ def main():
     state = load_state(arguments.folder)
     connect(state)
     {
-        'install': lambda: install_copy(state, arguments.name, arguments.apk),
+        'install': lambda: install_copy(state, arguments.name, arguments.apk, arguments.settings),
         'use': lambda: use_app(state, arguments.name),
         'remove': lambda: remove_copies(state, arguments.keep),
         'end': lambda: end_test(arguments.folder, state),
@@ -60,6 +63,7 @@ def begin_test(folder, config):
     if state_path.exists() and not json.loads(state_path.read_text())['ended']:
         raise SystemExit(f'A test in {folder} has not ended; run end first')
     connect(config)
+    config = {**config, 'debuggable': is_debuggable(config['app'])}
     data = read_app_data(config)
     backup = folder / 'device-backup'
     backup.mkdir(parents=True, exist_ok=True)
@@ -72,6 +76,8 @@ def begin_test(folder, config):
         target.chmod(0o600)
     state = {**config, 'before': read_phone_state(config, data), 'ended': False}
     write_state(folder, state)
+    if not config['debuggable']:
+        print(f"{config['app']} is not debuggable: no data backup; compared by version and install times", flush=True)
     print(json.dumps(read_status(state), ensure_ascii=False, indent=1), flush=True)
 
 
@@ -89,8 +95,9 @@ def write_state(folder, state):
     (folder / 'phone.json').write_text(json.dumps(state, ensure_ascii=False, indent=1) + '\n')
 
 
-def install_copy(state, name, apk):
+def install_copy(state, name, apk, settings):
     package = copy_package(state, name)
+    files = settings_files(state, settings)
     found = read_apk_package(state, apk)
     if found != package:
         raise SystemExit(f'APK package is {found}; build the copy with applicationId {package}')
@@ -104,7 +111,10 @@ def install_copy(state, name, apk):
         shell('am force-stop ' + package)
     else:
         adb('install', str(apk), timeout=300)
-    copy_app_data(state, package)
+    if state['debuggable']:
+        copy_app_data(state, package)
+    else:
+        write_given_settings(state, package, files)
     print(json.dumps({'ready': package, 'version': read_version(package)}, ensure_ascii=False), flush=True)
 
 
@@ -116,6 +126,32 @@ def copy_app_data(state, package):
         if read_data_sha256(package, path) != read_data_sha256(state['app'], path):
             raise SystemExit(f'App data was not copied: package={package} file={path}; '
                              'both builds must be debuggable for run-as')
+
+
+def settings_files(state, settings):
+    """--data 파일 이름으로 모은 로컬 파일. 쓰는 앱이 debuggable이면 앱 데이터를 옮기므로 받지 않는다."""
+    files = {path.name: path for path in settings}
+    wanted = {PurePosixPath(path).name for path in state['data']}
+    if files and state['debuggable']:
+        raise SystemExit(f"{state['app']} is debuggable; its data is copied, so --settings is not accepted")
+    if set(files) - wanted:
+        raise SystemExit('--settings file names must be one of: ' + ', '.join(sorted(wanted)))
+    return files
+
+
+def write_given_settings(state, package, files):
+    for path in state['data']:
+        local = files.get(PurePosixPath(path).name)
+        if local is None:
+            print(f"not copied: {path}; {state['app']} is not debuggable, so {package} keeps its own settings",
+                  flush=True)
+            continue
+        content = local.read_bytes()
+        shell(f'run-as {package} mkdir -p {shlex.quote(str(PurePosixPath(path).parent))}')
+        adb('shell', f'run-as {package} sh -c ' + shlex.quote('cat > ' + shlex.quote(path)), content=content)
+        if read_data_sha256(package, path) != hashlib.sha256(content).hexdigest():
+            raise SystemExit(f'Settings were not written: package={package} file={path}')
+        print(f'written from {local.name}: {path}', flush=True)
 
 
 def use_app(state, name):
@@ -174,12 +210,19 @@ def read_phone_state(config, data):
     return {
         'enabled_accessibility_services': read_setting('enabled_accessibility_services'),
         'accessibility_enabled': read_setting('accessibility_enabled'),
-        'app_install_times': shell(f"dumpsys package {config['app']} | grep -E 'firstInstallTime|lastUpdateTime'"),
+        'app_version_and_install_times': shell(
+            f"dumpsys package {config['app']} | grep -E 'versionCode|versionName|firstInstallTime|lastUpdateTime'"),
         'app_data_sha256': {path: hashlib.sha256(content).hexdigest() for path, content in data.items()},
     }
 
 
+def is_debuggable(package):
+    return 'DEBUGGABLE' in shell(f'dumpsys package {package} | grep -m1 pkgFlags=')
+
+
 def read_app_data(config):
+    if not config['debuggable']:
+        return {}
     return {path: adb('shell', f"run-as {config['app']} cat {shlex.quote(path)}") for path in config['data']}
 
 
@@ -291,13 +334,13 @@ def shell(command, timeout=30):
     return adb('shell', command, timeout=timeout).decode(errors='replace').strip()
 
 
-def adb(*arguments, timeout=30):
-    result = subprocess.run(ADB + list(arguments), capture_output=True, timeout=timeout)
+def adb(*arguments, timeout=30, content=None):
+    result = subprocess.run(ADB + list(arguments), capture_output=True, timeout=timeout, input=content)
     if result.returncode and DISCONNECTED.search(result.stderr):
         # 이 폰의 USB 연결은 몇 분마다 잠깐 끊긴다. 명령이 폰에 닿지 않은 경우만 한 번 다시 보낸다.
         print('adb reconnecting', flush=True)
         subprocess.run(ADB + ['wait-for-device'], capture_output=True, timeout=40)
-        result = subprocess.run(ADB + list(arguments), capture_output=True, timeout=timeout)
+        result = subprocess.run(ADB + list(arguments), capture_output=True, timeout=timeout, input=content)
     if result.returncode:
         raise SystemExit('adb failed: ' + (result.stderr or result.stdout).decode(errors='replace')[:300])
     return result.stdout

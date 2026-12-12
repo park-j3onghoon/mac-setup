@@ -26,7 +26,10 @@ class FakePhone:
     """adb 명령 문자열에 답하면서 깔린 앱, 앱 데이터, 보안 설정만 기억하는 가짜 폰이다."""
 
     def __init__(self):
-        self.apps = {APP: {'apk_sha256': 'user-build', 'data': {DATA: b'<map>user keywords</map>'}}}
+        self.apps = {APP: {'apk_sha256': 'user-build', 'data': {DATA: b'<map>user keywords</map>'}, 'debuggable': True}}
+        self.version = 'versionCode=8\nversionName=0.5.0'
+        self.install_times = 'firstInstallTime=2026-12-07 17:19:48\nlastUpdateTime=2026-12-07 17:45:14\n'
+
         self.settings = {'enabled_accessibility_services': f'{OTHER_SERVICE}:{USER_SERVICE}',
                          'accessibility_enabled': '1'}
         self.apk_packages = {}
@@ -34,27 +37,47 @@ class FakePhone:
         self.answers = [
             (r'settings get secure (\w+)$', lambda found: self.settings[found[1]]),
             (r'settings put secure (\w+) (.+)$', self.put_setting),
-            (r"dumpsys package (\S+) \| grep -E 'firstInstallTime\|lastUpdateTime'$",
-             lambda found: 'firstInstallTime=2026-12-07 17:19:48\nlastUpdateTime=2026-12-07 17:45:14'),
+            (r"dumpsys package (\S+) \| grep -E 'versionCode\|versionName\|firstInstallTime\|lastUpdateTime'$",
+             lambda found: self.install_times + self.version),
+            (r'dumpsys package (\S+) \| grep -m1 pkgFlags=$', self.package_flags),
             (r'dumpsys package (\S+) \| grep -m1 versionName$', lambda found: 'versionName=0.1.2'),
             (r'pm list packages --user 0$', lambda _: '\n'.join('package:' + name for name in self.apps)),
             (r'pm path (\S+)$', lambda found: f'package:/data/app/{found[1]}/base.apk'),
             (r'sha256sum /data/app/([^/]+)/base\.apk$',
              lambda found: self.apps[found[1]]['apk_sha256'] + '  base.apk'),
-            (r'run-as (\S+) sha256sum (\S+)$',
-             lambda found: hashlib.sha256(self.apps[found[1]]['data'][found[2]]).hexdigest() + '  ' + found[2]),
-            (r'run-as (\S+) cat (\S+)$', lambda found: self.apps[found[1]]['data'][found[2]]),
+            (r'run-as (\S+) sha256sum (\S+)$', self.run_as(
+             lambda found: hashlib.sha256(self.apps[found[1]]['data'][found[2]]).hexdigest() + '  ' + found[2])),
+            (r'run-as (\S+) cat (\S+)$', self.run_as(lambda found: self.apps[found[1]]['data'][found[2]])),
+            (r'run-as (\S+) sh -c (.+)$', self.write_data),
             (r'run-as (\S+) mkdir -p (\S+)$', lambda _: ''),
             (r'run-as (\S+) cat (\S+) \| run-as (\S+) sh -c (.+)$', self.copy_data),
             (r'am force-stop (\S+)$', lambda _: ''),
             (r'dumpsys accessibility$', self.accessibility_report),
         ]
 
-    def adb(self, *arguments, timeout=30, check=True):
+    def package_flags(self, found):
+        flags = 'DEBUGGABLE ' if self.apps[found[1]].get('debuggable') else ''
+        return f'pkgFlags=[ {flags}HAS_CODE ]'
+
+    def run_as(self, answer):
+        def answered(found):
+            if not self.apps[found[1]].get('debuggable'):
+                raise SystemExit(f'adb failed: run-as: package not debuggable: {found[1]}')
+            return answer(found)
+        return answered
+
+    def write_data(self, found):
+        path = shlex.split(shlex.split(found[2])[0])[-1]
+        self.apps[found[1]]['data'][path] = self.content
+        return ''
+
+    def adb(self, *arguments, timeout=30, content=None):
+        self.content = content
         self.calls.append(arguments)
         if arguments[0] == 'install':
             apk = Path(arguments[1])
-            self.apps[self.apk_packages[apk]] = {'apk_sha256': hashlib.sha256(apk.read_bytes()).hexdigest(), 'data': {}}
+            self.apps[self.apk_packages[apk]] = {'apk_sha256': hashlib.sha256(apk.read_bytes()).hexdigest(), 'data': {},
+                                                 'debuggable': True}
             return b'Success'
         if arguments[0] == 'uninstall':
             del self.apps[arguments[1]]
@@ -70,6 +93,9 @@ class FakePhone:
         self.settings[found[1]] = shlex.split(found[2])[0]
         return ''
 
+    def play_build(self):
+        self.apps[APP]['debuggable'] = False
+
     def copy_data(self, found):
         self.apps[found[3]]['data'][found[2]] = self.apps[found[1]]['data'][found[2]]
         return ''
@@ -82,13 +108,14 @@ class FakePhone:
         return f'Bound services:{{{bound}}}\nEnabled services:{{}}'
 
     def installed_copy(self, name):
-        self.apps[f'{APP}.{name}'] = {'apk_sha256': 'earlier-build', 'data': dict(self.apps[APP]['data'])}
+        self.apps[f'{APP}.{name}'] = {'apk_sha256': 'earlier-build', 'data': dict(self.apps[APP]['data']),
+                                      'debuggable': True}
 
     def installs(self):
         return [call for call in self.calls if call[0] == 'install']
 
 
-class CopiesTest(unittest.TestCase):
+class PhoneCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -114,6 +141,8 @@ class CopiesTest(unittest.TestCase):
         copies.begin_test(self.folder, CONFIG)
         return copies.load_state(self.folder)
 
+
+class CopiesTest(PhoneCase):
     def test_an_apk_of_the_user_app_itself_is_refused_before_anything_is_installed(self):
         phone = FakePhone()
         apk = self.apk(phone, 'user.apk', APP)
@@ -121,7 +150,7 @@ class CopiesTest(unittest.TestCase):
         with self.connected(phone):
             state = self.begin()
             with self.assertRaises(SystemExit) as stopped:
-                copies.install_copy(state, 'fix1', apk)
+                copies.install_copy(state, 'fix1', apk, [])
 
         self.assertIn('applicationId com.example.app.fix1', str(stopped.exception))
         self.assertEqual(phone.installs(), [])
@@ -134,8 +163,8 @@ class CopiesTest(unittest.TestCase):
 
         with self.connected(phone):
             state = self.begin()
-            copies.install_copy(state, 'fix1', first)
-            copies.install_copy(state, 'fix2', second)
+            copies.install_copy(state, 'fix1', first, [])
+            copies.install_copy(state, 'fix2', second, [])
             copies.use_app(state, 'fix1')
             during_first = phone.settings['enabled_accessibility_services']
             copies.use_app(state, 'fix2')
@@ -156,9 +185,9 @@ class CopiesTest(unittest.TestCase):
 
         with self.connected(phone):
             state = self.begin()
-            copies.install_copy(state, 'fix1', apk)
+            copies.install_copy(state, 'fix1', apk, [])
             phone.apps[APP]['data'][DATA] = b'<map>edited keywords</map>'
-            copies.install_copy(state, 'fix1', apk)
+            copies.install_copy(state, 'fix1', apk, [])
 
         self.assertEqual(len(phone.installs()), 1)
         self.assertEqual(phone.apps[APP + '.fix1']['data'][DATA], b'<map>edited keywords</map>')
@@ -171,7 +200,7 @@ class CopiesTest(unittest.TestCase):
         with self.connected(phone):
             state = self.begin()
             with self.assertRaises(SystemExit) as stopped:
-                copies.install_copy(state, 'fix1', apk)
+                copies.install_copy(state, 'fix1', apk, [])
 
         self.assertIn('another build', str(stopped.exception))
         self.assertEqual(phone.installs(), [])
@@ -226,6 +255,85 @@ class CopiesTest(unittest.TestCase):
         self.assertIn('run end first', str(stopped.exception))
         before = json.loads((self.folder / 'phone.json').read_text())['before']
         self.assertEqual(before['enabled_accessibility_services'], f'{OTHER_SERVICE}:{USER_SERVICE}')
+
+
+class PlayBuildTest(PhoneCase):
+    """쓰는 앱이 debuggable이 아니면 run-as를 쓰지 않고 버전과 설치 시각으로 전후를 견준다."""
+
+    def test_begin_keeps_no_backup_and_records_version_and_install_times(self):
+        phone = FakePhone()
+        phone.play_build()
+
+        with self.connected(phone):
+            state = self.begin()
+
+        before = state['before']
+        self.assertFalse(state['debuggable'])
+        self.assertIn('versionName=0.5.0', before['app_version_and_install_times'])
+        self.assertIn('lastUpdateTime=2026-12-07 17:45:14', before['app_version_and_install_times'])
+        self.assertEqual(before['app_data_sha256'], {})
+        self.assertEqual(list((self.folder / 'device-backup').iterdir()), [])
+
+    def test_a_copy_keeps_its_own_settings_unless_a_settings_file_is_given(self):
+        phone = FakePhone()
+        phone.play_build()
+        apk = self.apk(phone, 'fix1.apk', APP + '.fix1')
+        given = self.apks / 'settings.xml'
+        given.write_bytes(b'<map>given</map>')
+
+        with self.connected(phone), mock.patch('builtins.print') as printed:
+            state = self.begin()
+            copies.install_copy(state, 'fix1', apk, [])
+            self.assertEqual(phone.apps[APP + '.fix1']['data'], {})
+            copies.install_copy(state, 'fix1', apk, [given])
+
+        self.assertIn('not copied', str(printed.call_args_list))
+        self.assertEqual(phone.apps[APP + '.fix1']['data'][DATA], b'<map>given</map>')
+        self.assertEqual(phone.apps[APP]['data'][DATA], b'<map>user keywords</map>')
+
+    def test_a_settings_file_with_another_name_is_refused(self):
+        phone = FakePhone()
+        phone.play_build()
+        apk = self.apk(phone, 'fix1.apk', APP + '.fix1')
+        other = self.apks / 'other.xml'
+        other.write_bytes(b'x')
+
+        with self.connected(phone):
+            state = self.begin()
+            with self.assertRaises(SystemExit) as stopped:
+                copies.install_copy(state, 'fix1', apk, [other])
+
+        self.assertIn('settings.xml', str(stopped.exception))
+        self.assertEqual(phone.installs(), [])
+
+    def test_end_restores_accessibility_and_verifies_by_version_and_install_times(self):
+        phone = FakePhone()
+        phone.play_build()
+        apk = self.apk(phone, 'fix1.apk', APP + '.fix1')
+        before = dict(phone.settings)
+
+        with self.connected(phone), mock.patch('builtins.print') as printed:
+            state = self.begin()
+            copies.install_copy(state, 'fix1', apk, [])
+            copies.use_app(state, 'fix1')
+            copies.end_test(self.folder, state)
+
+        self.assertEqual(phone.settings, before)
+        self.assertIn('restored and verified', str(printed.call_args_list))
+        self.assertTrue(json.loads((self.folder / 'phone.json').read_text())['ended'])
+
+    def test_end_refuses_when_the_user_app_was_updated_during_the_test(self):
+        phone = FakePhone()
+        phone.play_build()
+
+        with self.connected(phone):
+            state = self.begin()
+            phone.version = 'versionCode=9\nversionName=0.5.1'
+            with self.assertRaises(SystemExit) as stopped:
+                copies.end_test(self.folder, state)
+
+        self.assertIn('app_version_and_install_times', str(stopped.exception))
+        self.assertFalse(json.loads((self.folder / 'phone.json').read_text())['ended'])
 
 
 if __name__ == '__main__':
