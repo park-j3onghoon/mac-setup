@@ -116,6 +116,19 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__trello__trelloWriteCard",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/claude/hooks/trello_comment_time.py\"",
+            "timeout": 5,
+            "statusMessage": "Trello 댓글 첫 줄 시각 확인"
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
