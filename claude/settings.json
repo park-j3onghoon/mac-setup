@@ -104,6 +104,17 @@
             "statusMessage": "되돌릴 수 없는 git 명령 차단"
           }
         ]
+      },
+      {
+        "matcher": "mcp__trello__trelloWriteCard",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/claude/hooks/trello_comment_time.py\"",
+            "timeout": 5,
+            "statusMessage": "Trello 댓글 첫 줄 시각 맞춤"
+          }
+        ]
       }
     ]
   },
