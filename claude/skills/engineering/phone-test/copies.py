@@ -207,13 +207,16 @@ def read_status(state):
 
 
 def read_phone_state(config, data):
-    return {
+    state = {
         'enabled_accessibility_services': read_setting('enabled_accessibility_services'),
         'accessibility_enabled': read_setting('accessibility_enabled'),
         'app_version_and_install_times': shell(
             f"dumpsys package {config['app']} | grep -E 'versionCode|versionName|firstInstallTime|lastUpdateTime'"),
-        'app_data_sha256': {path: hashlib.sha256(content).hexdigest() for path, content in data.items()},
     }
+    # 읽지 못한 데이터의 해시는 넣지 않는다: 빈 값끼리 같다고 end가 "verified"로 내보내게 된다.
+    if config['debuggable']:
+        state['app_data_sha256'] = {path: hashlib.sha256(content).hexdigest() for path, content in data.items()}
+    return state
 
 
 def is_debuggable(package):

@@ -271,7 +271,7 @@ class PlayBuildTest(PhoneCase):
         self.assertFalse(state['debuggable'])
         self.assertIn('versionName=0.5.0', before['app_version_and_install_times'])
         self.assertIn('lastUpdateTime=2026-12-07 17:45:14', before['app_version_and_install_times'])
-        self.assertEqual(before['app_data_sha256'], {})
+        self.assertNotIn('app_data_sha256', before)
         self.assertEqual(list((self.folder / 'device-backup').iterdir()), [])
 
     def test_a_copy_keeps_its_own_settings_unless_a_settings_file_is_given(self):
@@ -320,6 +320,7 @@ class PlayBuildTest(PhoneCase):
 
         self.assertEqual(phone.settings, before)
         self.assertIn('restored and verified', str(printed.call_args_list))
+        self.assertNotIn('app_data_sha256', str(printed.call_args_list))
         self.assertTrue(json.loads((self.folder / 'phone.json').read_text())['ended'])
 
     def test_end_refuses_when_the_user_app_was_updated_during_the_test(self):
