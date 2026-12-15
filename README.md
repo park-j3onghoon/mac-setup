@@ -64,7 +64,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | push된 브랜치로 PR을 만들어 달라고 할 때 Draft PR을 만든다. 받을 리뷰(CodeRabbit·사내 AI 리뷰 봇)를 추천과 함께 고르게 한 뒤, 제목·본문 초안을 승인받아 만들고 고른 리뷰를 한꺼번에 요청해 모두 끝날 때까지 기다린 뒤 지적에 모두 대응한다. push 전인 변경과 이미 PR이 있는 브랜치에는 쓰지 않는다. |
 | [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
 | [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
-| [`/test-app-deploy`](claude/skills/engineering/test-app-deploy/SKILL.md) | 사용자가 개인 프로젝트의 테스트 앱 배포를 요청할 때 프로젝트 설정 파일에 적힌 계정, 앱, 트랙과 절차로 버전을 올려 빌드하고 서명을 확인한 뒤 테스트 트랙에 게시하고 배포 버전을 Trello에 기록한다. 배포 여부 조회와 회사 서비스 배포에는 쓰지 않는다. |
+| [`/test-app-deploy`](claude/skills/engineering/test-app-deploy/SKILL.md) | 개인 프로젝트의 테스트 앱 배포를 요청하면 버전과 서명을 확인해 지정한 테스트 트랙에 게시하고 Trello에 기록한다. 이미 게시한 버전의 동작 확인 요청은 재배포 없이 결과만 갱신한다. 배포 여부 조회와 회사 서비스 배포에는 쓰지 않는다. |
 
 기본 흐름은 `/implement`(테스트·구현 커밋) → `/implement-review`(테스트·별도 수정 커밋) → `/push-commit` → `/pr-create`(Draft 생성, 고른 경우 CodeRabbit·사내 AI 리뷰 봇 리뷰를 한꺼번에 받고 지적 대응)다.
 개인 프로젝트는 `/app-develop`이 `/grill` → `/plan-decisions` → `/implement` → `/bug-verify` 또는 `/perf-compare` → `/implement-review` → 최종 비교 → `/push-commit`으로 잇는다. 테스트 앱 배포는 `/test-app-deploy`로 따로 요청한다.
