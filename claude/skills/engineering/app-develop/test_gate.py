@@ -26,6 +26,22 @@ if not sys.argv[1:] or Path("order").read_text() == "broken":
 """
 
 
+class HookConfigurationTest(unittest.TestCase):
+    def test_each_event_calls_the_gate_once_and_only_edits_match_pre_tool_use(self):
+        root = GATE.parents[4]
+        configs = [root / "claude/settings.json", root / "codex/hooks.json"]
+        private = root / "private/claude/settings.json"
+        if private.is_file():
+            configs.append(private)
+        for config in configs:
+            with self.subTest(path=config):
+                events = json.loads(config.read_text())["hooks"]
+                attached = [(event, group.get("matcher")) for event, groups in events.items() for group in groups
+                            for hook in group["hooks"] if "app-develop/gate.py" in hook.get("command", "")]
+                edits = "^apply_patch$" if config.name == "hooks.json" else "^(Edit|Write|MultiEdit|NotebookEdit)$"
+                self.assertCountEqual(attached, [("PreToolUse", edits), ("UserPromptSubmit", None), ("Stop", None)])
+
+
 class GateTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -202,6 +218,38 @@ class GateTest(unittest.TestCase):
         review.write_text(report.format(head))
         self.git("push", "origin", "main:other", ok=False)
         self.git("push", "origin", "main")
+
+    def event(self, event, session="current", **fields):
+        payload = json.dumps(dict(cwd=str(self.root), session_id=session, hook_event_name=event, **fields))
+        return json.loads(self.cli("assistant", data=payload) or "{}")
+
+    def test_stop_only_reminds_the_session_that_edited_and_never_loops(self):
+        self.cli("start", self.plan, "order")
+        self.assertEqual(self.event("Stop"), {})
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.source.write_text("unsaved")
+        self.assertEqual(self.event("Stop", "other"), {})
+        reminder = self.event("Stop")
+        self.assertEqual(reminder["decision"], "block")
+        self.assertIn("finish", reminder["reason"])
+        self.assertEqual(self.event("Stop", stop_hook_active=True), {})
+        self.assertEqual(self.event("Stop"), {})
+
+    def test_successful_finish_does_not_trigger_a_stop_retry(self):
+        self.cli("start", self.plan, "order")
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.source.write_text("changed")
+        self.git("commit", "-qam", "done")
+        head = self.git("rev-parse", "HEAD")
+        (self.root / "review-log.md").write_text(
+            f"## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 주문 확인\n- 실기기: 해당 없음\n")
+        self.assertEqual(self.event("Stop"), {})
+
+    def test_prompt_for_a_named_project_from_its_parent_does_not_leak_the_prompt(self):
+        reminder = self.event("UserPromptSubmit", prompt="example에서 private_prompt_value 처리해줘")
+        self.assertIn("작업 기준", reminder["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("private_prompt_value", str(reminder))
+        self.assertEqual(self.event("UserPromptSubmit", prompt="unrelated"), {})
 
     def test_prompt_and_edit_hooks_are_scoped_to_the_enabled_repository(self):
         def hook(event, name="", **inputs):

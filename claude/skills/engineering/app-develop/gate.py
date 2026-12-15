@@ -194,7 +194,6 @@ def finish(plan: Path, head: str) -> None:
     expected = "통과" if fields["실기기 확인"] == "필요" else "해당 없음"
     if report["대상 커밋"] != head or report["리뷰"] != "통과" or report["실기기"] != expected:
         raise ValueError("이번 커밋의 리뷰와 비교, 실기기 확인 결과를 대조하세요.")
-    print("완료 기록 확인", head[:12])
 
 
 def check_push(remote: str, url: str) -> None:
@@ -236,11 +235,66 @@ def check_push(remote: str, url: str) -> None:
             finish(plan, tip)
 
 
+def remember_edits(session: str, task: dict, paths: set[str]) -> None:
+    marker = STATE / session
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        edits = json.loads(marker.read_text()) if marker.exists() else {}
+        record = edits.setdefault(task["plan"], {"base": git("rev-parse", "HEAD"), "files": []})
+        record["files"] = sorted(paths.union(record["files"]))
+        save(marker, edits)
+
+
+def check_stop(cwd: Path, session: str, retry: bool) -> None:
+    markers = [root / STATE / session for root in (cwd, *cwd.parents)]
+    if not any(path.is_file() for path in markers):
+        markers = list(cwd.glob(f"*/{STATE}/{session}"))
+    pending = False
+    for marker in markers:
+        if not marker.is_file() or marker.is_symlink():
+            continue
+        root = marker.parents[2]
+        if (root / ".git/hooks/pre-commit").resolve() != HERE:
+            continue
+        os.chdir(root)
+        edits = json.loads(marker.read_text())
+        marker.unlink()
+        if retry:
+            continue
+        for plan, record in edits.items():
+            if git("status", "--porcelain", "--", *record["files"]):
+                pending = True
+            elif git("log", "-1", "--format=%H", record["base"] + "..HEAD", "--", *record["files"]):
+                try:
+                    finish(Path(plan), git("rev-parse", "HEAD"))
+                except (OSError, ValueError, subprocess.CalledProcessError):
+                    pending = True
+    if pending:
+        reason = ("이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
+                  "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
+                  "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
+        print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
+    else:
+        print("{}")
+
+
 def assistant(data: dict) -> None:
     cwd = Path(data["cwd"]).resolve()
     event = data["hook_event_name"]
+    session = "session-" + digest(data["session_id"]) if data.get("session_id") else None
+    if event == "Stop":
+        if session:
+            check_stop(cwd, session, data.get("stop_hook_active", False))
+        else:
+            print("{}")
+        return
     if event == "UserPromptSubmit":
-        for root in (cwd, *cwd.parents):
+        projects = [cwd, *cwd.parents]
+        if not any((root / ".git").exists() for root in projects):
+            prompt = data.get("prompt", "").casefold()
+            projects.extend(p.parent for p in cwd.glob("*/.git")
+                            if re.search(r"(?<![a-z0-9_-])" + re.escape(p.parent.name.casefold()) + r"(?![a-z0-9_-])", prompt))
+        for root in projects:
             if (root / STATE / "project.json").is_file():
                 message = ("구현 요청은 app-develop 절차로 처리한다. 사용자의 짧은 요청과 기존 계획에서 작업 기준을 "
                            "채우고 사용자 결정만 하나씩 묻는다. 편집 전 gate.py start로 파일을 등록한다. 조회와 설계는 그대로 진행한다.")
@@ -268,7 +322,9 @@ def assistant(data: dict) -> None:
     for root, paths in groups.items():
         os.chdir(root)
         try:
-            require_task(paths)
+            task = require_task(paths)
+            if session:
+                remember_edits(session, task, paths)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
                               "permissionDecisionReason": str(error)}}, ensure_ascii=False))
@@ -305,7 +361,9 @@ def main() -> None:
         register(args.plan, args.files)
     elif args.action == "finish":
         project()
-        finish(args.plan.resolve(strict=True), git("rev-parse", "HEAD"))
+        head = git("rev-parse", "HEAD")
+        finish(args.plan.resolve(strict=True), head)
+        print("완료 기록 확인", head[:12])
     elif args.action == "release":
         project()
         with (STATE / "lock").open("a") as lock:

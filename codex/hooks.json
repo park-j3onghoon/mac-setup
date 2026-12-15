@@ -66,6 +66,18 @@
         ]
       }
     ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant",
+            "timeout": 5,
+            "statusMessage": "이번 편집의 미커밋 변경과 최종 확인 누락 점검"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": ".*",
