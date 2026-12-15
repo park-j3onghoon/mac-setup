@@ -118,6 +118,35 @@ class KeychainHaltServiceTests(unittest.TestCase):
         notify.assert_not_called()
         self.assertFalse(lock.exists())
 
+    @contextlib.contextmanager
+    def slow_login_read(self, *, prompting):
+        store = Vault(Mock(), 'fixture')
+        store.native.runner = Mock(side_effect=subprocess.TimeoutExpired('security', 5))
+        with patch.object(self.app.vault, 'read_active', store.read_active), \
+                patch('switcher.system_awake', return_value=True), \
+                patch('macos.security_agent_running', return_value=prompting), patch('switcher.notify'):
+            yield store.native.runner
+
+    def test_active_read_timeout_without_security_agent_recovers_on_next_poll(self):
+        """현재 로그인 조회만 늦으면 다음 주기에 한도를 다시 확인하고 resume 없이 계정을 넘긴다."""
+        with self.slow_login_read(prompting=False):
+            _, _, log = tick_once(self.app, True, None)
+
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'blocked')
+        self.assertEqual(self.app.state.load('halt'), {})
+        report, _, _ = tick_once(self.app, True, log)
+        self.assertTrue(report['switched'])
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'running')
+
+    def test_active_read_timeout_with_security_agent_stops_further_reads(self):
+        """승인창이 떠 있을 수 있으면 다음 주기도 로그인을 다시 읽지 않는다."""
+        with self.slow_login_read(prompting=True) as reader:
+            _, _, log = tick_once(self.app, True, None)
+            tick_once(self.app, True, log)
+
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'halted')
+        self.assertEqual(reader.call_count, 1)
+
     def test_failed_saved_login_read_from_security_items_halts(self):
         """보관본을 security 항목에서 읽다 실패하면(승인창이나 거부일 수 있다) 주기마다 security를 다시 띄우지 않도록 halt한다."""
         store = Vault(Mock(allow_interaction=False, **{'locked.return_value': False}), 'fixture', security_store=True)

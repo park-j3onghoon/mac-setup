@@ -33,6 +33,10 @@ class KeychainError(RuntimeError):
     pass
 
 
+class KeychainReadTimeout(KeychainError):
+    """The security command did not finish reading an item within its deadline."""
+
+
 class KeychainDenied(KeychainError):
     """macOS refused this executable an item without a prompt."""
 
@@ -349,7 +353,13 @@ class Vault:
         self.native = NativeKeychain(keychain, self.username)
 
     def read_active(self):
-        return self.native.read()
+        try:
+            return self.native.read()
+        except KeychainReadTimeout as exc:
+            # Only a standalone login read can retry. Saved items and write verification stay fail-closed.
+            if security_agent_running():
+                raise
+            raise TransientKeychainError(str(exc)) from exc
 
     def require_unlocked(self):
         self.native.require_unlocked()
@@ -453,7 +463,7 @@ class NativeKeychain:
         except ValueError:
             raise UnusableLoginError(f'{self.label} is not JSON; {self.relogin}') from None
         except subprocess.TimeoutExpired:
-            raise KeychainError(f'{self.label} read timed out') from None
+            raise KeychainReadTimeout(f'{self.label} read timed out') from None
         except (OSError, subprocess.SubprocessError):
             raise TransientKeychainError(f'{self.label} reader could not run') from None
 

@@ -1158,6 +1158,10 @@ class SelfRestartTests(unittest.TestCase):
         stdio = patch('macos.has_stream_stdio', return_value=False)
         stdio.start()
         self.addCleanup(stdio.stop)
+        # The fixture's PID 101 can belong to a real cmux session on the test host.
+        strings = patch('macos.process_strings', side_effect=ProcessLookupError)
+        strings.start()
+        self.addCleanup(strings.stop)
 
     def fixture(self, **kwargs):
         fixture = SessionFixture(self.tmp.name, **kwargs)

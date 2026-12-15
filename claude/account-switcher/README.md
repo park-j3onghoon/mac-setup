@@ -264,6 +264,9 @@ Graphics 없음)면 완전히 깰 때까지 미룬다. 깨어남과 다크 웨�
   승인창을 띄운다. 2026-11-13 11:23 `/usr/bin/ruby`로 쓴 뒤 목록에 `apple:`만
   남아 승인창이 쏟아졌다(securityd 로그 「ACL partition mismatch: client apple-tool:」).
 - 로그인 항목 읽기나 쓰기가 실패하면 `halt`를 남기고 그 뒤로는 로그인 항목과 계정 보관본을 읽지 않는다.
+  현재 로그인 조회가 5초를 넘겼을 때는 `pgrep -x SecurityAgent`가 프로세스 없음으로 답하면
+  `blocked`를 기록하고 다음 주기에 다시 읽는다. 승인창이 떠 있을 수 있는 경우와 접근 거부,
+  보관본 읽기와 쓰기 직후의 검증에는 이 예외를 적용하지 않는다.
   호환성 검사는 실행 파일의 인증 구조나 잠금 표식이 달라졌거나 옛 설정 구조(`~/.claude/.config.json`)면 늘
   halt한다. 그 밖에는 Claude Code로 로그인을 읽는 `auth status`가 실패 종료 코드나 시간 초과(5초)로 끝나고, 그
   직후 키체인 승인창을 그리는 SecurityAgent가 떠 있을 때(`pgrep -x SecurityAgent`)만 halt한다. Claude Code
