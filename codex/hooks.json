@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant",
+            "timeout": 5,
+            "statusMessage": "개인 프로젝트의 작업 기준과 변경 범위 확인"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": ".*",
@@ -26,6 +38,17 @@
             "command": "bash \"$HOME/git/athena-guard/bin/bash-hook.sh\"",
             "timeout": 15,
             "statusMessage": "athena-guard(Bash의 Redash·Athena 직접 호출)"
+          }
+        ]
+      },
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant",
+            "timeout": 5,
+            "statusMessage": "개인 프로젝트의 작업 기준과 변경 범위 확인"
           }
         ]
       }
