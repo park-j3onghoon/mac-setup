@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import io
 import json
 import re
 import shlex
@@ -215,6 +216,21 @@ class CopiesTest(PhoneCase):
             copies.remove_copies(state, ['fix2', 'fix3'])
 
         self.assertEqual(set(phone.apps), {APP, APP + '.fix2', APP + '.fix3'})
+
+    def test_remove_given_copy_names_stops_before_removing_and_says_to_use_keep_or_no_arguments(self):
+        phone = FakePhone()
+        phone.installed_copy('fix1')
+        phone.installed_copy('fix2')
+
+        with self.connected(phone), contextlib.redirect_stderr(io.StringIO()):
+            self.begin()
+            argv = ['copies.py', '--folder', str(self.folder), 'remove', 'fix1']
+            with mock.patch('sys.argv', argv), self.assertRaises(SystemExit) as stopped:
+                copies.main()
+
+        self.assertIn('--keep', str(stopped.exception))
+        self.assertIn('no arguments', str(stopped.exception))
+        self.assertEqual(set(phone.apps), {APP, APP + '.fix1', APP + '.fix2'})
 
     def test_a_copy_the_user_turned_on_before_the_test_is_kept(self):
         phone = FakePhone()

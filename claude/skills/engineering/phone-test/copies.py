@@ -40,9 +40,14 @@ def main():
     use.add_argument('name')
     remove = commands.add_parser('remove', help='--keep에 없는 사본을 지운다')
     remove.add_argument('--keep', nargs='*', default=[])
+    remove.add_argument('names', nargs='*', help=argparse.SUPPRESS)
     commands.add_parser('end', help='테스트 전 상태로 되돌리고 같은지 확인한다')
     commands.add_parser('status', help='쓰는 앱과 사본의 버전, 켜짐과 실행 여부를 보인다')
     arguments = parser.parse_args()
+    if arguments.command == 'remove' and arguments.names:
+        raise SystemExit('remove takes no copy names: ' + ' '.join(arguments.names)
+                         + '; pass the copies to keep as --keep NAME ..., or run remove with no arguments'
+                         + ' to remove every copy')
     if arguments.command == 'begin':
         begin_test(arguments.folder, {'sdk': str(arguments.sdk), 'app': arguments.app, 'service': arguments.service,
                                       'data': arguments.data, 'model': arguments.model})
