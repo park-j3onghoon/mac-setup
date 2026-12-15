@@ -19,6 +19,10 @@ CHECK = Path("tools/check-change.py")
 HOOKS = ("pre-commit", "pre-push")
 BRIEF = ("작업 종류", "실기기 확인", "목적", "현재 상황", "기대 동작", "예외와 유지 조건", "검증 방법", "완료 범위", "결정 대기")
 REVIEW = ("대상 커밋", "리뷰", "비교 근거", "실기기")
+EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
+            "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
+DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
+QUALITY = ("전체 검토", "시스템 검증", "데이터 검증", "리팩터링 판정")
 HELP = ("app-develop의 작업 기준과 변경 경로를 확인하세요. 저장소 루트에서 "
         "python3 -I -B ~/.claude/skills/app-develop/gate.py start <plan.md> <변경 파일...>로 등록하세요.")
 
@@ -38,12 +42,14 @@ def save(path: Path, value: dict) -> None:
     os.replace(output.name, path)
 
 
-def section(path: Path, heading: str, keys: tuple[str, ...]) -> dict[str, str]:
+def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool = False) -> dict[str, str]:
     text = path.read_text()
     headers = list(re.finditer(r"^## " + re.escape(heading) + r"[ \t]*$", text, re.M))
     if len(headers) != 1:
         raise ValueError(f"{path}에 '## {heading}' 절을 하나만 두세요.")
     body = re.split(r"^#{1,2} ", text[headers[0].end():], maxsplit=1, flags=re.M)[0]
+    if exclusive and set(re.findall(r"^- ([^:\n]+):", body, re.M)).difference(keys):
+        raise ValueError(f"{heading}에 한 목적의 커밋 제목과 검증 근거만 적으세요.")
     fields = {}
     for key in keys:
         values = re.findall(r"^- " + re.escape(key) + r":[ \t]*(.*)$", body, re.M)
@@ -61,8 +67,8 @@ def brief(plan: Path) -> dict[str, str]:
     fields = section(plan, "작업 기준", BRIEF)
     if fields["완료 범위"] not in ("로컬 커밋", "push") or fields["결정 대기"] != "없음":
         raise ValueError("요청 범위와 이번 변경에 필요한 사용자 결정을 먼저 확인하세요.")
-    if fields["작업 종류"] not in ("기능", "버그", "성능", "정리", "도구", "문서"):
-        raise ValueError("작업 종류를 기능, 버그, 성능, 정리, 도구, 문서 중에서 정하세요.")
+    if fields["작업 종류"] not in (*EVIDENCE, "정리"):
+        raise ValueError("작업 종류를 기능, 버그, 성능, 리팩터링, 도구, 문서 중에서 정하세요.")
     if fields["실기기 확인"] not in ("필요", "해당 없음"):
         raise ValueError("실기기 확인이 필요한지 구분하세요.")
     evidence = {"버그": "bug-verify.md", "성능": "perf-compare.md"}.get(fields["작업 종류"])
@@ -75,11 +81,15 @@ def brief(plan: Path) -> dict[str, str]:
     return fields
 
 
-def install() -> None:
+def install(separate: bool) -> None:
     hooks = Path(".git/hooks")
     if not CHECK.is_file() or not os.access(HERE, os.X_OK) or Path(git("rev-parse", "--git-path", "hooks")).resolve() != hooks.resolve():
         raise ValueError("프로젝트 검사 파일과 기존 Git hooksPath를 확인하세요.")
-    for name in HOOKS:
+    settings = STATE / "project.json"
+    config = project() if settings.exists() else {}
+    separate = separate or config.get("separate_changes", False)
+    names = HOOKS + ("commit-msg",) if separate else HOOKS
+    for name in names:
         dest = hooks / name
         if os.path.lexists(dest) and dest.resolve() != HERE:
             raise ValueError(f"기존 훅을 보존했습니다. 먼저 {dest}을 확인하세요.")
@@ -87,16 +97,16 @@ def install() -> None:
     STATE.mkdir(exist_ok=True)
     for folder in ("tasks", "proofs"):
         (STATE / folder).mkdir(exist_ok=True)
-    settings = STATE / "project.json"
-    if settings.exists():
-        project()
-    else:
+    if not config:
         branch = git("branch", "--show-current")
         if not branch:
             raise ValueError("작업 브랜치에서 설치하세요.")
-        save(settings, {"branch": branch, "initial": git("rev-parse", "HEAD"),
-                        "origin": digest(git("remote", "get-url", "--push", "origin"))})
-    for name in HOOKS:
+        config = {"branch": branch, "initial": git("rev-parse", "HEAD"),
+                  "origin": digest(git("remote", "get-url", "--push", "origin"))}
+    if separate:
+        config["separate_changes"] = True
+    save(settings, config)
+    for name in names:
         if not (hooks / name).is_symlink():
             (hooks / name).symlink_to(HERE)
     print("설치됨", Path.cwd())
@@ -122,12 +132,99 @@ def active_files(task: dict) -> set[str]:
     return names.difference(changed.split("\0"))
 
 
+def design(plan: Path, kind: str) -> str:
+    if kind == "문서":
+        return ""
+    details = section(plan, "설계 점검", DESIGN)
+    if len(set(details.values())) != len(details):
+        raise ValueError("전체 탐색, 시스템 설계, 데이터 수명에 각 근거를 남기세요.")
+    return digest(json.dumps(details))
+
+
+def check_plan_kind(plan: Path, criteria: str, initial: str) -> None:
+    # 등록을 해제해도 이전 커밋과 연결된 기준과 검토 기록을 덮어쓸 수 없다.
+    for row in git("log", "--format=%P %T", initial + "..HEAD").splitlines():
+        proof = STATE / "proofs" / (row.replace(" ", "-") + ".json")
+        if not proof.is_file():
+            continue
+        previous = json.loads(proof.read_text())
+        if previous["plan"] == str(plan):
+            if previous["criteria"] != criteria:
+                raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
+            return
+
+
+def inspection(task: dict, parent: str, paths: set[str]) -> str:
+    if paths != set(task["paths"]):
+        raise ValueError("한 커밋의 실제 변경 파일만 정확히 등록하세요. " + HELP)
+    # --only 커밋에 들어가지 않는 다른 작업의 스테이징 내용은 제외한다.
+    delta = git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", parent, "--", *sorted(paths))
+    return "커밋 점검 " + digest(parent + delta)
+
+
+def inspect(plan: Path) -> None:
+    task = next((item for item in tasks() if item["plan"] == str(plan)), None)
+    if not task or "kind" not in task:
+        raise ValueError("작업 분리 검사를 설치하고 변경 파일을 등록하세요. " + HELP)
+    parent = git("rev-parse", "HEAD")
+    paths = set(task["paths"])
+    require_task(paths)
+    staged = changed_files(parent, git("write-tree")).intersection(paths)
+    heading = inspection(task, parent, staged)
+    print(git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", parent, "--", *sorted(paths)))
+    if parent != git("rev-parse", "HEAD") or heading != inspection(task, parent, staged):
+        raise ValueError("점검 중 변경이 생겼습니다. 다시 확인하세요.")
+    kind = task["kind"]
+    print(f"\n## {heading}\n- 커밋 제목: [{kind}] <한 목적만 기술>\n- {EVIDENCE[kind]}: <실제 차이와 검증 근거>")
+
+
+def review_commit(task: dict, heading: str) -> dict:
+    kind = task["kind"]
+    path = Path(task["plan"]).with_name("review-log.md")
+    if not path.is_file() or "## " + heading not in path.read_text():
+        raise ValueError(f"gate.py inspect로 이번 차이를 확인하고 {path}에 '## {heading}' 점검을 남기세요.")
+    fields = section(path, heading, ("커밋 제목", EVIDENCE[kind]), exclusive=True)
+    title = fields["커밋 제목"]
+    prefix = f"[{kind}] "
+    if not title.startswith(prefix) or not title[len(prefix):].strip() or "<" in title or any(
+            f"[{label}]" in title[len(prefix):] for label in EVIDENCE):
+        raise ValueError(f"커밋 제목은 {prefix}로 시작하고 한 목적만 담으세요.")
+    return {"heading": heading, "title": title, "evidence": digest(json.dumps(fields))}
+
+
+def check_record(task: dict) -> None:
+    if "kind" in task and review_commit(task, task["review"]["heading"]) != task["review"]:
+        raise ValueError("커밋 점검 당시의 근거를 확인하세요.")
+
+
+def check_title(task: dict, title: str) -> None:
+    if "kind" in task and task["review"]["title"] != title:
+        raise ValueError("확인한 커밋 제목과 다릅니다. 다른 목적의 변경은 별도 계획과 커밋으로 분리하세요.")
+
+
+def check_snapshot(paths: set[str], kind: str, parent: str = "") -> None:
+    with tempfile.TemporaryDirectory(prefix="app-develop-") as folder:
+        root = Path(folder) / "source"
+        env = os.environ.copy()
+        if parent:
+            env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
+            subprocess.run(["git", "read-tree", parent], env=env, check=True)
+        subprocess.run(["git", "checkout-index", "--all", "--prefix=" + str(root) + "/"], env=env, check=True)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean["APP_DEVELOP_KIND"] = kind
+        subprocess.run([sys.executable, "-I", "-B", str(CHECK), *sorted(paths)],
+                       cwd=root, env=clean, check=True)
+
+
 def register(plan: Path, files: list[str]) -> None:
-    project()
+    config = project()
     plan = plan.resolve(strict=True)
     if plan.is_relative_to(Path.cwd()) or not files:
         raise ValueError("저장소 밖의 계획과 변경할 파일을 지정하세요.")
     criteria = brief(plan)
+    kind = criteria["작업 종류"]
+    if kind == "정리":
+        kind = "리팩터링"
     names = set()
     for name in files:
         path = Path(name)
@@ -137,21 +234,30 @@ def register(plan: Path, files: list[str]) -> None:
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for task in tasks():
+            if task["plan"] == str(plan) and task.get("kind", kind) != kind:
+                raise ValueError("진행 중인 작업의 종류를 바꿀 수 없습니다. 다른 목적은 별도 계획으로 분리하세요.")
             if task["plan"] != str(plan) and names.intersection(active_files(task)):
                 raise ValueError("먼저 등록한 작업과 범위가 겹칩니다. " + task["plan"])
         key = digest(str(plan))
-        save(STATE / "tasks" / (key + ".json"), dict(plan=str(plan), base=git("rev-parse", "HEAD"),
-             paths=sorted(names), criteria=digest(json.dumps(criteria))))
+        record = dict(plan=str(plan), base=git("rev-parse", "HEAD"),
+                      paths=sorted(names), criteria=digest(json.dumps(criteria)))
+        if config.get("separate_changes"):
+            check_plan_kind(plan, record["criteria"], config["initial"])
+            record.update(kind=kind, design=design(plan, kind))
+        save(STATE / "tasks" / (key + ".json"), record)
     print(f"작업 기준 등록 완료. {plan} ({len(names)}개 경로)")
 
 
 def require_task(names: set[str]) -> dict:
-    project()
+    config = project()
     for task in tasks():
         if names and names.issubset(task["paths"]) and names.issubset(active_files(task)):
             criteria = brief(Path(task["plan"]))
             if task["criteria"] != digest(json.dumps(criteria)):
                 raise ValueError("등록 후 작업 기준이 변경됐습니다. " + HELP)
+            if config.get("separate_changes"):
+                if "kind" not in task or design(Path(task["plan"]), task["kind"]) != task["design"]:
+                    raise ValueError("설계 점검을 보완하고 다시 등록하세요. " + HELP)
             return task
     raise ValueError(HELP + " 대상 " + ", ".join(sorted(names)[:5]))
 
@@ -166,15 +272,21 @@ def check_commit() -> None:
     paths = changed_files(parent, tree)
     task = require_task(paths)
     subprocess.run(["git", "diff", "--check", parent, tree], check=True)
-    # --only 커밋의 임시 인덱스에도 적용한다. 작업 트리의 다른 변경은 검사에 넣지 않는다.
-    with tempfile.TemporaryDirectory(prefix="app-develop-") as folder:
-        git("checkout-index", "--all", "--prefix=" + folder + "/")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        subprocess.run([sys.executable, "-I", "-B", str(CHECK), *sorted(paths)],
-                       cwd=folder, env=env, check=True)
+    proof = task.copy()
+    kind = task.get("kind", "")
+    if kind:
+        if (Path(".git/hooks") / "commit-msg").resolve() != HERE:
+            raise ValueError("commit-msg 훅을 확인하고 분리 검사를 다시 설치하세요.")
+        heading = inspection(task, parent, paths)
+        proof["review"] = review_commit(task, heading)
+    if kind == "리팩터링":
+        print("리팩터링 전 검사", parent[:12], flush=True)
+        check_snapshot(paths, kind, parent)
+    check_snapshot(paths, kind)
     if parent != git("rev-parse", "HEAD") or tree != git("write-tree") or task != require_task(paths):
         raise ValueError("검사 중 커밋 대상이 바뀌었습니다. 다시 검사하세요.")
-    save(STATE / "proofs" / f"{parent}-{tree}.json", task)
+    check_record(proof)
+    save(STATE / "proofs" / f"{parent}-{tree}.json", proof)
     print("커밋 검사 통과", tree[:12])
 
 
@@ -186,7 +298,10 @@ def verified_change(commit: str) -> tuple[str, dict]:
     proof = STATE / "proofs" / f"{parent}-{tree}.json"
     if not proof.is_file():
         raise ValueError("검증 기록이 없는 커밋이 포함됐습니다. " + commit[:12])
-    return parent, json.loads(proof.read_text())
+    task = json.loads(proof.read_text())
+    if "kind" in task:
+        check_title(task, git("show", "-s", "--format=%s", commit))
+    return parent, task
 
 
 def latest_commit(plan: Path) -> str:
@@ -215,7 +330,21 @@ def finish(plan: Path, head: str) -> None:
     fields = brief(plan)
     if task["plan"] != str(plan) or task["criteria"] != digest(json.dumps(fields)):
         raise ValueError("이 커밋에서 검증한 작업과 기준을 확인하세요.")
-    report = section(plan.with_name("review-log.md"), "최종 판정", REVIEW)
+    required = REVIEW
+    if "kind" in task:
+        if design(plan, task["kind"]) != task["design"]:
+            raise ValueError("커밋에서 확인한 시스템 설계와 데이터 수명을 대조하세요.")
+        check_record(task)
+        if task["kind"] != "문서":
+            required += QUALITY
+    report = section(plan.with_name("review-log.md"), "최종 판정", required)
+    if "전체 검토" in report:
+        if len(set(report[k] for k in QUALITY)) != len(QUALITY):
+            raise ValueError("전체 검토와 설계, 데이터, 리팩터링 근거를 각각 남기세요.")
+        verdict, _, reason = report["리팩터링 판정"].partition(" ")
+        allowed = ("완료",) if task["kind"] == "리팩터링" else ("유지", "분리")
+        if verdict not in allowed or not reason.strip():
+            raise ValueError(f"이 작업의 리팩터링 판정은 {' 또는 '.join(allowed)}와 근거를 적으세요.")
     expected = "통과" if fields["실기기 확인"] == "필요" else "해당 없음"
     if report["대상 커밋"] != head or report["리뷰"] != "통과" or report["실기기"] != expected:
         raise ValueError("이번 커밋의 리뷰와 비교, 실기기 확인 결과를 대조하세요.")
@@ -240,6 +369,7 @@ def check_push(remote: str, url: str) -> None:
                 break
             parent, task = verified_change(current)
             plan = Path(task["plan"])
+            check_record(task)
             tips.setdefault(plan, current)
             fields = brief(plan)
             if digest(json.dumps(fields)) != task["criteria"]:
@@ -322,7 +452,9 @@ def assistant(data: dict) -> None:
         for root in projects:
             if (root / STATE / "project.json").is_file():
                 message = ("구현 요청은 app-develop 절차로 처리한다. 사용자의 짧은 요청과 기존 계획에서 작업 기준을 "
-                           "채우고 사용자 결정만 하나씩 묻는다. 편집 전 gate.py start로 파일을 등록한다. 조회와 설계는 그대로 진행한다.")
+                           "채우고 사용자 결정만 하나씩 묻는다. 기능, 버그, 리팩터링은 별도 단계로 다룬다. "
+                           "편집 전 gate.py start로 파일을 등록한다. 분리 검사는 gates.md의 inspect와 전후 점검을 따른다. "
+                           "조회와 설계는 그대로 진행한다.")
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}},
                                  ensure_ascii=False))
                 return
@@ -362,14 +494,19 @@ def main() -> None:
     if hook == "pre-commit":
         check_commit()
         return
+    if hook == "commit-msg":
+        path = STATE / "proofs" / f"{git('rev-parse', 'HEAD')}-{git('write-tree')}.json"
+        check_title(json.loads(path.read_text()), Path(sys.argv[1]).read_text().partition("\n")[0])
+        return
     if hook == "pre-push":
         check_push(*sys.argv[1:])
         return
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("install", "assistant", "status"):
+    actions.add_parser("install").add_argument("--separate-changes", action="store_true")
+    for name in ("assistant", "status"):
         actions.add_parser(name)
-    for name in ("finish", "release"):
+    for name in ("finish", "release", "inspect"):
         actions.add_parser(name).add_argument("plan", type=Path)
     start = actions.add_parser("start")
     start.add_argument("plan", type=Path)
@@ -381,7 +518,9 @@ def main() -> None:
     if not Path(".git").is_dir() or git("rev-parse", "--show-prefix"):
         raise ValueError("저장소 루트에서 실행하세요.")
     if args.action == "install":
-        install()
+        install(args.separate_changes)
+    elif args.action == "inspect":
+        inspect(args.plan.resolve(strict=True))
     elif args.action == "start":
         register(args.plan, args.files)
     elif args.action == "finish":
@@ -395,9 +534,12 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX)
             (STATE / "tasks" / (digest(str(args.plan.resolve())) + ".json")).unlink()
     else:
-        print("브랜치", project()["branch"])
+        config = project()
+        print("브랜치", config["branch"])
+        if config.get("separate_changes"):
+            print("작업 분리 검사 적용. 등록 → 변경 후 git add → gate.py inspect → 커밋 → gate.py finish")
         for task in tasks():
-            print(task["plan"], task["base"][:12], *sorted(active_files(task)), sep="\n  ")
+            print(task["plan"], task["base"][:12], task.get("kind", "기존 등록"), *sorted(active_files(task)), sep="\n  ")
 
 
 if __name__ == "__main__":

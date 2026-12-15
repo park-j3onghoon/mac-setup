@@ -80,6 +80,199 @@ class GateTest(unittest.TestCase):
     def cli(self, *args, **kwargs):
         return self.command(sys.executable, "-I", "-B", GATE, *args, **kwargs)
 
+    def separate(self, kind="기능"):
+        self.cli("install", "--separate-changes")
+        self.plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: " + kind).replace("로컬 커밋", "push") +
+                             "\n## 설계 점검\n- 전체 탐색: 주문 조회와 결제 화면을 찾았다.\n"
+                             "- 시스템 설계: 주문 화면이 조회 실패를 표시한다.\n"
+                             "- 데이터 수명: 계정별 주문을 읽고 저장하지 않는다.\n")
+        self.review = self.root / "review-log.md"
+        if kind == "버그":
+            (self.root / "bug-verify.md").write_text("수정 전 조회 실패 때 주문이 사라진다.")
+
+    def inspect(self, kind="기능"):
+        result = self.cli("inspect", self.plan)
+        heading = next(line for line in result.splitlines() if line.startswith("## 커밋 점검 "))
+        field = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존"}[kind]
+        title = f"[{kind}] 주문 목록의 계정을 확인한다"
+        self.review.write_text(f"{heading}\n- 커밋 제목: {title}\n- {field}: 같은 입력에 같은 계정의 주문만 보인다.\n")
+        return title
+
+    def stage(self, kind="기능"):
+        self.separate(kind)
+        self.cli("start", self.plan, "order")
+        self.source.write_text("updated")
+        self.git("add", "order")
+        return self.inspect(kind)
+
+    def test_opt_in_requires_design_and_rejects_a_changed_decision(self):
+        self.cli("install", "--separate-changes")
+        self.cli("install")
+        self.assertIn("설계 점검", self.cli("start", self.plan, "order", ok=False))
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.plan.write_text(self.plan.read_text().replace("저장하지 않는다", "저장한다"))
+        result = self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_each_commit_needs_the_exact_reviewed_files_content_and_title(self):
+        self.separate()
+        self.cli("start", self.plan, "order", "other")
+        self.source.write_text("changed")
+        self.git("add", "order")
+        self.cli("inspect", self.plan, ok=False)
+        self.git("commit", "-qm", "[기능] 일부만", ok=False)
+        self.cli("start", self.plan, "order")
+        self.git("commit", "-qm", "[기능] 미검토", ok=False)
+        title = self.inspect()
+        self.source.write_text("unreviewed")
+        self.git("commit", "-qam", title, ok=False)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.git("add", "order")
+        self.inspect()
+        self.git("commit", "-qm", "[버그] 다른 목적", ok=False)
+        self.git("commit", "-qm", title)
+
+    def test_bug_cannot_be_relabelled_as_a_feature_or_refactoring(self):
+        title = self.stage("버그")
+        self.inspect("기능")
+        self.git("commit", "-qm", title, ok=False)
+        self.inspect("버그")
+        note = self.review.read_text()
+        self.review.write_text(note.replace("[버그]", "[버그] [리팩터링]"))
+        self.git("commit", "-qm", "[버그] [리팩터링] 주문 목록의 계정을 확인한다", ok=False)
+        self.review.write_text(note)
+        self.git("commit", "-qm", title)
+        self.cli("release", self.plan)
+        self.separate("리팩터링")
+        self.cli("start", self.plan, "order", ok=False)
+
+    def test_refactor_runs_the_same_checks_on_the_parent_and_staged_copy(self):
+        checker = self.repo / "tools/check-change.py"
+        tracker = self.root / "checks"
+        checker.write_text(CHECK + f"""
+import os
+with Path({str(tracker)!r}).open("a") as log:
+    print(os.environ["APP_DEVELOP_KIND"], sys.argv[1], Path("order").read_text(), file=log)
+""")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")
+        title = self.stage("리팩터링")
+        self.source.write_text("broken")
+        self.git("commit", "-qm", title)
+        self.assertEqual(tracker.read_text().splitlines(), ["리팩터링 order base", "리팩터링 order updated"])
+        self.assertEqual(self.source.read_text(), "broken")
+
+    def test_refactoring_cannot_silently_repair_a_failing_baseline(self):
+        self.source.write_text("broken")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")
+        title = self.stage("리팩터링")
+        self.git("commit", "-qm", title, ok=False)
+        self.assertEqual(self.git("show", "HEAD:order"), "broken")
+
+    def test_inspection_and_commit_only_include_selected_paths(self):
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.source.write_text("approved")
+        (self.repo / "other").write_text("unrelated")
+        self.git("add", ".")
+        title = self.inspect()
+        self.git("commit", "-qm", title, ok=False)
+        self.git("commit", "-qm", title, "--only", "--", "order")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "other")
+
+    def test_finish_and_push_require_whole_project_system_and_data_review(self):
+        title = self.stage()
+        self.git("commit", "-qm", title)
+        head = self.git("rev-parse", "HEAD")
+        original = self.review.read_text()
+        verdict = (f"\n## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 계정별 주문 대조\n"
+                   "- 실기기: 해당 없음\n")
+        review = ("- 전체 검토: 주문과 결제 화면의 호출자를 대조했다.\n- 시스템 검증: 조회 실패를 표시했다.\n"
+                  "- 데이터 검증: 계정 전환 뒤 이전 계정 주문이 없었다.\n- 리팩터링 판정: 유지 주문 판단이 한 곳이다.\n")
+        for missing in review.splitlines(keepends=True):
+            self.review.write_text(original + verdict + review.replace(missing, ""))
+            self.cli("finish", self.plan, ok=False)
+        self.git("push", "origin", "main", ok=False)
+        self.review.write_text(verdict + review)
+        self.cli("finish", self.plan, ok=False)
+        self.review.write_text(original + verdict + review)
+        self.cli("finish", self.plan)
+        self.git("push", "origin", "main")
+
+    def test_upgrade_keeps_old_commit_proofs_but_not_unchecked_registrations(self):
+        self.cli("start", self.plan, "order", "other")
+        self.source.write_text("existing")
+        self.git("commit", "-qam", "already checked")
+        head = self.git("rev-parse", "HEAD")
+        (self.root / "review-log.md").write_text(
+            f"## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 주문 확인\n- 실기기: 해당 없음\n")
+        self.cli("install", "--separate-changes")
+        self.cli("finish", self.plan)
+        (self.repo / "other").write_text("unverified")
+        self.git("add", "other")
+        self.git("commit", "-qm", "legacy", ok=False)
+
+    def test_foreign_commit_message_hook_is_not_replaced(self):
+        hook = self.repo / ".git/hooks/commit-msg"
+        hook.write_text("existing")
+        self.cli("install", "--separate-changes", ok=False)
+        self.assertEqual(hook.read_text(), "existing")
+        self.cli("start", self.plan, "order")
+
+    def test_unchanged_work_cannot_be_relabelled_mid_edit(self):
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.source.write_text("unfinished")
+        self.separate("버그")
+        self.assertIn("분리", self.cli("start", self.plan, "order", ok=False))
+
+    def test_no_commit_without_the_project_wide_search(self):
+        self.separate()
+        text = self.plan.read_text()
+        self.plan.write_text("".join(line for line in text.splitlines(keepends=True) if "전체 탐색" not in line))
+        self.assertIn("전체 탐색", self.cli("start", self.plan, "order", ok=False))
+
+    def test_reviewed_evidence_for_earlier_commits_is_retained_on_push(self):
+        title = self.stage()
+        self.git("commit", "-qm", title)
+        old = self.review.read_text()
+        self.cli("start", self.plan, "order")
+        self.source.write_text("another step")
+        self.git("add", "order")
+        self.git("commit", "-qm", self.inspect())
+        head = self.git("rev-parse", "HEAD")
+        verdict = (f"\n## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 주문 조회 확인\n"
+                   "- 실기기: 해당 없음\n- 전체 검토: 주문과 결제 화면 확인\n- 시스템 검증: 미결제 예외 확인\n"
+                   "- 데이터 검증: 다른 계정의 값이 안 보인다.\n- 리팩터링 판정: 유지 주문 판단이 한 곳이다.\n")
+        final = self.review.read_text() + verdict
+        self.review.write_text(final)
+        self.git("push", "origin", "main", ok=False)
+        self.review.write_text(old + "\n" + final)
+        self.git("push", "origin", "main")
+
+    def test_change_after_the_refactor_baseline_cannot_break_existing_tests(self):
+        self.separate("리팩터링")
+        self.cli("start", self.plan, "order")
+        self.source.write_text("broken")
+        self.git("add", "order")
+        self.git("commit", "-qm", self.inspect("리팩터링"), ok=False)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+
+    def test_two_kinds_of_evidence_cannot_describe_one_commit(self):
+        title = self.stage()
+        self.review.write_text(self.review.read_text() + "- 재현과 수정: 다른 계정 오류도 수정했다.\n")
+        self.assertIn("목적", self.git("commit", "-qm", title, ok=False))
+
+    def test_feature_verdict_cannot_claim_refactoring_in_the_same_commit(self):
+        title = self.stage()
+        self.git("commit", "-qm", title)
+        head = self.git("rev-parse", "HEAD")
+        self.review.write_text(self.review.read_text() +
+            f"\n## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 주문 조회 확인\n"
+            "- 실기기: 해당 없음\n- 전체 검토: 주문과 결제 화면 확인\n- 시스템 검증: 미결제 예외 확인\n"
+            "- 데이터 검증: 다른 계정 주문이 안 보인다.\n- 리팩터링 판정: 완료 결제 코드도 함께 정리했다.\n")
+        self.assertIn("리팩터링", self.cli("finish", self.plan, ok=False))
+
     def test_no_commit_without_an_actionable_brief(self):
         self.source.write_text("change")
         self.assertIn("작업 기준", self.git("commit", "-qam", "skip", ok=False))
