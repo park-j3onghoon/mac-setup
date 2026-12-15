@@ -67,13 +67,13 @@ class StreamStdioTests(unittest.TestCase):
 
 
 class SecurityAgentTests(unittest.TestCase):
-    def test_security_agent_counts_as_running_unless_pgrep_finds_none(self):
-        """pgrep이 SecurityAgent를 찾으면(종료 코드 0) 떠 있고 못 찾으면(1) 없다. pgrep을 띄우지 못하거나 오류(3)로
-        끝나면 승인창이 떠 있을 수도 있으니 떠 있는 것으로 본다."""
+    def test_security_agent_distinguishes_an_inconclusive_probe(self):
+        """pgrep 자체가 실패하면 승인창 유무를 판단하지 않는다."""
         cases = (('found', Mock(return_value=Mock(returncode=0)), True),
                  ('none', Mock(return_value=Mock(returncode=1)), False),
-                 ('pgrep error', Mock(return_value=Mock(returncode=3)), True),
-                 ('pgrep did not start', Mock(side_effect=BlockingIOError('fork failed')), True))
+                 ('pgrep error', Mock(return_value=Mock(returncode=3)), None),
+                 ('pgrep did not start', Mock(side_effect=BlockingIOError('fork failed')), None),
+                 ('pgrep timeout', Mock(side_effect=subprocess.TimeoutExpired('pgrep', 5)), None))
         for name, pgrep, expected in cases:
             with self.subTest(name):
                 running = security_agent_running(pgrep)

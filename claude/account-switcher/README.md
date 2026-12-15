@@ -271,7 +271,11 @@ Graphics 없음)면 완전히 깰 때까지 미룬다. 깨어남과 다크 웨�
   halt한다. 그 밖에는 Claude Code로 로그인을 읽는 `auth status`가 실패 종료 코드나 시간 초과(5초)로 끝나고, 그
   직후 키체인 승인창을 그리는 SecurityAgent가 떠 있을 때(`pgrep -x SecurityAgent`)만 halt한다. Claude Code
   2.1.335는 승인창에 막힌 로그인 읽기를 2초 뒤 포기하고 로그아웃으로 보아 `auth status`를 종료 코드 1로 끝낸다.
-  `pgrep`이 답하지 못하면 SecurityAgent가 있는 것으로 본다. 관측 계획 중이면 측정은 승인창 없는 읽기로 지금 로그인만
+  현재 로그인 조회 시간 초과나 호환성 검사 중 위 실패가 발생한 뒤 `pgrep`이 답하지 못하면
+  `halt.json`에 `prompt_check_pending: true`를 남긴다. 서비스는 재시작 후에도 60초마다
+  승인창 유무만 다시 확인한다. SecurityAgent가 없다고 확인되면 같은 주기에 조회를 재개한다.
+  떠 있다고 확인되면 수동 재개를 기다린다. 기존 정지 기록은 자동으로 풀지 않는다.
+  관측 계획 중이면 측정은 승인창 없는 읽기로 지금 로그인만
   읽고 나머지 계정은 `writer_halted`로 남긴다. `security find-generic-password`가 승인창 없이 되는지 확인한 뒤
   `resume`으로 푼다. `migrate-vault-security`로 옮긴 보관본은 `security`가 오류로 끝나거나 시간을 넘긴 것도 승인창일
   수 있어 halt한다(오류 예: `Saved login of <이름> read failed: status=…`).
@@ -354,6 +358,9 @@ JSON 객체가 아닌 상태 파일은 오류에 그 파일 이름을 보인다.
 Keychain 문제로 중단된 서비스는 요청을 받아도 자동으로 중단 상태를 해제하지 않는다.
 
 대시보드의 「지금 확인」은 상태 디렉터리 `usage_request.json`에 `requested_at`을 기록한다.
+Claude의 Stop 또는 StopFailure 훅도 한도 오류를 감지하면 같은 요청을 보낸다.
+마지막 요청 후 60초 안에 여러 세션이 한도에 걸려도 중복 요청하지 않는다.
+한도 오류만으로 계정을 바꾸지는 않는다. 전환기는 조회 결과에 기존 선택 규칙을 적용한다.
 서비스는 같은 방식으로 깨어나 마지막 확인을 시작한 뒤에 온 요청을 보면 대기를 끝내고 두 계정
 한도를 바로 읽는다. 중단 상태, 서버가 정한 재시도 시각(`retry_after`), 계정별 조회 제한
 (`api_backoff.json`)은 그대로 지킨다. 대시보드는 `runtime.json`의 `sampled_at`이 요청 시각
@@ -383,8 +390,9 @@ blocked면 주기마다 쓰며 halt를 거는 주기도 halted로 쓴다.
 
 halt나 같은 오류의 반복(blocked)으로 조회가 멈추면 서비스는 `runtime.json`에 `blocked_reason`,
 `blocked_since`, `observed_at`을 써 대시보드가 원인을 보이게 한다. 원인이 새로 생기거나 바뀌면 macOS
-알림을 한 번 띄운다. 알림에는 할 일이 붙는다. halt면 원인을 고친 뒤 `resume`하고 그 밖에는 원인이
-풀리면 다음 조회에서 저절로 이어 간다. 원인이 풀리면 두 값을 지우고 `service.log`에 `resolved`와
+알림을 한 번 띄운다. 알림에는 할 일이 붙는다. `halted:`로 시작하면 원인을 고친 뒤 `resume`한다.
+`SecurityAgent check pending`이면 승인창 확인을 자동으로 다시 시도한다.
+원인이 풀리면 두 값을 지우고 `service.log`에 `resolved`와
 `lasted_seconds`를 남긴다. `service.log`의 모든 줄에는 `observed_at`이 있고 주기 결과는 바뀔 때만
 한 줄 남는다. `once`처럼 손으로 돌린 실행은 알리지 않고 `blocked_reason`도 남기지 않는다.
 

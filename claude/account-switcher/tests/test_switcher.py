@@ -124,7 +124,7 @@ class KeychainHaltServiceTests(unittest.TestCase):
         store.native.runner = Mock(side_effect=subprocess.TimeoutExpired('security', 5))
         with patch.object(self.app.vault, 'read_active', store.read_active), \
                 patch('switcher.system_awake', return_value=True), \
-                patch('macos.security_agent_running', return_value=prompting), patch('switcher.notify'):
+                patch('switcher.security_agent_running', return_value=prompting), patch('switcher.notify'):
             yield store.native.runner
 
     def test_active_read_timeout_without_security_agent_recovers_on_next_poll(self):
@@ -146,6 +146,47 @@ class KeychainHaltServiceTests(unittest.TestCase):
 
         self.assertEqual(self.app.state.load('switcher_health')['state'], 'halted')
         self.assertEqual(reader.call_count, 1)
+
+    def test_probe_failure_rechecks_only_the_prompt_even_after_a_restart(self):
+        """승인창 유무를 모르면 로그인 조회를 멈추고 다시 기동해도 승인창이 없다고 확인한 뒤에만 전환한다."""
+        with self.slow_login_read(prompting=None) as reader:
+            tick_once(self.app, True, None)
+            _, _, log = tick_once(self.app, True, None)
+            self.assertEqual(reader.call_count, 1)
+            self.assertTrue(self.app.state.halt())
+
+        with patch('switcher.security_agent_running', return_value=False):
+            report, _, _ = tick_once(self.app, True, log)
+
+        self.assertEqual(self.app.state.halt(), {})
+        self.assertTrue(report['switched'])
+
+    def test_confirmed_prompt_after_probe_failure_stays_halted_until_resume(self):
+        """재확인에서 승인창을 찾은 뒤에는 승인창이 사라져도 자동으로 다시 읽지 않는다."""
+        with self.slow_login_read(prompting=None):
+            _, _, log = tick_once(self.app, True, None)
+        with patch('switcher.security_agent_running', side_effect=[True, False]):
+            _, _, log = tick_once(self.app, True, log)
+            report, _, _ = tick_once(self.app, True, log)
+
+        self.assertIsNone(report)
+        self.assertEqual(self.app.state.load('switcher_health')['state'], 'halted')
+
+    def test_new_halt_during_prompt_check_is_preserved(self):
+        """확인하는 사이 생긴 다른 정지는 승인창이 없다고 풀지 않는다."""
+        with self.slow_login_read(prompting=None):
+            _, _, log = tick_once(self.app, True, None)
+        newer = {'reason': 'write failed'}
+
+        def no_prompt():
+            self.app.state.save('halt', newer)
+            return False
+
+        with patch('switcher.security_agent_running', no_prompt):
+            report, _, _ = tick_once(self.app, True, log)
+
+        self.assertIsNone(report)
+        self.assertEqual(self.app.state.halt(), newer)
 
     def test_failed_saved_login_read_from_security_items_halts(self):
         """보관본을 security 항목에서 읽다 실패하면(승인창이나 거부일 수 있다) 주기마다 security를 다시 띄우지 않도록 halt한다."""

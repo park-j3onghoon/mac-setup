@@ -39,6 +39,7 @@ LOG = 'session-restarts.log'
 # processes started inside cmux can connect", 2026-11-25), so a session's turn end starts the one
 # watcher, and the helpers it starts inherit that access.
 SWEEP_SECONDS = 60
+LIMIT_CHECK_INTERVAL = 60
 WATCH = 'switch_watch'
 # The local dashboard's development cleanup asks the watcher here to reap the helpers it started.
 REAP_SOCKET = 'reap-helpers.sock'
@@ -148,9 +149,12 @@ def start_helpers(payload, state):
     failed = payload.get('hook_event_name') == 'StopFailure'
     error = payload.get('last_assistant_message') if failed else None
     try:
-        entry = last_turn_entry(config_home / 'projects', session_id, hint)
         limited = (failed and payload.get('error') == LIMIT_FAILURE
-                   or isinstance(error, str) and bool(LIMIT_ERROR.search(error)) or is_limit_error(entry))
+                   or isinstance(error, str) and bool(LIMIT_ERROR.search(error)))
+        entry = None if limited else last_turn_entry(config_home / 'projects', session_id, hint)
+        limited = limited or is_limit_error(entry)
+        if limited:
+            request_limit_check(state, session_id)
         interrupted = not limited and (resumable_failure(payload) if failed else is_interruption(entry))
         # The switch records come after the transcript: a torn one reads as no switch, and an
         # interruption is resumed all the same.
@@ -190,6 +194,22 @@ def start_helpers(payload, state):
     environment = helper_environment(state, terminal_name, context)
     for mode in modes:
         launch([mode, session_id, pane], environment)
+
+
+def request_limit_check(state, session_id):
+    """Coalesce simultaneous limit stops into one dashboard-style usage request."""
+    try:
+        with state.lock('usage-request'):
+            now = time.time()
+            last = state.load_record('usage_request').get('requested_at')
+            if type(last) in (int, float) and 0 <= now - last < LIMIT_CHECK_INTERVAL:
+                return
+            state.save('usage_request', {'requested_at': now})
+    except LockBusy:
+        return
+    except (OSError, SwitcherError, ValueError) as error:
+        with suppress(OSError, SwitcherError):
+            record_outcome(state, session_id, f'usage_request_error:{type(error).__name__}')
 
 
 def last_turn_entry(projects, session_id, hint):

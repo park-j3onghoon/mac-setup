@@ -233,6 +233,18 @@ class FailedCheckPollTests(unittest.TestCase):
                          'step=auth_status error=CalledProcessError status=1')
         self.assertEqual((self.notify.call_count, runs), (1, 6))
 
+    def test_unknown_prompt_status_defers_the_cli_until_the_probe_recovers(self):
+        """승인창 확인이 실패하면 호환성 검사를 다시 실행하지 않고 확인이 끝난 뒤에만 재시도한다."""
+        _, log, _ = self.poll([self.version, subprocess.TimeoutExpired('claude', 5)], prompting=None)
+        _, log, calls = self.poll([], prompting=None, log=log)
+        self.assertEqual(calls, 0)
+        self.assertEqual(self.notify.call_count, 1)
+
+        report, _, _ = self.poll([self.version, self.logged_in], prompting=False, log=log)
+
+        self.assertTrue(report['switched'])
+        self.assertNotIn('blocked_reason', self.app.state.load('runtime'))
+
     def test_login_read_failure_while_a_prompt_is_up_halts_with_its_step(self):
         """auth status가 실패할 때 SecurityAgent가 떠 있으면 승인창일 수 있어 지금처럼 halt한다. service.log의 오류 줄과
         halted 줄, halt.json에 실패한 단계와 이유가 남는다."""

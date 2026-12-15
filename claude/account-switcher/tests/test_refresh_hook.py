@@ -180,6 +180,39 @@ class HookTests(unittest.TestCase):
         # then
         self.assertEqual(popen.call_args.args[0][-3:], ['--helper', 'abc-123', 'S-1'])
 
+    def test_limit_stops_request_one_fresh_read_even_before_the_transcript_arrives(self):
+        """여러 세션에서 동시에 한도에 걸리면 전환기에는 한 번만 지금 확인을 요청한다."""
+        state = State(self.state_dir)
+        with patch('refresh_hook.time.time', side_effect=lambda: now), patch('refresh_hook.launch'), \
+                patch.object(refresh_hook, 'SelfRestart', restart_stub()):
+            for now, error, expected in ((1000, 'server_error', None), (1001, 'rate_limit', 1001),
+                                         (1002, 'rate_limit', 1001), (1061, 'rate_limit', 1061)):
+                payload = {'session_id': f'abc-{now}', 'hook_event_name': 'StopFailure', 'error': error}
+                if error == 'rate_limit':
+                    refresh_hook.last_message.side_effect = FileNotFoundError
+                refresh_hook.start_helpers(payload, state)
+                self.assertEqual(state.load('usage_request').get('requested_at'), expected)
+
+    def test_limit_in_transcript_wakes_usage_check_without_changing_a_halt_or_pin(self):
+        """한도 오류는 조회만 요청하고 이미 정한 계정이나 키체인 보호 정지를 바꾸지 않는다."""
+        state = State(self.state_dir)
+        state.save('halt', {'reason': 'denied'})
+        state.save('preference', {'preferred': 'work@example.com'})
+        with turn_ended_with(LIMIT_STOP), patch('refresh_hook.launch'):
+            refresh_hook.start_helpers({'session_id': 'abc-123'}, state)
+
+        self.assertGreater(state.load('usage_request')['requested_at'], 0)
+        self.assertEqual(state.halt(), {'reason': 'denied'})
+        self.assertEqual(state.load('preference'), {'preferred': 'work@example.com'})
+
+    def test_a_failed_read_request_does_not_prevent_the_limit_helper(self):
+        """사용량 재조회 요청을 저장하지 못해도 기존 재시작 도우미가 전환을 기다린다."""
+        state = State(self.state_dir)
+        (state.root / 'usage_request.json').mkdir()
+        with turn_ended_with(LIMIT_STOP), patch('refresh_hook.launch') as launch:
+            refresh_hook.start_helpers({'session_id': 'abc-123'}, state)
+        self.assertEqual(launch.call_args.args[0][0], '--helper')
+
     def test_hook_starts_a_resume_helper_for_a_turn_an_interruption_cut(self):
         """잠자기나 연결 끊김으로 끊긴 턴이면 이어하기 도우미를 띄우고, 전환 뒤 재시작도 필요하면 재시작 도우미도 띄운다."""
         resume, restart = ['--resume', 'abc-123', 'S-1'], ['--helper', 'abc-123', 'S-1']

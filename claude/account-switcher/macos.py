@@ -37,6 +37,10 @@ class KeychainReadTimeout(KeychainError):
     """The security command did not finish reading an item within its deadline."""
 
 
+class ActiveLoginReadTimeout(KeychainReadTimeout):
+    """Reading the active login alone timed out, outside saved items and write verification."""
+
+
 class KeychainDenied(KeychainError):
     """macOS refused this executable an item without a prompt."""
 
@@ -107,15 +111,14 @@ def has_stream_stdio(pid):
     return all(types.get(fd) in (PROX_FDTYPE_SOCKET, PROX_FDTYPE_PIPE) for fd in (0, 1))
 
 
-def security_agent_running(runner=subprocess.run):
-    """Whether SecurityAgent, the process that draws Keychain prompts, is running; launchd starts it on demand
-    and keeps it while a prompt is open. When pgrep cannot tell, True: a prompt must not be retried on a timer."""
+def security_agent_running(runner=subprocess.run) -> bool | None:
+    """None means only the process check may be retried until pgrep gives a definite answer."""
     try:
         result = runner(['/usr/bin/pgrep', '-x', 'SecurityAgent'], capture_output=True, timeout=5, check=False,
                         close_fds=False)
     except (OSError, subprocess.SubprocessError):
-        return True
-    return result.returncode != NO_PROCESS_MATCHED
+        return None
+    return {0: True, NO_PROCESS_MATCHED: False}.get(result.returncode)
 
 
 class DictionaryKeyCallbacks(C.Structure):
@@ -356,10 +359,7 @@ class Vault:
         try:
             return self.native.read()
         except KeychainReadTimeout as exc:
-            # Only a standalone login read can retry. Saved items and write verification stay fail-closed.
-            if security_agent_running():
-                raise
-            raise TransientKeychainError(str(exc)) from exc
+            raise ActiveLoginReadTimeout(str(exc)) from exc
 
     def require_unlocked(self):
         self.native.require_unlocked()

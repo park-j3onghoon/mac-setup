@@ -23,8 +23,8 @@ from threading import Event
 import time
 
 from compatibility import CompatibilityStepFailed, IncompatibleLayout
-from macos import (Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError, TransientKeychainError,
-                   UnusableLoginError, Vault, security_agent_running, system_awake)
+from macos import (ActiveLoginReadTimeout, Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError,
+                   TransientKeychainError, UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
                      fingerprint, read_json)
 from switchcore.version import SWITCHER_VERSION
@@ -263,8 +263,9 @@ def show_status(state):
                       'monitoring': state.load('monitoring')}, indent=2))
 
 
-def halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running):
+def halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running) -> bool | None:
     """A failed Keychain read can mean a prompt in every Claude session; never retry it on a timer.
+    None suspends reads until the status of SecurityAgent is known.
 
     A dark wake shows no prompt: on 2026-11-14 14:37 the first compatibility check of a freshly
     updated Claude Code ran one second into a lid-closed wake, with no prompt (no SecurityAgent),
@@ -280,19 +281,44 @@ def halts_keychain_work(exc, awake=system_awake, prompting=security_agent_runnin
         return False
     if isinstance(exc, IncompatibleLayout):
         return True
-    if isinstance(exc, CompatibilityStepFailed):
-        return exc.may_be_prompt and awake() and prompting()
+    if isinstance(exc, ActiveLoginReadTimeout) or (isinstance(exc, CompatibilityStepFailed) and exc.may_be_prompt):
+        return awake() and prompting()
     return isinstance(exc, KeychainError) and awake()
 
 
 def halt_on_writer_error(app, apply, exc):
-    """Whether this error halted the writer."""
-    if not (apply and halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running)):
-        return False
-    app.state.save('halt', {'observed_at': time.time(),
-                            'error_type': type(exc).__name__, 'reason': str(exc)})
+    """The persistent halt, or an empty record when the next poll may try again."""
+    decision = apply and halts_keychain_work(exc, awake=system_awake, prompting=security_agent_running)
+    if decision is False:
+        return {}
+    halt = {'observed_at': time.time(), 'error_type': type(exc).__name__, 'reason': str(exc)}
+    if decision is None:
+        halt['prompt_check_pending'] = True
+    with app.state.lock('halt', blocking=True):
+        app.state.save('halt', halt)
     log_line(halted=str(exc))
-    return True
+    return halt
+
+
+def halt_reason(halt):
+    prefix = 'SecurityAgent check pending' if halt.get('prompt_check_pending') else 'halted'
+    return f"{prefix}: {halt.get('reason')}"
+
+
+def check_pending_prompt(state, halt):
+    """Never clear a new halt or undo a manual resume that arrived while pgrep ran."""
+    prompting = security_agent_running()
+    if prompting is None:
+        return halt
+    with state.lock('halt', blocking=True):
+        current = state.halt()
+        if current != halt:
+            return current
+        del current['prompt_check_pending']
+        if not prompting:
+            current = {}
+        state.save('halt', current)
+        return current
 
 
 def log_line(**fields):
@@ -336,13 +362,16 @@ def tick_once(app, apply, log):
     log = log or PollLog()
     health = 'switcher_health' if apply else 'observer_health'
     halt = app.state.halt()
+    if apply and halt.get('prompt_check_pending') is True and halt.get('error_type') in (
+            ActiveLoginReadTimeout.__name__, CompatibilityStepFailed.__name__):
+        halt = check_pending_prompt(app.state, halt)
     if halt:
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted', 'reason': halt.get('reason'),
             'threshold': app.config['threshold']})
         log.health, log.halted = None, True
-        report_problem(app, log, f"halted: {halt.get('reason')}")
-        return None, HALT_POLL_SECONDS, log
+        report_problem(app, log, halt_reason(halt))
+        return None, 60 if halt.get('prompt_check_pending') else HALT_POLL_SECONDS, log
     try:
         report = app.tick(apply=apply)
     except (SwitcherError, KeychainError, OSError, ValueError) as exc:
@@ -351,12 +380,13 @@ def tick_once(app, apply, log):
         if outcome != log.outcome:
             log_line(error=type(exc).__name__, message=str(exc))
         log.outcome, log.health = outcome, None
-        log.halted = halt_on_writer_error(app, apply, exc)
+        halt = halt_on_writer_error(app, apply, exc)
+        log.halted = bool(halt)
         app.state.save(health, {
             'observed_at': time.time(), 'state': 'halted' if log.halted else 'blocked',
             'error_type': type(exc).__name__, 'reason': str(exc),
             'operation': getattr(exc, 'operation', None), 'threshold': app.config['threshold']})
-        report_problem(app, log, f'halted: {exc}' if log.halted else str(exc))
+        report_problem(app, log, halt_reason(halt) if halt else str(exc))
         if isinstance(exc, UnreadableStateFile):
             set_aside(app.state, exc)
         return None, max(60, getattr(exc, 'retry_after', 0)), log
@@ -562,7 +592,7 @@ def writer_status(app):
 
 
 def reading_requested(app, since):
-    """Whether the dashboard's 지금 확인 asked for a usage reading after `since` (usage_request.json)."""
+    """Whether the dashboard or a limit stop asked for a usage reading after `since`."""
     try:
         value = app.state.load('usage_request').get('requested_at')
     except (SwitcherError, OSError, ValueError):
@@ -903,12 +933,13 @@ def run_state_command(args, state):
         migrate_vault_security(state)
     elif args.command == 'resume':
         # Clear a Keychain halt only after confirming `security find-generic-password` works.
-        try:
-            cleared = state.load('halt') or None
-        except UnreadableStateFile as error:
-            cleared = str(error)
+        with state.lock('halt', blocking=True):
+            try:
+                cleared = state.load('halt') or None
+            except UnreadableStateFile as error:
+                cleared = str(error)
+            state.save('halt', {})
         print(json.dumps({'cleared': cleared}, indent=2))
-        state.save('halt', {})
     else:
         return None
     return 0
@@ -955,7 +986,7 @@ def may_pass(error):
     from api import ApiError, BackoffWait
     if isinstance(error, ApiError):
         return isinstance(error, BackoffWait) or not error.status or error.status == 429 or error.status >= 500
-    return isinstance(error, (RetryLater, LockBusy, TransientKeychainError))
+    return isinstance(error, (RetryLater, LockBusy, TransientKeychainError, ActiveLoginReadTimeout))
 
 
 def enroll(app, role):
