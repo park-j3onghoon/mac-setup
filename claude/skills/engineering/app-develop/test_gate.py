@@ -160,6 +160,25 @@ class GateTest(unittest.TestCase):
         self.git("config", "core.hooksPath", "elsewhere")
         self.cli("install", ok=False)
 
+    def test_finish_follows_its_own_commit_until_another_task_changes_the_same_input(self):
+        self.cli("start", self.plan, "order")
+        self.source.write_text("first")
+        self.git("commit", "-qam", "first")
+        first = self.git("rev-parse", "HEAD")
+        (self.root / "review-log.md").write_text(
+            f"## 최종 판정\n- 대상 커밋: {first}\n- 리뷰: 통과\n- 비교 근거: 주문 확인\n- 실기기: 해당 없음\n")
+        second = self.root / "second.md"
+        second.write_text(BRIEF)
+        self.cli("start", second, "other")
+        (self.repo / "other").write_text("new")
+        self.git("add", "other")
+        self.git("commit", "-qm", "other")
+        self.assertIn(first[:12], self.cli("finish", self.plan))
+        self.cli("start", second, "order")
+        self.source.write_text("changed")
+        self.git("commit", "-qam", "overlapping")
+        self.assertIn("같은 파일", self.cli("finish", self.plan, ok=False))
+
     def test_a_registered_task_can_release_its_unchanged_paths(self):
         self.cli("start", self.plan, "order")
         self.cli("release", self.plan)

@@ -156,10 +156,14 @@ def require_task(names: set[str]) -> dict:
     raise ValueError(HELP + " 대상 " + ", ".join(sorted(names)[:5]))
 
 
+def changed_files(parent: str, tree: str) -> set[str]:
+    return set(git("diff", "--no-renames", "--name-only", "-z", parent, tree, "--").split("\0")) - {""}
+
+
 def check_commit() -> None:
     parent = git("rev-parse", "HEAD")
     tree = git("write-tree")
-    paths = set(git("diff", "--no-renames", "--name-only", "-z", parent, tree, "--").split("\0")) - {""}
+    paths = changed_files(parent, tree)
     task = require_task(paths)
     subprocess.run(["git", "diff", "--check", parent, tree], check=True)
     # --only 커밋의 임시 인덱스에도 적용한다. 작업 트리의 다른 변경은 검사에 넣지 않는다.
@@ -183,6 +187,27 @@ def verified_change(commit: str) -> tuple[str, dict]:
     if not proof.is_file():
         raise ValueError("검증 기록이 없는 커밋이 포함됐습니다. " + commit[:12])
     return parent, json.loads(proof.read_text())
+
+
+def latest_commit(plan: Path) -> str:
+    initial = project()["initial"]
+    current = git("rev-parse", "HEAD")
+    later = set()
+    tip = None
+    while current != initial:
+        parent, task = verified_change(current)
+        if task["plan"] == str(plan):
+            tip = tip or current
+            if not later:
+                return tip
+            if later.intersection(changed_files(parent, current)):
+                raise ValueError("이후 다른 작업이 같은 파일을 바꿨습니다. 다시 검증하고 리뷰하세요.")
+        elif not tip:
+            later.update(changed_files(parent, current))
+        current = parent
+    if not tip:
+        raise ValueError("이 작업에서 검사한 커밋이 없습니다.")
+    return tip
 
 
 def finish(plan: Path, head: str) -> None:
@@ -266,7 +291,7 @@ def check_stop(cwd: Path, session: str, retry: bool) -> None:
                 pending = True
             elif git("log", "-1", "--format=%H", record["base"] + "..HEAD", "--", *record["files"]):
                 try:
-                    finish(Path(plan), git("rev-parse", "HEAD"))
+                    finish(Path(plan), latest_commit(Path(plan)))
                 except (OSError, ValueError, subprocess.CalledProcessError):
                     pending = True
     if pending:
@@ -360,9 +385,9 @@ def main() -> None:
     elif args.action == "start":
         register(args.plan, args.files)
     elif args.action == "finish":
-        project()
-        head = git("rev-parse", "HEAD")
-        finish(args.plan.resolve(strict=True), head)
+        plan = args.plan.resolve(strict=True)
+        head = latest_commit(plan)
+        finish(plan, head)
         print("완료 기록 확인", head[:12])
     elif args.action == "release":
         project()
