@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -119,15 +120,54 @@ def project() -> dict:
     return config
 
 
+def task_state() -> Path:
+    if Path(".git").is_file():
+        return Path(git("rev-parse", "--absolute-git-dir")) / STATE.name
+    return STATE
+
+
+def settings() -> dict:
+    # 설치된 개인 프로젝트의 Git 검사를 일반 작업 경로로 대체하지 않는다.
+    if (STATE / "project.json").exists() or Path(".git/hooks/pre-commit").resolve() == HERE:
+        return project()
+    return {}
+
+
+def criteria_for(plan: Path, config: dict) -> dict[str, str]:
+    if config:
+        return brief(plan)
+    fields = section(plan, "작업 기준", ("작업 종류", "목적"))
+    if fields["작업 종류"] not in (*EVIDENCE, "정리"):
+        raise ValueError("한 작업에 한 종류만 등록하세요. " + ", ".join(EVIDENCE))
+    return fields
+
+
+def head() -> str:
+    result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        return result.stdout.strip()
+    # 최초 커밋은 빈 트리와 비교한다. 저장소가 사용하는 해시 형식을 그대로 따른다.
+    return subprocess.run(["git", "hash-object", "-w", "-t", "tree", "--stdin"], input="",
+                          text=True, capture_output=True, check=True).stdout.strip()
+
+
+def whole_project(config: dict) -> bool:
+    return bool(config) or Path("PROJECT-CONFIG.md").is_file()
+
+
 def tasks() -> list[dict]:
-    return [json.loads(path.read_text()) for path in (STATE / "tasks").glob("*.json")]
+    return [json.loads(path.read_text()) for path in (task_state() / "tasks").glob("*.json")]
 
 
 def active_files(task: dict) -> set[str]:
     names = set(task["paths"])
-    if git("rev-parse", "HEAD") == task["base"]:
+    if "branch" in task and task["branch"] != git("branch", "--show-current"):
+        return set()
+    if head() == task["base"]:
         return names
-    changed = git("log", "--format=", "--no-renames", "--name-only", "-z", task["base"] + "..HEAD",
+    history = "HEAD" if git("cat-file", "-t", task["base"]) == "tree" else task["base"] + "..HEAD"
+    changed = git("log", "--format=", "--no-renames", "--name-only", "-z", history,
                   "--", *sorted(names))
     return names.difference(changed.split("\0"))
 
@@ -162,17 +202,23 @@ def inspection(task: dict, parent: str, paths: set[str]) -> str:
     return "커밋 점검 " + digest(parent + delta)
 
 
-def inspect(plan: Path) -> None:
+def registered(plan: Path) -> dict:
     task = next((item for item in tasks() if item["plan"] == str(plan)), None)
     if not task or "kind" not in task:
-        raise ValueError("작업 분리 검사를 설치하고 변경 파일을 등록하세요. " + HELP)
-    parent = git("rev-parse", "HEAD")
+        raise ValueError(HELP)
+    if require_task(set(task["paths"])) != task:
+        raise ValueError(HELP)
+    return task
+
+
+def inspect(plan: Path) -> None:
+    task = registered(plan)
+    parent = head()
     paths = set(task["paths"])
-    require_task(paths)
     staged = changed_files(parent, git("write-tree")).intersection(paths)
     heading = inspection(task, parent, staged)
     print(git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", parent, "--", *sorted(paths)))
-    if parent != git("rev-parse", "HEAD") or heading != inspection(task, parent, staged):
+    if parent != head() or heading != inspection(task, parent, staged):
         raise ValueError("점검 중 변경이 생겼습니다. 다시 확인하세요.")
     kind = task["kind"]
     print(f"\n## {heading}\n- 커밋 제목: [{kind}] <한 목적만 기술>\n- {EVIDENCE[kind]}: <실제 차이와 검증 근거>")
@@ -216,12 +262,48 @@ def check_snapshot(paths: set[str], kind: str, parent: str = "") -> None:
                        cwd=root, env=clean, check=True)
 
 
+def quality(report: dict, kind: str) -> None:
+    if len(set(report[k] for k in QUALITY)) != len(QUALITY):
+        raise ValueError("전체 검토와 설계, 데이터, 리팩터링 근거를 각각 남기세요.")
+    verdict, _, reason = report["리팩터링 판정"].partition(" ")
+    allowed = ("완료",) if kind == "리팩터링" else ("유지", "분리")
+    if verdict not in allowed or not reason.strip():
+        raise ValueError(f"이 작업의 리팩터링 판정은 {' 또는 '.join(allowed)}와 근거를 적으세요.")
+
+
+def commit(plan: Path, message: Path | None = None) -> None:
+    task = registered(plan)
+    paths = set(task["paths"])
+    parent = head()
+    staged = changed_files(parent, git("write-tree"))
+    if message is not None and staged != paths:
+        raise ValueError("실제 커밋에 다른 목적의 파일이 섞였습니다.")
+    review = review_commit(task, inspection(task, parent, staged.intersection(paths)))
+    config = settings()
+    if not config and whole_project(config) and task["kind"] != "문서":
+        quality(section(plan.with_name("review-log.md"), "전체 검토", QUALITY), task["kind"])
+    if message is not None:
+        check_title(dict(task, review=review), message.read_text().partition("\n")[0])
+        return
+    args = ["git"]
+    if not config:
+        # 이 커밋에만 검사를 추가한다. 기존 Git 훅과 사용자가 직접 하는 커밋은 그대로 둔다.
+        command = shlex.join([sys.executable, "-I", "-B", str(HERE), "check-message", str(plan)])
+        args += ["-c", "hook.ai-change-review.event=commit-msg", "-c", "hook.ai-change-review.command=" + command]
+    args += ["--literal-pathspecs", "commit", "-m", review["title"]]
+    if staged != paths:
+        if git("diff", "--name-only", "-z", "--", *sorted(paths)):
+            raise ValueError("다른 작업의 스테이징과 같은 파일의 미등록 변경이 함께 있습니다. 검토한 변경을 분리하세요.")
+        args += ["--only", "--", *sorted(paths)]
+    subprocess.run(args, check=True)
+
+
 def register(plan: Path, files: list[str]) -> None:
-    config = project()
+    config = settings()
     plan = plan.resolve(strict=True)
     if plan.is_relative_to(Path.cwd()) or not files:
         raise ValueError("저장소 밖의 계획과 변경할 파일을 지정하세요.")
-    criteria = brief(plan)
+    criteria = criteria_for(plan, config)
     kind = criteria["작업 종류"]
     if kind == "정리":
         kind = "리팩터링"
@@ -231,32 +313,41 @@ def register(plan: Path, files: list[str]) -> None:
         if path.is_absolute() or ".." in path.parts or path.is_dir() or path.parts[0] == ".git" or not path.resolve().is_relative_to(Path.cwd()):
             raise ValueError("저장소 안의 개별 파일 경로가 필요합니다. " + name)
         names.add(str(path))
-    with (STATE / "lock").open("a") as lock:
+    state = task_state()
+    (state / "tasks").mkdir(parents=True, exist_ok=True)
+    with (state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for task in tasks():
             if task["plan"] == str(plan) and task.get("kind", kind) != kind:
                 raise ValueError("진행 중인 작업의 종류를 바꿀 수 없습니다. 다른 목적은 별도 계획으로 분리하세요.")
-            if task["plan"] != str(plan) and names.intersection(active_files(task)):
+            if task["plan"] != str(plan) and not names.isdisjoint(task["paths"]) and names.intersection(active_files(task)):
                 raise ValueError("먼저 등록한 작업과 범위가 겹칩니다. " + task["plan"])
         key = digest(str(plan))
-        record = dict(plan=str(plan), base=git("rev-parse", "HEAD"),
-                      paths=sorted(names), criteria=digest(json.dumps(criteria)))
-        if config.get("separate_changes"):
+        record = dict(plan=str(plan), base=head(), paths=sorted(names), criteria=digest(json.dumps(criteria)))
+        if not config:
+            record.update(kind=kind, branch=git("branch", "--show-current"))
+        elif config.get("separate_changes"):
             check_plan_kind(plan, record["criteria"], config["initial"])
-            record.update(kind=kind, design=design(plan, kind))
-        save(STATE / "tasks" / (key + ".json"), record)
+            record.update(kind=kind)
+        if "kind" in record and whole_project(config):
+            record["design"] = design(plan, kind)
+        save(state / "tasks" / (key + ".json"), record)
     print(f"작업 기준 등록 완료. {plan} ({len(names)}개 경로)")
 
 
 def require_task(names: set[str]) -> dict:
-    config = project()
+    config = settings()
     for task in tasks():
         if names and names.issubset(task["paths"]) and names.issubset(active_files(task)):
-            criteria = brief(Path(task["plan"]))
+            criteria = criteria_for(Path(task["plan"]), config)
             if task["criteria"] != digest(json.dumps(criteria)):
                 raise ValueError("등록 후 작업 기준이 변경됐습니다. " + HELP)
-            if config.get("separate_changes"):
-                if "kind" not in task or design(Path(task["plan"]), task["kind"]) != task["design"]:
+            if not config and task.get("branch") != git("branch", "--show-current"):
+                raise ValueError("현재 브랜치의 작업을 다시 등록하세요. " + HELP)
+            if not config or config.get("separate_changes"):
+                if "kind" not in task or whole_project(config) != ("design" in task):
+                    raise ValueError("프로젝트에 맞는 확인 항목을 보완하고 다시 등록하세요. " + HELP)
+                if "design" in task and design(Path(task["plan"]), task["kind"]) != task["design"]:
                     raise ValueError("설계 점검을 보완하고 다시 등록하세요. " + HELP)
             return task
     raise ValueError(HELP + " 대상 " + ", ".join(sorted(names)[:5]))
@@ -339,12 +430,7 @@ def finish(plan: Path, head: str) -> None:
             required += QUALITY
     report = section(plan.with_name("review-log.md"), "최종 판정", required)
     if "전체 검토" in report:
-        if len(set(report[k] for k in QUALITY)) != len(QUALITY):
-            raise ValueError("전체 검토와 설계, 데이터, 리팩터링 근거를 각각 남기세요.")
-        verdict, _, reason = report["리팩터링 판정"].partition(" ")
-        allowed = ("완료",) if task["kind"] == "리팩터링" else ("유지", "분리")
-        if verdict not in allowed or not reason.strip():
-            raise ValueError(f"이 작업의 리팩터링 판정은 {' 또는 '.join(allowed)}와 근거를 적으세요.")
+        quality(report, task["kind"])
     expected = "통과" if fields["실기기 확인"] == "필요" else "해당 없음"
     if report["대상 커밋"] != head or report["리뷰"] != "통과" or report["실기기"] != expected:
         raise ValueError("이번 커밋의 리뷰와 비교, 실기기 확인 결과를 대조하세요.")
@@ -450,21 +536,24 @@ def assistant(data: dict) -> None:
             projects.extend(p.parent for p in cwd.glob("*/.git")
                             if re.search(r"(?<![a-z0-9_-])" + re.escape(p.parent.name.casefold()) + r"(?![a-z0-9_-])", prompt))
         for root in projects:
-            if (root / STATE / "project.json").is_file():
-                message = ("구현 요청은 app-develop 절차로 처리한다. 사용자의 짧은 요청과 기존 계획에서 작업 기준을 "
-                           "채우고 사용자 결정만 하나씩 묻는다. 기능, 버그, 리팩터링은 별도 단계로 다룬다. "
-                           "편집 전 gate.py start로 파일을 등록한다. 분리 검사는 gates.md의 inspect와 전후 점검을 따른다. "
-                           "조회와 설계는 그대로 진행한다.")
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}},
-                                 ensure_ascii=False))
-                return
+            if not (root / ".git").exists():
+                continue
+            message = ("코드 작업은 기능, 버그 수정, 리팩터링을 편집 전부터 각각 분리한다. "
+                       "~/.claude/lib/pr-rules.md의 작업 분리 절대로 gate.py start로 등록한 뒤 "
+                       "inspect와 commit을 사용한다. 조회와 설계는 그대로 진행한다.")
+            if (root / STATE / "project.json").is_file() or (root / "PROJECT-CONFIG.md").is_file():
+                message += " 개인 프로젝트는 app-develop의 작업 기준과 전체 점검을 적용한다."
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}},
+                             ensure_ascii=False))
+            return
         return
     if event != "PreToolUse":
         return
     tool = data["tool_name"]
     args = data["tool_input"]
     if tool == "apply_patch":
-        files = re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", args["command"], re.M)
+        patch = args if isinstance(args, str) else (args.get("command") or args.get("input") or args.get("patch") or "")
+        files = re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", patch, re.M)
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         files = [args.get("file_path") or args.get("notebook_path")]
     else:
@@ -473,14 +562,16 @@ def assistant(data: dict) -> None:
     for name in files:
         path = (cwd / name).resolve()
         for root in path.parents:
-            if (root / STATE / "project.json").is_file():
+            if (root / ".git").exists():
                 groups.setdefault(root, set()).add(str(path.relative_to(root)))
                 break
     for root, paths in groups.items():
         os.chdir(root)
         try:
+            if not settings() and all(Path(path).suffix.lower() in (".md", ".rst", ".txt") for path in paths):
+                continue
             task = require_task(paths)
-            if session:
+            if session and (STATE / "project.json").is_file():
                 remember_edits(session, task, paths)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
@@ -506,7 +597,10 @@ def main() -> None:
     actions.add_parser("install").add_argument("--separate-changes", action="store_true")
     for name in ("assistant", "status"):
         actions.add_parser(name)
-    for name in ("finish", "release", "inspect"):
+    verify = actions.add_parser("check-message")
+    verify.add_argument("plan", type=Path)
+    verify.add_argument("message", type=Path)
+    for name in ("finish", "release", "inspect", "commit"):
         actions.add_parser(name).add_argument("plan", type=Path)
     start = actions.add_parser("start")
     start.add_argument("plan", type=Path)
@@ -515,10 +609,12 @@ def main() -> None:
     if args.action == "assistant":
         assistant(json.load(sys.stdin))
         return
-    if not Path(".git").is_dir() or git("rev-parse", "--show-prefix"):
+    if not Path(".git").exists() or git("rev-parse", "--show-prefix"):
         raise ValueError("저장소 루트에서 실행하세요.")
     if args.action == "install":
         install(args.separate_changes)
+    elif args.action in ("commit", "check-message"):
+        commit(args.plan.resolve(strict=True), getattr(args, "message", None))
     elif args.action == "inspect":
         inspect(args.plan.resolve(strict=True))
     elif args.action == "start":
@@ -529,14 +625,17 @@ def main() -> None:
         finish(plan, head)
         print("완료 기록 확인", head[:12])
     elif args.action == "release":
-        project()
-        with (STATE / "lock").open("a") as lock:
+        settings()
+        state = task_state()
+        with (state / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            (STATE / "tasks" / (digest(str(args.plan.resolve())) + ".json")).unlink()
+            (state / "tasks" / (digest(str(args.plan.resolve())) + ".json")).unlink()
     else:
-        config = project()
-        print("브랜치", config["branch"])
-        if config.get("separate_changes"):
+        config = settings()
+        print("브랜치", git("branch", "--show-current"))
+        if not config:
+            print("AI 작업 분리 검사 적용. 등록 → 변경 후 git add → gate.py inspect → gate.py commit")
+        elif config.get("separate_changes"):
             print("작업 분리 검사 적용. 등록 → 변경 후 git add → gate.py inspect → 커밋 → gate.py finish")
         for task in tasks():
             print(task["plan"], task["base"][:12], task.get("kind", "기존 등록"), *sorted(active_files(task)), sep="\n  ")

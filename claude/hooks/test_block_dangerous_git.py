@@ -60,8 +60,6 @@ class PushHookBypassTests(unittest.TestCase):
             'git push',
             'git -C /tmp/repo push -u origin teddy/branch',
             'git push origin abc123:refs/heads/main',
-            'git commit --no-verify -m wip',
-            'git -c user.name=alice commit -m x',
             'git config --global --get-regexp ^hook\\.',
             'git config --get hook.prepush-checks.command',
             'git config hook.prepush-checks.command',
@@ -96,6 +94,32 @@ class PushHookBypassTests(unittest.TestCase):
         ]:
             with self.subTest(command=command):
                 self.assertIn('훅 설정', decision(command) or '')
+
+
+class ChangePurposeTests(unittest.TestCase):
+    def test_agent_must_commit_the_reviewed_change(self):
+        for command in [
+            'git commit --no-verify -m wip',
+            'git -c user.name=alice commit -m x',
+            'cd repo && git add -- a && git commit --only -- a',
+            '/usr/bin/git -C "/tmp/other repo" commit -m "message"',
+            'GIT_INDEX_FILE=/tmp/file git commit -m test',
+            'git status\ngit commit',
+            'bash -c "git commit -m message"',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn("gate.py commit", decision(command) or "")
+
+    def test_inspection_and_reviewed_commit_are_allowed(self):
+        for command in [
+            'git log --grep="git commit"',
+            'git commit-tree --help',
+            'git show --format=%s HEAD',
+            'git status && python3 -I -B ~/.claude/skills/app-develop/gate.py commit /tmp/plan.md',
+            'echo "git commit -m example"',
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(decision(command))
 
 
 class ForcePushTests(unittest.TestCase):

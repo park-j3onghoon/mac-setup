@@ -23,6 +23,15 @@ deny() {
 ARG=$'("[^"]*"|\'[^\']*\'|[^[:space:]"\'|;&])+'
 OPT='([[:space:]]+(-[Cc]|--(git-dir|work-tree|namespace|config-env|attr-source))[[:space:]]+'"$ARG"'|[[:space:]]+-'"$ARG"')'
 GIT='git'"$OPT"'*[[:space:]]+'
+
+# 에이전트의 Bash에만 적용한다. 터미널과 저장소 자체의 커밋 절차는 바꾸지 않는다.
+if [[ "$CMD" == *commit* ]]; then
+  START="(^|[[:space:];|&(]|-[lc]*c[[:space:]]+[\"'])"
+  if grep -qE "$START"'([^[:space:];|&]*/)?'"$GIT"'commit([[:space:];|&)]|$)' <<<"$CMD"; then
+    deny "한 목적의 변경만 커밋하세요. ~/.claude/lib/pr-rules.md의 작업 분리 절을 따라 gate.py start와 inspect로 확인한 뒤 python3 -I -B ~/.claude/skills/app-develop/gate.py commit <계획 경로>를 실행하세요."
+  fi
+fi
+
 # push 전 검사 훅을 끄는 설정 키. -c 값은 따옴표 안에 공백이 있어도 한 덩어리로 본다.
 HOOK_KEY='(core\.hookspath|hook\.|include(if)?\.)'
 HOOK_OPT='[[:space:]]+(-c[[:space:]]+|--config-env[=[:space:]])("'"$HOOK_KEY"'[^"]*"|'"'$HOOK_KEY[^']*'"'|'"$HOOK_KEY"'[^[:space:]]*)'

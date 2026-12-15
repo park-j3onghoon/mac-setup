@@ -273,6 +273,167 @@ with Path({str(tracker)!r}).open("a") as log:
             "- 데이터 검증: 다른 계정 주문이 안 보인다.\n- 리팩터링 판정: 완료 결제 코드도 함께 정리했다.\n")
         self.assertIn("리팩터링", self.cli("finish", self.plan, ok=False))
 
+    def plain_repo(self):
+        self.repo = self.root / "plain"
+        self.repo.mkdir()
+        self.git("init", "-qb", "topic")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "Tests")
+        self.source = self.repo / "order.py"
+        self.plan.write_text("## 작업 기준\n- 작업 종류: 기능\n- 목적: 주문 상세를 표시한다.\n")
+        self.review = self.root / "review-log.md"
+
+    def test_common_gate_requires_a_purpose_before_editing_in_any_repo(self):
+        self.plain_repo()
+        result = self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.cli("start", self.plan, "order.py")
+        self.assertEqual(self.event("PreToolUse", tool_name="apply_patch",
+                                   tool_input={"command": "*** Add File: plain/order.py"}), {})
+        self.assertTrue(self.event("PreToolUse", tool_name="apply_patch",
+                                    tool_input={"command": "*** Update File: plain/other.py"}))
+        self.assertFalse((self.repo / ".git/app-develop/project.json").exists())
+        self.assertFalse((self.repo / ".git/hooks/pre-commit").exists())
+        self.assertFalse((self.repo / "PROJECT-CONFIG.md").exists())
+
+    def test_common_commit_validates_the_actual_diff_without_personal_project_checks(self):
+        self.plain_repo()
+        self.cli("start", self.plan, "order.py")
+        self.source.write_text("first")
+        self.git("add", "order.py")
+        self.inspect()
+        self.source.write_text("second")
+        self.git("add", "order.py")
+        self.cli("commit", self.plan, ok=False)
+        title = self.inspect()
+        self.cli("commit", self.plan)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), title)
+        self.assertEqual(self.git("show", "HEAD:order.py"), "second")
+        self.assertTrue(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}))
+        self.git("commit", "--allow-empty", "-qm", "manual")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "manual")
+
+    def test_common_gate_works_in_linked_worktrees_and_preserves_unrelated_staging(self):
+        self.plain_repo()
+        self.git("commit", "--allow-empty", "-qm", "initial")
+        worktree = self.root / "linked"
+        self.git("worktree", "add", "-q", "-b", "other", str(worktree))
+        self.repo = worktree
+        self.cli("start", self.plan, "order.py")
+        self.assertEqual(self.event("PreToolUse", tool_name="Write",
+                                   tool_input={"file_path": str(worktree / "order.py")}), {})
+        self.assertTrue(self.event("PreToolUse", tool_name="Write",
+                                  tool_input={"file_path": str(self.source)}))
+        (worktree / "order.py").write_text("order")
+        (worktree / "unrelated").write_text("not mine")
+        self.git("add", ".")
+        self.inspect()
+        self.cli("commit", self.plan)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "unrelated")
+        self.assertEqual(self.git("show", "--pretty=", "--name-only", "HEAD"), "order.py")
+
+    def test_common_gate_keeps_staged_hunks_and_repository_hooks(self):
+        self.plain_repo()
+        hook = self.repo / ".git/hooks/commit-msg"
+        hook.write_text("#!/bin/sh\nexit 9\n")
+        hook.chmod(0o755)
+        self.cli("start", self.plan, "order.py")
+        self.source.write_text("approved")
+        self.git("add", "order.py")
+        self.source.write_text("other session")
+        self.inspect()
+        self.cli("commit", self.plan, ok=False)
+        self.assertEqual(hook.read_text(), "#!/bin/sh\nexit 9\n")
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        self.cli("commit", self.plan)
+        self.assertEqual(self.git("show", "HEAD:order.py"), "approved")
+        self.assertEqual(self.source.read_text(), "other session")
+
+    def test_common_gate_rechecks_the_index_if_a_local_hook_changes_it(self):
+        self.plain_repo()
+        self.cli("start", self.plan, "order.py")
+        self.source.write_text("approved")
+        self.git("add", "order.py")
+        self.inspect()
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nprintf changed > order.py\ngit add -- order.py\n")
+        hook.chmod(0o755)
+        self.assertIn("inspect", self.cli("commit", self.plan, ok=False))
+        self.git("rev-parse", "--verify", "HEAD", ok=False)
+
+    def test_common_gate_leaves_other_staged_files_and_partial_changes_untouched(self):
+        self.plain_repo()
+        self.cli("start", self.plan, "order.py")
+        self.source.write_text("approved")
+        (self.repo / "other.py").write_text("other task")
+        self.git("add", ".")
+        self.source.write_text("another edit")
+        self.inspect()
+        self.cli("commit", self.plan, ok=False)
+        self.assertEqual(self.git("show", ":order.py"), "approved")
+        self.assertEqual(self.git("show", ":other.py"), "other task")
+        self.assertEqual(self.source.read_text(), "another edit")
+
+    def test_commit_command_retains_installed_project_hooks_and_finish(self):
+        title = self.stage("버그")
+        self.cli("commit", self.plan)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), title)
+        self.assertIn("최종 판정", self.cli("finish", self.plan, ok=False))
+
+    def test_unrelated_notes_do_not_need_a_code_task_in_an_ordinary_repo(self):
+        self.plain_repo()
+        result = self.event("PreToolUse", tool_name="Write", tool_input={"file_path": str(self.repo / "notes.md")})
+        self.assertEqual(result, {})
+
+    def test_common_registration_on_another_branch_at_the_same_commit_is_independent(self):
+        self.plain_repo()
+        self.git("commit", "--allow-empty", "-qm", "initial")
+        self.cli("start", self.plan, "order.py")
+        self.git("switch", "-qc", "next")
+        second = self.root / "other.md"
+        second.write_text(self.plan.read_text().replace("기능", "리팩터링"))
+        self.cli("start", second, "order.py")
+        self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}), {})
+
+    def test_common_gate_rejects_mixed_kinds_even_before_the_first_commit(self):
+        self.plain_repo()
+        original = self.plan.read_text()
+        self.plan.write_text(original.replace("기능", "기능과 버그"))
+        self.cli("start", self.plan, "order.py", ok=False)
+        self.plan.write_text(original)
+        self.cli("start", self.plan, "order.py")
+        self.plan.write_text(original.replace("기능", "리팩터링"))
+        self.cli("start", self.plan, "order.py", ok=False)
+        self.assertTrue(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}))
+
+    def test_uninstalled_personal_project_requires_project_wide_evidence(self):
+        self.plain_repo()
+        (self.repo / "PROJECT-CONFIG.md").write_text("# 개인 프로젝트\n")
+        self.assertIn("설계 점검", self.cli("start", self.plan, "order.py", ok=False))
+        self.plan.write_text(self.plan.read_text() + "\n## 설계 점검\n- 전체 탐색: 주문 목록과 상세 화면 확인\n"
+                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n")
+        self.cli("start", self.plan, "order.py")
+        self.source.write_text("order")
+        self.git("add", "order.py")
+        self.inspect()
+        self.assertIn("전체 검토", self.cli("commit", self.plan, ok=False))
+        self.review.write_text(self.review.read_text() + "\n## 전체 검토\n- 전체 검토: 결제 경로에도 영향이 없다.\n"
+                               "- 시스템 검증: 주문 상세만 표시했다.\n- 데이터 검증: 계정 전환 뒤 이전 주문이 없다.\n"
+                               "- 리팩터링 판정: 유지 중복 확인이 없다.\n")
+        self.cli("commit", self.plan)
+
+    def test_common_prompt_respects_non_project_and_personal_boundaries(self):
+        self.plain_repo()
+        def prompt():
+            data = json.dumps(dict(cwd=str(self.repo), hook_event_name="UserPromptSubmit", prompt="private_data"))
+            return json.loads(self.cli("assistant", data=data))["hookSpecificOutput"]["additionalContext"]
+        message = prompt()
+        self.assertIn("리팩터링", message)
+        self.assertNotIn("전체 점검", message)
+        self.assertNotIn("private_data", message)
+        (self.repo / "PROJECT-CONFIG.md").write_text("# example")
+        self.assertIn("전체 점검", prompt())
+
     def test_no_commit_without_an_actionable_brief(self):
         self.source.write_text("change")
         self.assertIn("작업 기준", self.git("commit", "-qam", "skip", ok=False))
