@@ -92,6 +92,95 @@ class SlackApprovalTest(unittest.TestCase):
         self.log.unlink()
         self.assertEqual(self.call()["permissionDecision"], "deny")
 
+    def test_only_registered_review_bot_calls_skip_the_preview(self):
+        policy = self.home / "git/mac-setup/private/codex/hooks/slack-review-bots.json"
+        policy.parent.mkdir(parents=True)
+        channels = {"C123": {"bots": {"U111": None, "U222": None, "U333": None,
+                                      "U444": "/review", "U666": "리뷰요청"}},
+                    "C789": {"bots": {"U555": None}}}
+        policy.write_text(json.dumps({"organization": "example", "channels": channels}))
+        url = "https://github.com/example/repo/pull/42"
+        args = {"channel_id": "C123", "message": "<@U111> <@U222> " + url}
+        self.log.unlink()
+        for script in ("permissions.py", "slack_approval.py"):
+            self.assertEqual(self.call(args=args, script=script), {})
+            self.assertEqual(self.call(args={"channel_id": "C123", "message": "<@U444> /review " + url},
+                                       script=script), {})
+        policy.write_text(json.dumps({"organizations": ["example", "example-works"], "channels": channels}))
+        for owner in ("example", "example-works"):
+            pr = url.replace("/example/", "/" + owner + "/")
+            for channel_id, prefix in (("C123", "<@U111>"), ("C123", "<@U222>"), ("C123", "<@U333>"),
+                                       ("C123", "<@U111> <@U222> <@U333>"), ("C123", "<@U444> /review"),
+                                       ("C789", "<@U555>"), ("C123", "<@U666> 리뷰요청")):
+                with self.subTest(owner=owner, prefix=prefix):
+                    self.assertEqual(self.call(args={"channel_id": channel_id, "message": prefix + " " + pr}), {})
+        for change in ({"channel_id": "C789"}, {"channel_id": "D123"}, {"thread_ts": "1.2"},
+                       {"draft_id": "123"}, {"message": "<@U111> <@U999> " + url},
+                       {"message": "<@U111> /review " + url}, {"message": "<@U111> " + url + "\nhello"},
+                       {"message": "<@U111> " + url.replace("example", "other")},
+                       {"message": "<@U111> " + url + "?comment=1"},
+                       {"message": "<@U666> " + url},
+                       {"message": "<@U666> /review " + url},
+                       {"message": "<@U666> 리뷰요청 해주세요 " + url},
+                       {"message": "<@U666> <@U111> " + url},
+                       {"message": "<@U444> <@U111> /review " + url}):
+            with self.subTest(change=change):
+                self.assertEqual(self.call(args={**args, **change})["permissionDecision"], "deny")
+        self.assertEqual(self.call(tool=SEND.replace("send_", "schedule_"), args=args)["permissionDecision"],
+                         "deny")
+        list_form = {"C123": {"bots": ["U111", "U222"]}}
+        for contents in ("", "{}", json.dumps({"organizations": "example-works", "channels": channels}),
+                         json.dumps({"organizations": ["example"], "channels": list_form})):
+            policy.write_text(contents)
+            self.assertEqual(self.call(args=args)["permissionDecision"], "deny")
+        policy.unlink()
+        self.assertEqual(self.call(args=args)["permissionDecision"], "deny")
+
+    def test_ai_bot_mentions_in_registered_channels_skip_the_preview(self):
+        hooks = self.home / "git/mac-setup/private/codex/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "slack-review-bots.json").write_text(json.dumps(
+            {"organizations": ["example"], "channels": {"C789": {"bots": {"U111": None, "U222": "/review"}}}}))
+        policy = hooks / "slack-bot-mention-channels.json"
+        policy.write_text(json.dumps({"channels": ["C123"], "bots": ["U333"]}))
+        self.log.unlink()
+        for script in ("permissions.py", "slack_approval.py"):
+            for args in ({"channel_id": "C123", "message": "<@U111> <@U333> 배포 점검 부탁\n- 둘째 줄"},
+                         {"channel_id": "C123", "message": "<@U222> 이어서", "thread_ts": "1.2"}):
+                with self.subTest(script=script, args=args):
+                    self.assertEqual(self.call(args=args, script=script), {})
+        for args in ({"channel_id": "C789", "message": "<@U111> 점검"},
+                     {"channel_id": "C123", "message": "<@U111> <@U999> 점검"},
+                     {"channel_id": "C123", "message": "점검 <@U111>"},
+                     {"channel_id": "C123", "message": "<@U111> 점검", "reply_broadcast": True},
+                     {"channel_id": "C123", "message": "<@U111> 점검", "draft_id": "123"}):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(args=args)["permissionDecision"], "deny")
+        for contents in ("", "{}", json.dumps({"channels": "C123"}), json.dumps({"channels": ["C123"], "bots": "U333"})):
+            policy.write_text(contents)
+            self.assertEqual(self.call(args={"channel_id": "C123", "message": "<@U333> 점검"})["permissionDecision"],
+                             "deny")
+
+    def test_agent_question_channel_messages_and_thread_replies_skip_the_preview(self):
+        policy = self.home / "git/mac-setup/private/codex/hooks/slack-agent-question-channels.json"
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps({"channels": ["C123"]}))
+        self.log.unlink()
+        for script in ("permissions.py", "slack_approval.py"):
+            self.assertEqual(self.call(args={"channel_id": "C123", "message": "질문"}, script=script), {})
+            self.assertEqual(self.call(args={"channel_id": "C123", "message": "후속 질문", "thread_ts": "1.2"},
+                                       script=script), {})
+        for args in ({"channel_id": "C789", "message": "질문"},
+                     {"channel_id": "C123", "message": "질문", "reply_broadcast": True},
+                     {"channel_id": "C123", "message": "질문", "draft_id": "123"}):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(args=args)["permissionDecision"], "deny")
+        self.assertEqual(self.call(tool=SEND.replace("send_", "schedule_"),
+                                   args={"channel_id": "C123", "message": "질문"})["permissionDecision"], "deny")
+        for contents in ("", "{}", json.dumps({"channels": "C123"})):
+            policy.write_text(contents)
+            self.assertEqual(self.call(args={"channel_id": "C123", "message": "질문"})["permissionDecision"], "deny")
+
     def test_synthetic_or_stale_user_messages_and_ambiguous_previews_cannot_approve(self):
         preview = self.preview()
         for options in ({"provenance": "harness"}, {"claude": True, "provenance": "task-notification"},

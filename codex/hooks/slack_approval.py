@@ -1,4 +1,4 @@
-"""Require a fresh chat approval for the exact outgoing Slack request."""
+"""Require a fresh chat approval for outgoing Slack requests except registered review bot calls, bot mentions and agent question channels."""
 
 import hashlib
 import json
@@ -17,6 +17,65 @@ ACTIONS = {
     "completefileupload": "파일 공유",
 }
 APPROVALS = {"보내줘", "보내주세요", "전송 승인", "승인"}
+REVIEW_REQUEST = re.compile(
+    r"(?P<mentions>(?:<@U[A-Z0-9]+> )+)(?:(?P<command>(?!<@)\S+) )?"
+    r"https://github\.com/(?P<organization>[A-Za-z0-9-]+)/(?!\.{1,2}/)[A-Za-z0-9_.-]+/pull/[1-9][0-9]*"
+)
+
+
+def is_review_request(args):
+    if args.keys() != {"channel_id", "message"} or not isinstance(args["message"], str):
+        return False
+    match = REVIEW_REQUEST.fullmatch(args["message"])
+    if not match:
+        return False
+    policy_file = Path.home() / "git/mac-setup/private/codex/hooks/slack-review-bots.json"
+    try:
+        policy = json.loads(policy_file.read_text())
+        commands = policy["channels"][args["channel_id"]]["bots"]
+        organizations = policy.get("organizations", [policy.get("organization")])
+        mentions = [mention[2:-1] for mention in match["mentions"].split()]
+        return (isinstance(organizations, list) and match["organization"] in organizations
+                and isinstance(commands, dict) and len(set(mentions)) == len(mentions)
+                and all(bot in commands and commands[bot] == match["command"] for bot in mentions))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def is_agent_question_channel(args):
+    """Agents may post to the user's question channel, a top-level message or a thread reply, without a preview."""
+    policy_file = Path.home() / "git/mac-setup/private/codex/hooks/slack-agent-question-channels.json"
+    try:
+        channels = json.loads(policy_file.read_text())["channels"]
+        return (isinstance(channels, list) and args.get("channel_id") in channels
+                and args.keys() <= {"channel_id", "message", "thread_ts"})
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+BOT_MENTIONS = re.compile(r"(?:<@(U[A-Z0-9]+)> ?)+")
+
+
+def is_bot_mention_request(args):
+    """In a bot mention channel, a message or thread reply that starts by mentioning AI bots skips the preview.
+
+    AI bots are every bot in slack-review-bots.json plus the extra `bots` of slack-bot-mention-channels.json.
+    """
+    hooks = Path.home() / "git/mac-setup/private/codex/hooks"
+    try:
+        policy = json.loads((hooks / "slack-bot-mention-channels.json").read_text())
+        review = json.loads((hooks / "slack-review-bots.json").read_text())["channels"]
+        channels, extra = policy["channels"], policy.get("bots", [])
+        if not (isinstance(channels, list) and isinstance(extra, list) and isinstance(review, dict)):
+            return False
+        bots = set(extra).union(*(channel["bots"] for channel in review.values()))
+        message = args["message"]
+        match = BOT_MENTIONS.match(message) if isinstance(message, str) else None
+        return (args["channel_id"] in channels and match is not None
+                and args.keys() <= {"channel_id", "message", "thread_ts"}
+                and set(re.findall(r"<@(U[A-Z0-9]+)>", match.group())) <= bots)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def deny(reason):
@@ -126,6 +185,9 @@ def decision(payload, action):
     args = payload["tool_input"]
     if not isinstance(args, dict):
         return deny("Slack 전송 인자를 확인할 수 없습니다.")
+    if action == "sendmessage" and (is_review_request(args) or is_agent_question_channel(args)
+                                    or is_bot_mention_request(args)):
+        return None
     if action == "completefileupload" and not args.get("channel_id"):
         return None
     try:
