@@ -298,10 +298,10 @@ def handle(request, args, state, state_dir, login):
                 if entry['mode'] == Mode.AUTO:
                     entry['postingPolicy'] = policy.value
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
-            return ReviewJob(key, partial(resume_delivery, request, entry), needs_quota=False)
+            return ReviewJob(request, partial(resume_delivery, request, entry), needs_quota=False)
         if entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
             since = last_review_commit(request['repo'], request['number'], login)
-            return ReviewJob(key, partial(review, request, policy, entry['attempts'] + 1, since))
+            return ReviewJob(request, partial(review, request, policy, entry['attempts'] + 1, since))
         return None
     if request['fork']:
         finish(key, record(request, policy, note='fork PR은 봇이 head를 받지 못해 손수 리뷰해 주세요.'), state, state_dir)
@@ -312,12 +312,12 @@ def handle(request, args, state, state_dir, login):
     if since == request['head']:
         finish(key, record(request, policy, note='같은 커밋으로 리뷰를 다시 요청받았습니다. 직접 확인해 주세요.'), state, state_dir)
         return None
-    return ReviewJob(key, partial(review, request, policy, 1, since))
+    return ReviewJob(request, partial(review, request, policy, 1, since))
 
 
 @dataclass(frozen=True)
 class ReviewJob:
-    key: str
+    request: dict
     run: Callable
     needs_quota: bool = True
 
@@ -338,7 +338,11 @@ def review_requests(jobs, discover, state, state_dir):
             if jobs:
                 pending = deque(sorted([*pending, *jobs], key=lambda job: job.needs_quota))
                 with STATE_LOCK:
-                    state['queued'].extend(job.key for job in jobs)
+                    for job in jobs:
+                        request = job.request
+                        key = request['key']
+                        state['queued'].append(key)
+                        state['activeRequests'][key] = {'request': request['request'], 'requester': request['requester']}
                     save_state(state_dir, state)
                 jobs = []
             while pending and len(active) < MAX_CONCURRENT_REVIEWS:
@@ -513,6 +517,7 @@ def recover(state, login, state_dir):
         state['running'].remove(running)
         save_state(state_dir, state)
     state['queued'] = []
+    state['activeRequests'] = {}
 
 
 def recover_run(state, running, login, state_dir):
@@ -877,6 +882,7 @@ def finish(key, entry, state, state_dir):
     completed = {**entry, 'at': now_utc()}
     with STATE_LOCK:
         state['prs'][key] = completed.copy()
+        state['activeRequests'].pop(key, None)
         state['running'] = [r for r in state['running'] if r['key'] != key]
         save_state(state_dir, state)
     if entry['status'] == Status.POSTED and try_verify_submission(key, completed, None, state_dir):
@@ -1003,6 +1009,7 @@ def load_state(state_dir):
     saved = json.loads(path.read_text()) if path.exists() else {}
     running = saved.get('running')
     return {'prs': {}, 'quota': None, 'installedAt': None, 'polledAt': None, 'poll_failures': 0, 'queued': [],
+            'activeRequests': {},
             **saved, 'running': ([running] if isinstance(running, dict) else running or []),
             'maxConcurrent': MAX_CONCURRENT_REVIEWS}
 

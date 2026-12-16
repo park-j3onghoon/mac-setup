@@ -742,14 +742,17 @@ class ReviewBotTest(unittest.TestCase):
         """리뷰 중에는 running이 있고 끝나면 지워지며, 성공과 실패와 시간 초과 모두 끝에 Codex를 정리한다."""
         results = [review_bot.ReviewRun(None, '', ()), review_bot.ReviewRun(1, '', ())]
         seen = []
-        self.run_claude.side_effect = lambda *args: (seen.append(self.state()['running'])
+        self.run_claude.side_effect = lambda *args: (seen.append(self.state())
                                                      or results.pop(0))
 
         self.run_bot()
         self.run_bot()
 
         worktree = str(self.clone / '.claude/worktrees/review-7')
-        self.assertEqual([run['worktree'] for group in seen for run in group], [worktree, worktree])
+        self.assertEqual([run['worktree'] for state in seen for run in state['running']], [worktree, worktree])
+        for state in seen:
+            self.assertEqual(state['activeRequests'][f'{REPO}#7'], {'request': REQUESTED_AT, 'requester': 'alice'})
+        self.assertEqual(self.state()['activeRequests'], {})
         self.assertEqual(self.state()['running'], [])
         self.assertEqual([call.args[0] for call in self.end_codex.call_args_list], [Path(worktree), Path(worktree)])
 
@@ -998,6 +1001,8 @@ class ReviewBotTest(unittest.TestCase):
         self.run_bot()
         self.run_claude.assert_called_once()
         self.assertEqual(self.state()['queued'], [f'{REPO}#8', f'{REPO}#9'])
+        self.assertEqual(self.state()['activeRequests'], {
+            f'{REPO}#{number}': {'request': REQUESTED_AT, 'requester': 'alice'} for number in (8, 9)})
         self.assertEqual(self.state()['quota']['kind'], 'full')
 
     def test_two_reviews_run_together_and_the_third_uses_the_first_free_slot(self):
