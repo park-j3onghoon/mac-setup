@@ -23,6 +23,8 @@ OPERATOR_CHARS = ";&|()<>\n`"
 # or another interpreter still reaches the command.
 WRAPPERS = {"command", "env", "eval", "exec", "nice", "nohup", "sudo", "time", "timeout", "xargs"}
 SHELLS = {"bash", "dash", "eval", "ksh", "sh", "zsh"}
+# Shell words after which the next word still runs as a command.
+KEYWORDS = {"!", "{", "}", "do", "done", "elif", "else", "fi", "if", "then", "until", "while"}
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)\\?([A-Za-z_][\w.-]*)\1")
 
@@ -148,7 +150,8 @@ def bash_rule(command, patterns):
 
 
 def command_rule(words, bodies, patterns):
-    start = next((index for index, word in enumerate(words) if not ASSIGNMENT.match(word)), len(words))
+    leading = (index for index, word in enumerate(words) if word not in KEYWORDS and not ASSIGNMENT.match(word))
+    start = next(leading, len(words))
     last = len(words) if start < len(words) and Path(words[start]).name in WRAPPERS else start + 1
     for index in range(start, min(last, len(words))):
         # A client invoked by its absolute path matches by its name.

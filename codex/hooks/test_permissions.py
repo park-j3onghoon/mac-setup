@@ -42,6 +42,11 @@ class BashRuleTest(unittest.TestCase):
             "o\\\np item get x",
             "bash <<'EOF'\nop item get x\nEOF",
             "bash <<< 'op item get x'",
+            "if true; then op item get x; fi",
+            "for i in 1; do op item get x; done",
+            "while true; do op read x; done",
+            "{ op item get x; }",
+            "! op item get x",
         ]:
             with self.subTest(command=command):
                 self.assertEqual(denied(command), "Bash(op *)")
