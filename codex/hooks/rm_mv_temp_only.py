@@ -7,13 +7,11 @@ import re
 import sys
 import tempfile
 
-from permissions import ASSIGNMENT, SHELLS, WRAPPERS, is_separator, shell_tokens, split_heredocs
+from permissions import ASSIGNMENT, SHELLS, command_positions, is_separator, shell_tokens, split_heredocs
 
 
 CHANGERS = {"mv", "rm", "unlink"}
 GUARDED = re.compile(r"\b(?:rm|unlink|mv|find)\b")
-# Shell words after which the next word still runs as a command.
-KEYWORDS = {"!", "{", "}", "do", "done", "elif", "else", "fi", "if", "then", "until", "while"}
 DIRECTORY_CHANGERS = {"cd", "popd", "pushd"}
 DECLARERS = {"declare", "export", "local", "readonly", "typeset"}
 FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
@@ -103,15 +101,6 @@ def segment_targets(words, cwd, variables, bodies):
         if name == "find":
             return blocked + find_targets(without_redirections(rest), cwd, variables)
     return blocked
-
-
-def command_positions(words):
-    """Return the indexes of the words that can run as a command: the first one, or all of them after a wrapper."""
-    leading = (index for index, word in enumerate(words) if word not in KEYWORDS and not ASSIGNMENT.match(word))
-    start = next(leading, len(words))
-    if start < len(words) and Path(words[start]).name in WRAPPERS:
-        return range(start, len(words))
-    return range(start, min(start + 1, len(words)))
 
 
 def nested_targets(texts, cwd):

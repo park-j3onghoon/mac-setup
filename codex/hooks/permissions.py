@@ -150,10 +150,7 @@ def bash_rule(command, patterns):
 
 
 def command_rule(words, bodies, patterns):
-    leading = (index for index, word in enumerate(words) if word not in KEYWORDS and not ASSIGNMENT.match(word))
-    start = next(leading, len(words))
-    last = len(words) if start < len(words) and Path(words[start]).name in WRAPPERS else start + 1
-    for index in range(start, min(last, len(words))):
+    for index in command_positions(words):
         # A client invoked by its absolute path matches by its name.
         name = Path(words[index]).name
         command = " ".join([name, *words[index + 1:]])
@@ -169,6 +166,15 @@ def command_rule(words, bodies, patterns):
             if pattern:
                 return pattern
     return None
+
+
+def command_positions(words):
+    """Return the indexes of the words that can run as a command: the first one, or all of them after a wrapper."""
+    leading = (index for index, word in enumerate(words) if word not in KEYWORDS and not ASSIGNMENT.match(word))
+    start = next(leading, len(words))
+    if start < len(words) and Path(words[start]).name in WRAPPERS:
+        return range(start, len(words))
+    return range(start, min(start + 1, len(words)))
 
 
 def denied_rule(tool, arguments, cwd, rules):
