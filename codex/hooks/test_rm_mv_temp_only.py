@@ -1,0 +1,129 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import rm_mv_temp_only
+
+
+HOOK = Path(__file__).resolve().parent / "rm_mv_temp_only.py"
+REPO = Path(__file__).resolve().parents[2]
+
+
+class TempOnlyTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.temp = folder.name
+
+    def blocked(self, command, cwd=REPO):
+        return rm_mv_temp_only.blocked_targets(command, str(cwd))
+
+    def test_allows_removing_and_moving_files_inside_temp_folders(self):
+        temp = self.temp
+        for command in [
+            f"rm -f {temp}/a.txt",
+            f"/bin/rm -rf {temp}/d",
+            f"\\rm -f {temp}/a 2>/dev/null",
+            "rm -f /tmp/rm-mv-temp-only-test/x",
+            'rm -rf "$TMPDIR/x"',
+            f"D={temp}/d; rm -rf $D/x",
+            f"mv {temp}/a {temp}/b",
+            f"rm {temp}/*.png",
+            f"find {temp} -name '*.png' -delete",
+            f"find {temp} \\( -name a -o -name b \\) -exec rm -f {{}} \\;",
+            f"unlink {temp}/a",
+            f"bash -c 'rm -f {temp}/a'",
+            f"timeout 5 rm -f {temp}/a",
+            f"if [ -f {temp}/a ]; then rm {temp}/a; fi",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [])
+
+    def test_resolves_relative_paths_from_the_tool_working_folder(self):
+        self.assertEqual(self.blocked("rm -f a.txt", cwd=self.temp), [])
+        self.assertEqual(self.blocked("rm -f a.txt"), ["a.txt"])
+
+    def test_ignores_commands_that_do_not_remove_or_move_files_on_this_mac(self):
+        for command in [
+            "git rm a.txt",
+            "git mv a.txt b.txt",
+            "adb shell rm /sdcard/x.mp4",
+            'grep -rn "rm -rf" .',
+            "echo rm README.md",
+            "docker run --rm image",
+            "cp README.md ~/x",
+            "find . -name '*.py'",
+            "command -v rm",
+            "git commit -m \"$(cat <<'EOF'\nrm old files\nEOF\n)\"",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [])
+
+    def test_blocks_targets_outside_temp_folders(self):
+        temp = self.temp
+        for command, target in [
+            ("rm -rf ~/x", "~/x"),
+            (f"mv {temp}/a ~/b", "~/b"),
+            (f"mv ~/a {temp}/b", "~/a"),
+            ("unlink ~/x", "~/x"),
+            ("find . -name '*.pyc' -delete", "."),
+            (f"find {temp} -exec mv {{}} ~/y \\;", "~/y"),
+            (f"find {temp} -exec echo {{}} \\; -exec rm {{}} ~/z \\;", "~/z"),
+            ("timeout 5 rm ~/x", "~/x"),
+            ("bash -c 'rm -rf ~/x'", "~/x"),
+            ("bash <<'EOF'\nrm -rf ~/x\nEOF", "~/x"),
+            ('echo "$(rm ~/x)"', "~/x"),
+            ("for f in a; do rm ~/x; done", "~/x"),
+            ("rm -rf /tmp", "/tmp"),
+            ('rm -rf "$TMPDIR"', "$TMPDIR"),
+            ("rm -rf /tmp/../Users", "/tmp/../Users"),
+            (f"rm -f {temp}/a; rm -f README.md", "README.md"),
+            ("rm -f a.txt # cleanup", "a.txt"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [target])
+
+    def test_blocks_targets_the_shell_decides_while_running(self):
+        temp = self.temp
+        for command, target in [
+            ("rm -rf $(cat list)", "$"),
+            ('rm -f "$UNSET_IN_THIS_TEST/x"', "$UNSET_IN_THIS_TEST/x"),
+            ('rm -f "${D:-/tmp}/x"', "${D:-/tmp}/x"),
+            ("ls | xargs rm -f", "xargs rm"),
+            (f"cd {temp} && rm -f a", "a"),
+            (f"rm -f {temp}/{{a,b}}", f"{temp}/{{a,b}}"),
+            (f"rm -f {temp}/*/x", f"{temp}/*/x"),
+            ("rm -f ~other/x", "~other/x"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [target + rm_mv_temp_only.UNKNOWN])
+
+    def test_resolves_links_in_the_folders_above_but_not_the_removed_link(self):
+        link = os.path.join(self.temp, "link")
+        os.symlink(REPO, link)
+
+        self.assertEqual(self.blocked(f"rm -rf {link}/x"), [f"{link}/x"])
+        self.assertEqual(self.blocked(f"rm -rf {link}/"), [f"{link}/"])
+        self.assertEqual(self.blocked(f"rm {link}"), [])
+
+    def test_hook_denies_a_claude_code_command_and_names_the_target(self):
+        denied = json.loads(self.run_hook("rm -f README.md"))["hookSpecificOutput"]
+
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("막은 대상: README.md.", denied["permissionDecisionReason"])
+        self.assertIn("`! <명령>`", denied["permissionDecisionReason"])
+        self.assertEqual(self.run_hook(f"rm -f {self.temp}/a"), "")
+
+    def run_hook(self, command):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(REPO)}
+        completed = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
+                                   capture_output=True, text=True, check=True)
+        return completed.stdout
+
+
+if __name__ == "__main__":
+    unittest.main()

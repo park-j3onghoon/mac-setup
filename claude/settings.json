@@ -118,6 +118,17 @@
         ]
       },
       {
+        "matcher": "^(Bash|Monitor)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/codex/hooks/rm_mv_temp_only.py\"",
+            "timeout": 5,
+            "statusMessage": "임시 폴더 밖 rm과 mv 차단"
+          }
+        ]
+      },
+      {
         "matcher": "mcp__trello__trelloWriteCard",
         "hooks": [
           {
