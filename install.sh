@@ -110,6 +110,7 @@ log "Shell dotfile symlink"
 link_file "$REPO_DIR/mac/zshrc"    "$HOME/.zshrc"
 link_file "$REPO_DIR/mac/zprofile" "$HOME/.zprofile"
 link_file "$REPO_DIR/mac/ai-cli-update.zsh" "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/ai-cli-update.zsh"
+link_file "$REPO_DIR/mac/agent-shell.zsh" "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/agent-shell.zsh"
 
 # ---- 4. Claude 설정 ----
 log "~/.claude/ 설정 symlink"
