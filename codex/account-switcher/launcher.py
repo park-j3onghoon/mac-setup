@@ -92,6 +92,4 @@ if __name__ == "__main__":
         raise SystemExit(main(sys.argv[1:]))
     except (UsageUnavailable, OSError) as error:
         print(f"[codex] {error}", file=sys.stderr)
-        print("[codex] No automatic launch. To choose explicitly: "
-              "CODEX_ACCOUNT=company codex or CODEX_ACCOUNT=personal codex", file=sys.stderr)
         raise SystemExit(2)

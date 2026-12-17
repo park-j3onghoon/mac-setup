@@ -6,6 +6,7 @@ import time
 from base import UsageUnavailable
 from switchcore.policy import POLICIES
 from switchcore.quota import Usage, Window
+from switchcore.subscriptions import subscribed
 
 
 DEFAULT_THRESHOLD = 90
@@ -85,14 +86,21 @@ def percent_available(used_percent, policy, now):
     return policy.available(to_usage(used_percent, now), now)
 
 
+def subscribed_profiles():
+    enabled = subscribed()
+    return tuple(name for name in ("company", "personal") if f"codex.{name}" in enabled)
+
+
 def choose(usages, preferred="company", policy=DEFAULT_POLICY, *, unusable=()):
     """The profile to use from fresh used percentages; UsageUnavailable when the rule decides none.
 
     A profile in unusable has a saved login that cannot be used until someone signs in again, so
     the rule passes over it like a profile at its limit and never picks it."""
+    order = sorted(subscribed_profiles(), key=lambda name: name != preferred)
+    if not order:
+        raise UsageUnavailable("No subscribed Codex profiles")
     if preferred not in ("company", "personal"):
         raise UsageUnavailable("Unknown preferred account")
-    order = ("personal", "company") if preferred == "personal" else ("company", "personal")
     now = time.time()
     readings = {name: to_usage(used, now) for name, used in usages.items()}
     readings.update({name: to_usage(100.0, now) for name in unusable})

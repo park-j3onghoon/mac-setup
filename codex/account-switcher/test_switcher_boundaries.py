@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from unittest.mock import Mock, patch
 
 import account_launch
@@ -112,6 +113,68 @@ class SwitcherBoundaryTest(unittest.TestCase):
         self.monitor(self.monitor_runtime(), {}, profiles_, 2)
         for profile in profiles_.values():
             profile.register.assert_called_once_with('requested')
+
+    def test_inactive_supervisor_discovers_an_upgraded_login_without_a_quota_lookup(self):
+        from switchcore import subscriptions
+        config = self.home / 'subscriptions.json'
+        config.write_text('{"subscribed":["codex.personal:auto"]}')
+        home = self.home / 'personal'
+        login(home, 'saved-workspace', 'plus')
+        profile = profiles.Profile('personal', home, bindings_dir=self.home, account_id='saved-workspace')
+        stop = Mock(**{'is_set.return_value': False})
+        def upgrade(_timeout):
+            self.assertEqual(subscriptions.subscribed(), frozenset())
+            login(home, 'saved-workspace', 'pro')
+        stop.wait.side_effect = upgrade
+        with (patch.object(subscriptions, 'SETTINGS_FILE', config), patch.object(supervisor, 'system_awake', return_value=False),
+              patch.object(supervisor, 'Runtime'), patch.object(supervisor, 'save'),
+              patch.object(profile, 'usage') as usage, patch.object(supervisor, 'monitor', return_value=False) as monitor):
+            supervisor.run_runtimes({'personal': profile}, stop, {}, profiles.DEFAULT_SETTINGS)
+            self.assertEqual(subscriptions.subscribed(), {'codex.personal'})
+        stop.wait.assert_called_once()
+        monitor.assert_called_once()
+        usage.assert_not_called()
+
+    def test_monitor_applies_subscription_edits_without_restarting_or_losing_history(self):
+        from switchcore import subscriptions
+        config = self.home / 'subscriptions.json'
+        config.write_text('{"subscribed":["codex.company"]}')
+        rt = self.monitor_runtime()
+        def select(name, **_options):
+            rt.active = name
+            return True
+        rt.select.side_effect = select
+        saved = {'preferred': 'personal', 'accounts': {'personal': self.accounts['personal']}}
+        states = []
+        def edit(now):
+            states.append((saved['preferred'], saved['active'], saved['desired'], list(saved['accounts'])))
+            if now == 1002:
+                config.write_text('{"subscribed":[]}')
+            elif now == 1004:
+                config.write_text('{"subscribed":["codex.personal"]}')
+
+        with patch.object(subscriptions, 'SETTINGS_FILE', config):
+            self.monitor(rt, saved, {name: Mock() for name in self.accounts}, 3, edit)
+
+        self.assertEqual([s[:3] for s in states], [('company', 'company', 'company'), (None, None, None),
+                                                    ('personal', 'personal', 'personal')])
+        self.assertTrue(all('personal' in s[3] for s in states))
+        self.assertEqual([call.args[0] for call in rt.select.call_args_list], ['company', 'personal'])
+
+    def test_running_status_omits_unsubscribed_history_and_messages(self):
+        saved = {'active': 'personal', 'desired': 'personal', 'preferred': 'personal', 'accounts': self.accounts,
+                 'errors': {'personal': 'LoginExpired'}, 'reauthentication_required': ['personal']}
+        output = StringIO()
+        with patch('policy.subscribed', return_value={'codex.company'}), patch.object(service, 'running', return_value=True), \
+                patch.object(service, 'service_plist', return_value=self.home / 'fixture.plist'), \
+                patch.object(account_launch, 'load', return_value=saved), redirect_stdout(output):
+            code = account_launch.show_status(self.isolated_settings())
+
+        self.assertEqual(code, 0)
+        self.assertIn('company: 10% used', output.getvalue())
+        self.assertIn('selected: unknown', output.getvalue())
+        self.assertNotIn('personal', output.getvalue())
+        self.assertEqual(set(saved['accounts']), {'company', 'personal'})
 
     def test_transient_registration_retries_and_mismatch_is_final(self):
         self.register('company', 'personal')

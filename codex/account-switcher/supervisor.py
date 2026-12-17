@@ -25,7 +25,7 @@ from base import DRAIN_REPORT
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
 from switchcore.version import SWITCHER_VERSION
-from policy import UsageUnavailable, choose, is_available
+from policy import UsageUnavailable, choose, is_available, subscribed_profiles
 from profiles import (LoginExpired, LoginUnreadable, Profile, RegistrationMismatch, load_settings,
                       registered_accounts, usage_account)
 from runtime import Runtime, missing_link_targets, process_start, server_package_cache
@@ -145,9 +145,11 @@ def watch_folder(folder, stop):
 def collect(profiles, runtime=None, names=None):
     """names(없으면 모든 프로필)의 사용량. runtime을 주면 그 공유 서버가 로그인한 계정은 그 서버에서 읽는다."""
     snapshots, errors = {}, {}
+    allowed = subscribed_profiles()
+    profiles = {name: profile for name, profile in profiles.items() if name in allowed}
     active = None if runtime is None else runtime.active
     futures = {name: USAGE_LOOKUPS.submit(server_usage, runtime, profiles[name]) if name == active
-               else USAGE_LOOKUPS.submit(profiles[name].usage) for name in (profiles if names is None else names)}
+               else USAGE_LOOKUPS.submit(profiles[name].usage) for name in profiles if names is None or name in names}
     for name, future in futures.items():
         try:
             snapshots[name] = future.result()
@@ -157,6 +159,11 @@ def collect(profiles, runtime=None, names=None):
     if len(identities) != len(set(identities)):
         return {}, {name: 'DuplicateWorkspace' for name in profiles}
     return snapshots, errors
+
+
+def observe_plans(profiles, state):
+    for name, profile in profiles.items():
+        profile.observe_plan(state.get('accounts', {}).get(name, {}), changed_file(RUNTIME / f'direct-usage-{name}.json'))
 
 
 def server_usage(runtime, profile):
@@ -273,10 +280,12 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             print(f'{stamp} Interrupted turns without a terminal after the switch to {desired} waited '
                   f'{waited:.0f}s: {turns}', file=sys.stderr)
 
+    enabled = subscribed_profiles()
     state.setdefault("preferred", "company")
     power = Wakefulness()
     next_poll = 0 if first_usage is None else math.inf
     next_account_check = 0
+    next_plan_check = time.monotonic() + 60
     next_release = 0
     next_upgrade = 0
     next_interrupt = 0
@@ -290,6 +299,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     # 진행 중인 조회, 그 조회가 답하는 직접 조회 요청 시각, 조회한 계정. 미리 시작한 첫 조회는 모든 계정을 읽고
     # 어느 직접 조회 요청에도 답하지 않는다.
     lookup, lookup_request, lookup_names = first_usage, 0, (set() if first_usage is None else set(profiles))
+    lookup_enabled = enabled
+    refresh_subscriptions = False
     # 한도로 멈춘 대화의 이어하기 점검은 시작 직후와 계정 전환, 초기화 확인, 한도 실패 감지 때만 한다.
     check_limited = True
     scan_in_progress = False
@@ -300,6 +311,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
     upgrade_failures = {}
     next_limit_check = 0
     while not stop.is_set():
+        if time.monotonic() >= next_plan_check:
+            observe_plans(profiles, state)
+            next_plan_check = time.monotonic() + 60
         if not runtime.running():
             # drain을 확인하는 중(verifying_drain)에 끝난 서버도 이전 감독이 보낸 drain을 마친 것이라 새 서버로 바꾼다.
             if state.get("upgrade_status") in (*DRAIN_STATUSES, 'verifying_drain') or state.get('socket_recovery'):
@@ -379,13 +393,24 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 saved_at = now
             stop.wait(2)
             continue
+        current = subscribed_profiles()
+        if current != enabled:
+            enabled = current
+            desired = None
+            refresh_subscriptions = True
+            next_poll = retry_switch_at = 0
+            state.pop('preference_immediate', None)
+        eligible = {name: profile for name, profile in profiles.items() if name in enabled}
+        if state.get('preferred') not in enabled:
+            state['preferred'] = next(iter(enabled), None)
+            state.pop('preference_immediate', None)
         requested = preference()
         manual = changed_file(RUNTIME / 'usage-request.json').get('requested_at', 0)
         usage_requested = manual > state.get('usage_request_at', 0)
         if usage_requested:
             poll_now()
         legacy = changed_file(RUNTIME / 'profile-registration.json')
-        for name, profile in profiles.items():
+        for name, profile in eligible.items():
             binding = changed_file(RUNTIME / f'profile-registration-{name}.json')
             if (legacy.get('profile') == name and
                     (not binding or legacy.get('requested_at', 0) > binding.get('requested_at', 0))):
@@ -425,7 +450,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state.setdefault('registration_requests', {})[name] = request
             state['registration_at'] = max(state.get('registration_at', 0), request)
             poll_now()
-        if requested and requested.get("requested_at") != state.get("preference_at"):
+        if (requested.get('preferred') in enabled and
+                (requested.get('requested_at') != state.get('preference_at')
+                 or requested['preferred'] != state['preferred'])):
             state.update(preferred=requested["preferred"], preference_at=requested.get("requested_at"),
                          preference_immediate=requested.get('immediate') is True)
             next_poll = retry_switch_at = 0
@@ -437,6 +464,10 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
         if now >= next_release:
             complete = True
             try:
+                if lookup is None:
+                    for name, profile in profiles.items():
+                        if name not in enabled:
+                            profile.release()
                 complete = runtime.release_subscriptions()
                 # 재시도 시각을 기다리기만 한 호출은 실패 표시를 지우지 않는다. 다시 시도해 놓아야 지운다.
                 if not runtime.release_retries:
@@ -459,19 +490,30 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state['power_state_error'] = (f'pmset -g systemstate did not report the power state; '
                                           f'treated as awake after {POWER_UNKNOWN_SECONDS} seconds')
         if lookup is None and now >= next_poll and not dark:
-            if usage_requested:
-                lookup_names = set(profiles)
+            if usage_requested or refresh_subscriptions:
+                lookup_names = set(eligible)
             else:
-                lookup_names = accounts_to_read(profiles, state.get('accounts', {}), state.get('errors', {}),
+                lookup_names = accounts_to_read(eligible, state.get('accounts', {}), state.get('errors', {}),
                                                 runtime.active, state['preferred'], policy, now)
-            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, profiles, runtime, lookup_names), manual
+            lookup, lookup_request = USAGE_LOOKUPS.submit(collect, eligible, runtime, lookup_names), manual
+            lookup_enabled, refresh_subscriptions = enabled, False
             # 조회 중에 들어온 요청이 next_poll을 0으로 두면 이 조회가 끝난 뒤 바로 다시 조회한다.
             next_poll = math.inf
         if lookup is not None and lookup.done():
+            if lookup_enabled != enabled:
+                lookup = first_usage = None
+                next_poll = 0
+                continue
             fresh, errors = lookup.result()
+            if lookup is first_usage and set(eligible) - fresh.keys() - errors.keys():
+                refresh_subscriptions = True
+                next_poll = 0
+            fresh = {name: value for name, value in fresh.items() if name in enabled}
+            errors = {name: reason for name, reason in errors.items() if name in enabled}
             lookup = first_usage = None
             previous_desired = desired
             state["errors"] = errors
+            state['subscribed_profiles'] = list(enabled)
             state["last_attempt_at"] = time.time()
             state['missing_link_targets'] = missing_link_targets(RUNTIME)
             existing = state.get('accounts', {})
@@ -483,7 +525,14 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                     prior = usage_history(account, prior, changed_file(RUNTIME / f'direct-usage-{name}.json'))
                 history[name] = fresh[name] = record(prior, value)
             state['accounts'] = history
-            unread = set(profiles) - lookup_names
+            for name, value in fresh.items():
+                if name in profiles and value.get('plan_type'):
+                    profiles[name].observe_plan(value)
+            if subscribed_profiles() != enabled:
+                next_poll = 0
+                continue
+            subscribed_history = {name: value for name, value in history.items() if name in enabled}
+            unread = set(eligible) - lookup_names
             # 판단에 필요한데 지난 값을 쓸 수 없는 계정은 아래 repoll이 바로 다시 읽는다.
             readings = {**{name: history[name] for name in unread
                            if name in history and reading_waits(history[name], None, policy, now)},
@@ -507,18 +556,19 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             except UsageUnavailable:
                 repoll = bool(unread - readings.keys())
                 desired = previous_desired if repoll else None
-            observe_runtime_account()
+            if enabled:
+                observe_runtime_account()
             next_account_check = time.time() + 60
             if isinstance(runtime.restore_error, str) and runtime.active is None and 'account_error' not in state:
-                for name in (state['preferred'], *profiles):
+                for name in (state['preferred'], *eligible):
                     if name in fresh and usable(fresh[name]):
                         desired = name
                         break
             runtime.initial_threshold_account = None
-            if len(readings) == 2 and not any(usable(v) for v in readings.values()):
-                desired = runtime.active
+            if enabled and set(readings) == set(enabled) and not any(usable(v) for v in readings.values()):
+                desired = runtime.active if runtime.active in enabled else None
                 if desired is None and isinstance(policy, StrictPriorityPolicy):
-                    desired = next((name for name in (state['preferred'], *profiles)
+                    desired = next((name for name in (state['preferred'], *enabled)
                                     if readings[name]['used_percent'] < 100), None)
                     runtime.initial_threshold_account = desired
             if state['preferred'] in readings and not usable(readings[state['preferred']]):
@@ -530,7 +580,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             elif next_poll:
                 # 서버 계정을 모르는 동안(account_error, 등록 밖 workspace)은 전환할 계정의 사용률로 간격을 정한다.
                 next_poll = time.time() + poll_delay(fresh, runtime.active or desired,
-                                                     history=state.get('accounts', {}), policy=policy)
+                                                     history=subscribed_history, policy=policy)
             state["next_check_at"] = next_poll
             periods = {name: max((window.get('last_reset_confirmed_at', 0) for window in known_windows(value)),
                                  default=0)
@@ -538,7 +588,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             if periods != runtime.quota_periods:
                 runtime.quota_periods = periods
                 check_limited = True
-        elif 'account_error' in state and (now >= next_account_check or runtime.must_observe_account is True):
+        elif enabled and 'account_error' in state and (now >= next_account_check or runtime.must_observe_account is True):
             # 계정을 바로잡으면 다음 사용량 조회를 기다리지 않도록 계정만 짧게 다시 확인한다.
             observe_runtime_account()
             next_account_check = time.time() + 60
@@ -560,7 +610,9 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                         state.pop('workspace_handoffs', None)
                     runtime.restore_error = None
                     state.pop('restore_error', None)
-                    next_poll = time.time() + poll_delay(state['accounts'], runtime.active, policy=policy)
+                    next_poll = time.time() + poll_delay(
+                        {name: value for name, value in state['accounts'].items() if name in enabled},
+                        runtime.active, policy=policy)
                     state['next_check_at'] = next_poll
                     state['last_observed_active'] = runtime.active
                     state["last_switch_at"] = time.time()
@@ -604,7 +656,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
                 retry_switch_at = time.time() + 60
         elif desired is None or 'account_error' in state:
             state["status"] = "degraded"
-        state['active'] = runtime.active
+        state['active'] = runtime.active if runtime.active in enabled else None
         if desired in (None, runtime.active):
             switch_waiting_since = None
             state.pop('detached_interrupt_error', None)
@@ -677,6 +729,10 @@ def remove_orphan_temporaries(directory):
 
 def run_runtimes(profiles, stop, state, settings):
     while not stop.is_set():
+        observe_plans(profiles, state)
+        if not subscribed_profiles():
+            stop.wait(60)
+            continue
         runtime = Runtime(profiles, policy=settings.policy, server_config=settings.server_config)
         pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
         if started and not runtime.socket.exists() and process_start(pid) == started:
@@ -696,7 +752,8 @@ def run_runtimes(profiles, stop, state, settings):
         try:
             # 비정상 종료 뒤 새로 띄운 서버는 로그아웃 상태다. 직전 계정으로 먼저 로그인해야 두 계정이
             # 모두 기준 이상일 때도 전환 규칙이 그 계정을 유지한다.
-            runtime.start(restore_account=state.get("restore_account") or state.get('last_observed_active'))
+            previous = state.get("restore_account") or state.get('last_observed_active')
+            runtime.start(restore_account=previous if previous in subscribed_profiles() else None)
             if isinstance(runtime.restore_error, str):
                 state['restore_error'] = runtime.restore_error
             if isinstance(runtime.displaced_socket, str):
@@ -712,7 +769,7 @@ def run_runtimes(profiles, stop, state, settings):
                 state.pop('socket_recovery', None)
             state.update(runtime_pid=runtime.pid, runtime_pid_start=runtime.pid_start,
                          runtime_version=runtime.client.version)
-            if isinstance(runtime.active, str):
+            if runtime.active in subscribed_profiles():
                 # 인계했거나 복원한 계정은 첫 사용량 조회를 기다리지 않고 기록해 새 터미널이 바로 붙게 한다.
                 state.update(active=runtime.active, updated_at=time.time())
                 save(state)
@@ -769,7 +826,7 @@ def main():
             heartbeat_path.touch(mode=0o600)
             pulse.start()
             watcher.start()
-            bindings = registered_accounts(settings.homes, RUNTIME, state)
+            bindings = registered_accounts(settings.subscribed_homes, RUNTIME, state)
             profiles = {name: Profile(name, home, bindings_dir=RUNTIME, account_id=bindings.get(name))
                         for name, home in settings.homes.items()}
             run_runtimes(profiles, stop, state, settings)

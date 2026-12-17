@@ -2,6 +2,22 @@
 
 [Claude 전환기](../README.md)와 [Codex 전환기](../../../codex/account-switcher/README.md)가 함께 쓰는 코드다. 원본은 이 폴더이고, `codex/account-switcher/switchcore`는 이 폴더를 가리키는 상대 심링크다.
 
+## 구독 계정
+
+이 Mac에서 쓰는 계정은 `~/git/mac-setup/private/ai-subscriptions.json`의 `subscribed` 배열 한 곳에서 관리한다.
+
+```json
+{"subscribed": ["claude.company:auto", "claude.personal:auto", "codex.company:auto", "codex.personal:auto"]}
+```
+
+`:auto`는 이 Mac에서 확인한 고가 등급만 사용한다. 현재 회사 Codex의 `self_serve_business_prolite`, [ChatGPT Pro](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers), [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)와 Ultra를 포함한다. 청구액은 조회하지 않는다. 무료, 낮은 등급, 미확인 플랜은 제외한다. 회사와 개인에 같은 규칙을 적용한다.
+
+각 전환기는 `private/ai-plans/`에 계정별 등급 이름만 기록한다. Codex는 60초마다 로그인 정보와 더 최근의 같은 워크스페이스 한도 응답을 확인한다. Claude는 조회 주기에 등록된 로그인 정보를 확인한다. 제외한 계정은 한도를 조회하지 않는다. 구독을 바꾼 뒤에는 로그인 정보가 갱신되어야 새 등급이 반영된다.
+
+특정 계정을 빼려면 배열에서 항목을 지우고 복귀시키려면 같은 항목을 다시 넣는다. `:auto` 없이 이름만 적으면 등급과 관계없이 포함한다. Claude는 전환기에 등록한 primary가 개인, fallback이 회사다. 목록에서 빼도 로그인과 대화 기록은 남는다. 배열을 비우거나 잘못된 값을 쓰면 모든 계정을 제외한다. 설정 파일이 없으면 이전 설치와 같이 네 계정을 모두 대상으로 삼으므로 파일은 지우지 않는다.
+
+리뷰 봇은 구독 중인 Codex 계정들과 Claude의 현재 로그인 중 사용량이 가장 낮은 계정으로 시작한다. 같은 요청에서 계정당 세 번 실패하면 다른 계정으로 넘어간다.
+
 ## 바꿀 수 있는 것
 
 | 무엇 | 인터페이스 | 내장 구현(설정 이름) |

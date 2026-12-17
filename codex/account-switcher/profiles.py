@@ -12,9 +12,11 @@ import threading
 import time
 
 from base import BINARY
-from policy import DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable
+from policy import (DEFAULT_POLICY, DEFAULT_POLICY_NAME, DEFAULT_THRESHOLD, SHORTEST_POLL, UsageUnavailable,
+                    subscribed_profiles)
 from rpc import Rpc, RpcRejected
 from state import RUNTIME, load, lock_before, read_checkpoint, save, snapshot
+from switchcore import subscriptions
 from switchcore.choices import pick
 from switchcore.policy import POLICIES, SwitchPolicy
 
@@ -35,6 +37,10 @@ class Settings:
     homes: dict[str, Path]
     threshold: float
     policy: SwitchPolicy
+
+    @property
+    def subscribed_homes(self):
+        return {name: self.homes[name] for name in subscribed_profiles() if name in self.homes}
 
     @property
     def server_config(self):
@@ -107,6 +113,25 @@ def usage_account(result, read_account):
     if result.get('accountId') is not None:
         return result['accountId']
     return (read_account().get('workspaceRouting') or {}).get('chatgptAccountId')
+
+
+def observe_plan(name, home, account_id, *readings):
+    """Use local login claims until a newer quota response identifies the same workspace."""
+    plan = None
+    try:
+        saved_at = (home / 'auth.json').stat().st_mtime
+        login = credentials(home)
+    except (OSError, LoginUnreadable):
+        pass
+    else:
+        workspace = login['chatgptAccountId']
+        if login['expires'] > time.time() and account_id in (None, workspace):
+            plan = login['chatgptPlanType']
+            for reading in readings:
+                if (reading.get('account_id') == workspace and reading.get('observed_at', 0) >= saved_at
+                        and isinstance(reading.get('plan_type'), str)):
+                    saved_at, plan = reading['observed_at'], reading['plan_type']
+    subscriptions.record_plan(f'codex.{name}', plan if isinstance(plan, str) else None)
 
 
 def saved_token(home):
@@ -200,6 +225,9 @@ class Profile:
         self.unanswered = None
         self.restart_at = 0
 
+    def observe_plan(self, *readings):
+        observe_plan(self.name, self.home, self.account_id, *readings)
+
     def _connect(self, cancel=None):
         now = time.monotonic()
         if self.client is not None and self.client.closed:
@@ -268,6 +296,8 @@ class Profile:
     def tokens(self, force=False, *, cancel=None):
         generation = self.refresh_generation
         with self.token_lock(cancel):
+            if self.name not in subscribed_profiles():
+                raise UsageUnavailable(f"The {self.name} profile is not subscribed")
             value = credentials(self.home)
             if self.account_id is None:
                 self.account_id = (value['chatgptAccountId'] if self.bindings_dir is None else

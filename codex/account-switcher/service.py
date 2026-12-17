@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from policy import UsageUnavailable
+from policy import UsageUnavailable, subscribed_profiles
 from runtime import SOCKET, drain_shared_server, peer_process, prepare_home, process_start
 from base import request_usage
 from state import RUNTIME, STATE_FILE, file_identity, load, lock_before, wait_for_save
@@ -295,7 +295,8 @@ def ensure(settings):
 
 def serving(state):
     """감독이 공유 서버를 로그인한 채 돌리고 소켓의 상대가 그 서버인지."""
-    if not (state.get("active") and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain")
+    if not (state.get("active") in subscribed_profiles()
+            and state.get("upgrade_status") not in ("draining", "drain_timeout", "verifying_drain")
             and SOCKET.exists() and running(state)):
         return False
     try:

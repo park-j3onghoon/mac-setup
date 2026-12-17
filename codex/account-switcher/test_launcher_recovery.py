@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from test_profiles import use_test_subscriptions
 from unittest.mock import patch, Mock
 
 import account_launch
@@ -23,6 +24,7 @@ from test_profiles import login
 
 
 def setUpModule():
+    use_test_subscriptions()
     # launch_automatic starts the quota dialog watcher inside cmux (these tests may run in a cmux pane); a test
     # must not start a real one against the real cmux socket and ~/.codex-auto.
     global QUOTA_WATCHER
@@ -109,6 +111,49 @@ class DirectSelectionTests(unittest.TestCase):
 
     def sample(self, name, used, observed=1, **additional):
         return {'account_id': name, 'used_percent': used, 'observed_at': observed, 'windows': {}, **additional}
+
+    def test_only_subscribed_home_is_read_even_when_both_logins_match(self):
+        login(self.homes['personal'], 'company')
+        with patch('policy.subscribed', return_value={'codex.company'}), \
+                patch.object(account_launch, 'read_snapshot', return_value=self.sample('company', 99)) as read:
+            usages = account_launch.direct_usages({}, self.settings)
+
+        self.assertEqual(usages, {'company': 99})
+        self.assertEqual([call.args[1] for call in read.call_args_list], [self.homes['company']])
+
+    def test_explicit_unsubscribed_profile_is_refused_before_exec(self):
+        with patch('policy.subscribed', return_value={'codex.company'}), \
+                patch.dict(os.environ, {'CODEX_ACCOUNT': 'personal'}, clear=True), patch.object(os, 'execve') as run:
+            with self.assertRaisesRegex(UsageUnavailable, 'not subscribed'):
+                launcher.main(['login'])
+        run.assert_not_called()
+
+    def test_no_subscription_stops_automatic_launch_before_contacting_the_service(self):
+        with patch('policy.subscribed', return_value={'claude.company'}), patch.dict(os.environ, {}, clear=True), \
+                patch('service.ensure') as ensure, self.assertRaisesRegex(UsageUnavailable, 'No subscribed'):
+            launcher.main(['resume', '--last'])
+        ensure.assert_not_called()
+
+    def test_first_launch_discovers_an_eligible_login_before_starting_the_supervisor(self):
+        from switchcore import subscriptions
+        config = self.home / 'subscriptions.json'
+        config.write_text('{"subscribed":["codex.personal:auto"]}')
+        login(self.homes['personal'], 'personal', 'pro')
+        with patch.object(subscriptions, 'SETTINGS_FILE', config), patch.dict(os.environ, {}, clear=True), \
+                patch.object(account_launch, 'load', return_value={}), patch.object(account_launch, 'launch_automatic') as run:
+            launcher.main([])
+            self.assertEqual(subscriptions.subscribed(), {'codex.personal'})
+        run.assert_called_once_with([], self.settings)
+
+    def test_cached_quota_cannot_select_the_unsubscribed_fallback(self):
+        saved = {'accounts': {name: self.sample(name, used) for name, used in [('company', 96), ('personal', 0)]},
+                 'next_check_at': 1e12, 'preferred': 'personal'}
+        with patch('policy.subscribed', return_value={'codex.company'}), patch.dict(os.environ, {}, clear=True), \
+                patch('service.running', return_value=True), patch.object(account_launch, 'load', return_value=saved), \
+                patch.object(os, 'execve', side_effect=SystemExit) as run, self.assertRaises(SystemExit):
+            launcher.main(['exec', 'hello'])
+
+        self.assertEqual(run.call_args.args[2]['CODEX_HOME'], str(self.homes['company']))
 
     def test_broken_unused_profile_allows_healthy_company_only(self):
         (self.homes['personal'] / 'auth.json').write_text('{')

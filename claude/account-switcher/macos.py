@@ -371,6 +371,10 @@ class Vault:
         """Use SecItemCopyMatching with kSecUseAuthenticationUIFail; never launch a CLI."""
         return self.keychain.read(CLAUDE_SERVICE, self.username)
 
+    def read_saved_for_measurement(self, name):
+        service = self.SECURITY_SERVICE if self.security_store else self.SERVICE
+        return self.keychain.read(service, f'{self.namespace}:{name}')
+
     def read(self, name):
         return self.saved_item(self.item(name).find)
 

@@ -12,9 +12,9 @@ import time
 from base import BINARY, SWITCH_GATE, is_switching_accounts, request_usage
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
-from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, registered_accounts
+from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, observe_plan, registered_accounts
 from usage import read_snapshot
-from state import (RUNTIME, STATE_FILE, file_identity, load, lock_before, read_checkpoint, record,
+from state import (RUNTIME, STATE_FILE, changed_file, file_identity, load, lock_before, read_checkpoint, record,
                    save, usage_history, wait_for_save)
 from unix_ws import UnixWebSocket
 
@@ -43,6 +43,22 @@ CONTEXT_VARIABLES = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
 SECRET_MARKS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
 
 
+def subscribed_state(state, homes):
+    state = dict(state)
+    for field in ('accounts', 'errors', 'registration_errors'):
+        state[field] = {name: value for name, value in state.get(field, {}).items() if name in homes}
+    if 'subscribed_profiles' in state:
+        state['accounts'] = {name: value for name, value in state['accounts'].items()
+                             if name in state['subscribed_profiles']}
+    if state.get('registration_error'):
+        state['registration_error'] = '; '.join(f'{name}: {reason}' for name, reason in state['registration_errors'].items())
+    state['reauthentication_required'] = [name for name in state.get('reauthentication_required', []) if name in homes]
+    for field in ('active', 'desired'):
+        if state.get(field) not in homes:
+            state[field] = None
+    return state
+
+
 def show_status(settings=DEFAULT_SETTINGS):
     from datetime import datetime
     from base import read_record
@@ -50,19 +66,19 @@ def show_status(settings=DEFAULT_SETTINGS):
     from service import LABEL, running, service_plist, source_revision
     state = load()
     is_running = running(state)
-    if is_running:
-        state = dict(state)
-    else:
+    homes = settings.subscribed_homes
+    state = subscribed_state(state, homes)
+    if not is_running:
         state["active"] = None
         state['errors'] = {}
         try:
-            bindings, identities = profile_identities(settings.homes, state, persist=False)
+            bindings, identities = profile_identities(homes, state, persist=False)
         except (UsageUnavailable, OSError) as error:
             bindings, identities = {}, {}
-            state['errors'] = dict.fromkeys(settings.homes, type(error).__name__)
+            state['errors'] = dict.fromkeys(homes, type(error).__name__)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=2) as pool:
-            readings = {name: pool.submit(read_snapshot, BINARY, home) for name, home in settings.homes.items()
+            readings = {name: pool.submit(read_snapshot, BINARY, home) for name, home in homes.items()
                         if name not in state['errors']}
         for name, reading in readings.items():
             try:
@@ -79,7 +95,11 @@ def show_status(settings=DEFAULT_SETTINGS):
             state.setdefault("accounts", {})[name] = record(
                 state.get("accounts", {}).get(name), current,
             )
+            if current.get('plan_type'):
+                observe_plan(name, homes[name], identities[name], current)
         state["updated_at"] = time.time()
+        homes = settings.subscribed_homes
+        state = subscribed_state(state, homes)
     for name, value in state.get("accounts", {}).items():
         reset_labels = []
         for window in value.get("windows", {}).values():
@@ -162,7 +182,9 @@ def show_status(settings=DEFAULT_SETTINGS):
         print("Server no longer has these experimental methods; idle checks use thread status only: "
               + ", ".join(state['missing_methods']))
     warn_missing_shared_items(sys.stdout)
-    return int(all(name in state.get('errors', {}) for name in settings.homes))
+    if not homes:
+        print('No subscribed Codex profiles')
+    return int(all(name in state.get('errors', {}) for name in homes))
 
 
 def warn_missing_shared_items(stream, prefix=''):
@@ -289,7 +311,7 @@ def launch_automatic(arguments, settings=DEFAULT_SETTINGS):
     withheld = sorted(name for name in os.environ if any(mark in name.upper() for mark in SECRET_MARKS))
     if withheld:
         print(f"[codex] Shell commands run on the shared server without {', '.join(withheld)}. "
-              "To use them: CODEX_ACCOUNT=company codex", file=sys.stderr)
+              f"To use them: CODEX_ACCOUNT={state['active']} codex", file=sys.stderr)
     environment = dict(os.environ, CODEX_HOME=str(RUNTIME))
     # A remote terminal sends no directory unless told, and a new thread then runs in the server's own
     # directory (measured on 0.168.0, 2026-11-13). A resumed or forked thread keeps its recorded one.
@@ -313,7 +335,7 @@ def launch_session_store(arguments, settings):
     position = command_position(arguments)
     name = arguments[position]
     print(f"[codex] {name}: automatic sessions. For a saved account's sessions: "
-          f"CODEX_ACCOUNT=company codex {name}", file=sys.stderr)
+          f"CODEX_ACCOUNT={state['active']} codex {name}", file=sys.stderr)
     # 이 명령은 터미널 중계기를 거치지 않고 공유 서버에 바로 가므로(queue는 턴을 시작한다), 감독이 계정을 바꾸는
     # 동안에는 중계기처럼 여기서 기다린다. 표시의 만료와 감독 pid 확인이 기다림을 끝낸다.
     gate = SOCKET.with_name(SWITCH_GATE)
@@ -424,11 +446,11 @@ def profile_identities(homes, state, *, deadline=None, persist=True):
 
 
 def direct_usages(state, settings, *, observed_ids=None, unusable=None):
-    homes = settings.homes
+    homes = settings.subscribed_homes
     deadline = time.monotonic() + 40
     bindings, current = profile_identities(homes, state, deadline=deadline)
     usages = {}
-    for name in ('company', 'personal'):
+    for name in homes:
         if name not in current:
             if unusable is not None:
                 unusable.append(name)
@@ -447,6 +469,8 @@ def direct_usages(state, settings, *, observed_ids=None, unusable=None):
                 raise UsageUnavailable('Workspace changed during direct quota lookup')
             fresh = record(saved, sample)
             save(dict(fresh, account_id=current[name]), path)
+            if fresh.get('plan_type'):
+                observe_plan(name, homes[name], current[name], fresh)
         usages[name] = fresh['used_percent']
         if observed_ids is not None:
             observed_ids[name] = current[name]
@@ -484,9 +508,9 @@ def wait_for_fresh_usage(state):
 
 
 def register_profile(name):
-    homes = load_settings().homes
+    homes = load_settings().subscribed_homes
     if name not in homes:
-        raise UsageUnavailable('Choose company or personal for registration')
+        raise UsageUnavailable(f"The {name} profile is not subscribed")
     binding = {'profile': name, 'requested_at': time.time(),
                'account_id': credentials(homes[name])['chatgptAccountId']}
     save(binding, RUNTIME / f'profile-registration-{name}.json')
@@ -502,15 +526,25 @@ def register_profile(name):
 def launch(arguments, options, local_provider):
     """options는 arguments 가운데 '--' 앞의 옵션이고 local_provider는 그 안에 로컬 모델 옵션이 있는지다."""
     settings = load_settings()
+    homes = settings.subscribed_homes
+    if not homes:
+        # A first install may have no supervisor yet to discover an upgraded saved login.
+        previous = load().get('accounts', {})
+        bindings = changed_file(RUNTIME / 'profile-bindings.json')
+        for name, home in settings.homes.items():
+            observe_plan(name, home, bindings.get(name), previous.get(name, {}),
+                         changed_file(RUNTIME / f'direct-usage-{name}.json'))
+        homes = settings.subscribed_homes
+        if not homes:
+            raise UsageUnavailable("No subscribed Codex profiles")
     explicit = os.environ.get("CODEX_ACCOUNT", "auto")
-    if explicit not in ("auto", "company", "personal"):
-        raise UsageUnavailable("CODEX_ACCOUNT must be auto, company, or personal")
+    if explicit != "auto" and explicit not in homes:
+        raise UsageUnavailable(f"The {explicit} profile is not subscribed")
     command = command_name(arguments)
     if command in MANAGEMENT and explicit == "auto":
-        explicit = "company"
+        explicit = next(iter(homes))
         if command in CLOUD:
-            print(f"[codex] company: Codex Cloud tasks use the company workspace. "
-                  f"For personal: CODEX_ACCOUNT=personal codex {command}", file=sys.stderr)
+            print(f"[codex] Codex Cloud tasks use the {explicit} workspace.", file=sys.stderr)
     if explicit == "auto" and command in SESSION_STORE:
         return launch_session_store(arguments, settings)
     if explicit == "auto" and interactive(arguments):
@@ -533,9 +567,12 @@ def launch(arguments, options, local_provider):
         state = load()
         if state.get('upgrade_status') != 'draining' and running(state):
             # The supervisor checks again within the policy's interval, so a reading before that is current.
-            current = time.time() < state.get('next_check_at', 0) and not state.get('errors')
+            state = subscribed_state(state, homes)
+            current = (time.time() < state.get('next_check_at', 0) and not state.get('errors')
+                       and set(homes).issubset(state.get('subscribed_profiles', homes)))
             if not current:
                 state, current = wait_for_fresh_usage(state)
+                state = subscribed_state(state, homes)
             if current:
                 for name, info in state.get('accounts', {}).items():
                     if name not in state.get('errors', {}) and info.get('account_id'):
@@ -546,13 +583,17 @@ def launch(arguments, options, local_provider):
                     raise UsageUnavailable('Fresh profile usage is unavailable')
         if not usages:
             usages = direct_usages(state, settings, observed_ids=observed_ids, unusable=unusable)
-        summary = ", ".join([*(f"{name} {used:g}% used" for name, used in usages.items()),
-                             *(f"{name} needs sign-in" for name in unusable)])
+        homes = settings.subscribed_homes
+        summary = ", ".join([*(f"{name} {used:g}% used" for name, used in usages.items() if name in homes),
+                             *(f"{name} needs sign-in" for name in unusable if name in homes)])
         selected = choose(usages, policy=settings.policy, unusable=unusable)
-        if observed_ids.get(selected) != credentials(settings.homes[selected])['chatgptAccountId']:
+    home = settings.subscribed_homes.get(selected)
+    if home is None:
+        raise UsageUnavailable(f"The {selected} profile is not subscribed")
+    if explicit == "auto":
+        if observed_ids.get(selected) != credentials(home)['chatgptAccountId']:
             raise UsageUnavailable('Workspace changed after the usage check')
         print(f"[codex] {summary}; selected {selected}", file=sys.stderr)
-    home = settings.homes[selected]
     needs_login = command in SELECTED or interactive(arguments)
     if not local_provider and needs_login and not (home / "auth.json").is_file():
         raise UsageUnavailable(f"Saved {selected} login is missing")

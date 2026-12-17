@@ -69,6 +69,11 @@ class ReviewBotTest(unittest.TestCase):
         self.patch('clone_repo', lambda repo, clone: self.git_calls.append('clone'))
         self.switcher = root / 'switcher'
         self.switcher.mkdir()
+        (self.switcher / 'config.json').write_text(json.dumps({'fallback': 'account0', 'primary': 'account1'}))
+        self.subscriptions = root / 'ai-subscriptions.json'
+        setting = mock.patch.object(review_bot.subscriptions, 'SETTINGS_FILE', self.subscriptions, create=True)
+        setting.start()
+        self.addCleanup(setting.stop)
         self.patch('SWITCHER_DIR', self.switcher)
         self.codex_state = root / 'account-switcher.json'
         self.patch('CODEX_STATE', self.codex_state, create=True)
@@ -234,7 +239,94 @@ class ReviewBotTest(unittest.TestCase):
                 self.answer_switcher()
                 self.codex_usage(company, personal)
                 self.bot('review', '--repo', REPO, '7')
-                self.assertEqual(self.entry().get('account') or self.entry().get('provider'), expected)
+                entry = self.entry()
+                self.assertEqual(entry['account'] if entry['provider'] == 'codex' else entry['provider'], expected)
+
+    def test_three_failures_switch_accounts_even_when_usage_changes_between_polls(self):
+        self.codex_usage(5, 0)
+        self.subscriptions.write_text(json.dumps({'subscribed': ['codex.company', 'claude.company']}))
+        self.run_codex.side_effect = lambda *args: review_bot.ReviewRun(1, 'API Error: unsupported model', ())
+
+        self.run_bot(auto=True)
+        self.codex_usage(55, 0)
+        self.run_bot(auto=True)
+        self.run_bot(auto=True)
+        self.assertEqual(self.entry()['failuresByAccount'], {'codex.company': 3})
+        self.run_bot(auto=True)
+        self.run_bot(auto=True)
+
+        self.assertEqual([call.args[3] for call in self.run_codex.call_args_list], ['company'] * 3)
+        self.run_claude.assert_called_once()
+        self.assertEqual(self.entry()['status'], 'posted')
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_fourth_attempt_and_no_starvation_of_another_review(self):
+        self.codex_usage(5, 1)
+        self.subscriptions.write_text(json.dumps({'subscribed': ['codex.company', 'claude.company']}))
+        self.run_codex.side_effect = lambda *args: review_bot.ReviewRun(1, 'API Error: unavailable', ())
+        self.writes_draft = False
+        for _ in range(7):
+            self.run_bot()
+        self.assertEqual(self.entry()['failuresByAccount'], {'codex.company': 3, 'claude.company': 3})
+        self.assertEqual(self.run_claude.call_count, 3)
+        self.assertEqual(self.run_codex.call_count, 3)
+        self.pulls[8] = pull_request(8)
+        self.requests[8] = dict(self.requests[7])
+        self.run_codex.side_effect = self.codex
+        self.run_bot()
+        self.assertEqual(self.entry(8)['status'], 'draft')
+        self.assertEqual(self.state()['queued'], [])
+        self.assertIsNone(self.state()['quota'])
+
+    def test_disabled_account_is_skipped_on_retry_and_can_return_on_new_request(self):
+        self.codex_usage(25, 0)
+        self.run_codex.side_effect = lambda *args: review_bot.ReviewRun(1, 'API Error: unavailable', ())
+        self.run_bot()
+        self.subscriptions.write_text(json.dumps({'subscribed': ['codex.company']}))
+        self.run_codex.side_effect = self.codex
+        self.run_bot()
+        self.assertEqual(self.entry()['account'], 'company')
+        self.requests[7]['requested_at'] = REQUESTED_AGAIN_AT
+        self.subscriptions.write_text(json.dumps({'subscribed': ['codex.personal']}))
+        self.run_bot()
+        self.assertEqual(self.entry()['account'], 'personal')
+        self.assertEqual(self.entry()['attempts'], 1)
+
+    def test_no_subscription_never_runs_manual_or_auto_review(self):
+        self.subscriptions.write_text(json.dumps({'subscribed': []}))
+        self.codex_usage(0, 0)
+        self.run_bot()
+        self.assertEqual(self.bot('review', '--repo', REPO, '7'), 1)
+        self.run_codex.assert_not_called()
+        self.run_claude.assert_not_called()
+
+    def test_manual_and_automatic_attempts_share_the_same_request_budget(self):
+        self.codex_usage(12, 15)
+        self.run_codex.side_effect = lambda *args: review_bot.ReviewRun(1, 'API Error: unavailable', ())
+        self.run_bot()
+        for _ in range(3):
+            self.bot('review', '--repo', REPO, '7')
+
+        self.assertEqual([call.args[3] for call in self.run_codex.call_args_list], ['company'] * 3 + ['personal'])
+
+    def test_third_attempt_can_succeed_on_the_original_account(self):
+        self.codex_usage(12, 15)
+        self.run_codex.side_effect = [review_bot.ReviewRun(1, 'API Error: unavailable', ()),
+                                      review_bot.ReviewRun(1, 'API Error: unavailable', ())]
+        for _ in range(2):
+            self.run_bot()
+        self.assertEqual(self.entry()['failuresByAccount'], {'codex.company': 2})
+        self.run_codex.side_effect = self.codex
+        self.run_bot()
+        self.assertEqual(self.entry()['status'], 'draft')
+        self.assertEqual(self.entry()['account'], 'company')
+
+    def test_disabled_claude_login_cannot_run_after_clone_preparation(self):
+        self.subscriptions.write_text(json.dumps({'subscribed': ['claude.company']}))
+        self.patch('prepare_clone', lambda *args: self.subscriptions.write_text('{"subscribed":[]}'))
+        self.run_bot()
+        self.run_claude.assert_not_called()
+        self.assertEqual(self.entry()['status'], 'waiting')
 
     def test_known_eligible_codex_runs_when_claude_cannot_report_its_usage(self):
         self.switcher_answers = False
@@ -778,7 +870,8 @@ class ReviewBotTest(unittest.TestCase):
     def test_review_again_before_posting_waits_when_quota_runs_out(self):
         """올리기 직전에 head가 바뀌어 다시 리뷰할 때도 한도를 먼저 보고, 막히면 다시 리뷰하지 않고 다음 실행으로 미룬다."""
         self.heads_after_review = [NEW_HEAD]
-        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude'), None), (None, ('full', 'quota'))]))
+        self.answer_switcher()
+        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude', 'company'), None), (None, ('full', 'quota'))]))
 
         self.run_bot(auto=True)
 
@@ -997,7 +1090,8 @@ class ReviewBotTest(unittest.TestCase):
         for number in (8, 9):
             self.pulls[number] = pull_request(number)
             self.requests[number] = {'requester': 'alice', 'requested_at': REQUESTED_AT}
-        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude'), None), (None, ('full', 'quota'))]))
+        self.answer_switcher()
+        self.patch('check_quota', mock.Mock(side_effect=[(review_bot.Reviewer('claude', 'company'), None), (None, ('full', 'quota'))]))
         self.run_bot()
         self.run_claude.assert_called_once()
         self.assertEqual(self.state()['queued'], [f'{REPO}#8', f'{REPO}#9'])

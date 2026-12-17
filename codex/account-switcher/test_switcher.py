@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from test_profiles import use_test_subscriptions
 from unittest.mock import patch
 
 import account_launch
@@ -26,6 +27,7 @@ from usage import handle_message, read_usage
 
 
 def setUpModule():
+    use_test_subscriptions()
     # launch_automatic starts the quota dialog watcher inside cmux (these tests may run in a cmux pane); a test
     # must not start a real one against the real cmux socket and ~/.codex-auto.
     global QUOTA_WATCHER

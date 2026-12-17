@@ -10,13 +10,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from helpers import NOW, make_app
+from helpers import NOW, IsolatedSwitcher, make_app
 from macos import KeychainError, SavedCredentialError, Vault
 import measurement
 import monitoring
 import refresh
 import refresh_hook
-from service import Switcher
 from storage import SwitcherError
 from switcher import enroll, measure_and_review, run_app_command, tick_once
 from test_measurement import active_plan, event, snapshot
@@ -45,6 +44,86 @@ class BoundaryTests(unittest.TestCase):
         target = self.app.vault.read(email)
         self.app.live.write_account(target['account'])
         self.app.vault.active['claudeAiOauth'] = target['oauth']
+
+    def test_removing_a_subscription_releases_its_pin_and_reads_only_the_remaining_account(self):
+        self.state.save('preference', {'preferred': self.primary})
+        self.assertEqual(self.app.preference()['preferred'], self.primary)
+        saved = self.app.vault.read(self.primary)
+        (self.root / 'subscriptions.json').write_text(json.dumps({'subscribed': ['claude.company']}))
+        self.state.save('roster', {self.fallback: {'registered': True}})
+        with patch.object(self.app.api, 'usage', wraps=self.app.api.usage) as usage, \
+                patch.object(self.app.api, 'profile', wraps=self.app.api.profile) as profile:
+            report = self.app.tick(apply=True, now=NOW)
+        self.assertEqual(set(report['usage']), {self.fallback})
+        self.assertEqual(report['target'], self.fallback)
+        self.assertTrue(report['switched'])
+        self.assertIsNone(self.state.load('runtime')['preferred'])
+        for calls in (usage, profile):
+            self.assertEqual([c.args[0]['accessToken'] for c in calls.call_args_list], ['token-work'])
+        self.assertEqual(self.app.vault.read(self.primary), saved)
+
+    def test_disabling_all_subscriptions_pauses_reads_and_resumes_on_next_poll(self):
+        settings = self.root / 'subscriptions.json'
+        settings.write_text(json.dumps({'subscribed': []}))
+        with patch.object(self.app.live, 'read_snapshot', side_effect=AssertionError):
+            report = self.app.tick(apply=True, now=NOW)
+            self.assertIsNone(report['target'])
+            self.assertEqual(report['usage'], {})
+            self.assertEqual(self.state.load('runtime')['reason'], 'no_subscribed_accounts')
+        settings.write_text(json.dumps({'subscribed': ['claude.personal', 'claude.company']}))
+        self.assertEqual(set(self.app.tick(now=NOW + 1)['usage']), {self.primary, self.fallback})
+
+    def test_one_weekly_account_is_used_by_the_switcher_and_measurement(self):
+        (self.root / 'subscriptions.json').write_text(json.dumps({'subscribed': ['claude.company']}))
+        app = type(self.app)(dict(self.app.config, policy='earliest-reset'), self.state, self.app.live,
+                             self.app.vault, self.app.api)
+        self.assertEqual(app.tick(now=NOW)['target'], self.fallback)
+        self.assertEqual(set(measurement.observe(app)['usage']), {self.fallback})
+
+    def test_local_plans_enable_accounts_before_usage_and_use_the_live_tier_for_the_current_login(self):
+        settings = self.root / 'subscriptions.json'
+        settings.write_text(json.dumps({'subscribed': ['claude.company:auto', 'claude.personal:auto']}))
+        self.app.vault.values[self.primary]['oauth']['subscriptionType'] = 'max'
+        self.app.vault.active['claudeAiOauth'].update(subscriptionType='pro', rateLimitTier='default_claude_pro')
+        self.app.vault.values[self.fallback]['oauth'].update(subscriptionType='max', rateLimitTier='default_claude_max_20x')
+        with patch.object(self.app.api, 'usage', wraps=self.app.api.usage) as usage:
+            report = self.app.tick(apply=True, now=NOW)
+        self.assertEqual(set(report['usage']), {self.fallback})
+        self.assertEqual([call.args[0]['accessToken'] for call in usage.call_args_list], ['token-work'])
+        plans = self.root / 'ai-plans'
+        self.assertEqual(json.loads((plans / 'claude.company.json').read_text()), 'default_claude_max_20x')
+        self.assertEqual(json.loads((plans / 'claude.personal.json').read_text()), 'default_claude_pro')
+
+    def test_foreign_saved_login_and_unreadable_active_login_do_not_enable_accounts(self):
+        (self.root / 'subscriptions.json').write_text(json.dumps({'subscribed': ['claude.company:auto', 'claude.personal:auto']}))
+        self.app.vault.values[self.fallback] = self.app.vault.read(self.primary)
+        self.app.vault.values[self.fallback]['oauth']['subscriptionType'] = 'max'
+        with patch.object(self.app.vault, 'read_active_for_measurement', side_effect=KeychainError('unavailable')), \
+                patch.object(self.app.api, 'usage', side_effect=AssertionError):
+            report = self.app.tick(apply=True, now=NOW)
+        self.assertEqual(report['reason'], 'no_subscribed_accounts')
+
+    def test_plan_metadata_is_available_without_access_to_the_active_keychain_item(self):
+        settings = self.root / 'subscriptions.json'
+        settings.write_text(json.dumps({'subscribed': ['claude.company:auto', 'claude.personal:auto']}))
+        self.app.live.write_account(dict(self.app.vault.values[self.primary]['account'],
+                                         organizationRateLimitTier='default_claude_max_20x', planDisplayName='Ultra'))
+        self.app.vault.values[self.fallback]['account'].update(
+            userRateLimitTier='default_claude_pro', organizationRateLimitTier='default_claude_max_20x')
+        with patch.object(self.app.vault, 'read_active_for_measurement', side_effect=KeychainError('unavailable')):
+            self.app.observe_subscription_plans(None)
+        plans = self.root / 'ai-plans'
+        self.assertEqual(json.loads((plans / 'claude.personal.json').read_text()), 'default_claude_max_20x')
+        self.assertEqual(json.loads((plans / 'claude.company.json').read_text()), 'default_claude_pro')
+
+    def test_removing_the_candidate_during_its_usage_read_prevents_the_swap(self):
+        self.app.api.before_usage = lambda: (self.root / 'subscriptions.json').write_text(
+            json.dumps({'subscribed': ['claude.personal']}))
+        report = self.app.tick(apply=True, now=NOW)
+        self.assertFalse(report['switched'])
+        self.assertIsNone(report['target'])
+        self.assertEqual(report['reason'], 'subscription_removed')
+        self.assertEqual(self.app.vault.active_writes, 0)
 
     def test_native_login_emits_one_restart_even_after_a_dry_run(self):
         """외부 로그인을 먼저 읽은 것이 사전 확인인 경우에도 다음 적용에서 신호를 한 번 남긴다."""
@@ -121,7 +200,7 @@ class BoundaryTests(unittest.TestCase):
         with patch.object(self.app.vault, 'write_active', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.app.restore_enrollment(previous, foreign)
-        fresh = Switcher(self.app.config, self.state, self.app.live, self.app.vault, self.app.api)
+        fresh = IsolatedSwitcher(self.app.config, self.state, self.app.live, self.app.vault, self.app.api)
         self.app.api.percent['token-personal'] = 10
         def accepts_current(executable, home, accounts, prior):
             self.assertIn(self.app.live.read()[1]['emailAddress'], accounts)

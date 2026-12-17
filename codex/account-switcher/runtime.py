@@ -20,7 +20,7 @@ import time
 from base import (SWITCH_GATE, SWITCH_HOLD_SECONDS, missing_responses_auth, needs_account_check,
                   peer_process, process_start, remote_terminals)
 from filelimit import raise_file_limit
-from policy import DEFAULT_POLICY, UsageUnavailable, to_usage, utilization
+from policy import DEFAULT_POLICY, UsageUnavailable, subscribed_profiles, to_usage, utilization
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
 from rpc import REQUEST_TIMEOUT, Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
@@ -985,7 +985,8 @@ class Runtime:
         now = time.time()
         recent = reading is not None and 0 <= now - reading['observed_at'] <= RECENT_READING_SECONDS
         used = reading['used_percent'] if recent else profile.usage()['used_percent']
-        initial_capacity = self.active is None and self.initial_threshold_account == name and used < 100
+        initial_capacity = (self.initial_threshold_account == name and used < 100
+                            and self.active not in subscribed_profiles())
         if not initial_capacity and not self.policy.available(to_usage(used, now), now):
             raise UsageUnavailable('Target account no longer has available quota')
         tokens = profile.tokens()
@@ -1034,7 +1035,7 @@ class Runtime:
                     raise
                 self.active = None
                 self.must_observe_account = True
-                if old is not None:
+                if old in subscribed_profiles():
                     try:
                         self.observe_account()
                         if self.active == name:

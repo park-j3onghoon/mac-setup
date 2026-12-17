@@ -30,6 +30,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,6 +39,9 @@ from typing import Callable
 
 import review_sources
 from review_connectors import codex_connector_args
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'account-switcher'))
+from switchcore import subscriptions
 
 HOME = Path.home()
 CLAUDE = HOME / '.local/bin/claude'
@@ -57,7 +61,8 @@ LABEL = 'local.review-bot'
 PLIST = HOME / 'Library/LaunchAgents' / f'{LABEL}.plist'
 # 사람은 리뷰 요청을 몇 시간 안에 보므로 10분 지연은 짧고, 요청 직후 이어지는 push는 한 번에 리뷰한다.
 INTERVAL_SECONDS = 600
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 3
+MAX_OTHER_ATTEMPTS = 2
 MAX_CONCURRENT_REVIEWS = 2
 STATE_LOCK = threading.Lock()
 QUOTA_LOCK = threading.Lock()
@@ -130,6 +135,7 @@ class Status(str, enum.Enum):
     POSTED = 'posted'
     CLOSED = 'closed'
     FAILED = 'failed'
+    WAITING = 'waiting'
     SKIPPED = 'skipped'
 
 
@@ -156,7 +162,21 @@ class ReviewRun:
 @dataclass(frozen=True)
 class Reviewer:
     provider: str
-    account: str | None = None
+    account: str
+
+    @property
+    def key(self):
+        return f'{self.provider}.{self.account}'
+
+    def still_available(self):
+        if self.provider == 'codex':
+            return self.key in subscriptions.subscribed()
+        active = read_json(SWITCHER_DIR / 'runtime.json').get('active')
+        return subscriptions.claude_accounts(read_json(SWITCHER_DIR / 'config.json')).get(active) == self.key
+
+
+class ReviewerChanged(Exception):
+    pass
 
 
 class ReviewRejected(Exception):
@@ -199,7 +219,7 @@ def main(argv=None):
         elif args.command == 'run':
             poll(args, state_dir)
         elif args.command == 'review':
-            review_now(args.repo, args.number, state_dir)
+            return review_now(args.repo, args.number, state_dir)
         else:
             install(args, state_dir)
     return 0
@@ -280,6 +300,15 @@ def poll(args, state_dir):
     save_state(state_dir, state)
 
 
+def retry_request(request, entry):
+    failures = entry.get('failuresByAccount', {})
+    previous = entry.get('lastReviewer')
+    if not failures and entry['attempts'] and entry['note'].startswith('API 오류:') and entry.get('account'):
+        previous = Reviewer(entry['provider'], entry['account']).key
+        failures = {previous: entry['attempts']}
+    return {**request, 'failuresByAccount': failures, 'previousReviewer': previous}
+
+
 def handle(request, args, state, state_dir, login):
     """같은 요청은 한 번만 리뷰하고, 그 요청에 새 커밋만 오면 head만 갱신한다."""
     key = request['key']
@@ -299,7 +328,13 @@ def handle(request, args, state, state_dir, login):
                     entry['postingPolicy'] = policy.value
         if entry['status'] == Status.DRAFT and entry['mode'] == Mode.AUTO:
             return ReviewJob(request, partial(resume_delivery, request, entry), needs_quota=False)
-        if entry['status'] == Status.FAILED and entry['attempts'] < MAX_ATTEMPTS:
+        if entry['status'] in (Status.WAITING, Status.FAILED):
+            request = retry_request(request, entry)
+            failures = request['failuresByAccount']
+            if entry['status'] == Status.FAILED and not failures and entry['attempts'] >= MAX_OTHER_ATTEMPTS:
+                return None
+            if failures and all(failures.get(name, 0) >= MAX_ATTEMPTS for name in subscriptions.subscribed()):
+                return None
             since = last_review_commit(request['repo'], request['number'], login)
             return ReviewJob(request, partial(review, request, policy, entry['attempts'] + 1, since))
         return None
@@ -348,8 +383,13 @@ def review_requests(jobs, discover, state, state_dir):
             while pending and len(active) < MAX_CONCURRENT_REVIEWS:
                 job = pending.popleft()
                 if job.needs_quota:
-                    reviewer = select_reviewer(state, state_dir)
+                    reviewer = select_reviewer(state, state_dir, job.request)
                     if reviewer is None:
+                        if job.request.get('failuresByAccount'):
+                            with STATE_LOCK:
+                                state['queued'].remove(job.request['key'])
+                                state['activeRequests'].pop(job.request['key'], None)
+                            continue
                         for task in active:
                             task.result()
                         return
@@ -357,6 +397,8 @@ def review_requests(jobs, discover, state, state_dir):
                 else:
                     task = pool.submit(job.run, state, state_dir)
                 active.add(task)
+            if not active:
+                break
             done, active = wait(active, timeout=max(0, next_poll - time.monotonic()), return_when=FIRST_COMPLETED)
             for task in done:
                 task.result()
@@ -365,10 +407,12 @@ def review_requests(jobs, discover, state, state_dir):
                 next_poll = time.monotonic() + INTERVAL_SECONDS
 
 
-def select_reviewer(state, state_dir):
+def select_reviewer(state, state_dir, request):
     with QUOTA_LOCK:
-        reviewer, blocked = check_quota()
+        reviewer, blocked = check_quota(request)
         with STATE_LOCK:
+            if blocked and request.get('failuresByAccount'):
+                return None
             if blocked:
                 hold(state, state_dir, *blocked)
             else:
@@ -377,20 +421,32 @@ def select_reviewer(state, state_dir):
         return reviewer
 
 
-def check_quota(*, manual=False):
-    used, claude_known, detail = claude_quota(refresh=not manual)
-    readings = [(Reviewer('claude'), used)]
+def check_quota(request, *, manual=False):
+    failures = request.get('failuresByAccount', {})
+    enabled = {name for name in subscriptions.subscribed() if failures.get(name, 0) < MAX_ATTEMPTS}
+    readings, details = [], []
+    claude_known = True
+    roles = subscriptions.claude_roles(read_json(SWITCHER_DIR / 'config.json'))
+    accounts = {email: name for email, name in roles.items() if name in enabled}
+    if accounts:
+        active, used, claude_known, detail = claude_quota(accounts, refresh=not manual)
+        details.append(detail)
+        if active in accounts:
+            readings.append((Reviewer('claude', accounts[active].split('.')[1]), used))
     codex = read_json(CODEX_STATE)
     for account in CODEX_ACCOUNTS:
-        readings.append((Reviewer('codex', account), codex_used(codex, account)))
+        reviewer = Reviewer('codex', account)
+        if reviewer.key in enabled:
+            percent = codex_used(codex, account)
+            readings.append((reviewer, percent))
+            details.append(f'Codex {account} ' + (f'{percent:g}%' if percent is not None else '미확인'))
     limit = 100 if manual else QUOTA_LIMIT
     available = [(reviewer, percent) for reviewer, percent in readings if percent is not None and percent < limit]
     if available:
-        return min(available, key=lambda row: row[1])[0], None
-    details = [detail] + [f'Codex {reviewer.account} ' + (f'{percent:g}%' if percent is not None else '미확인')
-                          for reviewer, percent in readings[1:]]
-    known = claude_known and all(percent is not None for _, percent in readings[1:])
-    return None, ('full' if known else 'unknown', ', '.join(details))
+        previous = request.get('previousReviewer')
+        return min(available, key=lambda row: (row[0].key != previous, row[1]))[0], None
+    known = bool(readings) and claude_known and all(percent is not None for _, percent in readings)
+    return None, ('full' if known else 'unknown', ', '.join(details) or '사용 가능한 구독 계정이 없습니다.')
 
 
 def codex_used(state, account):
@@ -403,28 +459,29 @@ def codex_used(state, account):
     return None
 
 
-def claude_quota(*, refresh):
+def claude_quota(accounts, *, refresh):
     """Claude CLI가 사용하는 현재 로그인과 전환기가 방금 읽은 한도를 확인한다."""
     if read_json(SWITCHER_DIR / 'halt.json'):
-        return None, False, 'Claude 전환기가 멈춤'
+        return None, None, False, 'Claude 전환기가 멈춤'
     requested_at = now().timestamp()
     runtime = read_json(SWITCHER_DIR / 'runtime.json')
     if refresh and not sampled_since(runtime, requested_at - READING_FRESH_SECONDS):
         try:
             write_json(SWITCHER_DIR / 'usage_request.json', {'requested_at': requested_at})
         except OSError as error:
-            return None, False, f'Claude 사용량 읽기 요청 실패({error})'
+            return None, None, False, f'Claude 사용량 읽기 요청 실패({error})'
         runtime = wait_for_reading(requested_at)
         if runtime is None:
-            return None, False, f'Claude 전환기가 {READING_TIMEOUT_SECONDS}초 안에 답하지 않음'
+            return None, None, False, f'Claude 전환기가 {READING_TIMEOUT_SECONDS}초 안에 답하지 않음'
     active = runtime.get('active')
     max_age = READING_FRESH_SECONDS if refresh else SWITCHER_FRESH_SECONDS
-    readings = {name: claude_used(reading, requested_at, max_age) for name, reading in (runtime.get('usage') or {}).items()}
+    readings = {name: claude_used(reading, requested_at, max_age)
+                for name, reading in (runtime.get('usage') or {}).items() if name in accounts}
     used = readings.get(active)
     if active in runtime.get('errors', {}) or active in runtime.get('reauthentication_required', []):
         used = None
-    known = used is not None and len(readings) >= 2 and all(value is not None for value in readings.values())
-    return used, known, 'Claude 사용 계정 ' + (f'{used:g}%' if used is not None else '미확인')
+    known = used is not None and all(readings.get(name) is not None for name in accounts)
+    return active, used, known, 'Claude 사용 계정 ' + (f'{used:g}%' if used is not None else '미확인')
 
 
 def wait_for_reading(requested_at):
@@ -542,9 +599,19 @@ def review_now(repo, number, state_dir):
     key, pull = f'{repo}#{number}', view_pull_review_request(repo, number)
     request = {'key': key, 'repo': repo, 'number': number, 'title': pull['title'], 'url': pull['url'],
                'head': pull['headRefOid'], 'request': pull['request'], 'requester': pull['requester']}
-    # 손수 요청한 초안은 전환기를 기다리거나 자동 리뷰용 예비 한도 때문에 보류하지 않는다.
-    reviewer, _ = check_quota(manual=True)
-    review(request, Mode.DRAFT, 1, last_review_commit(repo, number, login), state, state_dir, reviewer or Reviewer('claude'))
+    entry = state['prs'].get(key)
+    attempt = 1
+    if entry and same_request(entry, request) and entry['status'] in (Status.FAILED, Status.WAITING):
+        request = retry_request(request, entry)
+        attempt += entry['attempts']
+    reviewer, blocked = check_quota(request, manual=True)
+    if reviewer is None and subscriptions.claude_accounts(read_json(SWITCHER_DIR / 'config.json')):
+        reviewer, blocked = check_quota(request)
+    if reviewer is None:
+        print(blocked[1])
+        return 1
+    review(request, Mode.DRAFT, attempt, last_review_commit(repo, number, login), state, state_dir, reviewer)
+    return 0
 
 
 def install(args, state_dir):
@@ -604,6 +671,8 @@ def draft_review(request, policy, attempt, since, state, state_dir, reviewer):
         result, denied = failure(f'클론 준비 실패: {failure_detail(error)}'), ()
     else:
         try:
+            if not reviewer.still_available():
+                raise ReviewerChanged()
             if reviewer.provider == 'codex':
                 run = run_codex(request, since, run_dir, reviewer.account, servers)
                 session = run.session
@@ -619,8 +688,19 @@ def draft_review(request, policy, attempt, since, state, state_dir, reviewer):
                 finally:
                     end_codex_session(review_worktree(repo, number), session, state_dir)
             result, denied = judge(run, run_dir, head, require_evidence=bool(servers)), run.denied
+        except ReviewerChanged:
+            result = {**failure('리뷰 계정이 바뀌어 다음 조회 때 다시 배정합니다.'), 'status': Status.WAITING.value}
+            denied = ()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result, denied = failure(f'{reviewer.provider} 리뷰 실패: {failure_detail(error)[:300]}'), ()
+        if result['status'] == Status.FAILED:
+            failures = Counter(request.get('failuresByAccount', {}))
+            failures[reviewer.key] += 1
+            result.update(failuresByAccount=dict(failures), lastReviewer=reviewer.key)
+    if result['status'] == Status.WAITING:
+        attempt -= 1
+        result.update(failuresByAccount=request.get('failuresByAccount', {}),
+                      lastReviewer=request.get('previousReviewer'))
     entry = record(request, policy, since=since, runDir=str(run_dir), session=session, attempts=attempt,
                    provider=reviewer.provider, account=reviewer.account, privateSources=bool(servers), **result)
     log(state_dir, f'{key} {head[:8]} {entry["status"]} {entry["note"]} · 거부 {len(denied)}개 · {run_dir}')
@@ -714,7 +794,7 @@ def deliver(request, entry, state, state_dir):
     """자동 게시할 초안을 올린다. 올리기 직전에 head가 바뀌었으면 새 head로 한 번 다시 리뷰한다(ai-review 3단계 5번)."""
     entry = post(request, entry)
     if is_moved(entry):
-        reviewer = select_reviewer(state, state_dir)
+        reviewer = select_reviewer(state, state_dir, request)
         if reviewer is None:
             return {**entry, 'note': '올리기 직전에 새 커밋이 왔고 한도 때문에 다시 리뷰를 다음 실행으로 미룸'}
         moved = {**request, 'head': entry['head'], 'title': entry['title']}

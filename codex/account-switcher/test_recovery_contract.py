@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from pathlib import Path
 from unittest.mock import Mock, patch
 

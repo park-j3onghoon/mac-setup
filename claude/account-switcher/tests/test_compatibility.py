@@ -10,9 +10,8 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 from compatibility import CONTRACT, MARKERS, check
-from helpers import make_app
+from helpers import IsolatedSwitcher, make_app
 from macos import KeychainError, NativeKeychain
-from service import Switcher
 from storage import SwitcherError
 from switcher import halts_keychain_work, tick_once
 
@@ -146,7 +145,7 @@ class CompatibilityReuseTests(unittest.TestCase):
 
     def test_failed_check_runs_again_only_after_the_binary_or_login_changes(self):
         """같은 실행 파일과 로그인에서 실패한 호환성 검사는 다시 Claude CLI를 띄우지 않고, 로그인이 바뀌면 다시 검사한다."""
-        app = Switcher(*self.parts)
+        app = IsolatedSwitcher(*self.parts)
         failure = SwitcherError('Installed Claude CLI cannot read the configured subscription login')
         with patch('service.check_compatibility', side_effect=failure) as check:
             for _ in range(3):
@@ -165,8 +164,8 @@ class CompatibilityReuseTests(unittest.TestCase):
             Mock(stdout='2.1.333 (Claude Code)\n'),
             Mock(stdout=json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'email': 'personal@example.com'}))])
         with patch('compatibility.subprocess.run', runner):
-            Switcher(*self.parts).check_version()
-            restarted = Switcher(*self.parts)
+            IsolatedSwitcher(*self.parts).check_version()
+            restarted = IsolatedSwitcher(*self.parts)
             restarted.check_version()
 
         self.assertEqual((runner.call_count, restarted.compatibility['version']), (2, '2.1.333'))
@@ -181,7 +180,7 @@ class FailedCheckPollTests(unittest.TestCase):
         app = make_app(tmp.name)
         binary = Path(tmp.name) / 'claude'
         binary.write_bytes(b'\0'.join(MARKERS))
-        self.app = Switcher(dict(app.config, claude_executable=str(binary)), app.state, app.live, app.vault, app.api)
+        self.app = IsolatedSwitcher(dict(app.config, claude_executable=str(binary)), app.state, app.live, app.vault, app.api)
         self.app.writer_daemon = True
         for name in ('switcher.system_awake', 'service.system_awake'):
             awake = patch(name, return_value=True)

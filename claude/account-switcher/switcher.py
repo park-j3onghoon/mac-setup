@@ -769,13 +769,13 @@ def hook_state_dir():
 def metadata_refusal(app, report):
     """Why service installation stops: each account's error, and when to retry if only rate limits remain."""
     limits = app.state.load('api_backoff')
-    errors = {email: report['errors'].get(email, 'no_usage_reading') for email in app.accounts
+    errors = {email: report['errors'].get(email, 'no_usage_reading') for email in app.subscribed_accounts
               if email in report['errors'] or email not in report['usage']}
-    message = ('Both account metadata checks must succeed before service installation: '
+    message = ('Subscribed account metadata checks must succeed before service installation: '
                + ', '.join(f'{email}={error}' for email, error in errors.items()))
     deadlines = [limits.get(email, {}).get(report['error_stages'].get(email, 'usage'), 0)
                  for email in errors if errors[email] == 'http_429']
-    if len(deadlines) == len(errors) and min(deadlines) > time.time():
+    if deadlines and len(deadlines) == len(errors) and min(deadlines) > time.time():
         message += f"; retry service-install after {time.strftime('%H:%M:%S', time.localtime(max(deadlines)))}"
     return message
 
@@ -786,9 +786,10 @@ def install_service(app):
         raise SwitcherError(f'The Stop hooks and the zsh launcher read {hook_state_dir()}; install the service '
                             'from that state directory or set ACCOUNT_SWITCHER_STATE_DIR for them first')
     roster = app.state.load('roster')
-    if not all(roster.get(e, {}).get('registered') for e in app.accounts):
-        raise SwitcherError('Enroll both accounts before installing the background service')
-    app.check_version()
+    if not all(roster.get(e, {}).get('registered') for e in app.subscribed_accounts):
+        raise SwitcherError('Enroll the subscribed accounts before installing the background service')
+    if app.subscribed_accounts:
+        app.check_version()
     report = app.tick(apply=False)
     if set(report['errors'].values()) == {'inactive_token_needs_refresh'}:
         with app.writer_operation():
@@ -803,7 +804,7 @@ def install_service(app):
                     raise SwitcherError('Inactive account registration changed during installation')
                 app.refresh_inactive(email, saved, time.time())
         report = app.tick(apply=False)
-    if report['errors'] or set(report['usage']) != set(app.accounts):
+    if report['errors'] or set(report['usage']) != set(app.subscribed_accounts):
         raise SwitcherError(metadata_refusal(app, report))
     directory = Path.home() / 'Library/LaunchAgents'
     directory.mkdir(parents=True, exist_ok=True)
@@ -1034,18 +1035,23 @@ def doctor(app):
     """Exit 0 when everything is verified, 1 when something is broken and EX_TEMPFAIL (75) when only
     the profile server could not answer now (429, network, a saved token that expired meanwhile)."""
     from service import refresh_generation
-    app.check_version()
-    blob, account = app.live.read()
+    accounts = app.subscribed_accounts
+    active_email, live_verified = None, None
     unverified = {}
-    try:
-        if app.account_key(account['emailAddress']) not in app.accounts:
-            raise SwitcherError('Active account is outside the roster')
-        live_verified = owner_verified(app, {'oauth': blob['claudeAiOauth'], 'account': account},
-                                       account['emailAddress'], unverified)
-    except (SwitcherError, KeychainError, ValueError):
-        live_verified = False
+    if accounts:
+        app.check_version()
+        blob, account = app.live.read()
+        active_email = app.account_key(account['emailAddress'])
+        if active_email not in app.accounts:
+            live_verified = False
+        elif active_email in accounts:
+            try:
+                live_verified = owner_verified(app, {'oauth': blob['claudeAiOauth'], 'account': account},
+                                              active_email, unverified)
+            except (SwitcherError, KeychainError, ValueError):
+                live_verified = False
     registered = {}
-    for email in app.accounts:
+    for email in accounts:
         try:
             bundle = app.vault.read(email)
             if (not isinstance(bundle, dict) or not isinstance(bundle.get('oauth'), dict)
@@ -1062,10 +1068,12 @@ def doctor(app):
     interpreters = {path: interpreter_status(path) for path in service_interpreters(app, arguments)}
     state_dir = {'service': arguments[arguments.index('--state-dir') + 1] if '--state-dir' in arguments else None,
                  'hooks': str(hook_state_dir())}
-    print(json.dumps({'version': app.compatibility['version'], 'keychain_no_ui': 'ok',
-                      'active': account['emailAddress'], 'active_verified': live_verified, 'registered': registered,
+    print(json.dumps({'version': getattr(app, 'compatibility', {}).get('version'), 'keychain_no_ui': 'ok' if accounts else None,
+                      'active': active_email, 'active_verified': live_verified, 'registered': registered,
                       'unverified': unverified, 'interpreters': interpreters, 'state_dir': state_dir}, indent=2))
-    checks = [live_verified, *registered.values()]
+    checks = list(registered.values())
+    if active_email in accounts or live_verified is False:
+        checks.append(live_verified)
     if (False in checks or set(interpreters.values()) - {'ok'}
             or state_dir['service'] not in (None, state_dir['hooks'])):
         return 1

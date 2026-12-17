@@ -338,13 +338,18 @@ def observe(app):
     except (SwitcherError, ValueError, OSError):
         threshold = None
     with app.writer_operation():
+        accounts = app.subscribed_accounts
+        if not accounts:
+            return {'observed_at': started, 'active': None, 'switched': False, 'usage': {}, 'errors': {},
+                    'identity_changed': False, 'retry_after_seconds': 0, 'source': 'measurement_only',
+                    'switch_threshold': threshold}
         login = ConfigLogin(app.live.config)
         account = login.account
         email = app.account_key(account.get('emailAddress'))
         if email not in app.accounts:
             raise SwitcherError('Current login is outside the measurement roster')
         try:
-            blob = app.vault.read_active_for_measurement()
+            blob = app.vault.read_active_for_measurement() if email in accounts else None
         except KeychainError:
             blob = None
         if login.changed():
@@ -354,7 +359,7 @@ def observe(app):
         settle_until = app.state.load('runtime').get('settle_until', 0)
         # While halted, nothing reads a saved login: in /usr/bin/security items that read can show a prompt.
         halted = bool(app.state.halt())
-        for candidate in app.accounts:
+        for candidate in accounts:
             try:
                 if halted and not (candidate == email and active):
                     errors[candidate] = 'writer_halted'
@@ -392,7 +397,7 @@ def observe(app):
         changed = login.changed()
     return {'observed_at': started, 'active': email, 'switched': False,
             'usage': readings, 'errors': errors, 'identity_changed': changed,
-            'retry_after_seconds': min(retry.values()) if len(retry) == len(app.accounts) else 0,
+            'retry_after_seconds': min(retry.values()) if len(retry) == len(accounts) else 0,
             'source': 'measurement_only', 'switch_threshold': threshold}
 
 

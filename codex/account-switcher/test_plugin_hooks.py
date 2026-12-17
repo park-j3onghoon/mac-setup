@@ -4,6 +4,7 @@ from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from unittest.mock import Mock, patch
 
 import idle

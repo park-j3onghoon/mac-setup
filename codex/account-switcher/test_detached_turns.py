@@ -6,6 +6,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 import tempfile
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from unittest.mock import Mock, patch
 
 from policy import DEFAULT_POLICY, UsageUnavailable

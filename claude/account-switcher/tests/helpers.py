@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 import copy
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from macos import ITEM_NOT_FOUND
 from service import Switcher
@@ -62,6 +62,12 @@ class MemoryVault:
 
     def read_active(self):
         return copy.deepcopy(self.active)
+
+    def read_active_for_measurement(self):
+        return self.read_active()
+
+    def read_saved_for_measurement(self, name):
+        return self.read(name)
 
     def write_active(self, value):
         self.active = copy.deepcopy(value)
@@ -144,7 +150,18 @@ class FakeConnection:
         self.sock, self.closed = None, True
 
 
-class TestSwitcher(Switcher):
+class IsolatedSwitcher(Switcher):
+    def observe_subscription_plans(self, snapshot):
+        with patch('switchcore.subscriptions.SETTINGS_FILE', self.state.root.parent / 'subscriptions.json'):
+            return super().observe_subscription_plans(snapshot)
+
+    @property
+    def subscribed_accounts(self):
+        with patch('switchcore.subscriptions.SETTINGS_FILE', self.state.root.parent / 'subscriptions.json'):
+            return super().subscribed_accounts
+
+
+class TestSwitcher(IsolatedSwitcher):
     def check_version(self, *, recovery_email=None):
         pass
 

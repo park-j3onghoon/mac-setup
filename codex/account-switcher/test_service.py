@@ -6,6 +6,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from unittest.mock import Mock, patch
 
 import service

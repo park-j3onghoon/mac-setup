@@ -12,6 +12,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from test_profiles import use_test_subscriptions as setUpModule
 from unittest.mock import Mock, patch
 
 import profiles

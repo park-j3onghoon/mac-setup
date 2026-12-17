@@ -19,10 +19,21 @@ from runtime import Runtime
 from switchcore.policy import PriorityPolicy
 
 
-def login(home, workspace):
+def use_test_subscriptions():
+    folder = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(folder.cleanup)
+    setting = patch('switchcore.subscriptions.SETTINGS_FILE', Path(folder.name) / 'subscriptions.json')
+    setting.start()
+    unittest.addModuleCleanup(setting.stop)
+
+
+setUpModule = use_test_subscriptions
+
+
+def login(home, workspace, plan='fixture'):
     home.mkdir(exist_ok=True)
     claims = {'exp': 1e12, 'https://api.openai.com/auth': {
-        'chatgpt_account_id': workspace, 'chatgpt_plan_type': 'fixture'}}
+        'chatgpt_account_id': workspace, 'chatgpt_plan_type': plan}}
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
     (home / 'auth.json').write_text(json.dumps({'tokens': {'access_token': f'x.{payload}.x'}}))
 
@@ -108,6 +119,35 @@ class SettingsTest(unittest.TestCase):
 
 
 class ProfileTest(unittest.TestCase):
+    def test_plan_discovery_reads_saved_claims_for_a_disabled_profile_and_prefers_newer_verified_quota(self):
+        from switchcore import subscriptions
+        import profiles
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            login(home, 'saved-workspace')
+            os.utime(home / 'auth.json', (100, 100))
+            with patch('policy.subscribed', return_value=set()), patch.object(profiles, 'Rpc') as rpc, \
+                    patch.object(subscriptions, 'record_plan') as record:
+                profiles.observe_plan('personal', home, 'saved-workspace')
+                profiles.observe_plan('personal', home, 'saved-workspace',
+                                      {'plan_type': 'pro', 'account_id': 'saved-workspace', 'observed_at': 101})
+                profiles.observe_plan('personal', home, 'saved-workspace',
+                                      {'plan_type': 'plus', 'account_id': 'old-workspace', 'observed_at': 200})
+                with patch('profiles.time.time', return_value=2e12):
+                    profiles.observe_plan('personal', home, 'saved-workspace')
+            self.assertEqual([c.args for c in record.call_args_list],
+                             [('codex.personal', 'fixture'), ('codex.personal', 'pro'),
+                              ('codex.personal', 'fixture'), ('codex.personal', None)])
+            rpc.assert_not_called()
+
+    def test_refresh_for_an_unsubscribed_profile_does_not_read_the_saved_login(self):
+        profile = Profile('personal', Path('/unused'), bindings_dir=Path('/unused'), account_id='fixture')
+        server = Runtime({'personal': profile})
+        with patch('policy.subscribed', return_value={'codex.company'}), patch('profiles.credentials') as read, \
+                self.assertRaisesRegex(UsageUnavailable, 'not subscribed'):
+            server.refresh({'previousAccountId': 'fixture'})
+        read.assert_not_called()
+
     def test_wrong_shaped_login_only_disables_that_profile(self):
         """null 또는 다른 형태의 로그인도 보조 계정 오류로 격리한다."""
         with tempfile.TemporaryDirectory() as temporary:
