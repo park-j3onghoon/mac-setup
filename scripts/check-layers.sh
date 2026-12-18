@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # 층위 규칙 검사: 하위 모듈(SKILL.md 가 아닌 .md)이 스킬을 호출하거나 소비자 목록을 갖지 않는지,
-# 상위 스킬이 다른 스킬을 단계로 실행하지 않는지, 스킬 디렉토리 안 모듈을 다른 스킬이 가리키지 않는지 본다.
+# 스킬 사이의 순환과 다른 스킬 디렉토리에 둔 하위 모듈 참조를 찾는다.
 # 위반이 있으면 exit 1. lib/ 밖 최상위 모듈은 NOTICE로만 알린다.
-exec python3 - "$@" <<'PY'
+exec python3 - "$0" "$@" <<'PY'
 import re, sys
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-HOME = Path.home()
-SKILL_ROOTS = [HOME/"git/mac-setup/claude/skills", HOME/"git/mac-setup/private/claude/skills"]
-LIB_ROOTS   = [HOME/"git/mac-setup/claude/lib", HOME/"git/mac-setup/private/claude/lib"]
+REPO = Path(sys.argv[1]).resolve().parents[1]
+SKILL_ROOTS = [REPO/"claude/skills", REPO/"private/claude/skills"]
+LIB_ROOTS   = [REPO/"claude/lib", REPO/"private/claude/lib"]
 
 def frontmatter_name(p):
     try:
@@ -29,39 +30,35 @@ for root in SKILL_ROOTS:
 if not skills:
     print("no skills found"); sys.exit(1)
 
-# 코드 스팬·펜스를 지운 산문만 본다 (경로 인용은 위반이 아니다)
 FENCE = re.compile(r"```.*?```", re.S)
-SPAN  = re.compile(r"`[^`]*`")
 def unfence(text):
     # 펜스를 같은 줄 수의 빈 줄로 바꿔 보고되는 줄 번호가 원문과 맞게 한다
     return FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
-def prose(text):
-    return SPAN.sub(" ", unfence(text))
-
 names = "|".join(sorted(map(re.escape, skills), key=len, reverse=True))
 # 슬래시+스킬명. 뒤에 / 나 글자가 오면 경로의 일부이므로 제외한다.
 CALL = re.compile(r"(?<![\w/])/(?:%s)(?![\w/.-])" % names)
-RUN  = re.compile(r"(실행한다|호출한다|스킬을 실행|을 실행하고|를 실행하고)")
+ENTRY = re.compile(r"~/\.claude/skills/([\w-]+)/SKILL\.md(?![A-Za-z0-9_/-]|\.\w)")
+# 실행을 지시하는 포인터와 사용자에게 명령을 권하는 인계를 구분한다.
+STEP = r"`?\s*(?:스킬|명령)?\s*[을를]?\s*(?:Read|읽[고어]|따른다|(?:실행|호출|수행)(?:한다|하고|해|하라))"
+RUN_ENTRY = re.compile(ENTRY.pattern + STEP)
+RUN_COMMAND = re.compile(r"(?<![\w/])`?/(%s)" % names + STEP)
 
 violations = []
+call_sites = {}
 
 def scan(path, is_skill, self_name=None):
     text = path.read_text(encoding="utf-8")
-    body = prose(text)
-    hits = [(i + 1, ln) for i, ln in enumerate(body.split("\n")) if CALL.search(ln)]
-    if is_skill:
-        for no, ln in hits:
-            called = {m.group(0) for m in CALL.finditer(ln)} - {"/" + self_name}
-            if called and RUN.search(ln):
-                violations.append(("상위 스킬이 다른 스킬을 단계로 실행", path, no, ln.strip()))
-    else:
-        for no, ln in hits:
-            violations.append(("하위 모듈이 스킬을 호출/언급", path, no, ln.strip()))
-        # 코드 스팬 안의 /스킬명도 본다. 경로 인용은 CALL의 앞뒤 조건이 이미 거른다.
-        for no, ln in enumerate(unfence(text).split("\n"), 1):
-            if any(CALL.search(s) for s in SPAN.findall(ln)):
-                violations.append(("하위 모듈이 코드 스팬 안에서 스킬을 언급", path, no, ln.strip()))
+    for no, line in enumerate(unfence(text).splitlines(), 1):
+        if is_skill:
+            for target in RUN_ENTRY.findall(line) + RUN_COMMAND.findall(line):
+                call_sites[self_name, target] = path, no
+            continue
+        if path.name != "README.md" and ENTRY.search(line):
+            violations.append(("하위 모듈이 스킬 진입 파일을 가리킴", path, no, line.strip()))
+        if CALL.search(line):
+            violations.append(("하위 모듈이 스킬을 호출/언급", path, no, line.strip()))
+    if not is_skill:
         first = text.split("\n", 1)[0]
         if first.startswith("#"):
             paren = re.search(r"[(（]([^)）]*)[)）]", first)
@@ -77,6 +74,16 @@ for root in SKILL_ROOTS:
 for root in LIB_ROOTS:
     for f in root.rglob("*.md"):
         scan(f, False)
+
+calls = TopologicalSorter()
+for caller, target in call_sites:
+    calls.add(target, caller)
+try:
+    calls.prepare()
+except CycleError as error:
+    cycle = error.args[1]
+    path, no = call_sites[cycle[0], cycle[1]]
+    violations.append(("스킬 호출 순환", path, no, " → ".join(cycle)))
 
 # 배치: 스킬 디렉토리 안의 모듈은 그 스킬만 읽는다. 다른 스킬이나 lib가 가리키면 lib/로 옮길 대상이다.
 MODULE_PTR = re.compile(r"~/\.claude/skills/([\w-]+)/([\w./-]+\.md)")
