@@ -222,9 +222,11 @@ USER_STOP = '[Request interrupted by user'
 LOCAL_COMMAND_PREFIXES = ('<command-name>', '<local-command-')
 # Dimmed hints Claude Code 2.1.331 puts in an empty prompt after an API error (`Tlo`); read-screen
 # returns them as plain text (2026-11-24: 「❯ Resend your message to try again」 after
-# connection_failed, the hint for every error in INTERRUPTIONS).
-PROMPT_HINTS = ('Resend your message to try again', 'Once fixed, resend your message',
-                'Run /rewind to go back')
+# connection_failed, the hint for every error in INTERRUPTIONS). 2.1.352 changed two of them (2026-12-18: 「❯ Send a
+# message to try again」 after ENOTFOUND on screen, 「Once fixed, send a message」 in its strings in place of the
+# 2.1.351 one), and sessions still on earlier versions keep the old ones. Compared casefolded by is_prompt_hint().
+PROMPT_HINTS = ('resend your message to try again', 'once fixed, resend your message', 'run /rewind to go back',
+                'send a message to try again', 'once fixed, send a message')
 RULE_MIN_DASHES = 10
 # What a terminal sends for the Backspace key; Claude Code 2.1.333 reads each such byte as one backspace.
 BACKSPACE = '\x7f'
@@ -307,6 +309,11 @@ def is_rule(line):
     return text.startswith('─') and text.endswith('─') and text.count('─') >= RULE_MIN_DASHES
 
 
+def is_prompt_hint(text):
+    """True when the input box text is one of PROMPT_HINTS, whatever its case."""
+    return text.casefold() in PROMPT_HINTS
+
+
 def input_ready(screen):
     """True when Claude's input box (❯ between two rules) is empty or shows only a hint."""
     lines = screen.splitlines()
@@ -315,7 +322,7 @@ def input_ready(screen):
         return False
     i = prompts[-1]
     typed = lines[i].strip().removeprefix('❯').strip()
-    if typed and typed not in PROMPT_HINTS or not 0 < i < len(lines) - 1:
+    if typed and not is_prompt_hint(typed) or not 0 < i < len(lines) - 1:
         return False
     if not (is_rule(lines[i - 1]) and is_rule(lines[i + 1])):
         return False
@@ -341,7 +348,7 @@ def input_text(screen):
         end = next((j for j in range(i + 1, len(lines)) if is_rule(lines[j])), None)
         if end is not None:
             text = ''.join(line.strip() for line in lines[i:end]).removeprefix('❯').strip()
-            return '' if text in PROMPT_HINTS else text
+            return '' if is_prompt_hint(text) else text
     return None
 
 

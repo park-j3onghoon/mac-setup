@@ -751,6 +751,14 @@ class InputReadyTests(unittest.TestCase):
         self.assertTrue(input_ready(screen('❯\u00a0Resend your message to try again')))
         self.assertFalse(input_ready(screen('❯\u00a0Resend your message')))
 
+    def test_the_hint_of_2_1_352_is_not_a_draft_either(self):
+        """12-18: 2.1.352는 ENOTFOUND 뒤 빈 입력창에 「Send a message to try again」을 흐리게 띄운다. 이것도 초안이 아니고, 대소문자가 달라도 같다."""
+        for hint in ('Send a message to try again', 'Once fixed, send a message', 'send a message to try again'):
+            with self.subTest(hint=hint):
+                self.assertTrue(input_ready(screen(f'❯\u00a0{hint}')))
+                self.assertEqual(refresh.input_text(screen(f'❯\u00a0{hint}')), '')
+        self.assertFalse(input_ready(screen('❯\u00a0Send a message')))
+
     def test_a_sentence_is_pasted_and_submitted_in_one_rpc_without_a_timed_input_gap(self):
         """이어하기 지시 같은 문장은 문자 입력과 Enter 사이 대기 없이 한 번의 cmux 요청으로 제출한다. 프롬프트 훅이 바로 통과시키면 그 판정도 기다리지 않는다."""
         state = self.state()
