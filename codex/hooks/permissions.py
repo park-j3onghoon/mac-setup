@@ -13,7 +13,6 @@ import sys
 HOME_DIR = Path.home()
 # [context, namespace] pairs whose secret names may be listed without asking; the private file keeps
 # cluster and service names out of this public repo, and without it the hook asks as usual.
-SECRET_NAME_SCOPES = HOME_DIR / "git/mac-setup/private/codex/hooks/secret-name-scopes.json"
 READ_COMMANDS = {"cat", "head", "tail", "sed", "tee", "cp", "mv", "awk", "grep", "rg", "less", "more"}
 PATH_KEYS = {"path", "file_path", "file", "filename", "paths", "files"}
 OPERATOR_CHARS = ";&|()<>\n`"
@@ -209,44 +208,6 @@ def denied_rule(tool, arguments, cwd, rules):
     return None
 
 
-def secret_name_scopes():
-    try:
-        return json.loads(SECRET_NAME_SCOPES.read_text())
-    except (OSError, ValueError):
-        return []
-
-
-def dev_secret_names(command):
-    if any(character in command for character in ("$", "`", "\n", "\r")):
-        return False
-    tokens = shell_tokens(command)
-    if tokens[:2] != ["tsh", "kubectl"]:
-        return False
-    flags, positional = {}, []
-    aliases = {"--context": "context", "--namespace": "namespace", "-n": "namespace", "--output": "output", "-o": "output"}
-    index = 2
-    while index < len(tokens):
-        token = tokens[index]
-        option, separator, value = token.partition("=")
-        if option in aliases:
-            if not separator:
-                index += 1
-                if index >= len(tokens):
-                    return False
-                value = tokens[index]
-            key = aliases[option]
-            if key in flags:
-                return False
-            flags[key] = value
-        elif token.startswith("-") or token in {";", "&&", "||", "|", "&", "(", ")", "<", ">", ">>", "&>"}:
-            return False
-        else:
-            positional.append(token)
-        index += 1
-    scope = {"context": flags.get("context"), "namespace": flags.get("namespace"), "output": "name"}
-    return positional == ["get", "secrets"] and flags == scope and [scope["context"], scope["namespace"]] in secret_name_scopes()
-
-
 def decision(payload):
     tool = payload.get("tool_name", "")
     arguments = payload.get("tool_input", {})
@@ -266,8 +227,6 @@ def decision(payload):
     if key and key[0] == "slack" and event == "PreToolUse":
         from slack_approval import decision as slack_decision
         return slack_decision(payload, key[1])
-    if event == "PermissionRequest" and tool == "Bash" and dev_secret_names(arguments.get("command", "")):
-        return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "allow"}}}
     return None
 
 
