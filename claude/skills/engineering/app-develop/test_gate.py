@@ -199,6 +199,107 @@ with Path({str(tracker)!r}).open("a") as log:
         self.cli("finish", self.plan)
         self.git("push", "origin", "main")
 
+    def commit_task(self, plan, content, path="order"):
+        self.cli("start", plan, path)
+        (self.repo / path).write_text(content)
+        self.git("add", path)
+        heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
+        title = f"[기능] 주문을 {content}로 바꾼다"
+        with plan.with_name("review-log.md").open("a") as log:
+            log.write(f"\n{heading}\n- 커밋 제목: {title}\n- 합의한 변경: 주문을 {content}로 바꿨다.\n")
+        self.git("commit", "-qm", title)
+        return self.git("rev-parse", "HEAD")
+
+    def append(self, plan, text):
+        with plan.with_name("review-log.md").open("a") as log:
+            log.write(text)
+
+    def close(self, plan, head, device="해당 없음"):
+        self.append(plan, f"\n## 최종 판정\n- 대상 커밋: {head}\n- 리뷰: 통과\n- 비교 근거: 계정별 주문 대조\n"
+                    f"- 실기기: {device}\n- 전체 검토: 주문과 결제 화면의 호출자를 대조했다.\n"
+                    "- 시스템 검증: 조회 실패를 표시했다.\n- 데이터 검증: 계정 전환 뒤 이전 계정 주문이 없었다.\n"
+                    "- 리팩터링 판정: 유지 주문 판단이 한 곳이다.\n")
+
+    def approve(self, plan):
+        self.append(plan, f"\n## 추가 전송 승인\n- 전송 범위: {self.base}..{self.git('rev-parse', 'HEAD')}\n"
+                    "- 사용자 승인 근거: 개인 저장소 push 사전 승인\n- 검토 근거: 두 계획의 커밋을 대조했다.\n")
+
+    def hand_over(self, plan, child, commit):
+        self.append(plan, f"\n## 이어받음\n- 이어받은 계획: {child}\n- 이어받은 커밋: {commit}\n"
+                    "- 이어받은 근거: 하위 계획이 수량 표시로 좁혀 실기기까지 마감했다.\n")
+
+    def taken_over(self, parent_device="필요", child_device="필요", handed=True):
+        """부모가 커밋한 뒤 작업 기준을 고치고, 하위 계획이 이어서 커밋하고 마감한 이력."""
+        self.separate()
+        parent = self.plan
+        parent.write_text(parent.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: " + parent_device))
+        child = self.root / "child/plan.md"
+        child.parent.mkdir()
+        child.write_text(self.plan.read_text().replace("실기기 확인: " + parent_device, "실기기 확인: " + child_device))
+        self.commit_task(parent, "first")
+        last = self.commit_task(parent, "parent")
+        parent.write_text(parent.read_text().replace("마지막 주문의 금액", "마지막 주문의 수량"))
+        tip = self.commit_task(child, "child")
+        self.close(child, tip, "통과" if child_device == "필요" else "해당 없음")
+        self.approve(child)
+        if handed:
+            self.hand_over(parent, child, last)
+        return parent, child, last
+
+    def test_a_plan_taken_over_by_a_finished_child_is_closed(self):
+        parent, _, last = self.taken_over()
+        self.assertIn(last[:12], self.cli("finish", parent))
+        self.git("push", "origin", "main")
+
+    def test_handover_checks_the_childs_last_commit_like_push(self):
+        parent, child, last = self.taken_over()
+        later = self.root / "later/plan.md"
+        later.parent.mkdir()
+        later.write_text(child.read_text())
+        self.commit_task(later, "later")
+        self.assertIn(last[:12], self.cli("finish", parent))
+        self.assertIn("같은 파일", self.cli("finish", child, ok=False))
+
+    def test_without_a_handover_a_changed_plan_still_blocks_as_before(self):
+        parent, _, _ = self.taken_over(handed=False)
+        self.cli("finish", parent, ok=False)
+        self.assertIn("커밋 후 작업 기준이 바뀌었습니다", self.git("push", "origin", "main", ok=False))
+
+    def test_handover_keeps_the_record_of_every_parent_commit(self):
+        parent, _, _ = self.taken_over()
+        review = parent.with_name("review-log.md")
+        review.write_text(review.read_text().replace("주문을 first로 바꿨다.", "주문을 first로 바꾸고 고쳤다."))
+        self.assertIn("커밋 점검 당시의 근거", self.git("push", "origin", "main", ok=False))
+
+    def test_handover_must_name_the_parents_last_commit(self):
+        parent, _, last = self.taken_over()
+        review = parent.with_name("review-log.md")
+        review.write_text(review.read_text().replace(f"이어받은 커밋: {last}", f"이어받은 커밋: {last[:12]}"))
+        self.assertIn("이어받은 커밋", self.cli("finish", parent, ok=False))
+
+    def test_handover_child_must_continue_from_the_parents_last_commit(self):
+        self.separate()
+        parent = self.plan
+        child = self.root / "child/plan.md"
+        child.parent.mkdir()
+        child.write_text(parent.read_text())
+        self.commit_task(parent, "first")
+        tip = self.commit_task(child, "child", path="other")
+        self.close(child, tip)
+        last = self.commit_task(parent, "second")
+        self.hand_over(parent, child, last)
+        self.assertIn("뒤에 있어야", self.cli("finish", parent, ok=False))
+
+    def test_handover_needs_the_child_to_finish(self):
+        parent, child, _ = self.taken_over()
+        review = child.with_name("review-log.md")
+        review.write_text(review.read_text().replace("- 리뷰: 통과", "- 리뷰: 재리뷰 중"))
+        self.assertIn("리뷰", self.cli("finish", parent, ok=False))
+
+    def test_handover_cannot_drop_a_required_device_check(self):
+        parent, _, _ = self.taken_over(child_device="해당 없음")
+        self.assertIn("실기기", self.cli("finish", parent, ok=False))
+
     def test_upgrade_keeps_old_commit_proofs_but_not_unchecked_registrations(self):
         self.cli("start", self.plan, "order", "other")
         self.source.write_text("existing")

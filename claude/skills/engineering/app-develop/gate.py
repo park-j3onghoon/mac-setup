@@ -20,6 +20,7 @@ CHECK = Path("tools/check-change.py")
 HOOKS = ("pre-commit", "pre-push")
 BRIEF = ("작업 종류", "실기기 확인", "목적", "현재 상황", "기대 동작", "예외와 유지 조건", "검증 방법", "완료 범위", "결정 대기")
 REVIEW = ("대상 커밋", "리뷰", "비교 근거", "실기기")
+HANDOVER = ("이어받은 계획", "이어받은 커밋", "이어받은 근거")
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
@@ -395,7 +396,7 @@ def verified_change(commit: str) -> tuple[str, dict]:
     return parent, task
 
 
-def latest_commit(plan: Path) -> str:
+def latest_commit(plan: Path, *, recheck: bool = True) -> str:
     initial = project()["initial"]
     current = git("rev-parse", "HEAD")
     later = set()
@@ -404,9 +405,9 @@ def latest_commit(plan: Path) -> str:
         parent, task = verified_change(current)
         if task["plan"] == str(plan):
             tip = tip or current
-            if not later:
+            if not later or not recheck:
                 return tip
-            if later.intersection(changed_files(parent, current)):
+            if later.intersection(changed_files(parent, current)) and not handover(plan):
                 raise ValueError("이후 다른 작업이 같은 파일을 바꿨습니다. 다시 검증하고 리뷰하세요.")
         elif not tip:
             later.update(changed_files(parent, current))
@@ -416,8 +417,36 @@ def latest_commit(plan: Path) -> str:
     return tip
 
 
+def handover(plan: Path) -> dict[str, str] | None:
+    report = plan.with_name("review-log.md")
+    if not report.is_file() or not re.search(r"^## 이어받음[ \t]*$", report.read_text(), re.M):
+        return None
+    return section(report, "이어받음", HANDOVER)
+
+
+def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) -> None:
+    # 하위 계획이 이 계획의 마지막 커밋을 이어받아 마감했으면 이 계획의 작업 기준과 최종 판정 대신 하위 마감을 대조한다.
+    child = Path(taken["이어받은 계획"])
+    if task["plan"] != str(plan) or taken["이어받은 커밋"] != head:
+        raise ValueError("이어받은 커밋에 이 계획의 마지막 커밋 전체 해시를 적으세요. " + head)
+    if not child.is_absolute() or child.name != "plan.md" or child.parent.parent != plan.parent:
+        raise ValueError("이어받은 계획에 이 계획 폴더 바로 아래 하위 폴더의 plan.md 절대경로를 적으세요.")
+    check_record(task)
+    # push처럼 하위 계획의 마지막 커밋으로 마감을 대조한다. 그 뒤 다른 작업이 같은 파일을 바꾼 것은 하위 계획의 finish가 알린다.
+    tip = latest_commit(child, recheck=False)
+    if subprocess.run(["git", "merge-base", "--is-ancestor", head, tip]).returncode:
+        raise ValueError("이어받은 계획의 마지막 커밋이 이 계획의 마지막 커밋 뒤에 있어야 합니다.")
+    finish(child, tip)
+    if section(plan, "작업 기준", ("실기기 확인",))["실기기 확인"] == "필요" and brief(child)["실기기 확인"] != "필요":
+        raise ValueError("이 계획은 실기기 확인이 필요하므로 이어받은 계획도 실기기 확인을 마쳐야 합니다.")
+
+
 def finish(plan: Path, head: str) -> None:
     _, task = verified_change(head)
+    taken = handover(plan)
+    if taken:
+        finish_taken_over(plan, head, task, taken)
+        return
     fields = brief(plan)
     if task["plan"] != str(plan) or task["criteria"] != digest(json.dumps(fields)):
         raise ValueError("이 커밋에서 검증한 작업과 기준을 확인하세요.")
@@ -457,11 +486,12 @@ def check_push(remote: str, url: str) -> None:
             plan = Path(task["plan"])
             check_record(task)
             tips.setdefault(plan, current)
-            fields = brief(plan)
-            if digest(json.dumps(fields)) != task["criteria"]:
-                raise ValueError("커밋 후 작업 기준이 바뀌었습니다. " + current[:12])
-            if fields["완료 범위"] != "push":
-                needs_approval = True
+            if not handover(plan):
+                fields = brief(plan)
+                if digest(json.dumps(fields)) != task["criteria"]:
+                    raise ValueError("커밋 후 작업 기준이 바뀌었습니다. " + current[:12])
+                if fields["완료 범위"] != "push":
+                    needs_approval = True
             current = parent
         if not tips:
             raise ValueError("이번 작업의 검증된 커밋이 없습니다.")
