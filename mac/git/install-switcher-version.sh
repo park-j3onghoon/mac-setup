@@ -12,7 +12,7 @@ if [ ! -x "$HOOK" ]; then
   exit 1
 fi
 
-for event in pre-commit pre-merge-commit post-commit; do
+for event in pre-commit pre-merge-commit post-commit post-merge; do
   git -C "$REPO_DIR" config --local --replace-all "hook.switcher-version-$event.event" "$event"
   git -C "$REPO_DIR" config --local --replace-all "hook.switcher-version-$event.command" "$HOOK $event"
 done

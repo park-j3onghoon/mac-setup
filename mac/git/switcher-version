@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Makes every commit that changes code the account switcher services run raise SWITCHER_VERSION.
+"""Makes every commit that changes code the account switcher services run raise SWITCHER_VERSION, and
+restarts the services once that code lands in the main tree they run from.
 install-switcher-version.sh registers it as git hooks for this repository only.
   pre-commit, pre-merge-commit
                refuse service code that differs from a parent unless SWITCHER_VERSION goes above
                that parent's and the top CHANGELOG entry is the new version
   post-commit  warns about a commit that broke that rule without the check (git revert, git
-               cherry-pick, --no-verify)
+               cherry-pick, --no-verify), then restarts the services whose code it changed
+  post-merge   restarts the services whose code a merge or pull changed
 When and by how much the version goes up: claude/account-switcher/switchcore/CHANGELOG.md.
 """
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -16,6 +20,11 @@ SWITCHER_DIRS = ('claude/account-switcher/', 'codex/account-switcher/')
 CODE_SUFFIXES = ('.py', '.sh', '.rb')
 VERSION_FILE = 'claude/account-switcher/switchcore/version.py'
 CHANGELOG = 'claude/account-switcher/switchcore/CHANGELOG.md'
+# The launchd services that run this code and the folders each runs from. Every commit of service code raises
+# switchcore/version.py, which both run, so any such commit restarts both. Until 12-18 a person restarted them after a
+# merge, and Codex 1.5.5 ran the old code after its commit.
+SERVICES = {'local.claude-account-switcher': ('claude/account-switcher/',),
+            'local.codex-account-switcher': ('codex/account-switcher/', 'claude/account-switcher/switchcore/')}
 FIX = (f'Raise SWITCHER_VERSION in {VERSION_FILE} by the rules in {CHANGELOG}#올리는-때와-번호\n'
        'and add "### <version> (<date>)" at the top of its 기록 section')
 
@@ -99,12 +108,47 @@ def post_commit():
     if problems:
         report(paths, problems, f'git revert, git cherry-pick and --no-verify skip the pre-commit check.\n'
                                 f'{FIX} in a new commit.')
+    if parents and changed_code(parents[0], 'HEAD'):
+        restart()
     return 0
 
 
-HOOKS = {'pre-commit': pre_commit, 'pre-merge-commit': pre_commit, 'post-commit': post_commit}
+def post_merge():
+    if changed_code('ORIG_HEAD', 'HEAD'):
+        restart()
+    return 0
+
+
+def restart():
+    """Restart each installed service when this is the main tree the services run from: a commit in another worktree
+    changes none of their files. A service with uncommitted code of its own is left alone, so it does not start
+    half-written code."""
+    top = Path(git('rev-parse', '--show-toplevel').stdout.strip())
+    if top != Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).parent:
+        return
+    domain = f'gui/{os.getuid()}'
+    for label, folders in SERVICES.items():
+        if subprocess.run(['launchctl', 'print', f'{domain}/{label}'], capture_output=True).returncode:
+            continue
+        status = git('status', '--porcelain', '--', *folders).stdout.splitlines()
+        uncommitted = [line[3:] for line in status if is_service_code(line[3:])]
+        if uncommitted:
+            print('\n'.join([f'switcher-version: not restarting {label}: its folders hold uncommitted code:',
+                             *(f'  {path}' for path in uncommitted),
+                             f'Commit or drop it, then run: launchctl kickstart -k "gui/$(id -u)/{label}"']),
+                  file=sys.stderr)
+            continue
+        done = subprocess.run(['launchctl', 'kickstart', '-k', f'{domain}/{label}'], capture_output=True, text=True)
+        print(f'switcher-version: restarted {label}' if done.returncode == 0 else
+              f'switcher-version: restarting {label} failed ({done.returncode}): {done.stderr.strip()}',
+              file=sys.stderr)
+
+
+HOOKS = {'pre-commit': pre_commit, 'pre-merge-commit': pre_commit, 'post-commit': post_commit,
+         'post-merge': post_merge}
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2 or sys.argv[1] not in HOOKS:
-        sys.exit('usage: switcher-version pre-commit | pre-merge-commit | post-commit')
+    # git passes post-merge one more argument: whether the merge was a squash.
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in HOOKS:
+        sys.exit('usage: switcher-version pre-commit | pre-merge-commit | post-commit | post-merge')
     sys.exit(HOOKS[sys.argv[1]]())

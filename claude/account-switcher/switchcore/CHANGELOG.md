@@ -17,7 +17,7 @@
 1. 실행 코드를 바꾸는 커밋에서 `version.py`의 `SWITCHER_VERSION`을 올리고 「기록」 맨 위에 그 버전의 항목을 더한다. `tests/test_version.py`가 둘이 같은지 본다.
 2. [테스트](README.md#테스트)를 돌리고 커밋한다.
 3. 그 커밋을 `~/git/mac-setup`의 main에 합친다. 두 서비스는 이 체크아웃의 파일을 직접 실행한다.
-4. 두 서비스를 [설정을 바꾼 뒤](README.md#설정을-바꾼-뒤)의 `launchctl kickstart -k` 두 줄로 다시 띄운다. 이미 설치된 Claude 서비스는 `service-install`을 다시 실행해도 다시 뜨지 않는다.
+4. 같은 git 훅이 메인 트리에서 실행 코드를 바꾼 커밋이나 merge, pull이 끝나면 설치된 두 서비스를 `launchctl kickstart -k`로 다시 띄우고 `switcher-version: restarted <label>`을 알린다. worktree의 커밋은 서비스가 읽는 파일을 바꾸지 않아 띄우지 않는다. 한 서비스 폴더에 커밋하지 않은 실행 코드가 있으면 반쯤 쓴 코드를 띄우지 않도록 그 서비스는 건너뛰고 다시 띄울 명령을 알린다. 그때는 정리한 뒤 [설정을 바꾼 뒤](README.md#설정을-바꾼-뒤)의 두 줄로 직접 띄운다. 이미 설치된 Claude 서비스는 `service-install`을 다시 실행해도 다시 뜨지 않는다.
 5. 도는 버전을 각 전환기 README가 적은 상태 명령으로 확인한다.
 
 ## 기록

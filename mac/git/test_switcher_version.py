@@ -10,6 +10,14 @@ VERSION_FILE = 'claude/account-switcher/switchcore/version.py'
 CHANGELOG = 'claude/account-switcher/switchcore/CHANGELOG.md'
 SERVICE_CODE = ('claude/account-switcher/switcher.py', 'claude/account-switcher/prompt_hook.sh',
                 'claude/account-switcher/switchcore/policy.py', 'codex/account-switcher/supervisor.py')
+CLAUDE_LABEL, CODEX_LABEL = 'local.claude-account-switcher', 'local.codex-account-switcher'
+# A launchctl that records its calls and knows only the labels in LAUNCHCTL_INSTALLED, so no test restarts a real service.
+FAKE_LAUNCHCTL = '''#!/bin/sh
+echo "$*" >> "$LAUNCHCTL_LOG"
+[ "$1" != print ] && exit 0
+case " $LAUNCHCTL_INSTALLED " in *" ${2##*/} "*) exit 0;; esac
+exit 113
+'''
 
 
 class SwitcherVersionHookTests(unittest.TestCase):
@@ -18,11 +26,19 @@ class SwitcherVersionHookTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.repo = Path(temporary.name)
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                         GIT_AUTHOR_NAME='alice', GIT_AUTHOR_EMAIL='alice@example.com',
                         GIT_COMMITTER_NAME='alice', GIT_COMMITTER_EMAIL='alice@example.com')
+        fake = Path(temporary.name) / 'bin'
+        fake.mkdir()
+        (fake / 'launchctl').write_text(FAKE_LAUNCHCTL)
+        (fake / 'launchctl').chmod(0o755)
+        self.launchctl_log = Path(temporary.name) / 'launchctl.log'
+        self.env.update(PATH=f"{fake}:{self.env['PATH']}", LAUNCHCTL_LOG=str(self.launchctl_log),
+                        LAUNCHCTL_INSTALLED=f'{CLAUDE_LABEL} {CODEX_LABEL}')
+        self.repo = Path(temporary.name) / 'repo'
+        self.repo.mkdir()
         self.git('init', '-q', '-b', 'main')
         (self.repo / 'mac/git').mkdir(parents=True)
         for name in ('switcher-version', 'install-switcher-version.sh'):
@@ -60,6 +76,12 @@ class SwitcherVersionHookTests(unittest.TestCase):
     def head(self):
         return self.git('rev-parse', 'HEAD').stdout.strip()
 
+    def restarted(self):
+        """The labels the hooks restarted since the last look."""
+        calls = self.launchctl_log.read_text().splitlines() if self.launchctl_log.exists() else []
+        self.launchctl_log.unlink(missing_ok=True)
+        return sorted(call.rsplit('/', 1)[-1] for call in calls if call.startswith('kickstart -k '))
+
     def test_installing_twice_leaves_one_hook_per_event_in_this_repo_only(self):
         """설치를 다시 돌려도 이 repo의 config에 훅 설정이 한 벌만 남는다."""
         self.install()
@@ -70,6 +92,8 @@ class SwitcherVersionHookTests(unittest.TestCase):
         self.assertEqual(sorted(hooks), [
             f'hook.switcher-version-post-commit.command {hook} post-commit',
             'hook.switcher-version-post-commit.event post-commit',
+            f'hook.switcher-version-post-merge.command {hook} post-merge',
+            'hook.switcher-version-post-merge.event post-merge',
             f'hook.switcher-version-pre-commit.command {hook} pre-commit',
             'hook.switcher-version-pre-commit.event pre-commit',
             f'hook.switcher-version-pre-merge-commit.command {hook} pre-merge-commit',
@@ -90,7 +114,7 @@ class SwitcherVersionHookTests(unittest.TestCase):
         (self.repo / 'mac/git/switcher-version').unlink()
         missing = subprocess.run(installer, env=self.env, capture_output=True, text=True)
 
-        self.assertEqual(commands.count(f'{self.repo.resolve()}/mac/git/switcher-version '), 3, commands)
+        self.assertEqual(commands.count(f'{self.repo.resolve()}/mac/git/switcher-version '), 4, commands)
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('mac/git/switcher-version', missing.stderr)
 
@@ -226,7 +250,7 @@ class SwitcherVersionHookTests(unittest.TestCase):
         result = self.git('commit', '--no-edit', check=False)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('switcher-version', result.stderr)
+        self.assertNotIn('SWITCHER_VERSION', result.stderr)
 
     def test_warns_after_a_revert_lowers_the_version(self):
         """git revert는 pre-commit을 거치지 않아 버전을 1.0.1에서 1.0.0으로 낮춘 커밋이 남는다. 어긴
@@ -239,6 +263,63 @@ class SwitcherVersionHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('SWITCHER_VERSION 1.0.0 does not go above 1.0.1 of HEAD^1', result.stderr)
         self.assertIn('in a new commit', result.stderr)
+
+
+    def test_restarts_both_services_after_a_commit_of_service_code_in_the_main_tree(self):
+        """12-18: 메인 트리에 커밋된 실행 코드는 서비스가 다시 떠야 돈다. 실행 코드 커밋은 두 서비스가 함께 쓰는
+        switchcore/version.py를 올리므로 어느 쪽 코드든 둘 다 띄우고, README나 테스트만 바꾼 커밋은 띄우지 않는다."""
+        version = iter(range(1, 10))
+        both = [CLAUDE_LABEL, CODEX_LABEL]
+        for paths, labels in ((['claude/account-switcher/switcher.py'], both),
+                              (['codex/account-switcher/supervisor.py'], both),
+                              (['claude/account-switcher/README.md', 'codex/account-switcher/test_runtime.py'], [])):
+            with self.subTest(paths=paths):
+                if labels:
+                    self.write_version(f'1.0.{next(version)}')
+
+                result = self.commit(*paths)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.restarted(), labels)
+                for label in labels:
+                    self.assertIn(f'switcher-version: restarted {label}', result.stderr)
+
+    def test_restarts_after_a_merge_brings_service_code_into_the_main_tree(self):
+        """워크트리 브랜치의 커밋은 서비스가 읽는 메인 트리 파일을 바꾸지 않아 띄우지 않고, 그 커밋을 main에 합친
+        merge(ff 포함)가 끝나면 띄운다."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        worktree = Path(temporary.name) / 'wt'
+        self.git('worktree', 'add', '-q', '-b', 'fix', worktree)
+        (worktree / VERSION_FILE).write_text("SWITCHER_VERSION = '1.0.1'\n")
+        (worktree / CHANGELOG).write_text('# 기록\n\n### 1.0.1 (2026-12-18)\n\n- 고친 것.\n')
+        (worktree / 'codex/account-switcher/supervisor.py').write_text('fixed\n')
+        subprocess.run(['git', 'commit', '-qam', 'fix'], cwd=worktree, env=self.env, check=True)
+        in_worktree = self.restarted()
+
+        result = self.git('merge', '--ff-only', 'fix')
+
+        self.assertEqual((in_worktree, self.restarted()), ([], [CLAUDE_LABEL, CODEX_LABEL]))
+        self.assertIn(f'switcher-version: restarted {CODEX_LABEL}', result.stderr)
+
+    def test_skips_a_service_with_uncommitted_code_or_not_installed(self):
+        """그 서비스 폴더에 커밋하지 않은 실행 코드가 있으면 반쯤 쓴 코드를 띄우지 않도록 건너뛰고 다시 띄울 명령을
+        알린다. launchctl에 없는 서비스도 건너뛴다."""
+        self.write('codex/account-switcher/supervisor.py', 'half written\n')
+        self.env['LAUNCHCTL_INSTALLED'] = CODEX_LABEL
+        self.write_version('1.0.1')
+        self.git('add', VERSION_FILE, CHANGELOG)
+        self.write('claude/account-switcher/switchcore/policy.py', 'changed\n')
+        self.git('add', 'claude/account-switcher/switchcore/policy.py')
+
+        result = self.git('commit', '-m', 'shared', check=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.restarted(), [])
+        self.assertIn(f'switcher-version: not restarting {CODEX_LABEL}', result.stderr)
+        self.assertIn('codex/account-switcher/supervisor.py', result.stderr)
+        self.assertIn(f'launchctl kickstart -k "gui/$(id -u)/{CODEX_LABEL}"', result.stderr)
+        self.assertNotIn(CLAUDE_LABEL, result.stderr)
 
 
 if __name__ == '__main__':
