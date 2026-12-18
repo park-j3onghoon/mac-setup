@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve()
 STATE = Path(".git/app-develop")
@@ -25,6 +26,9 @@ EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩�
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
 QUALITY = ("전체 검토", "시스템 검증", "데이터 검증", "리팩터링 판정")
+CHANGED = "경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요."
+# Bash는 고친 파일을 알 수 없어 도구 실행 시작보다 이 초만큼 앞선 때부터 바뀐 등록 계획을 본다.
+RECENT = 5
 HELP = ("app-develop의 작업 기준과 변경 경로를 확인하세요. 저장소 루트에서 "
         "python3 -I -B ~/.claude/skills/app-develop/gate.py start <plan.md> <변경 파일...>로 등록하세요.")
 
@@ -570,6 +574,42 @@ def check_stop(cwd: Path, session: str, retry: bool) -> None:
         print("{}")
 
 
+def edited_files(tool: str, args) -> list[str] | None:
+    """편집 도구가 고친 파일. 고친 파일을 입력으로 알 수 없는 도구는 None."""
+    if tool == "apply_patch":
+        patch = args if isinstance(args, str) else (args.get("command") or args.get("input") or args.get("patch") or "")
+        return re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", patch, re.M)
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return [args.get("file_path") or args.get("notebook_path")]
+    return None
+
+
+def warn_changed_plans(cwd: Path, data: dict) -> None:
+    # 계획은 Bash(plan_edit.py)로도 고치므로 편집 직후 status와 같은 대조로 경고만 하고 막지 않는다.
+    files = edited_files(data["tool_name"], data["tool_input"])
+    if files is None:
+        since = time.time() - data.get("duration_ms", 0) / 1000 - RECENT
+        edited = lambda plan: plan.is_file() and plan.stat().st_mtime >= since
+    else:
+        names = {(cwd / name).resolve() for name in files}
+        edited = lambda plan: plan in names
+    changed = []
+    for root in (cwd, *cwd.parents, *(path.parent for path in cwd.glob("*/.git"))):
+        if not (root / STATE / "project.json").is_file():
+            continue
+        os.chdir(root)
+        try:
+            plans = {task["plan"] for task in tasks() if edited(Path(task["plan"]))}
+            config = settings() if plans else {}
+            if config.get("separate_changes"):
+                changed += [plan for plan in changed_after_commit(config) if plan in plans]
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            continue
+    if changed:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": data["hook_event_name"], "additionalContext":
+                          "\n".join(f"{CHANGED} {plan}" for plan in changed)}}, ensure_ascii=False))
+
+
 def assistant(data: dict) -> None:
     cwd = Path(data["cwd"]).resolve()
     event = data["hook_event_name"]
@@ -598,16 +638,13 @@ def assistant(data: dict) -> None:
                              ensure_ascii=False))
             return
         return
+    if event == "PostToolUse":
+        warn_changed_plans(cwd, data)
+        return
     if event != "PreToolUse":
         return
-    tool = data["tool_name"]
-    args = data["tool_input"]
-    if tool == "apply_patch":
-        patch = args if isinstance(args, str) else (args.get("command") or args.get("input") or args.get("patch") or "")
-        files = re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", patch, re.M)
-    elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-        files = [args.get("file_path") or args.get("notebook_path")]
-    else:
+    files = edited_files(data["tool_name"], data["tool_input"])
+    if files is None:
         return
     groups = {}
     for name in files:
@@ -692,8 +729,7 @@ def main() -> None:
             print(task["plan"], task["base"][:12], task.get("kind", "기존 등록"), *sorted(active_files(task)), sep="\n  ")
         if config.get("separate_changes"):
             for plan in changed_after_commit(config):
-                print("경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요.",
-                      plan)
+                print(CHANGED, plan)
 
 
 if __name__ == "__main__":

@@ -38,8 +38,11 @@ class HookConfigurationTest(unittest.TestCase):
                 events = json.loads(config.read_text())["hooks"]
                 attached = [(event, group.get("matcher")) for event, groups in events.items() for group in groups
                             for hook in group["hooks"] if "app-develop/gate.py" in hook.get("command", "")]
-                edits = "^apply_patch$" if config.name == "hooks.json" else "^(Edit|Write|MultiEdit|NotebookEdit)$"
-                self.assertCountEqual(attached, [("PreToolUse", edits), ("UserPromptSubmit", None), ("Stop", None)])
+                codex = config.name == "hooks.json"
+                edits = "^apply_patch$" if codex else "^(Edit|Write|MultiEdit|NotebookEdit)$"
+                after = "^(Bash|apply_patch)$" if codex else "^(Bash|Edit|Write|MultiEdit)$"
+                self.assertCountEqual(attached, [("PreToolUse", edits), ("PostToolUse", after),
+                                                 ("UserPromptSubmit", None), ("Stop", None)])
 
 
 class GateTest(unittest.TestCase):
@@ -318,6 +321,45 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertIn(f"새 계획 폴더에서 다루세요. {parent}", self.cli("status"))
         self.hand_over(parent, child, last)
         self.assertNotIn("작업 기준이 커밋 때와 다릅니다", self.cli("status"))
+
+    def edited(self, tool, **inputs):
+        """편집 뒤 훅이 에이전트에게 보이는 경고. 경고가 없으면 빈 문자열."""
+        result = self.event("PostToolUse", tool_name=tool, tool_input=inputs, duration_ms=30)
+        return result.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def change_criteria(self, plan):
+        plan.write_text(plan.read_text().replace("결정 대기: 없음", "결정 대기: 수량 표시"))
+
+    def test_edit_hook_warns_right_after_a_committed_plan_changes_its_criteria(self):
+        self.separate()
+        self.commit_task(self.plan, "first")
+        self.change_criteria(self.plan)
+        warning = "커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요. "
+        self.assertIn(warning + str(self.plan), self.edited("Edit", file_path=str(self.plan)))
+        self.assertIn(warning + str(self.plan), self.edited("Bash", command="python3 plan_edit.py replace-line \"$PLAN\""))
+        patch = f"*** Begin Patch\n*** Update File: {self.plan}\n*** End Patch"
+        self.assertIn(warning + str(self.plan), self.edited("apply_patch", command=patch))
+
+    def test_edit_hook_ignores_criteria_changed_before_the_first_commit(self):
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.change_criteria(self.plan)
+        self.assertEqual(self.edited("Edit", file_path=str(self.plan)), "")
+        self.assertEqual(self.edited("Bash", command="true"), "")
+
+    def test_edit_hook_ignores_a_plan_closed_by_handover(self):
+        parent, child, last = self.taken_over(handed=False)
+        self.assertIn(str(parent), self.edited("Write", file_path=str(parent)))
+        self.hand_over(parent, child, last)
+        self.assertEqual(self.edited("Write", file_path=str(parent)), "")
+
+    def test_edit_hook_ignores_edits_to_files_that_are_not_plans(self):
+        self.separate()
+        self.commit_task(self.plan, "first")
+        self.change_criteria(self.plan)
+        self.assertEqual(self.edited("Edit", file_path=str(self.source)), "")
+        os.utime(self.plan, (1, 1))
+        self.assertEqual(self.edited("Bash", command="git status"), "")
 
     def test_upgrade_keeps_old_commit_proofs_but_not_unchecked_registrations(self):
         self.cli("start", self.plan, "order", "other")
