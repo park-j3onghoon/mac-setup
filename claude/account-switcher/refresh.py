@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import subprocess
 import time
 
@@ -108,6 +109,11 @@ CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
 RESUME_GAP_SECONDS = 30
 RESUME_ATTEMPTS = 3
 RESUME_TOTAL = 10
+# A turn a lost connection cut gets its resume only once Claude's API host takes a connection: a resume typed
+# offline fails the same way after Claude Code's own retries, and three such tries used the stuck point up while the
+# host did not resolve (2026-12-17 19:34~19:59, ENOTFOUND), so the session stayed cut once the network came back.
+API_ADDRESS = ('api.anthropic.com', 443)
+REACH_SECONDS = 5
 STOP_PROMPTS = {'resume': RESUME_PROMPT, 'continue': CONTINUE_PROMPT}
 # The sweep's prompt counts of stopped sessions by transcript size and mtime.
 STOP_COUNTS = 'stop_counts'
@@ -1036,6 +1042,15 @@ def git_fsmonitor(pid):
         return False
 
 
+def api_reachable():
+    """True once a TCP connection to API_ADDRESS opens; it sends nothing and closes at once."""
+    try:
+        socket.create_connection(API_ADDRESS, timeout=REACH_SECONDS).close()
+    except OSError:
+        return False
+    return True
+
+
 def subagent_transcripts(projects_dir, session):
     """The transcripts of the session's subagents: beside its transcript in the project folder of its
     directory, else in any project folder."""
@@ -1592,7 +1607,12 @@ class SelfRestart:
         if waits_for_login(entry) and not (self.session() and self.login_stored()):
             return None
         # pmset only once the session waits with an empty prompt (a draft can stay for hours).
-        return entry if self.answerable() and self.awake() else None
+        return entry if self.answerable() and self.awake() and self.reaches_api(entry) else None
+
+    @staticmethod
+    def reaches_api(entry):
+        """Whether the resume can reach Claude's API, asked only of a turn a lost connection cut (API_ADDRESS)."""
+        return entry.get('apiError') != 'connection_failed' or api_reachable()
 
     def awake(self):
         """Whether the Mac is fully awake for a resume; an unknown pmset answer counts as asleep until it has

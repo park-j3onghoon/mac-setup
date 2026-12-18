@@ -2531,6 +2531,10 @@ class ResumeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.count = 0
+        # Tests do not depend on the test host's network; the one about it patches its own answers.
+        reachable = patch('refresh.api_reachable', return_value=True)
+        reachable.start()
+        self.addCleanup(reachable.stop)
 
     def fixture(self, *entries):
         self.count += 1
@@ -2805,6 +2809,25 @@ class ResumeTests(unittest.TestCase):
 
         self.assertEqual(normal.typed, [RESUME_PROMPT])
         self.assertGreaterEqual(typed_at[0] - started, RESUME_GAP_SECONDS)
+
+    def test_a_lost_connection_is_resumed_only_once_the_api_answers(self):
+        """12-17 19:34~19:59 82458391: ENOTFOUND로 끊긴 턴에 네트워크가 없는 동안 세 번을 다 넣고 포기했다. 연결이 끊긴 턴은 API에 닿은 뒤에 넣고, 잠자기로 끊긴 턴은 API를 보지 않고 넣는다."""
+        for kind, waits in (('connection_failed', True), ('computer_slept', False)):
+            with self.subTest(kind=kind):
+                fixture = self.fixture(user_text('작업해 줘'), interruption(kind))
+                normal, typed_at = FakeRunner(fixture), []
+
+                def runner(argv, **kwargs):
+                    if argv[1:3] == ['rpc', 'terminal.paste']:
+                        typed_at.append(fixture.clock())
+                    return normal(argv, **kwargs)
+
+                back_at = fixture.clock() + 3600
+                with patch('refresh.api_reachable', side_effect=lambda: fixture.clock() >= back_at):
+                    outcome = fixture.restart(runner).resume()
+
+                self.assertEqual((outcome, normal.typed), ('resumed', [RESUME_PROMPT]))
+                self.assertEqual(typed_at[0] >= back_at, waits)
 
     def test_three_tries_at_one_stuck_point_or_ten_until_a_turn_ends_are_the_limit(self):
         """진행 없이 한 자리에서 3번, 정상으로 끝난 턴 뒤로 모두 10번을 넣었으면 더 넣지 않는다."""
