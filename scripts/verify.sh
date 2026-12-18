@@ -28,7 +28,11 @@ while IFS= read -r f; do
   head=$(awk 'NR>1 && /^---/{exit} NR>1{print}' "$f")
   grep -q '^name:' <<<"$head"        || { note "name 없음: $f"; fail=1; }
   grep -q '^description:' <<<"$head" || { note "description 없음: $f"; fail=1; }
-  grep -q '^disable-model-invocation:' <<<"$head" && { note "disable-model-invocation 잔존(모든 스킬은 AI가 고른다): $f"; fail=1; }
+  if [[ "$f" == */productivity/compare-options/SKILL.md ]]; then
+    grep -qx 'disable-model-invocation: true' <<<"$head" || { note "수동 호출 설정 누락: $f"; fail=1; }
+  elif grep -q '^disable-model-invocation:' <<<"$head"; then
+    note "자동 선택 스킬에 disable-model-invocation 설정: $f"; fail=1
+  fi
   if grep -q '^user-invocable:' <<<"$head" && ! grep -qE '^user-invocable: (true|false)$' <<<"$head"; then
     note "user-invocable 은 true/false: $f"; fail=1
   fi
@@ -44,19 +48,18 @@ while IFS= read -r f; do
   done < <(sed -n '/^allowed-tools:/,/^[a-z-]*:/p' <<<"$head" | grep -oE '^\s*-\s*\S+' | sed 's/^[[:space:]]*-[[:space:]]*//')
 done < <(find "$HOME/git/mac-setup/claude/skills" "$HOME/git/mac-setup/private/claude/skills" -maxdepth 3 -name SKILL.md 2>/dev/null)
 
+# 문체와 규칙 포인터는 에이전트가 읽는 지침과 스킬에서 검사한다.
+rules=("$HOME/git/mac-setup/claude/CLAUDE.md" "$HOME/git/mac-setup/claude/lib" "$HOME/git/mac-setup/claude/skills"
+       "$HOME/git/mac-setup/private/claude/lib" "$HOME/git/mac-setup/private/claude/skills" "$HOME/git/mac-setup/private/claude/instructions")
+
 echo "== 2b. em-dash (answer-style 「문장부호」)"
 em=0
 while IFS= read -r f; do
   n=$(grep -o '—' "$f" | wc -l | tr -d ' ')
   [ "$n" -gt 0 ] && { note "$n 건  ${f#$HOME/git/mac-setup/}"; em=$((em+n)); fail=1; }
-done < <(find "$HOME/git/mac-setup/claude" "$HOME/git/mac-setup/private" \
-           \( -name '*.md' -o -name '*.sh' -o -name '*.py' -o -name '*.html' \) 2>/dev/null \
+done < <(find "${rules[@]}" \( -name '*.md' -o -name '*.html' \) 2>/dev/null \
          | grep -vE 'lib/answer-style\.md')
 [ "$em" -eq 0 ] && note "없음"
-
-# 2c·2d는 skill-writing.md가 닿는 규칙 파일만 본다(도구 README·분석 기록은 뺀다).
-rules=("$HOME/git/mac-setup/claude/CLAUDE.md" "$HOME/git/mac-setup/claude/lib" "$HOME/git/mac-setup/claude/skills"
-       "$HOME/git/mac-setup/private/claude/lib" "$HOME/git/mac-setup/private/claude/skills" "$HOME/git/mac-setup/private/claude/instructions")
 
 echo "== 2c. 완료 줄 표기 (→ 완료:)"
 lbl=0
@@ -108,14 +111,14 @@ while IFS= read -r f; do
     exp="${p/#\~/$HOME}"
     [ -e "$exp" ] || { note "MISSING $exp  ($f)"; missing=$((missing+1)); fail=1; }
   done < <(grep -oE '`(~/|/Users/teddy\.park/)[^`]*`' "$f" | tr -d '`' | sort -u)
-done < <(find "$HOME/git/mac-setup/claude" "$HOME/git/mac-setup/private" -name '*.md' 2>/dev/null | grep -vE '/plans/')
+done < <(find "${rules[@]}" -name '*.md' 2>/dev/null | grep -vE '/plans/')
 [ "$missing" -eq 0 ] && note "모두 존재"
 
 echo "== 3b. 포인터 표기 (/Users/…/.claude 대신 ~/.claude)"
 abs=0
 while IFS= read -r hit; do
   note "${hit#$HOME/git/mac-setup/}"; abs=$((abs+1)); fail=1
-done < <(grep -rnoE '`/Users/[^/`]+/\.claude/[^`]*`' "$HOME/git/mac-setup/claude" "$HOME/git/mac-setup/private/claude" --include='*.md' 2>/dev/null)
+done < <(grep -rnoE '`/Users/[^/`]+/\.claude/[^`]*`' "${rules[@]}" --include='*.md' 2>/dev/null)
 [ "$abs" -eq 0 ] && note "없음"
 
 echo "== 3c. .html 틀의 ~/.claude 경로 해소"
@@ -125,7 +128,7 @@ while IFS= read -r f; do
     case "$p" in *'{'*|*'*'*) continue;; esac
     [ -e "${p/#\~/$HOME}" ] || { note "MISSING $p  ($f)"; hm=$((hm+1)); fail=1; }
   done < <(grep -oE '~/\.claude/[A-Za-z0-9_./{}*-]*[A-Za-z0-9_/}*-]' "$f" | sort -u)
-done < <(find "$HOME/git/mac-setup/claude" "$HOME/git/mac-setup/private/claude" -name '*.html' 2>/dev/null)
+done < <(find "${rules[@]}" -name '*.html' 2>/dev/null)
 [ "$hm" -eq 0 ] && note "모두 존재"
 
 echo "== 4. JSON 유효성"
