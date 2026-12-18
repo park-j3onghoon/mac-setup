@@ -2,8 +2,9 @@ For Python code, also Read `~/.claude/lib/coding/architecture-python.md`; for fr
 
 ## Layers
 
-- Dependency direction: presentation calls application; domain imports neither application, presentation nor concrete adapters; application depends on domain and port contracts rather than concrete adapters. Infrastructure implements those contracts and the composition root wires it in. Between modules of the same layer, keep dependencies one way too.
+- Dependency direction: presentation calls application; domain imports neither application, presentation nor concrete adapters; application depends on domain and port contracts rather than concrete adapters. Infrastructure implements those contracts. Between modules of the same layer, keep dependencies one way too.
 - Composition root: only the composition root creates adapters and hands them to use cases and services; it sits outside the layers, and entrypoints get what they call from it.
+- When the last caller stops using a dependency, trace its construction through facades, the composition root and test fixtures. Identify required initialization effects such as handler registration, give those effects an explicit owner, and remove the unused construction, injection and test setup.
 - Utils: a function with no business term and no port is a util; it sits outside the layers. A util called by domain must not import application, presentation or concrete adapters, including transitively.
 
 ## Presentation

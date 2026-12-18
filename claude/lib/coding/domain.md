@@ -18,7 +18,7 @@ For Python code, also Read `~/.claude/lib/coding/domain-python.md`.
 
 - Store state explicitly: persist a state field instead of computing status from other fields.
 - Transition diagram first: fix the transition diagram and terminal conditions before designing state, and ask for the diagram before reviewing a state design.
-- State machine shape: check state transitions in entity methods through one transition map and a shared `_transition_to` guard that raises a domain exception on an invalid transition; put intent and per-state logic in named `mark_*` methods; expose the map to tests, and guard only transitions the system can reach.
+- State machine shape: check state transitions in entity methods through one transition map and a shared `_transition_to` guard that raises a domain exception on an invalid transition. Put intent and per-state logic in named `mark_*` methods and guard only transitions the system can reach.
 
 ## Validation ladder
 

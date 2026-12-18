@@ -1,1 +1,1 @@
-- Comment scope: write only shape and signatures in proto files; put contract, validation and rationale in server code, the PR body and Linear. Comment a structure that looks like a mistake (an intentionally empty `Foo {}`) until a field arrives.
+- Express field shape and presence in the schema. Use the repository's field annotations and API reference for meaning and requiredness. If it generates that reference from proto comments, document the missing semantics on the field there. Explain an intentionally empty message when a reader could mistake it for an omission.

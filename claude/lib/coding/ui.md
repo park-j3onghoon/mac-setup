@@ -3,7 +3,7 @@ For frontend code, also Read `~/.claude/lib/coding/ui-frontend.md`.
 ## Framework defaults
 
 - Build screens from the UI framework's default components with their default spacing, set text only as body, small or heading, and add a custom class only where the defaults cannot do the job.
-- For behaviour, use the framework's JavaScript first, then a server-driven library, then hand-written code.
+- For interactive behaviour, read `~/.claude/lib/coding/design.md` and apply Library choice, starting with native browser features.
 
 ## URL query as the source of truth
 

@@ -8,22 +8,21 @@
 
 1. 리소스 확정: 리소스 명사 · 컬렉션 복수형 이름 · `parent` 유무. → 완료: 세 값이 정해졌다.
 2. 표준 메서드 매핑: `Get` `List` `Create` `Update` `Delete`로 먼저 표현하고, 남는 동작만 `/{name}:verb` 커스텀 메서드로 만들고 HTTP 메서드는 `~/.claude/lib/api-aip/aip/136.md`대로 고른다. → 완료: 모든 동작이 표준 메서드이거나, 왜 표준으로 안 되는지 정당화 한 줄이 붙은 커스텀 메서드다.
-3. 트랙 파일 적용: proto면 `~/.claude/lib/api-aip/proto.md`, REST면 `~/.claude/lib/api-aip/rest.md`를 Read하고 그 파일의 작성 후 체크 절을 통과시킨다. → 완료: 체크 항목 전부 [x].
 
 ## 기존 API 수정
 
-1. 깨는 변경 게이트: 이번 변경이 적용/보류 정책 절의 additive-only인지 판정한다. additive면 진행한다. 아니면 병행 추가 → 클라이언트 이행 → deprecation 순서의 이행이나 `v2`를 별도 과제로 분리하고, 이번 PR엔 깨는 변경 없이 적용 가능한 항목만 남긴다. → 완료: 이번 PR 변경 목록이 전부 additive다.
-2. 엔드포인트 하나만: 트랙과 현행 컨벤션 확정 절에서 고른 트랙 파일(`~/.claude/lib/api-aip/proto.md` 또는 `~/.claude/lib/api-aip/rest.md`)을 Read하고, 손대는 그 엔드포인트를 그 파일의 작성 후 체크 절로 훑는다. → 완료: AIP 격차 목록과 항목별 적용/보류 판정이 나왔다.
+이번 변경이 적용/보류 정책 절의 additive-only인지 판정한다. 깨는 변경은 병행 추가 → 클라이언트 이행 → deprecation 순서의 이행이나 `v2`를 별도 과제로 분리한다. → 완료: 이번 PR 변경 목록이 전부 additive다.
 
 ## 마무리
 
-PR 설명에 "이번에 적용한 AIP 항목 / 보류한 항목과 이유" 한 줄을 남긴다. → 완료: 그 한 줄이 PR 설명에 있다.
+1. proto면 `~/.claude/lib/api-aip/proto.md`, REST면 `~/.claude/lib/api-aip/rest.md`를 Read하고 작성 후 체크 절을 적용한다. 기존 API는 손대는 엔드포인트만 대조한다. → 완료: 신규 API는 체크 항목이 전부 [x]이고 기존 API는 AIP 격차와 항목별 적용/보류 판정이 있다.
+2. PR 설명을 쓰거나 갱신할 때 작성 후 체크에서 판정한 항목을 옮긴다. → 완료: PR 설명에 "이번에 적용한 AIP 항목 / 보류한 항목과 이유" 한 줄이 있다.
 
 ## 적용/보류 정책
 
 - 엔벨로프 유지: 모듈이 응답을 공통 성공 래퍼(`{code, msg}` 같은 엔벨로프)로 감싸고 있으면 그대로 쓰고 안쪽 페이로드만 AIP대로 만든다. 제거는 팀 합의 후 일괄 전환한다.
 - 커서/offset 혼용: 판단 기준은 AIP 준수가 아니라 데이터 규모 + 임의 페이지 점프 필요성이다. 수천~수만 건·안정적·페이지 번호 점프·"전체 N건" UI인 어드민·검색은 offset을 유지하고, 수십만 행 이상이거나 삽입·삭제가 잦은 피드·로그와 무한스크롤·더보기 UI는 커서를 쓴다. 보류 대상은 offset→커서 전환이다.
-- 커서 계약: `page_size`(기본 50, 1000 초과는 상한으로 coerce) + opaque URL-safe `page_token` → `next_page_token`이 비면 마지막 페이지, `total_size`는 optional. `page_size` 외 파라미터를 페이지 중간에 바꾸면 `INVALID_ARGUMENT`(400).
+- 커서 계약: `~/.claude/lib/api-aip/aip/158.md`를 Read한다. `page_size` 기본값은 50이고 1000을 초과하면 1000으로 낮춘다. `page_size` 외 파라미터를 페이지 중간에 바꾸면 `INVALID_ARGUMENT`(400).
 - 에러 shape 게이트: 프레임워크가 자동 생성하는 에러(401/403)를 바꿀 수 있는지 확인 → 못 바꾸면 형제 컨벤션을 Grep → 그 컨벤션으로 통일하고 AIP 에러 shape는 보류한다.
 - 권한 > 존재: 권한을 존재 여부보다 먼저 확인한다. 권한이 없으면 리소스·부모가 있든 없든 403 `PERMISSION_DENIED`, 권한이 있고 리소스가 없을 때만 404 `NOT_FOUND`다.
 - additive-only(`~/.claude/lib/api-aip/aip/180.md`): 배포된 API에 더할 수 있는 건 새 optional 필드·새 엔드포인트·새 정렬 옵션이다. 필드 제거·이름/타입/의미 변경, URL·HTTP 메서드 변경(기존 URL은 그대로 두고 신규 경로에만 적용), proto 필드번호·타입·의미 변경은 깨는 변경이다.
