@@ -35,7 +35,7 @@ class Crash(Exception):
 
 def pull_request(number=7, head=HEAD, state='OPEN', repo=REPO):
     return {'number': number, 'headRefOid': head, 'url': f'https://github.com/{repo}/pull/{number}', 'state': state,
-            'title': f'PR {number}', 'repository': {'nameWithOwner': repo}}
+            'isDraft': False, 'title': f'PR {number}', 'repository': {'nameWithOwner': repo}}
 
 
 def search_node(pull, requester, requested_at, fork=False):
@@ -43,7 +43,7 @@ def search_node(pull, requester, requested_at, fork=False):
     events = [{'createdAt': '2026-11-01T00:00:00Z', 'actor': {'login': requester}, 'requestedReviewer': {}},
               {'createdAt': requested_at, 'actor': {'login': requester}, 'requestedReviewer': {'login': 'me'}}]
     return {'number': pull['number'], 'title': pull['title'], 'url': pull['url'], 'headRefOid': pull['headRefOid'],
-            'isCrossRepository': fork, 'repository': pull['repository'], 'timelineItems': {'nodes': events}}
+            'isDraft': pull['isDraft'], 'isCrossRepository': fork, 'repository': pull['repository'], 'timelineItems': {'nodes': events}}
 
 
 class ReviewBotTest(unittest.TestCase):
@@ -148,7 +148,7 @@ class ReviewBotTest(unittest.TestCase):
         pull = self.pulls[number]
         timeline = search_node(pull, **self.requests[number])['timelineItems'] if number in self.requests else {'nodes': []}
         reviewers = [{'requestedReviewer': {'login': 'me'}}] if number in self.requests else []
-        node = {**pull, 'isDraft': False, 'isCrossRepository': False, 'timelineItems': timeline, 'reviewRequests': {'nodes': reviewers}}
+        node = {**pull, 'isCrossRepository': False, 'timelineItems': timeline, 'reviewRequests': {'nodes': reviewers}}
         return [{'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': node, 'nameWithOwner': repo,
                           'visibility': pull['repository'].get('visibility')}}}]
 
@@ -202,6 +202,42 @@ class ReviewBotTest(unittest.TestCase):
     def entry(self, number=7):
         repo = self.pulls[number]['repository']['nameWithOwner']
         return self.state()['prs'][f'{repo}#{number}']
+
+    def test_draft_pr_waits_until_ready_even_with_the_same_request(self):
+        self.pulls[7]['isDraft'] = True
+        self.run_bot(auto=True)
+        self.assertEqual(self.state()['prs'], {})
+        self.run_claude.assert_not_called()
+        self.run_codex.assert_not_called()
+        self.assertFalse(self.sent)
+
+        self.pulls[7]['isDraft'] = False
+        self.run_bot(auto=True)
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+
+    def test_manual_review_skips_draft_pr(self):
+        self.pulls[7]['isDraft'] = True
+        self.assertEqual(self.bot('review', '--repo', REPO, '7'), 0)
+        self.run_claude.assert_not_called()
+        self.run_codex.assert_not_called()
+
+    def test_pr_converted_to_draft_after_search_is_not_started(self):
+        self.fetch_pages.side_effect = None
+        self.fetch_pages.return_value = self.search_pages()
+        self.pulls[7]['isDraft'] = True
+        self.run_bot(auto=True)
+        self.run_claude.assert_not_called()
+        self.assertEqual(self.state()['queued'], [])
+        self.assertEqual(self.state()['activeRequests'], {})
+        self.assertEqual(self.state()['prs'], {})
+
+    def test_pr_converted_to_draft_during_review_is_not_posted(self):
+        pages = self.pull_review_pages(REPO, 7)
+        pages[0]['data']['repository']['pullRequest']['isDraft'] = True
+        self.patch('fetch_pull_review_pages', lambda repo, number: pages)
+        self.run_bot(auto=True)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.entry()['status'], 'skipped')
 
     def test_draft_repo_request_becomes_a_draft_without_writing_to_github(self):
         """초안 레포 요청은 GitHub에 아무것도 올리지 않고, 초안 결과와 이어 받을 세션을 기록한다."""
@@ -618,6 +654,32 @@ class ReviewBotTest(unittest.TestCase):
         self.pulls[7]['repository']['visibility'] = 'PRIVATE'
         self.draft['unverified'] = []
 
+    def test_log_tools_require_registered_private_repository_on_both_profiles(self):
+        self.sources()
+        config = json.loads(self.source_config.read_text())
+        config['log_targets'] = {REPO: {'app': 'api', 'namespace': 'widgets', 'url': 'https://logs.example'}}
+        self.source_config.write_text(json.dumps(config))
+        for company, personal, visibility, enabled in [(10, 60, 'PRIVATE', True), (80, 10, 'PRIVATE', True),
+                                                        (10, 60, 'PUBLIC', False)]:
+            self.pulls[7]['repository']['visibility'] = visibility
+            self.codex_usage(company, personal)
+            self.weekly = [{'percent': 99}, {'percent': 30}]
+            self.requests[7]['requested_at'] += '1'
+            self.run_bot()
+            spec = self.run_codex.call_args.args[-1]['review_sources']
+            self.assertEqual('count_logs' in spec['tools'], enabled)
+            self.assertEqual('read_logs' in spec['tools'], enabled)
+            self.assertEqual('--log-repo' in spec['args'], enabled)
+
+    def test_claude_has_masked_log_tool_for_registered_private_repository(self):
+        self.sources()
+        config = json.loads(self.source_config.read_text())
+        config['log_targets'] = {REPO: {'app': 'api', 'namespace': 'widgets', 'url': 'https://logs.example'}}
+        self.source_config.write_text(json.dumps(config))
+        self.run_bot()
+        settings = json.loads(self.run_claude.call_args.args[1].read_text())
+        self.assertIn('mcp__review_sources__read_logs', settings['permissions']['allow'])
+
     def test_every_reviewer_and_account_reads_the_same_sources(self):
         """회사와 개인 계정, Claude와 Codex 모두 같은 원천 서버를 받고, Claude는 읽기 도구만 허용받는다."""
         self.sources()
@@ -656,6 +718,30 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('failed', review_bot.MAX_ATTEMPTS))
         self.assertIn('contract could not be read', self.entry()['note'])
         self.assertEqual(self.run_claude.call_count, review_bot.MAX_ATTEMPTS)
+        self.assertFalse(self.sent)
+
+    def test_verified_finding_with_missing_evidence_is_delivered_once(self):
+        self.sources()
+        self.draft.update(event='COMMENT', body='The build fails. Production rollout is unverified.',
+                          unverified=['Production rollout could not be confirmed.'])
+        self.result_line = '초안 · COMMENT · CRITICAL 1 · INFO 0'
+
+        self.run_bot(auto=True)
+        self.run_bot(auto=True)
+
+        self.assertEqual(self.sent, [{'commit_id': HEAD, **self.draft}])
+        self.assertEqual((self.entry()['status'], self.entry()['critical']), ('posted', 1))
+        self.assertEqual(self.run_claude.call_count, 1)
+
+    def test_unverified_comment_without_findings_is_not_posted(self):
+        self.sources()
+        self.draft.update(event='COMMENT', body='Deployment could not be confirmed.', comments=[],
+                          unverified=['Production deployment status unavailable.'])
+        self.result_line = '초안 · COMMENT · CRITICAL 0 · INFO 0'
+
+        self.run_bot(auto=True)
+
+        self.assertEqual(self.entry()['status'], 'failed')
         self.assertFalse(self.sent)
 
     def test_draft_that_read_sources_is_not_auto_posted_to_a_public_repository(self):
@@ -979,6 +1065,29 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.run_claude.call_count, 1)
         self.assertEqual(self.entry()['status'], 'skipped')
 
+    def test_log_outage_waits_for_probe_before_spending_another_review(self):
+        self.sources()
+        config = json.loads(self.source_config.read_text())
+        config['log_targets'] = {REPO: {'app': 'api', 'namespace': 'widgets', 'url': 'https://logs.example'}}
+        self.source_config.write_text(json.dumps(config))
+        self.run_claude.side_effect = lambda *args: review_bot.ReviewRun(0, '', (), error='LOKI_CONNECTION_UNAVAILABLE')
+        self.run_bot()
+        self.run_claude.side_effect = self.claude
+        with mock.patch.object(review_bot.review_sources, 'log_ready', side_effect=[False, True]):
+            self.run_bot()
+            self.assertEqual(self.run_claude.call_count, 1)
+            self.run_bot()
+        self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('draft', 1))
+
+    def test_connection_outage_preserves_attempts_and_resumes(self):
+        self.run_claude.side_effect = lambda *args: review_bot.ReviewRun(1, 'API Error: connection_failed (ENOTFOUND)', ())
+        for _ in range(3):
+            self.run_bot()
+            self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('waiting', 0))
+        self.run_claude.side_effect = self.claude
+        self.run_bot()
+        self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('draft', 1))
+
     def test_failed_review_is_retried_up_to_the_limit_and_again_on_a_new_request(self):
         """실패한 리뷰는 같은 요청에서 정한 횟수까지만 다시 하고, 다시 요청이 오면 처음부터 다시 한다."""
         self.writes_draft = False
@@ -1244,6 +1353,22 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual((self.entry()['status'], self.entry()['note']), ('closed', 'PR MERGED'))
         self.assertEqual(views.call_count, 2)
 
+    def test_failed_review_finishes_after_manual_approval_or_merge(self):
+        self.writes_draft = False
+        self.run_bot()
+        self.assertEqual(self.entry()['status'], 'failed')
+        self.remote_reviews = [{'id': 11, 'html_url': REVIEW_URL, 'commit_id': NEW_HEAD, 'user': {'login': 'me'},
+                                'state': 'APPROVED', 'submitted_at': review_bot.now_utc(), 'body': ''}]
+        self.run_bot()
+        self.assertEqual((self.entry()['status'], self.entry()['reviewUrl']), ('posted', REVIEW_URL))
+        self.requests[7]['requested_at'] = REQUESTED_AGAIN_AT
+        self.remote_reviews = []
+        self.run_bot()
+        self.assertEqual(self.entry()['status'], 'failed')
+        self.pulls[7]['state'] = 'MERGED'
+        self.run_bot()
+        self.assertEqual(self.entry()['status'], 'closed')
+
     def test_closed_pull_request_keeps_a_draft_whose_submission_waits_for_verification(self):
         self.run_bot()
         run = Path(self.entry()['runDir'])
@@ -1466,20 +1591,25 @@ class CodexReviewTest(unittest.TestCase):
         session = '12345678-1234-4567-89ab-123456789abc'
         execute = subprocess.run
         config = self.root / 'sources.json'
-        config.write_text(json.dumps({'allowed_owners': [REPO.split('/')[0]]}))
+        config.write_text(json.dumps({'allowed_owners': [REPO.split('/')[0]],
+                                      'codex_read_tools': [['docs@local', 'docs', 'read']]}))
         def cli(command, **options):
             if command[0] != str(review_bot.CODEX):
                 return execute(command, **options)
             self.assertEqual(options['env']['CODEX_ACCOUNT'], account)
             self.assertNotIn('CODEX_HOME', options['env'])
             self.assertIn('default_permissions="review-bot"', command)
-            self.assertIn('--ignore-user-config', command)
+            flags = list(zip(command, command[1:]))
+            self.assertEqual('--ignore-user-config' in command, not servers)
+            self.assertIn(('--enable' if servers else '--disable', 'plugins'), flags)
+            self.assertEqual('plugins.docs@local.mcp_servers.docs.tools.read.approval_mode="approve"' in command,
+                             bool(servers))
             self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-astra')
             self.assertIn(('-c', 'model_reasoning_effort="xhigh"'), zip(command, command[1:]))
             self.assertIn('permissions.review-bot.network.enabled=false', command)
             self.assertEqual(any(s.startswith('mcp_servers.review_sources.command=') for s in command), bool(servers))
             self.assertEqual('list_sources' in options['input'], bool(servers))
-            self.assertEqual('--enable' in command, bool(servers))
+            self.assertIn(('--enable' if servers else '--disable', 'apps'), flags)
             self.assertFalse(any('forced_chatgpt_workspace_id' in s for s in command))
             schema = json.loads(Path(command[command.index('--output-schema') + 1]).read_text())
             self.assertEqual('unverified' in schema['required'], bool(servers))
@@ -1489,10 +1619,13 @@ class CodexReviewTest(unittest.TestCase):
             patch = (self.run_dir / 'review.diff').read_text()
             self.assertIn(f'commit {self.head}', patch)
             self.assertIn('+rate = 2', patch)
-            reply = {'event': 'COMMENT', 'commit_id': self.head, 'critical': 1, 'info': 0, 'body': '확인 부탁드립니다!',
-                     'comments': [{'path': 'price.py', 'line': 1, 'body': '요율을 확인해 주세요.', 'start_line': None}]}
+            reply = {'event': event, 'commit_id': self.head, 'critical': critical, 'info': 0,
+                     'body': '운영 배포 완료를 확인할 수 없습니다.' if event == 'INCOMPLETE' else '확인 부탁드립니다!',
+                     'comments': []}
+            if critical:
+                reply['comments'].append({'path': 'price.py', 'line': 1, 'body': '요율을 확인해 주세요.', 'start_line': None})
             if servers:
-                reply['unverified'] = []
+                reply['unverified'] = ['운영 배포 완료 미확인'] if event == 'INCOMPLETE' else []
             Path(command[command.index('--output-last-message') + 1]).write_text(json.dumps(reply))
             print(json.dumps({'type': 'thread.started', 'thread_id': session}), file=options['stdout'])
             return subprocess.CompletedProcess(command, 0)
@@ -1504,13 +1637,19 @@ class CodexReviewTest(unittest.TestCase):
              mock.patch.object(review_bot.review_sources, 'CONFIG', config), \
              mock.patch.object(subprocess, 'run', side_effect=cli):
             sources = review_bot.source_servers(REPO)
-            for account, servers in [('personal', {}), ('personal', sources), ('company', sources)]:
+            for account, servers, event, critical in [('personal', {}, 'COMMENT', 1), ('personal', sources, 'COMMENT', 1),
+                                                      ('company', sources, 'INCOMPLETE', 0),
+                                                      ('personal', sources, 'INCOMPLETE', 1)]:
                 run = review_bot.run_codex(self.request, self.base, self.run_dir, account, servers)
                 outcome = review_bot.judge(run, self.run_dir, self.head, require_evidence=bool(servers))
-                self.assertEqual(outcome['status'], 'draft')
+                if critical:
+                    self.assertEqual((outcome['status'], outcome['event']), ('draft', 'COMMENT'))
+                else:
+                    self.assertEqual(outcome['status'], 'failed')
 
         self.assertEqual((run.session, outcome['status'], outcome['critical']), (session, 'draft', 1))
         comment, = review_bot.read_draft(self.run_dir)['comments']
+        self.assertEqual(review_bot.read_draft(self.run_dir)['unverified'], ['운영 배포 완료 미확인'])
         self.assertEqual(comment['side'], 'RIGHT')
         self.assertNotIn('start_line', comment)
 

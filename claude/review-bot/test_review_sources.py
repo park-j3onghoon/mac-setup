@@ -61,6 +61,42 @@ class SourceToolsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         return review_sources.Sources(self.config, stack)
 
+    def test_operational_count_uses_only_configured_app_and_returns_no_lines(self):
+        self.config['log_target'] = {'namespace': 'widgets', 'app': 'api', 'url': 'https://logs.example'}
+        with mock.patch.object(review_sources, 'urlopen') as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = json.dumps({
+                'status': 'success', 'data': {'resultType': 'vector', 'result': [
+                    {'metric': {'extra': 'private'}, 'value': [10, '3']}]}}).encode()
+            result = self.session().call('count_logs', {'minutes': '10', 'contains': 'ListWidgets'})
+        self.assertEqual(result, {'count': 3})
+        self.assertTrue(fetch.call_args.args[0].full_url.startswith('https://logs.example/loki/api/v1/query?'))
+
+    def test_only_safe_values_reach_the_reviewer(self):
+        self.config['log_target'] = {'namespace': 'widgets', 'app': 'api', 'url': 'https://logs.example',
+                                     'safe_flags': ['summary']}
+        values = [['10', json.dumps({'request_name': 'ListWidgetsRequest', 'level': 'info',
+                  'msg': 'secret@example.com', 'peer': 'secret', 'body': {'summary': True, 'token': 'secret',
+                  'user_ids': [123], 'secret': {'password': 'secret'}}})], ['11', 'secret text']]
+        with mock.patch.object(review_sources, 'urlopen') as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = json.dumps({
+                'status': 'success', 'data': {'resultType': 'streams', 'result': [
+                    {'stream': {'id': 'secret'}, 'values': values}]}}).encode()
+            result = self.session().call('read_logs', {'minutes': '10', 'contains': 'ListWidgets'})
+        self.assertNotIn('secret', json.dumps(result))
+        self.assertNotIn('123', json.dumps(result))
+        self.assertEqual(result['rows'][0]['body'], {'summary': True})
+        self.assertEqual(result['skipped'], 1)
+
+    def test_unconfigured_session_rejects_log_queries(self):
+        with self.assertRaises(ValueError):
+            self.session().call('count_logs', {'minutes': '10', 'contains': 'ok'})
+
+    def test_no_custom_log_query_or_tenant(self):
+        self.config['log_target'] = {'namespace': 'widgets', 'app': 'api', 'url': 'https://logs.example'}
+        for args in [{'contains': 'ok" | json'}, {'namespace': 'other'}, {'minutes': '1441'}, {'true_flag': 'secret'}]:
+            with self.assertRaises(ValueError):
+                self.session().call('read_logs', {'minutes': '10', 'contains': 'ListWidgets', **args})
+
     def test_default_branch_is_fast_forwarded_locally_before_it_is_read(self):
         (self.remote / 'rate.tf').write_text('rate = 2')
         self.git('commit', '-qam', 'advance')

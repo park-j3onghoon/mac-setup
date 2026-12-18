@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import contextlib
 import argparse
+import datetime
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 CONFIG = Path(__file__).resolve().parents[2] / 'private/claude/review-sources.json'
@@ -44,6 +48,94 @@ TOOLS = [
     tool('read_file', 'Read up to 200 lines of a source file. Use the same source and ref as find_files.',
          {'source': SOURCE, 'path': STRING, **REF, **PAGE}, ['source', 'path']),
 ]
+
+
+LOG_TOOLS = [
+    tool(name, description + ' For this repository only. Use a literal method or event name in contains, '
+         '1 to 1440 minutes, optional ISO 8601 end with time zone. Last seven days only. '
+         'Optional true_flag matches a configured boolean field in body.',
+         {'minutes': STRING, 'contains': STRING, 'end': STRING, 'true_flag': STRING}, ['minutes', 'contains'])
+    for name, description in [('count_logs', 'Count matching production log lines.'),
+                              ('read_logs', 'Read up to 20 masked JSON log entries. Missing fields may be redacted.')]
+]
+
+
+def log_ready(target):
+    request = Request(target['url'] + '/loki/api/v1/labels?since=1m', headers={'X-Scope-OrgID': target['namespace']})
+    try:
+        with urlopen(request, timeout=7) as response:
+            return json.loads(response.read(65536)).get('status') == 'success'
+    except (OSError, ValueError):
+        return False
+
+
+def query_logs(target, args, name):
+    minutes = int(args['minutes'])
+    text = args['contains']
+    now = datetime.datetime.now(datetime.timezone.utc)
+    end = datetime.datetime.fromisoformat(args['end'].replace('Z', '+00:00')) if args.get('end') else now
+    if (not 1 <= minutes <= 1440 or not end.tzinfo or end > now
+            or end - datetime.timedelta(minutes=minutes) < now - datetime.timedelta(days=7)
+            or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{1,99}', text)):
+        raise ValueError('최근 일주일 안에서 최대 하루와 메서드 또는 이벤트 이름을 지정하세요')
+    stream = '{app=' + json.dumps(target['app']) + '} |= ' + json.dumps(text, ensure_ascii=False)
+    if 'true_flag' in args:
+        flag = args['true_flag']
+        if flag not in target.get('safe_flags', []):
+            raise ValueError('허용되지 않은 필드입니다')
+        stream += f' | json selected="body.{flag}" | __error__="" | selected="true"'
+    if name == 'count_logs':
+        path = 'query'
+        params = {'query': f'sum(count_over_time({stream} [{minutes}m]))', 'time': end.isoformat()}
+    else:
+        path = 'query_range'
+        params = {'query': stream, 'start': (end - datetime.timedelta(minutes=minutes)).isoformat(),
+                  'end': end.isoformat(), 'limit': 20, 'direction': 'backward'}
+    request = Request(target['url'] + '/loki/api/v1/' + path + '?' + urlencode(params),
+                      headers={'X-Scope-OrgID': target['namespace']})
+    try:
+        with urlopen(request, timeout=12) as response:
+            data = json.loads(response.read(1024 * 1024))
+    except HTTPError as error:
+        if error.code < 500:
+            raise ValueError('로그 조회가 거절됐습니다. 조회 범위와 권한을 확인하세요') from error
+        raise ValueError('LOKI_CONNECTION_UNAVAILABLE') from error
+    except OSError as error:
+        raise ValueError('LOKI_CONNECTION_UNAVAILABLE') from error
+    if data['status'] == 'success' and name == 'read_logs' and data['data']['resultType'] == 'streams':
+        return masked_logs(target, data['data']['result'])
+    if name != 'count_logs' or data['status'] != 'success' or data['data']['resultType'] != 'vector':
+        raise ValueError('로그 집계 결과를 확인할 수 없습니다')
+    rows = data['data']['result']
+    return {'count': sum(int(row['value'][1]) for row in rows)}
+
+
+def masked_logs(target, streams):
+    # Only typed, known fields can leave the local process. Never forward stream labels or arbitrary messages.
+    rows, skipped = [], 0
+    for stream in streams:
+        for timestamp, line, *_ in stream['values']:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                entry = None
+            if not isinstance(entry, dict):
+                skipped += 1
+                continue
+            row = {'timestamp_ns': str(int(timestamp))}
+            method = entry.get('request_name')
+            if isinstance(method, str) and re.fullmatch(r'[A-Z][a-zA-Z]{1,80}Request', method):
+                row['request_name'] = method
+            if entry.get('level') in ('trace', 'debug', 'info', 'warn', 'warning', 'error', 'critical', 'fatal'):
+                row['level'] = entry['level']
+            for field in ('msg', 'type'):
+                if entry.get(field) in target.get('messages', []):
+                    row[field] = entry[field]
+            body = entry.get('body')
+            if isinstance(body, dict):
+                row['body'] = {key: body[key] for key in target.get('safe_flags', []) if type(body.get(key)) is bool}
+            rows.append(row)
+    return {'rows': rows, 'skipped': skipped, 'limit': 20, 'masked': True}
 
 
 def safe_path(name):
@@ -110,7 +202,7 @@ class Sources:
         return self.snapshots[key]
 
     def call(self, name, args):
-        schema = next((t['inputSchema'] for t in TOOLS if t['name'] == name), None)
+        schema = next((t['inputSchema'] for t in self.tools() if t['name'] == name), None)
         if (not schema or not isinstance(args, dict) or set(args) - schema['properties'].keys()
                 or set(schema['required']) - args.keys()):
             raise ValueError('도구 이름과 허용된 인자를 확인하세요')
@@ -119,6 +211,8 @@ class Sources:
         offset = args.get('offset', 0)
         if type(offset) != int or offset < 0:
             raise ValueError('offset은 0 이상의 정수입니다')
+        if name in ('read_logs', 'count_logs'):
+            return query_logs(self.config['log_target'], args, name)
         sources = self.available()
         if name == 'list_sources':
             return sorted(sources)
@@ -182,6 +276,10 @@ class Sources:
                 'next_offset': offset + len(rows) if total > offset + len(rows) else None}
 
 
+    def tools(self):
+        return TOOLS + LOG_TOOLS if self.config.get('log_target') else TOOLS
+
+
 def serve(config, reader, writer):
     with contextlib.ExitStack() as stack:
         sources = Sources(config, stack)
@@ -198,7 +296,7 @@ def serve(config, reader, writer):
                 reply['result'] = {'protocolVersion': version, 'capabilities': {'tools': {}},
                                    'serverInfo': {'name': 'review-sources', 'version': '1'}}
             elif method == 'tools/list':
-                reply['result'] = {'tools': TOOLS}
+                reply['result'] = {'tools': sources.tools()}
             elif method == 'ping':
                 reply['result'] = {}
             elif method == 'tools/call':
@@ -219,10 +317,14 @@ def serve(config, reader, writer):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--owner')
-    owner = parser.parse_args().owner
+    parser.add_argument('--log-repo')
+    options = parser.parse_args()
+    owner = options.owner
     config = json.loads(CONFIG.read_text())
     if owner:
         if owner.casefold() not in {value.casefold() for value in config['allowed_owners']}:
             parser.error('등록된 저장소 소유자를 지정하세요')
         config['allowed_owners'] = [owner]
+        if options.log_repo and options.log_repo.startswith(owner + '/'):
+            config['log_target'] = config.get('log_targets', {}).get(options.log_repo)
     serve(config, sys.stdin, sys.stdout)
