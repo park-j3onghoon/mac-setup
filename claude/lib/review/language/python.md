@@ -1,7 +1,7 @@
 ## 타입 안전성
 - 타입 힌트는 `Any`나 Union으로 넓히는 대신 구체 타입으로 쓴다.
 - 구조가 정해진 값은 `dict` 대신 `dataclass`나 `NamedTuple`로 둔다. sentinel 식 entity API의 dict kwargs는 `~/.claude/lib/coding/types-python.md`를 Read하고 그 dataclass vs dict 항목을 따른다.
-- `# type: ignore`를 더하면 그 이유를 같은 줄 주석에 적는다.
+- 타입 오류는 선언이나 호출부에서 고친다. 올바른 호출을 검사기가 표현하지 못해 `# type: ignore`가 필요하면 해당 진단으로 범위를 좁히고 같은 줄에 검사기의 한계를 적는다.
 - `cls`를 쓰는 메서드는 `classmethod`로, 클래스도 인스턴스도 쓰지 않는 메서드는 `staticmethod`로 둔다. UseCase 클래스의 메서드는 `~/.claude/lib/coding/functions-python.md` Use case form을 따른다.
 - 새 `.py` 파일은 `from __future__ import annotations`로 시작한다.
 - `None`이 들어올 수 있는 매개변수·반환값은 타입에 `None`을 넣는다(`Optional[T]`, `T | None`).
@@ -28,7 +28,7 @@
 
 ## Django 특화
 - ORM `.annotate()`에 새 필드를 더하면 결과 dict 키와 dataclass 필드 이름을 맞춘다.
-- 모델을 바꾸면 migration 파일을 같은 PR에 넣고 번호 순서를 맞춘다.
+- 모델 스키마 변경은 `~/.claude/lib/coding/db.md`의 Schema changes를 Read하고, 마이그레이션을 쓰는 레포에서는 파일 번호 순서도 확인한다.
 - 다른 시스템이 발급한 id를 이미 담고 있는 컬럼은 범위가 작은 정수 필드(`PositiveSmallIntegerField` 최대 65535, `PositiveIntegerField`) 대신 `BigIntegerField`로 둔다.
 - `.iterator()`는 무거운 엔티티를 대량 스캔하며 스트림으로 소비할 때만 쓴다. 결과를 바로 `list()`로 만들거나 청크로 바운드된 가벼운 projection(`values_list`)에 붙은 `.iterator()`는 지운다.
 - 예외를 응답으로 바꾸는 데코레이터는 변수에 담아 아래로 흘리는 대신 각 except 블록에서 바로 `return Response(...)`한다.

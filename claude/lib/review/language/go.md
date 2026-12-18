@@ -29,6 +29,5 @@
 
 ## 테스트
 - mock은 mockgen 생성물을 생성자 정식 경로(`NewXxx(..., dep)`)로 주입한다.
-- 테스트 상수·구조체는 테스트 전용 리터럴로 alias를 선언하고 함수로 만든다.
 - 검증 대상 필드는 `gomock.Any()` 대신 값을 밝혀 매칭한다.
 - DI가 필요 없는 domain·entity·util 테스트는 testify `suite` 없이 평범한 `func TestXxx(t *testing.T)`로 쓴다.

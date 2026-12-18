@@ -4,7 +4,7 @@
 
 ## 2. 정확성
 
-- Enum 필요성·완전성: `~/.claude/lib/coding/types.md`의 기준으로 값 자체의 의미가 있는지, 판정 → enum → 재분기가 불필요한지 생산자부터 소비자까지 확인한다. 새 enum 값 추가 시 diff 밖의 모든 참조 위치도 확인한다.
+- 타입 계약은 `~/.claude/lib/coding/types.md`를 Read하고 입력부터 반환값의 실제 소비자까지 확인한다. enum 값을 더하면 diff 밖에서 그 값으로 분기하는 곳도 확인한다.
 - 데이터 정의: 쿼리는 비즈니스 정의(클릭, 전환, 기여 인정)와 같은 조건으로 센다.
 - JOIN을 바꾸면 연결 순서에 따라 행이 빠지거나 늘어나는 입력을 대조한다. 집계 쿼리는 무엇을 한 건으로 세는지 정하고 1:N으로 행이 늘어나는 경우에도 GROUP BY와 DISTINCT가 그 단위의 기대 건수를 내는지 확인한다.
 - 시간 계산: floor/shift/ceil과 타임존 변환은 구간 경계에서 하루·한 칸 어긋나지 않게 계산한다.
@@ -13,32 +13,32 @@
 ## 3. 계약 일관성
 
 - 함수 시그니처 ↔ mock/fake 동기화: diff에서 함수 파라미터가 변경되면 테스트의 mock/fake를 Grep. `grep -rn "def mock_{함수명}\|def fake_{함수명}" tests/`
-- dataclass/VO 필드 추가 시 수동 생성자 동기화: 기본값 없는 필드 추가 시 `grep -rn "ClassName(" tests/`로 수동 dict 구성 테스트 검색. 빠진 필드를 자동으로 채우는 테스트 팩토리는 새 필드도 채우고 수동 dict만 깨진다.
-- SELECT ↔ INSERT 컬럼 동기화: 같은 데이터를 SELECT하는 함수와 INSERT하는 함수가 별도인 경우, SELECT에 새 컬럼을 추가했으면 INSERT에도 추가. SELECT하는 함수의 결과를 테이블을 비우고 INSERT하는 함수로 넣는 패턴이 이 경우다.
-- 하위 호환성: `~/.claude/lib/coding/tests.md`를 Read하고 proto 필드 번호와 그 Refactoring equivalence가 꼽는 계약을 변경 전후로 비교한다. 호환을 이유로 그대로 둔 이름, 문구, 응답 꼴은 `~/.claude/lib/coding/design.md`의 YAGNI대로 배포된 버전의 소비자가 읽는지 확인한다.
+- dataclass/VO에 기본값 없는 필드를 더하면 `grep -rn "ClassName(" tests/`로 수동 생성자와 dict 구성 테스트를 찾는다. 필드를 자동으로 채우는 팩토리 밖의 호출을 확인한다.
+- SELECT 결과를 별도 함수에서 INSERT하면 두 함수의 컬럼을 함께 갱신한다. 테이블을 비우고 다시 채우는 경로도 확인한다.
+- 하위 호환성: `~/.claude/lib/coding/tests.md`를 Read하고 proto 필드 번호와 그 Refactoring equivalence가 꼽는 계약을 변경 전후로 비교한다. 호환성 유지는 `~/.claude/lib/coding/design.md`의 YAGNI를 Read해 판정한다.
 - 응답 필드나 이를 읽는 화면을 바꾸면 실제 응답을 만드는 코드의 필드명과 타입을 화면에서 읽는 필드명과 타입에 대조한다.
 - proto ↔ cmd DTO 필드 매핑: `MessageToDict(request) → Cmd(**dict)` spread 패턴 사용 시, proto 메시지의 필드 구조와 cmd DTO 의 필드명/타입이 정확히 일치해야 함. proto 가 nested object (`customer: CustomerDetail`) 인데 cmd 가 lookup key (`customer_name: str`) 면 pydantic `extra='ignore'` 기본값에서 silent drop. proto + cmd 가 별도 PR/publish 일 때 publish 순서 의존성을 PR 본문에 머지 차단 조건으로 명시.
 
 ## 4. Simple Design / 네이밍
 
-- `~/.claude/lib/coding/functions.md`·`~/.claude/lib/coding/file-layout.md`·`~/.claude/lib/coding/comments.md`·`~/.claude/lib/coding/naming.md`와 `~/.claude/lib/coding/design.md`의 DRY of knowledge·Abstraction discipline을 Read하고 그 규칙으로 판정한다.
+- `~/.claude/lib/coding/design.md`, `~/.claude/lib/coding/functions.md`, `~/.claude/lib/coding/file-layout.md`, `~/.claude/lib/coding/comments.md`, `~/.claude/lib/coding/naming.md`에서 변경에 해당하는 기준을 Read하고 판정한다.
 
 ## 5. YAGNI / 명시성
 
 - 최소 변경: 요청 범위 밖 주변 코드의 리팩토링·재포매팅은 같은 PR 대신 별도 이슈나 PR로 낸다.
-- 호출 체인 내 중복 로직: caller와 callee가 같은 검증·변환을 각각 하면 한쪽에만 둔다. caller가 값을 가공해 넘기고 callee도 같은 가공을 하면 callee 쪽에 남긴다.
+- 호출부와 함수가 같은 값을 각각 정규화하면 두 곳이 받는 입력 계약을 확인한다. 원본 입력을 받을 책임이 있는 경계에서 한 번 정규화하고 그 결과를 전달한다.
 
 ## 6. 아키텍처
 
 - 타입·규칙 소유권과 위치: `~/.claude/lib/coding/architecture.md`(Layers 절, What a use case holds, Business rules in the domain)와 `~/.claude/lib/coding/domain.md`를 Read하고 그 기준으로 판정하며, 순환 참조가 생기지 않는지 본다.
 - 포트와 응집도: `~/.claude/lib/coding/architecture.md`의 Ports와 `~/.claude/lib/coding/design.md`의 Cohesion을 Read하고 판정한다. 도메인 요구가 그대로인데 구현 방식이 바뀌면 호출자의 코드나 계약도 바뀌어야 하는지, 타입의 이름과 위치가 실제 사용하는 도메인 책임을 드러내는지 확인한다.
-- API 설계: boolean 필드 과다 시 filter 구조체 통합, 중복 API.
+- API 필터의 참거짓 값들이 서로 독립된 조건인지 같은 상태를 중복 표현하는지 2절의 타입 계약으로 판단한다. 기존 API가 같은 계약을 제공하는지도 확인한다.
 
 ## 7. 에러 핸들링
 
 - 에러 처리: `~/.claude/lib/coding/errors.md`를 Read하고 Exception ownership·Handling policy·Failure representation으로 판정하며, 위치 이동으로 domain → application 역방향 의존이 생기지 않는지 본다.
 - 외부 API 호출이나 DB 쓰기 또는 이를 실행하는 조건이 바뀌면 각 분기에서 실제로 일어나는 호출과 쓰기를 해당 입력의 기대 결과와 대조한다.
-- except 범위 최소화: `try` 블록이 그 예외를 의도한 한 줄보다 넓으면, 같은 블록의 다른 단계가 같은 예외 타입을 던질 때 의도치 않게 흡수된다. rollback/cleanup 경로에서 `try: cancel(); close() except NotFound: pass`는 cancel이 NotFound로 실패해도 정리 성공으로 둔갑시켜 좀비 리소스를 silent 방치한다. `except`가 흡수해도 되는 정확한 호출만 내부 try로 감싸고, 나머지 단계의 예외는 밖으로 escalate시켜야 한다. 검증: "이 except가 잡는 예외를 try 안의 모든 호출이 던질 수 있나? 그 중 흡수하면 안 되는 게 있나?"
+- `try` 안에서 같은 예외를 낼 수 있는 호출을 각각 확인하고, 그 예외를 흡수해도 되는 호출만 그 안에 둔다. 예를 들어 `try: cancel(); close() except NotFound: pass`는 cancel에서 예외가 나면 close를 건너뛰고 close 자체의 실패도 숨길 수 있다.
 
 ## 8. 관측성
 
@@ -65,12 +65,10 @@
 
 ## 10. 테스팅
 
-- 테스트 규칙: `~/.claude/lib/coding/tests.md`의 Cover the change·Dedup and shared setup·Refactoring equivalence로 판정한다.
-- 형식적 검증: expected 값에 0·기본값이 아닌 값을 넣어 양수값 동작까지 확인한다.
+- `~/.claude/lib/coding/tests.md`의 기준으로 변경한 동작과 관련 테스트를 대조한다. 누락은 지금 통과할 수 있는 잘못된 결과를, 중복은 같은 실패를 잡는 기존 테스트를 근거로 쓴다.
 - 테스트 데이터 정합성: expected는 UTC↔KST 변환·GROUP BY 경계를 직접 계산해 로직과 맞춘다.
 - 집계 코드를 바꾸면 빈 입력과 기간 경계(월 합계가 일 합계의 합과 같은지)를 확인하는 테스트를 둔다.
-- 테스트는 호출 여부만 확인하는 대신 이름이나 docstring이 약속한 결과를 assert로 확인한다.
-- 테스트는 결과를 인덱스(`result[0]`) 대신 id로 찾아 확인한다.
+- 결과의 순서가 계약이면 순서대로 확인하고, 순서를 보장하지 않는 결과에서 특정 항목을 확인할 때는 id로 찾는다.
 - 테스트 형식(함수별 테스트, 표 기반 테스트)은 그 파일이 이미 쓰는 형식을 따른다.
 
 ## 11. 운영 안전성

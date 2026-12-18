@@ -1,7 +1,7 @@
 ## React
 - `useEffect`에는 의존성 배열을 넣는다(빠졌을 때 증상: `Maximum update depth exceeded`).
 - 폼 값은 폼 라이브러리 밖 `useState`에 따로 두는 대신 폼 값에서 읽는다.
-- 폼 훅은 `defaultValues`와 `onSubmit`을 옵션으로 받아 `useAppForm(...)` 결과를 바로 돌려준다.
+- `defaultValues`와 `onSubmit`을 전달하기만 하면 컴포넌트에서 `useAppForm`을 직접 부른다. 폼별 검증이나 값 변환을 맡는 훅은 이 옵션을 받아 그 동작을 적용한다.
 - 폼 값 일부만 그리는 곳은 `useStore`로 폼 상태 전체를 구독하는 대신 `form.Subscribe`로 그 값만 구독한다.
 
 ## Vue
@@ -25,13 +25,13 @@
 - API·도메인의 값 목록은 string union 대신 `enum`으로 쓰고, 이름은 PascalCase에 `Enum`을 붙인다(`OrderStatusEnum`).
 - 키·값 객체 타입은 인덱스 시그니처(`{ [key: string]: T }`) 대신 `Record<K, T>`로 쓴다.
 - 한 타입 안의 필드 이름은 camelCase와 snake_case 가운데 하나로 쓴다.
-- 요청·응답 타입에서 화면이 쓰지 않는 필드는 지운다.
+- 화면 전용 타입에서 필드를 지울 때는 화면 렌더링과 요청 조립 경로에서 쓰는지 확인한다. 공유 요청이나 응답 계약은 다른 소비자와 배포된 버전의 사용까지 확인한 뒤 변경한다.
 
 ## 컨벤션
 - 한 화면의 필터는 일부만 URL 쿼리에 두는 대신 모두 URL에 둔다.
 - 목 데이터는 프로젝트가 정한 목 파일 한 곳에 둔다.
 - 받은 `onError`를 그대로 부르기만 하는 콜백을 따로 만드는 대신 `...options`로 넘긴다.
-- `console.log`는 머지 전에 지운다.
+- 임시 디버깅용 `console.log`는 머지 전에 지운다.
 - 프로젝트에 path alias가 있으면 import는 상대 경로 대신 alias 경로로 쓴다.
 
 ## 화면
