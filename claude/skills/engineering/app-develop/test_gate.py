@@ -300,6 +300,25 @@ with Path({str(tracker)!r}).open("a") as log:
         parent, _, _ = self.taken_over(child_device="해당 없음")
         self.assertIn("실기기", self.cli("finish", parent, ok=False))
 
+    def test_status_warns_when_a_committed_plan_changes_its_criteria(self):
+        self.separate()
+        warning = "커밋한 계획의 작업 기준이 커밋 때와 다릅니다"
+        self.cli("start", self.plan, "order")
+        self.plan.write_text(self.plan.read_text().replace("마지막 주문의 금액", "마지막 주문의 품목"))
+        self.assertNotIn(warning, self.cli("status"))
+        self.commit_task(self.plan, "first")
+        self.plan.write_text(self.plan.read_text() + "\n## 진행\n\n리뷰 중\n")
+        self.assertNotIn(warning, self.cli("status"))
+        self.plan.write_text(self.plan.read_text().replace("결정 대기: 없음", "결정 대기: 수량 표시"))
+        self.assertIn(f"{warning}. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요. {self.plan}",
+                      self.cli("status"))
+
+    def test_status_does_not_warn_about_a_plan_closed_by_handover(self):
+        parent, child, last = self.taken_over(handed=False)
+        self.assertIn(f"새 계획 폴더에서 다루세요. {parent}", self.cli("status"))
+        self.hand_over(parent, child, last)
+        self.assertNotIn("작업 기준이 커밋 때와 다릅니다", self.cli("status"))
+
     def test_upgrade_keeps_old_commit_proofs_but_not_unchecked_registrations(self):
         self.cli("start", self.plan, "order", "other")
         self.source.write_text("existing")

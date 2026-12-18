@@ -182,17 +182,38 @@ def design(plan: Path, kind: str) -> str:
     return digest(json.dumps(details))
 
 
-def check_plan_kind(plan: Path, criteria: str, initial: str) -> None:
-    # 등록을 해제해도 이전 커밋과 연결된 기준과 검토 기록을 덮어쓸 수 없다.
+def committed_criteria(initial: str) -> dict[str, str]:
+    """계획마다 마지막 커밋에서 검사한 작업 기준의 지문."""
+    found = {}
     for row in git("log", "--format=%P %T", initial + "..HEAD").splitlines():
         proof = STATE / "proofs" / (row.replace(" ", "-") + ".json")
-        if not proof.is_file():
+        if proof.is_file():
+            previous = json.loads(proof.read_text())
+            found.setdefault(previous["plan"], previous["criteria"])
+    return found
+
+
+def check_plan_kind(plan: Path, criteria: str, initial: str) -> None:
+    # 등록을 해제해도 이전 커밋과 연결된 기준과 검토 기록을 덮어쓸 수 없다.
+    if committed_criteria(initial).get(str(plan), criteria) != criteria:
+        raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
+
+
+def changed_after_commit(config: dict) -> list[str]:
+    # 커밋 뒤 작업 기준을 고치면 finish와 push에서야 드러나므로 등록한 계획을 status에서 미리 대조한다.
+    committed = committed_criteria(config["initial"])
+    changed = []
+    for task in tasks():
+        plan = Path(task["plan"])
+        if task["plan"] not in committed or handover(plan):
             continue
-        previous = json.loads(proof.read_text())
-        if previous["plan"] == str(plan):
-            if previous["criteria"] != criteria:
-                raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
-            return
+        try:
+            criteria = digest(json.dumps(criteria_for(plan, config)))
+        except (OSError, ValueError):
+            criteria = ""
+        if criteria != committed[task["plan"]]:
+            changed.append(task["plan"])
+    return changed
 
 
 def inspection(task: dict, parent: str, paths: set[str]) -> str:
@@ -669,6 +690,10 @@ def main() -> None:
             print("작업 분리 검사 적용. 등록 → 변경 후 git add → gate.py inspect → 커밋 → gate.py finish")
         for task in tasks():
             print(task["plan"], task["base"][:12], task.get("kind", "기존 등록"), *sorted(active_files(task)), sep="\n  ")
+        if config.get("separate_changes"):
+            for plan in changed_after_commit(config):
+                print("경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요.",
+                      plan)
 
 
 if __name__ == "__main__":
