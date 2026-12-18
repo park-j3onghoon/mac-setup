@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 1.5.5 (2026-12-18)
+
+- Codex 전환기: mastery-tutor 스킬을 부르는 턴의 추론 강도를 `low`에서 `high`로 올린다. 모델은 `gpt-6.2-sol` 그대로다.
+
 ### 1.5.4 (2026-12-18)
 
 - Claude 전환기: Claude Code 2.1.352가 API 오류 뒤 빈 입력창에 띄우는 안내(「Send a message to try again」, 「Once fixed, send a message」)를 사용자 초안으로 읽어, 이어하기와 `/restart`가 8시간 창 끝까지 미뤄질 수 있었다. 새 안내도 빈 입력창으로 보고 대소문자와 관계없이 비교한다.

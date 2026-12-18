@@ -661,7 +661,7 @@ class Proxy:
             params = message.get("params") or {}
             if (side == 'client' and message.get('method') == 'turn/start'
                     and any(invokes_mastery_tutor(item) for item in params.get('input') or ())):
-                model, effort = 'gpt-6.2-sol', 'low'
+                model, effort = 'gpt-6.2-sol', 'high'
                 params.update(model=model, effort=effort)
                 # Codex gives the active collaboration mode precedence over the turn-level fields.
                 settings = (params.get('collaborationMode') or {}).get('settings')

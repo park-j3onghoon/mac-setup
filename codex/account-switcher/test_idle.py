@@ -665,10 +665,10 @@ class ProxyTest(unittest.TestCase):
                     message = {'id': request_id, 'method': 'turn/start', 'params': params}
                     self.proxy.receive('client', json.dumps(message).encode())
                     forwarded = self.server.send.call_args.args[0]
-                    expected = dict(params, model='gpt-6.2-sol', effort='low')
+                    expected = dict(params, model='gpt-6.2-sol', effort='high')
                     if mode:
                         expected['collaborationMode'] = {'mode': 'plan', 'settings': {
-                            'model': 'gpt-6.2-sol', 'reasoning_effort': 'low', 'developer_instructions': 'keep'}}
+                            'model': 'gpt-6.2-sol', 'reasoning_effort': 'high', 'developer_instructions': 'keep'}}
                     self.assertEqual(json.loads(forwarded), dict(message, params=expected))
 
     def test_other_prompts_and_manual_model_choices_pass_through_unchanged(self):
