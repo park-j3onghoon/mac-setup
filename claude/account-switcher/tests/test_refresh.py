@@ -1903,6 +1903,22 @@ class SelfRestartTests(unittest.TestCase):
             self.assertTrue(background_work({'pid': 101, 'sessionId': SESSION}, tree,
                                            fixture.home / 'projects', fixture.clock()))
 
+    def test_the_git_fsmonitor_claude_code_keeps_is_not_running_work(self):
+        """12-18 00:57 전환 뒤 82458391: Claude Code가 세션 내내 두는 `git fsmonitor--daemon run` 셸은 작업이 아니다. 그것만 남은 세션은 조용하고, Bash 작업 셸이 함께 돌면 여전히 작업이 있다."""
+        fixture = self.fixture()
+        from refresh import background_work
+        fsmonitor = ['/bin/sh', '-c', 'exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; '
+                     'wait $watcher; kill $stopper', 'sh', '/opt/homebrew/bin/git', '-c', 'core.fsmonitor=',
+                     'fsmonitor--daemon', 'run']
+        task = ['/bin/zsh', '-c', 'source snapshot.sh && eval "adb logcat" < /dev/null']
+        arguments = {202: fsmonitor, 203: task}
+
+        with patch('macos.process_arguments', side_effect=lambda pid: arguments[pid]):
+            for children, working in (([(202, 'sh')], False), ([(202, 'sh'), (203, 'zsh')], True)):
+                with self.subTest(children=children):
+                    self.assertEqual(background_work({'pid': 101, 'sessionId': SESSION}, {101: children},
+                                                     fixture.home / 'projects', fixture.clock()), working)
+
     def test_a_refused_restart_exits_and_resumes_the_session_with_its_own_command(self):
         """한도에 멈춘 세션이 `/restart`를 모르는 명령으로 거부하면, `/exit`로 나간 뒤 그 zsh에 쓰던 줄을 push-line(ESC q)으로 비켜 두고 세션이 처음 받은 명령 그대로 다시 띄운 뒤 이어서 넣는다."""
         fixture = self.fixture(status='waiting')

@@ -202,6 +202,7 @@ STOP_TASKS_CHOICE = '❯ ' + STOP_TASKS_OPTION
 BACKGROUND_QUESTION = 'background work is running'
 SCHEDULED_TASK = 'scheduled task'
 HIDDEN_ITEMS = '… +'
+FSMONITOR_DAEMON = 'fsmonitor--daemon'  # the git subcommand of git_fsmonitor()
 QUESTION_LINES = 60
 DECLINE_KEY = '\x1b'
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
@@ -1014,13 +1015,25 @@ def background_work(session, children, projects_dir, now, *, check_completion=Fa
             # command the shell execs keeps, and talks over sockets on fds 0 and 1 to the MCP servers and hooks it
             # starts, whose own children are not tasks (2.1.333: Bash and Monitor 2026-11-23; Bash, `uv run …`
             # servers and a hook 2026-12-02).
-            if not has_stream_stdio(child):
+            if not has_stream_stdio(child) and not git_fsmonitor(child):
                 return True
     # Agents run inside the Claude process, so one last written before this process started died
     # with an earlier process (2026-11-23: 22c0f27e kept agents killed on 11-13).
     started = session.get('startedAt', 0) / 1000
     return any(path.stat().st_mtime >= started and not finished_agent(path)
                for path in subagent_transcripts(projects_dir, session))
+
+
+def git_fsmonitor(pid):
+    """True for the shell running `git … fsmonitor--daemon run` that Claude Code keeps under itself for as long as
+    the session runs, with fd 1 on /dev/null like no task holds it: no task, and counted as one it held sessions back
+    from every restart (2026-12-18: two sessions not_ready for the whole 8 hours after the 00:57 switch). A child
+    whose arguments cannot be read stays work."""
+    from macos import process_arguments
+    try:
+        return FSMONITOR_DAEMON in process_arguments(pid)
+    except OSError:
+        return False
 
 
 def subagent_transcripts(projects_dir, session):
