@@ -5,8 +5,7 @@
 - 엔티티 vs 값 객체 구분: `~/.claude/lib/coding/domain.md`를 Read하고 Entities and values 절로 판단한다
 
 ## 마이그레이션
-- 마이그레이션은 별도 PR
-- 마이그레이션 파일 존재 여부
+- Django 모델 스키마·DB enum 변경은 `~/.claude/lib/coding/db.md`의 Schema changes를 Read하고 적용한다. 그 밖에 마이그레이션 파일이 필요한 변경은 별도 PR로 계획한다.
 - 스키마를 먼저 배포하는 구간에 이전 버전 코드의 읽기와 쓰기가 새 스키마에서 동작하는지 대조한다.
 - 테이블 ALTER가 배포 중 읽기나 쓰기를 막을 수 있으면 테이블 크기와 DB가 지원하는 DDL 방식을 확인해 온라인 DDL이나 pt-online-schema-change가 필요한지 판단한다.
 - 데이터 마이그레이션과 스키마 마이그레이션 분리
