@@ -189,13 +189,17 @@ RESTART_REFUSED = 'Unknown command: /restart'
 BACKGROUND_REFUSAL = "Can't restart while work is running in the background"
 REMOTE_CONTROL_REFUSAL = "Can't restart while Remote Control is connected"
 OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't available")
-STOP_TASKS_OPTION = '1. Exit and stop tasks'  # the question's first choice, whichever it focuses
+# Question lines are compared casefolded: the hint under every question was 「Enter to confirm · Esc to cancel」 in
+# 2.1.332 and is 「enter to confirm · esc to cancel」 in 2.1.351, and the `/exit` question went unrecognized until the
+# helper gave up (2026-12-18 03:52~03:54), leaving the session on the old account at its limit.
+CONFIRM_HINT = 'enter to confirm'
+STOP_TASKS_OPTION = '1. exit and stop tasks'  # the question's first choice, whichever it focuses
 STOP_TASKS_CHOICE = '❯ ' + STOP_TASKS_OPTION
 # The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
 # 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
 # as many items as the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc
 # declines it like 「Stay」 (`declineValue: "stay"`).
-BACKGROUND_QUESTION = 'Background work is running'
+BACKGROUND_QUESTION = 'background work is running'
 SCHEDULED_TASK = 'scheduled task'
 HIDDEN_ITEMS = '… +'
 QUESTION_LINES = 60
@@ -344,24 +348,33 @@ def before_command(box, command, drawn):
     return '' if not drawn and command.startswith(box) else None
 
 
+def question_lines(screen):
+    """The screen's non-blank lines, stripped and casefolded for the question checks."""
+    return [line.strip().casefold() for line in screen.splitlines() if line.strip()]
+
+
+def ends_with_question(lines):
+    """True when the last of question_lines() is the hint every Claude Code question ends with."""
+    return bool(lines) and lines[-1].startswith(CONFIRM_HINT)
+
+
 def asks_about_background_work(screen):
     """True while the `/exit` question about background work ends the screen with its 「Enter to confirm」
     hint, whichever choice it focuses: after a refused move to the background it focuses 「Stay」. Its title
     may be above the lines read, so its first choice tells it."""
-    lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return (bool(lines) and lines[-1].startswith('Enter to confirm')
-            and any(line.endswith(STOP_TASKS_OPTION) for line in lines))
+    lines = question_lines(screen)
+    return ends_with_question(lines) and any(line.endswith(STOP_TASKS_OPTION) for line in lines)
 
 
 def offers_stop_tasks(screen):
     """True while the `/exit` question about background work has 「Exit and stop tasks」 selected."""
-    return asks_about_background_work(screen) and STOP_TASKS_CHOICE in [line.strip() for line in screen.splitlines()]
+    return asks_about_background_work(screen) and STOP_TASKS_CHOICE in question_lines(screen)
 
 
 def lists_scheduled_task(screen):
     """True when the `/exit` question lists a scheduled task or may hide one: its top is off the screen, or
     it shortens its list, which hides scheduled tasks first (12-01 review 2)."""
-    lines = [line.strip() for line in screen.splitlines()]
+    lines = question_lines(screen)
     if BACKGROUND_QUESTION not in lines:
         return True
     start = len(lines) - lines[::-1].index(BACKGROUND_QUESTION)
@@ -376,7 +389,7 @@ def question(screen):
     it onto: a copy of a question in the output above another dialog, whose own focus line is no choice, is not it
     (12-10 review)."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    if not (lines and lines[-1].lower().startswith('enter to confirm')):
+    if not ends_with_question([line.casefold() for line in lines]):
         return None
     titles = [(i, kind) for i, line in enumerate(lines) for kind in QUESTIONS if line.startswith(kind[0])]
     if not titles:

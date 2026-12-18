@@ -1436,6 +1436,18 @@ class SelfRestartTests(unittest.TestCase):
         self.assertGreaterEqual(fixture.started_at(pid=102), stopped_at + TASK_GRACE_SECONDS)
         self.assertLess(fixture.started_at(pid=102), stopped_at + 2 * TASK_GRACE_SECONDS)
 
+    def test_the_exit_question_is_recognized_whatever_case_its_hint_has(self):
+        """12-18 03:52 f80f69d1: 2.1.351은 `/exit` 질문 끝 안내를 「enter to confirm · esc to cancel」로 그린다. 대소문자와 관계없이 질문을 알아보고 작업을 멈춰 다시 띄운다."""
+        question = stop_tasks_question().replace('Enter to confirm · Esc to cancel', 'enter to confirm · esc to cancel')
+        fixture = self.fixture(status='shell')
+        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+        with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed[0], runner.pressed), ('restarted_and_continued', '/exit', ['enter']))
+
     def test_receipt_of_a_limit_stopped_session_stops_endless_background_work_the_same_way(self):
         """앞선 도우미의 대기 기록을 이어받은 한도 멈춤 세션도 멈추고 10분이 지나도 백그라운드 셸이 돌면 그 작업을 멈추고 다시 띄워 이어서 넣는다."""
         fixture = self.fixture(status='shell')
