@@ -25,7 +25,7 @@ CODEX_SCRIPT=$(ls ~/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-com
 | diff 적대 검증 | `(cd {대상 경로} && node "$CODEX_SCRIPT" adversarial-review --background [--scope …] [focus text])` |
 | diff가 없는 파일(계획서 등) 적대 검증 | `node "$CODEX_SCRIPT" task --background "<절대경로>를 읽고 설계 선택·가정·트레이드오프·실패 모드를 공격적으로 검증하라. git diff는 무시하라."` |
 
-대응 diff가 없거나 무관한 변경이 섞여 있으면 `task`를 쓴다. Codex는 `--write` 없이 읽기 전용으로 부른다. 모델·effort는 `--model`·`--effort` 없이 `~/.codex/config.toml`의 값(Fast 포함)을 쓴다. 사용법은 위 표에서 찾는다: adversarial-review·task 뒤에 붙인 `--help`나 모르는 옵션은 리뷰 초점·작업 지시로 들어가 실제 job이 뜬다.
+대응 diff가 없거나 무관한 변경이 섞여 있으면 `task`를 쓴다. Codex는 `--write` 없이 읽기 전용으로 부른다. `skill-xhigh`의 교차 검증은 고정한 파일과 리뷰 초점을 `task --fresh --background --model gpt-6.2-astra --effort xhigh`에 넘긴다. ref만 있으면 기준 ref와 대상 커밋, diff 범위와 검토할 경로를 같은 task에 넘긴다. 다른 호출은 기존 `~/.codex/config.toml` 설정을 쓴다. 사용법은 위 표에서 찾는다: adversarial-review·task 뒤에 붙인 `--help`나 모르는 옵션은 리뷰 초점·작업 지시로 들어가 실제 job이 뜬다.
 
 ### 실행과 회수
 
@@ -48,7 +48,7 @@ CODEX_SCRIPT=$(ls ~/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-com
 
 ## Codex에서 Claude로
 
-`claude -p`를 Bash로 부르고 도구는 `--allowedTools "Read,Grep,Glob"`만 준다. 결과는 stdout으로 받는다. `claude` 명령은 처음부터 샌드박스 밖 실행을 요청한다(`sandbox_permissions: "require_escalated"`). 샌드박스가 키체인과 네트워크를 막아서 로그인돼 있어도 `Not logged in`이나 `loggedIn: false`가 나오므로, 이 결과로 사용자에게 로그인을 요청하지 않는다.
+`claude -p`를 Bash로 부르고 도구는 `--allowedTools "Read,Grep,Glob"`만 준다. `skill-xhigh`의 교차 검증은 아래 `claude -p`에 `--model claude-opus-5-5 --effort xhigh`를 붙인다. 결과는 stdout으로 받는다. `claude` 명령은 처음부터 샌드박스 밖 실행을 요청한다(`sandbox_permissions: "require_escalated"`). 샌드박스가 키체인과 네트워크를 막아서 로그인돼 있어도 `Not logged in`이나 `loggedIn: false`가 나오므로, 이 결과로 사용자에게 로그인을 요청하지 않는다.
 
 | 대상 | 명령 |
 |---|---|
