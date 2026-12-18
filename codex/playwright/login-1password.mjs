@@ -13,7 +13,7 @@ import {promisify} from 'node:util';
 const {Client, StreamableHTTPClientTransport} = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_MCP_URL = 'http://127.0.0.1:8933/mcp';
+const DEFAULT_MCP_URL = 'http://127.0.0.1:8934/mcp';
 const DEFAULT_OP_PATH = '/opt/homebrew/bin/op';
 const DEFAULT_LOGINS_PATH = fileURLToPath(new URL('../../private/codex/playwright/logins.json', import.meta.url));
 const DEFAULT_LOCK_DIR = path.join(os.homedir(), '.local/share/codex-playwright/headless/login-locks');

@@ -8,6 +8,8 @@ sandbox_mode = "workspace-write"
 
 [features]
 hooks = true
+# 쓰지 않는다: 켜면 spawn_agent 도구 정의가 바뀌어 GPT-6.2-Astra가 모든 요청을 400으로 거절한다(「collaboration.spawn_agent is reserved for use by this model」, 2026-12-08 0.174.0에서 재현).
+# multi_agent_v2.expose_spawn_agent_service_tier = true
 [projects."/Users/teddy.park/git/mac-setup"]
 trust_level = "trusted"
 
@@ -67,7 +69,7 @@ writable_roots = [
 
 [mcp_servers.atlassian]
 url = "https://mcp.atlassian.com/v1/mcp"
-enabled = false
+enabled = true
 
 [mcp_servers.chrome-devtools]
 enabled = false
@@ -76,8 +78,8 @@ args = ["/Users/teddy.park/git/mac-setup/codex/chrome-devtools/bridge.mjs"]
 startup_timeout_sec = 60
 tool_timeout_sec = 60
 
-[mcp_servers.playwright]
-url = "http://127.0.0.1:8933/mcp"
+[mcp_servers.ai-teddy]
+url = "http://127.0.0.1:8934/mcp"
 startup_timeout_sec = 60
 tool_timeout_sec = 90
 

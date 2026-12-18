@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import install
 
@@ -34,6 +35,16 @@ class HeadlessPreferencesTest(unittest.TestCase):
         install.disable_saved_credentials(self.profile)
 
         self.assertEqual(json.loads(self.preferences.read_text()), json.loads(install.PREFERENCES.read_text()))
+
+    def test_install_preserves_preferences_while_chrome_owns_the_profile(self):
+        profile = self.profile / 'profile'
+        profile.mkdir()
+        (profile / 'SingletonLock').symlink_to('host-123')
+        with patch.object(install, 'HEADLESS_PROFILE', profile), patch.object(install.subprocess, 'run'):
+            with self.assertRaisesRegex(RuntimeError, 'Close Chrome'):
+                install.install()
+
+        self.assertFalse((profile / 'Default' / 'Preferences').exists())
 
 
 if __name__ == '__main__':

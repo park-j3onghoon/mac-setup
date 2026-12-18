@@ -4,7 +4,7 @@ Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 �
 
 ## 세션 사용 규칙
 
-- 등록된 `playwright` MCP의 주소는 `http://127.0.0.1:8933/mcp`다. 개인 Chrome 확장에 연결된 옛 세션은 새 설정으로 연결한 뒤 브라우저 작업을 시작한다.
+- 기본 연결인 `ai-teddy` MCP의 주소는 `http://127.0.0.1:8934/mcp`다. Codex에서는 `codex mcp get ai-teddy`로 현재 `CODEX_HOME`의 주소를 확인한다. 자동 계정 전환용 설정과 일반 설정에 모두 등록한다. 로그인 도우미도 같은 주소를 쓴다.
 - 첫 페이지는 `browser_navigate`로 세션의 시작 탭에 연다. 동시에 두 페이지가 필요할 때만 새 탭을 연다. 자기 작업 탭만 조작한다. 로그인 쿠키가 공유되므로 로그아웃과 계정 전환은 다른 세션에도 영향을 준다.
 - 작업을 마치거나 오류로 중단하면 마지막 도구로 `browser_close`를 호출한다. 결과는 링크나 파일로 전달한다. 닫힌 뒤 탭 목록을 조회하면 새 연결이 생긴다. 브라우저를 쓰지 않은 작업은 이 단계를 건너뛴다.
 - 내려받은 파일은 응답에 나온 경로에서 바로 `~/Downloads` 같은 영구 위치로 옮긴다. 세션 산출물 폴더의 파일은 7일이 지나면 지워지고, 폴더 전체가 64 MiB를 넘으면 1분이 지난 파일부터 오래된 순서로 지워진다.
@@ -15,7 +15,7 @@ Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 �
   | 코드 | 뜻 | 할 일 |
   |---|---|---|
   | 0 | `signed in` 또는 `already signed in`(1Password 호출 없음) | 자기 탭을 다시 열어 확인한다. 아직 로그인 화면이면 다시 실행하지 않고 보고한다(다른 출처 iframe 안의 폼, 주소와 제목과 버튼에 로그인 단어가 없는 폼처럼 도우미가 로그인 화면으로 알아보지 못한 폼) |
-  | 1 | 비밀번호나 일회용 코드를 넣기 전에 멈춤: 브라우저를 못 씀(8933 꺼짐, 프로필 잠금, 세션 16개, 사용 중), `logins.json` 형식 오류, 잠금 디렉토리 오류 또는 시간 초과 | 사유를 사용자에게 알린다. 사유가 풀리면 한 번 다시 실행할 수 있다(아이디만 보냈을 수 있고 비밀번호와 코드는 보내지 않았다) |
+  | 1 | 비밀번호나 일회용 코드를 넣기 전에 멈춤: 브라우저를 못 씀(8934 꺼짐, 프로필 잠금, 세션 16개, 사용 중), `logins.json` 형식 오류, 잠금 디렉토리 오류 또는 시간 초과 | 사유를 사용자에게 알린다. 사유가 풀리면 한 번 다시 실행할 수 있다(아이디만 보냈을 수 있고 비밀번호와 코드는 보내지 않았다) |
   | 2 | 그 호스트에 맞는 항목이 여럿(제목과 항목 ID 출력) | 사용자에게 고르게 하고 고른 항목 ID를 `~/git/mac-setup/private/codex/playwright/logins.json`에 적은 뒤 한 번 다시 실행한다 |
   | 3 | 맞는 항목이 없거나 항목 URL에 그 호스트가 없음, 아이디 칸이 있는데 항목에 아이디가 없음, `logins.json`이 가리키는 항목 ID가 1Password에 없음 | 그 호스트의 1Password 항목을 등록하거나, 아이디를 채우거나, `logins.json`의 ID를 고쳐 달라고 사용자에게 알린다. 고쳐지면 한 번 다시 실행한다 |
   | 4 | 제출했지만 로그인을 확인하지 못함(제출 뒤 HTTP 오류 응답이나 열리지 않은 페이지 포함). 비밀번호를 낸 직후 로그인 폼이 다시 나오면(5xx 응답 제외) 사이트가 비밀번호를 거절한 것으로 보고 `~/.local/share/codex-playwright/headless/login-locks/<항목 ID>.rejected`를 남긴다. 그 항목을 쓰는 다음 실행은 1Password 항목이 바뀔 때까지 입력 전에 4로 멈추고, 같은 항목의 실행은 호스트가 달라도 차례를 지킨다 | 다시 실행하지 않고 보고한다(계정 잠금 방지). 결과 줄이 1Password 비밀번호 수정을 요청하면 사용자에게 고쳐 달라고 하고, 사용자가 고쳤다고 하면 한 번 다시 실행한다. 사용자가 비밀번호가 맞다고 하면 결과 줄에 적힌 파일을 지운 뒤 한 번 다시 실행한다 |
@@ -30,7 +30,7 @@ Codex와 Claude Code의 기본 연결은 창 없이 실행되는 Chrome 전용 �
 
 ## 창 없는 기본 연결 설치
 
-이 디렉토리에서 `npm ci --ignore-scripts` 후 `python3 install.py --headless`를 실행한다. 사용자 launchd 서비스 `local.codex-playwright-headless`가 8933 포트로 수신한다. Claude Code에는 `claude mcp add --transport http --scope user playwright http://127.0.0.1:8933/mcp`로 등록하고 `/chrome` 메뉴의 Enabled by default를 끈다(`~/.claude.json`의 `claudeInChromeDefaultEnabled`가 `false`). 그러면 `--chrome`이나 환경 변수 `CLAUDE_CODE_ENABLE_CFC=1` 없이 시작한 세션은 개인 Chrome에 연결하지 않는다. 실제 브라우저는 첫 도구 호출 때 시작한다. 전용 프로필은 `~/.local/share/codex-playwright/headless/profile`에 보관하며 사이트의 로그인 유효기간 동안 다음 작업에서도 사용한다. 설치는 이 프로필의 비밀번호 저장, 유출 검사와 자동 완성을 `headless-preferences.json`대로 끈다. 도우미가 입력한 비밀번호가 프로필에 남지 않게 하려는 설정이다. `node headless-verify.mjs`로 별도 임시 프로필에서 로그인 유지, 동시 세션의 탭 분리와 종료, 세션별 `baggage` 헤더(팝업과 잘못된 값 거절 포함), 요소를 지정한 `browser_evaluate`를 검증할 수 있다. 공유 Chrome은 마지막 세션이 끝나면 닫히고, 다시 뜰 때 만료 시각이 없는 세션 쿠키는 사라진다.
+이 디렉토리에서 `npm ci --ignore-scripts` 후 `python3 install.py --headless`를 실행한다. 사용자 launchd 서비스 `local.codex-playwright-ai-teddy`가 8934 포트로 수신한다. Claude Code에는 `claude mcp add --transport http --scope user ai-teddy http://127.0.0.1:8934/mcp`로 등록하고 `/chrome` 메뉴의 Enabled by default를 끈다(`~/.claude.json`의 `claudeInChromeDefaultEnabled`가 `false`). 그러면 `--chrome`이나 환경 변수 `CLAUDE_CODE_ENABLE_CFC=1` 없이 시작한 세션은 개인 Chrome에 연결하지 않는다. 실제 브라우저는 첫 도구 호출 때 시작한다. 전용 프로필은 `~/.local/share/codex-playwright/ai-teddy/profile`에 보관하며 사이트의 로그인 유효기간 동안 다음 작업에서도 사용한다. 설치는 이 프로필의 비밀번호 저장, 유출 검사와 자동 완성을 `headless-preferences.json`대로 끈다. 도우미가 입력한 비밀번호가 프로필에 남지 않게 하려는 설정이다. `node headless-verify.mjs`로 별도 임시 프로필에서 로그인 유지, 동시 세션의 탭 분리와 종료, 세션별 `baggage` 헤더(팝업과 잘못된 값 거절 포함), 요소를 지정한 `browser_evaluate`를 검증할 수 있다. 공유 Chrome은 마지막 세션이 끝나면 닫히고, 다시 뜰 때 만료 시각이 없는 세션 쿠키는 사라진다.
 
 ## 기존 개인 Chrome 확장 연결 (8932)
 

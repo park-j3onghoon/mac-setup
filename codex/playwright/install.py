@@ -14,7 +14,7 @@ import tempfile
 
 
 RUNTIME = Path.home() / '.local/share/codex-playwright'
-HEADLESS_PROFILE = RUNTIME / 'headless' / 'profile'
+HEADLESS_PROFILE = RUNTIME / 'ai-teddy' / 'profile'
 # The AI profile neither saves the passwords the sign-in helper types nor fills forms on its own.
 PREFERENCES = Path(__file__).resolve().parent / 'headless-preferences.json'
 
@@ -52,7 +52,9 @@ def install(profile=None, token=None):
         label, port, runtime = 'local.codex-playwright-performance', 8932, RUNTIME
         options = ['--extension', '--background', '--profile-dir-name', profile]
     else:
-        label, port, runtime = 'local.codex-playwright-headless', 8933, HEADLESS_PROFILE.parent
+        if (HEADLESS_PROFILE / 'SingletonLock').is_symlink():
+            raise RuntimeError(f'Close Chrome using {HEADLESS_PROFILE} before installing.')
+        label, port, runtime = 'local.codex-playwright-ai-teddy', 8934, HEADLESS_PROFILE.parent
         options = ['--headless', '--browser', 'chrome', '--sandbox', '--user-data-dir', str(HEADLESS_PROFILE),
                    '--shared-browser-context', '--idle-timeout', '0']
     domain = f'gui/{os.getuid()}'
