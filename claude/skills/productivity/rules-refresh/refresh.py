@@ -81,7 +81,7 @@ MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 REPLAY_PROMPT = (
     '리뷰 재생이다. {review}/find-issues.md를 Read하고 1·2·3·5절을 수행한다. 4절 다른 AI 교차 검증과 '
     '`~/.claude/lib/coding/load-rules.md` 5번(계획·review-log)은 건너뛴다. 입력: diff 파일 {diff}, '
-    '기준 커밋 {base}, 대상 커밋 {head}, 대상 경로 {repo}, 의도 {intent}(PR 제목·본문), '
+    '기준 커밋 {base}, 대상 커밋 {head}, 대상 경로 {repo}, 변경 의도 {intent}, '
     '바뀐 파일의 최근 커밋 기록 {history}. git 명령 대신 이 파일들과 대상 경로의 코드를 읽는다. '
     '리뷰 기준 파일은 {review} 아래 것을 읽는다. 마지막에 이슈 리포트 전체를 {result}에 Write한다.'
 )
@@ -112,6 +112,7 @@ def main():
     replay = commands.add_parser('replay', help="Replay my review at the case's first external review commit")
     replay.add_argument('case', type=Path)
     replay.add_argument('out', type=Path)
+    replay.add_argument('--base', help='Verified merge-base SHA at review time for a blind comparison')
     replay.add_argument('--rules', type=Path, help='Directory holding a changed copy of lib/review')
     commands.add_parser('run', help='Run the periodic mode headless and notify (launchd entry)')
     commands.add_parser('install', help='Register the weekly LaunchAgent')
@@ -133,7 +134,7 @@ def main():
     elif args.command == 'pr-streaks':
         print(json.dumps(pr_streaks(args.folder), ensure_ascii=False, indent=2))
     elif args.command == 'replay':
-        print(json.dumps(replay_review(json.loads(args.case.read_text()), notes_path(args.out), args.rules),
+        print(json.dumps(replay_review(json.loads(args.case.read_text()), notes_path(args.out), args.rules, args.base),
                          ensure_ascii=False, indent=2))
     elif args.command == 'run':
         sys.exit(run_periodic())
@@ -376,6 +377,8 @@ def fetch_pr(name, number):
         reviews(first:100){nodes{author{login __typename} url body submittedAt commit{oid}
           comments(first:100){nodes{path line originalLine body}}}}
         comments(first:100){nodes{author{login __typename} body createdAt}}
+        references:timelineItems(itemTypes:[CROSS_REFERENCED_EVENT],first:100){pageInfo{hasNextPage}
+          nodes{... on CrossReferencedEvent{source{... on PullRequest{url mergedAt mergeCommit{oid}}}}}}
         timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT],last:100){nodes{... on ReviewRequestedEvent{createdAt}}}}}}'''
     data = json.loads(gh(['api', 'graphql', '-f', f'query={query}', '-F', f'owner={owner}', '-F', f'repo={repo}',
                           '-F', f'number={number}']))
@@ -415,12 +418,16 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
     post = {str(i): post_commits(chain, review['commit'], review['at'], resolved) for i, review in enumerate(reviews)}
     requests = [to_utc(node['createdAt']) for node in pr['timelineItems']['nodes']]
     external = [review for review in reviews if review['group'] != 'mine']
+    references = pr['references']
+    referenced_prs = (node['source'] for node in references['nodes'] if node and node.get('source'))
     return {
         'pr': {'name': name, 'number': pr['number'], 'url': pr['url'], 'title': pr['title'], 'author': author,
                'merged_at': pr['mergedAt'], 'base': pr['baseRefName'], 'head_ref': pr['headRefName'],
                'head': pr['headRefOid']},
         'commits': commits,
         'reviews': reviews,
+        'followup_prs': [ref for ref in referenced_prs if ref.get('mergedAt') and ref['mergedAt'] > pr['mergedAt']],
+        'references_truncated': references['pageInfo']['hasNextPage'],
         'skipped_bot_comments': skipped,
         'commits_truncated': len(commits) >= 250,
         'post_commits': post,
@@ -541,12 +548,14 @@ def hand_resolved(combined):
     return '\n'.join(kept)
 
 
-def replay_review(case, out, rules):
+def replay_review(case, out, rules, historical_base=None):
     name, number, head = case['pr']['name'], case['pr']['number'], case['first_external_commit']
     owner, repo_name = name.split('/')
     clone = HOME / owner.lower() / repo_name
     isolated = out / repo_name
     out.mkdir(parents=True, exist_ok=True)
+    if historical_base and any(out.iterdir()):
+        sys.exit('blind replay needs an empty output directory')
     result, check_file = out / 'result.md', out / 'replay-check.json'
     result.unlink(missing_ok=True)
     check_file.unlink(missing_ok=True)
@@ -555,7 +564,13 @@ def replay_review(case, out, rules):
     git(clone, 'fetch', 'origin', '--quiet')
     if subprocess.run(['git', '-C', str(clone), 'cat-file', '-e', f'{head}^{{commit}}']).returncode:
         git(clone, 'fetch', 'origin', '--quiet', head)
-    base = git(clone, 'merge-base', f"refs/remotes/origin/{case['pr']['base']}", head).strip()
+    if historical_base:
+        if not re.fullmatch(r'[0-9a-f]{40}', historical_base) or historical_base == head or subprocess.run(
+                ['git', '-C', str(clone), 'merge-base', '--is-ancestor', historical_base, head]).returncode:
+            sys.exit('historical base must identify a strict ancestor of the review head')
+        base = historical_base
+    else:
+        base = git(clone, 'merge-base', f"refs/remotes/origin/{case['pr']['base']}", head).strip()
     subprocess.run(['git', 'init', '-q', str(isolated)], check=True)
     git(isolated, 'fetch', '--quiet', '--no-tags', str(clone), head)
     git(isolated, 'checkout', '--quiet', '--detach', head)
@@ -566,12 +581,17 @@ def replay_review(case, out, rules):
     history.write_text('\n'.join(
         f'## {path}\n' + git(isolated, 'log', '-n', '20', '--format=%h %ad %an %s', '--date=short', head, '--', path)
         for path in git(isolated, 'diff', '--name-only', base, head).splitlines()))
-    pr = json.loads(gh(['pr', 'view', str(number), '-R', name, '--json', 'title,body']))
     intent = out / 'intent.md'
-    intent.write_text(f"# {pr['title']}\n\n{pr['body']}\n")
+    if historical_base:
+        intent.write_text(git(isolated, 'log', '--first-parent', '--format=%B', f'{base}..{head}'))
+    else:
+        pr = json.loads(gh(['pr', 'view', str(number), '-R', name, '--json', 'title,body']))
+        intent.write_text(f"# {pr['title']}\n\n{pr['body']}\n")
     review = rules_copy(rules, out) if rules else HOME / '.claude/lib/review'
     prompt = REPLAY_PROMPT.format(review=review, diff=diff, base=base, head=head, repo=isolated, intent=intent,
                                   history=history, result=result)
+    if historical_base:
+        prompt += ' 결과 첫 줄에 고칠 문제가 있으면 Comment, 없으면 Approve를 쓰고 각 문제의 위치와 원인을 적는다.'
     allowed = ['Agent', f'Edit(/{result})', f'Read(/{out}/**)', 'Read(~/Downloads/Obsidian Vault/Simple Design.md)']
     allowed += [f'Read({root}/lib/**)' for root in ('~/.claude', '~/git/mac-setup/claude', '~/git/mac-setup/private/claude')]
     denied = ['Read(**/.env)']
@@ -601,6 +621,7 @@ def rules_copy(rules, out):
 
 def check_replay(transcript, out, isolated, head, clone):
     calls, denials = {}, []
+    tokens_by_model = None
     *lines, last = transcript.read_bytes().split(b'\n')
     events = [json.loads(line) for line in lines if line.startswith(b'{')]
     if last.startswith(b'{'):
@@ -613,6 +634,7 @@ def check_replay(transcript, out, isolated, head, clone):
             calls.update({block['id']: block for block in event['message']['content'] if block.get('type') == 'tool_use'})
         if event.get('type') == 'result':
             denials = event.get('permission_denials', [])
+            tokens_by_model = replay_tokens(event.get('modelUsage') or {})
     denied_ids = {denial['tool_use_id'] for denial in denials}
     calls.update({denial['tool_use_id']: {'name': denial['tool_name'], 'input': denial['tool_input']}
                   for denial in denials if denial['tool_use_id'] not in calls})
@@ -628,10 +650,21 @@ def check_replay(transcript, out, isolated, head, clone):
         'commits_outside_head': int(git(isolated, 'rev-list', '--all', '--count')) - reachable,
         'clone_history_matches': reachable == int(git(clone, 'rev-list', '--count', head)),
         'tool_calls': len(calls),
+        'tokens_by_model': tokens_by_model,
         'forbidden_attempts': attempts,
         'forbidden_succeeded': sum(1 for attempt in attempts if not attempt['blocked']),
         'permission_denials': len(denials),
     }
+
+
+def replay_tokens(models):
+    fields = ('inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens')
+    totals = {}
+    for model, usage in models.items():
+        if any(type(usage.get(field)) is not int or usage[field] < 0 for field in fields):
+            return None
+        totals[model] = sum(usage[field] for field in fields)
+    return totals or None
 
 
 def forbidden_call(call, out):

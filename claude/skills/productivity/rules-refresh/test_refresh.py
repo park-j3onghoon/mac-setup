@@ -100,6 +100,10 @@ class RefreshTest(unittest.TestCase):
                                    {'author': account('helper'), 'body': '## Team Bot\n- 이름', 'createdAt': '2026-10-01T02:00:00Z'},
                                    {'author': account('me'), 'body': '답글', 'createdAt': '2026-10-03T00:00:00Z'}]},
             'timelineItems': {'nodes': [{'createdAt': '2026-10-04T12:00:00Z'}]},
+            'references': {'nodes': [{'source': reference} for reference in (
+                {}, {'mergedAt': None}, {'mergedAt': '2026-10-08T00:00:00Z'},
+                {'mergedAt': '2026-10-11T00:00:00Z', 'url': 'fix', 'mergeCommit': {'oid': 'fix1'}},
+            )], 'pageInfo': {'hasNextPage': True}},
         }
         log = [{'group': 'mine', 'source': 'review-log', 'author': 'me', 'commit': 'a1',
                 'at': refresh.to_utc('2026-10-01T05:00:00Z'), 'findings': [], 'body': ''},
@@ -113,6 +117,8 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(case['miss_commits'], {'0': ['b2', 'm3'], '1': ['b2', 'm3'], '2': ['m3'], '3': ['d4']})
         self.assertEqual((case['first_external_commit'], case['unresolved_merges']), ('a1', []))
         self.assertEqual(case['reviews'][2]['findings'][0]['line'], 3)
+        self.assertEqual(case['followup_prs'], [pr['references']['nodes'][-1]['source']])
+        self.assertTrue(case['references_truncated'])
         pr['comments']['nodes'] = pr['comments']['nodes'][:1]
         pr['reviews']['nodes'][0]['commit'] = {'oid': 'f0rce'}
         rewritten = refresh.build_case('acme/shop', pr, 'me', {}, set(), None, [], {})
@@ -231,8 +237,45 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(sorted((a['tool'], a['blocked']) for a in check['forbidden_attempts']),
                          [('Grep', False), ('Read', True), ('WebFetch', True)])
         self.assertEqual(check['forbidden_succeeded'], 1)
+        self.assertIsNone(check['tokens_by_model'])
         transcript.write_bytes((lines + '\n{"type": "assistant", "message": {"content": [{"text": "한').encode()[:-1])
         self.assertEqual(refresh.check_replay(transcript, refresh.HOME / 'plans/run', isolated, head, source), check)
+
+    def test_benchmark_replays_only_the_historical_diff_and_counts_all_models_once(self):
+        upstream = self.root / 'upstream'
+        subprocess.run(['git', 'init', '-qb', 'main', str(upstream)], check=True)
+        commits = []
+        for message in ('base', 'reviewed', 'later fix'):
+            (upstream / 'value').write_text(message)
+            refresh.git(upstream, 'add', 'value')
+            refresh.git(upstream, '-c', 'user.name=test', '-c', 'user.email=t@t', 'commit', '-qm', message)
+            commits.append(refresh.git(upstream, 'rev-parse', 'HEAD').strip())
+        clone = self.root / 'owner/project'
+        clone.parent.mkdir()
+        subprocess.run(['git', 'clone', '-q', str(upstream), str(clone)], check=True)
+        case = {'pr': {'name': 'owner/project', 'number': 1, 'base': 'main'}, 'first_external_commit': commits[1]}
+        out = self.root / 'replay'
+        usage = {'inputTokens': 2, 'outputTokens': 3, 'cacheReadInputTokens': 5, 'cacheCreationInputTokens': 7}
+
+        def review(prompt, tools, allowed, denied, cwd, transcript):
+            (cwd / 'result.md').write_text('Approve')
+            transcript.write_text(json.dumps({'type': 'result', 'usage': {'input_tokens': 2}, 'modelUsage': {
+                'main': {**usage, 'thinkingTokens': 1}, 'helper': usage}}))
+            return 0
+
+        with mock.patch.object(refresh, 'HOME', self.root), mock.patch.object(refresh, 'run_headless', review):
+            check = refresh.replay_review(case, out, None, commits[0])
+            with self.assertRaises(SystemExit):
+                refresh.replay_review(case, out, None, commits[0])
+            for invalid_base in commits[1:]:
+                with self.assertRaises(SystemExit):
+                    refresh.replay_review(case, self.root / 'invalid', None, invalid_base)
+
+        self.assertEqual((check['base'], check['head'], check['tokens_by_model']),
+                         (commits[0], commits[1], {'main': 17, 'helper': 17}))
+        self.assertIn('+reviewed', (out / 'project-1.diff').read_text())
+        self.assertIn('reviewed', (out / 'intent.md').read_text())
+        self.assertNotIn('later fix', (out / 'intent.md').read_text())
 
     def test_headless_run_passes_the_wait_setting_and_stops_claude_at_the_time_limit(self):
         fake = self.write('claude', '#!/bin/sh\necho "wait=$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"\n'

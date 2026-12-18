@@ -75,7 +75,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    ```
 
 2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.
-3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력을 후 수치로 남긴다. 전체는 파일·절·규칙 수와 중복이 모두 전보다 줄어야 끝난다. 주기는 늘지 않아야 하고, 지적을 옮겨 늘었으면 같은 실행에서 합치거나 지울 곳을 찾고, 못 찾으면 늘어난 곳마다 질문에 올린다.
+3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`로 파일·절·규칙·줄·중복의 전후 수치를 남긴다. 늘어난 항목은 필요한 이유와 합치거나 지울 후보를 검토한다. 필요한 규칙만 남고 검증을 통과하면 수치가 같아도 마친다.
 4. 다른 AI 적대 검증: `python3 ~/.claude/skills/rules-refresh/refresh.py diff ~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.diff {YYYY-MM-DD} {이번에 고친 mac-setup 경로}`로 diff 파일을 쓴다. 반영한 변경이 없으면 diff 명령을 생략하고 리포트 초안을 검증한다. `~/.claude/lib/cross-check.md`를 Read하고 지금 에이전트에 맞는 절대로 부르되, Claude에서는 `node "$CODEX_SCRIPT"` 자리에 `python3 ~/.claude/skills/rules-refresh/refresh.py codex`를 쓰고 `status --wait`는 `run_in_background` 없이 Bash timeout 600000으로 돌린다. 작업 지시에 기준 두 파일 경로와 아래 두 줄을 넣는다.
    - 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, 빠진 기준 항목이 있는지.
    - 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 레포의 `.env`는 읽지 않는다.
