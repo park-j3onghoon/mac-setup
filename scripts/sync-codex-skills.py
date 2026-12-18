@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 import re
+import tempfile
 
 
 def shared_skills(repo):
@@ -89,6 +90,29 @@ def sync(repo, task_home, projects=(), *, dry_run=False, check=False):
     for name, source in sorted(modules.items()):
         link(source, task_home / ".claude/lib" / name, task_home / ".claude")
     link(repo / "codex/AGENTS.md", task_home / ".codex/AGENTS.md", task_home / ".codex")
+
+    for harness, extension in (("claude", "md"), ("codex", "toml")):
+        config_root = task_home / f".{harness}"
+        for agent in sorted((repo / harness / "agents").glob(f"*.{extension}")):
+            destination = config_root / "agents" / agent.name
+            if harness == "claude":
+                link(agent, destination, config_root)
+                continue
+            # Codex lists symlinked TOML roles but rejects them at spawn time.
+            content = agent.read_bytes()
+            if not destination.is_symlink() and destination.is_file() and destination.read_bytes() == content:
+                continue
+            changes += 1
+            print(f"COPY {agent} -> {destination}")
+            if dry_run or check:
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+                replacement = Path(directory) / agent.name
+                replacement.write_bytes(content)
+                if (destination.exists() or destination.is_symlink()) and destination.resolve() != agent.resolve():
+                    backup(destination, config_root)
+                replacement.replace(destination)
 
     # An older project copy otherwise competes with the shared user skill.
     # Keep project-only skills, and move collisions outside discovery roots.

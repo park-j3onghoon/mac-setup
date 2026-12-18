@@ -39,6 +39,25 @@ class SyncSkillsTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return sync_skills.sync(self.repo, self.task_home, [self.project], **kwargs)
 
+    def test_agent_roles_are_installed_alongside_existing_agents(self):
+        for harness, suffix in (("claude", "md"), ("codex", "toml")):
+            self.write(self.repo / harness / f"agents/skill-high.{suffix}", "managed")
+            self.write(self.task_home / f".{harness}/agents/local.{suffix}", "existing")
+        self.sync(dry_run=True)
+        self.assertFalse((self.task_home / ".codex/agents/skill-high.toml").exists())
+        self.sync()
+        for harness, suffix in (("claude", "md"), ("codex", "toml")):
+            agents = self.task_home / f".{harness}/agents"
+            role = agents / f"skill-high.{suffix}"
+            self.assertEqual(role.is_symlink(), harness == "claude")
+            self.assertEqual(role.read_text(), "managed")
+            self.assertEqual((agents / f"local.{suffix}").read_text(), "existing")
+        self.assertEqual(self.sync(check=True), 0)
+        self.write(self.repo / "codex/agents/skill-high.toml", "updated")
+        self.assertEqual(self.sync(check=True), 1)
+        self.sync()
+        self.assertEqual((self.task_home / ".codex/agents/skill-high.toml").read_text(), "updated")
+
     def test_shared_sources_propagate_edits_and_new_skills(self):
         self.sync()
         source = self.repo / "claude/skills/engineering/grill"
