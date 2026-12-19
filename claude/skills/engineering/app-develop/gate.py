@@ -302,11 +302,23 @@ def design(plan: Path, kind: str) -> str:
     return digest(json.dumps(details))
 
 
+def history(initial: str) -> list[tuple[str, list[str], str, str, set[str]]]:
+    """initial 뒤부터 HEAD까지 커밋마다 해시, 부모들, 트리, 제목, 바뀐 파일을 git log 순서(최신부터)로."""
+    changes = []
+    output = git("log", "--no-renames", "--name-only", "-z", "--format=%x1e%H%x00%P%x00%T%x00%s%x00",
+                 initial + "..HEAD")
+    for record in output.split("\x1e")[1:]:
+        commit, parents, tree, subject, names = record.split("\0", 4)
+        files = set(names.removeprefix("\0").removeprefix("\n").split("\0")) - {""}
+        changes.append((commit, parents.split(), tree, subject, files))
+    return changes
+
+
 def last_proofs(initial: str) -> dict[str, dict]:
     """계획마다 마지막 커밋의 검사 기록."""
     found = {}
-    for row in git("log", "--format=%P %T", initial + "..HEAD").splitlines():
-        proof = STATE / "proofs" / (row.replace(" ", "-") + ".json")
+    for _, parents, tree, _, _ in history(initial):
+        proof = STATE / "proofs" / f"{'-'.join(parents)}-{tree}.json"
         if proof.is_file():
             previous = json.loads(proof.read_text())
             found.setdefault(previous["plan"], previous)
@@ -553,35 +565,47 @@ def check_commit() -> None:
     print("커밋 검사 통과", tree[:12])
 
 
-def verified_change(commit: str) -> tuple[str, dict]:
-    parents = git("show", "-s", "--format=%P %T", commit).split()
-    if len(parents) != 2:
+def checked_change(commit: str, parents: list[str], tree: str, subject: str) -> dict:
+    if len(parents) != 1:
         raise ValueError("검증하지 않은 이력이나 병합 커밋이 포함됐습니다.")
-    parent, tree = parents
-    proof = STATE / "proofs" / f"{parent}-{tree}.json"
+    proof = STATE / "proofs" / f"{parents[0]}-{tree}.json"
     if not proof.is_file():
         raise ValueError("검증 기록이 없는 커밋이 포함됐습니다. " + commit[:12])
     task = json.loads(proof.read_text())
     if "kind" in task:
-        check_title(task, git("show", "-s", "--format=%s", commit))
-    return parent, task
+        check_title(task, subject)
+    return task
+
+
+def verified_change(commit: str) -> tuple[str, dict]:
+    parents, tree, subject = git("show", "-s", "--format=%P%x00%T%x00%s", commit).split("\0")
+    task = checked_change(commit, parents.split(), tree, subject)
+    return parents.split()[0], task
 
 
 def latest_commit(plan: Path, *, recheck: bool = True) -> str:
     initial = project()["initial"]
+    changes = {change[0]: change for change in history(initial)}
     current = git("rev-parse", "HEAD")
     later = {}
     touched = set()
     tip = None
     while current != initial:
-        parent, task = verified_change(current)
+        if current in changes:
+            _, parents, tree, subject, files = changes[current]
+            task = checked_change(current, parents, tree, subject)
+            parent = parents[0]
+        else:
+            # initial의 조상에 닿은 이력은 지금처럼 한 커밋씩 검사해 같은 오류를 낸다.
+            parent, task = verified_change(current)
+            files = changed_files(parent, current)
         if task["plan"] == str(plan):
             tip = tip or current
             if not later or not recheck:
                 return tip
-            touched.update(changed_files(parent, current))
+            touched.update(files)
         elif not tip:
-            later[current] = changed_files(parent, current)
+            later[current] = files
         current = parent
     if not tip:
         raise ValueError("이 작업에서 검사한 커밋이 없습니다.")

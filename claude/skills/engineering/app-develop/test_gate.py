@@ -2,6 +2,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1101,3 +1104,73 @@ with Path({str(tracker)!r}).open("a") as log:
                 kept = "shows_order" in order_test
                 self.assertEqual("order_test::shows_order" in self.cli("finish", parent, ok=kept), not kept)
                 child_log.write_text(log)
+
+    def git_calls(self, *args):
+        """gate.py 명령 하나가 부른 git 횟수. 명령은 성공해야 한다."""
+        shim = self.root / "shim"
+        shim.mkdir(exist_ok=True)
+        calls = self.root / "calls"
+        calls.write_text("")
+        (shim / "git").write_text(f"#!/bin/sh\necho >> {shlex.quote(str(calls))}\n"
+                                  f"exec {shlex.quote(shutil.which('git'))} \"$@\"\n")
+        (shim / "git").chmod(0o755)
+        env = {**self.env, "PATH": f"{shim}:{self.env['PATH']}"}
+        result = subprocess.run([sys.executable, "-I", "-B", GATE, *args], cwd=self.repo, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return len(calls.read_text().splitlines())
+
+    def reclose(self, plan, head):
+        log = plan.with_name("review-log.md")
+        log.write_text(re.sub(r"\n## 최종 판정\n(?:- .*\n)*", "", log.read_text()))
+        self.close(plan, head)
+
+    def other_plan(self):
+        other = self.root / "other/plan.md"
+        other.parent.mkdir()
+        other.write_text(self.plan.read_text())
+        return other
+
+    def test_finish_calls_git_the_same_number_of_times_however_many_commits_follow(self):
+        self.separate()
+        other = self.other_plan()
+        self.close(self.plan, self.commit_task(self.plan, "first"))
+        for step in range(3):
+            self.commit_task(other, f"other {step}", path="other")
+        after_three = self.git_calls("finish", self.plan)
+        for step in range(3, 12):
+            self.commit_task(other, f"other {step}", path="other")
+        self.assertEqual(self.git_calls("finish", self.plan), after_three)
+
+    def test_finish_checks_later_history_only_while_the_plan_is_not_at_head(self):
+        self.separate()
+        other = self.other_plan()
+        self.close(self.plan, self.commit_task(self.plan, "first"))
+        self.git("-c", "core.hooksPath=unused", "commit", "--allow-empty", "-qm", "external")
+        external = self.git("rev-parse", "HEAD")
+        self.assertIn("검증 기록이 없는 커밋이 포함됐습니다. " + external[:12], self.cli("finish", self.plan, ok=False))
+        self.reclose(self.plan, self.commit_task(self.plan, "after external"))
+        self.cli("finish", self.plan)
+        merge = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-p", self.base, "-m", "merge")
+        self.git("update-ref", "refs/heads/main", merge)
+        self.assertIn("검증하지 않은 이력이나 병합 커밋이 포함됐습니다", self.cli("finish", self.plan, ok=False))
+        self.reclose(self.plan, self.commit_task(self.plan, "after merge"))
+        self.cli("finish", self.plan)
+        self.commit_task(other, "retitled", path="other")
+        self.git("-c", "core.hooksPath=unused", "commit", "--amend", "-qm", "[기능] 다른 제목")
+        self.assertIn("확인한 커밋 제목과 다릅니다", self.cli("finish", self.plan, ok=False))
+        self.reclose(self.plan, self.commit_task(self.plan, "after retitle"))
+        self.cli("finish", self.plan)
+
+    def test_renaming_a_file_with_spaces_still_needs_a_recheck(self):
+        self.separate()
+        other = self.other_plan()
+        self.close(self.plan, self.commit_task(self.plan, "first", path="my order"))
+        self.commit_task(other, "notes", path="my notes")
+        self.cli("finish", self.plan)
+        self.cli("start", other, "my order", "my order 2")
+        self.git("mv", "my order", "my order 2")
+        heading = next(line for line in self.cli("inspect", other).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(other, f"\n{heading}\n- 커밋 제목: [기능] 주문 파일 이름을 바꾼다\n- 합의한 변경: 이름만 바꿨다.\n")
+        self.git("commit", "-qm", "[기능] 주문 파일 이름을 바꾼다")
+        self.assertIn("같은 파일", self.cli("finish", self.plan, ok=False))
