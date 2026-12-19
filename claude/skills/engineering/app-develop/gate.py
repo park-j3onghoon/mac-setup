@@ -34,6 +34,8 @@ CLOSE_BY_TESTS = {"대상 커밋": "이 마감을 확인한 커밋의 전체 해
 PLACEHOLDER = r"n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+|<.*>|\{.*\}"
 VERDICT_LINES = ("남긴 대가", "대상 커밋")
 FAILURE_OUTPUT_LIMIT = 4 * 1024 * 1024
+# 설정의 두 절에서 '- ' 아닌 목록 표시로 적은 '이름: 값' 줄. 이 줄은 entries가 읽지 않아 그 이름이 조용히 빠진다.
+WRONG_MARK = re.compile(r"^(?:(?:[*+]|\d{1,3}[.)])[ \t]+[^:：\s][^:：\n]*|-(?=[^ -])[^:：\n]*)[:：].*$", re.M)
 URL = r"https?://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]*"
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
@@ -101,45 +103,63 @@ def placeholder(reason: str) -> bool:
     return bool(re.fullmatch(r"(?i)(?:todo|tbd)(?::.*)?|" + PLACEHOLDER, reason))
 
 
-def entries(text: str, heading: str, where: str) -> dict[str, str]:
+def entries(text: str, heading: str, where: str, *, marks: bool = False) -> dict[str, str]:
+    """'## heading' 절의 '- 이름: 값' 줄. marks면 다른 목록 표시로 적은 '이름: 값' 줄도 막는다."""
     headers = list(re.finditer(r"^## " + re.escape(heading) + r"[ \t]*$", text, re.M))
     if len(headers) > 1:
         raise ValueError(f"{where}에 '## {heading}' 절을 하나만 두세요.")
     if not headers:
         return {}
     body = re.split(r"^#+ ", text[headers[0].end():], maxsplit=1, flags=re.M)[0]
+    wrong = WRONG_MARK.search(body) if marks else None
+    if wrong:
+        raise ValueError(f"{where}의 '## {heading}'에 '{wrong[0]}' 줄이 있습니다. 줄 머리를 '- '로 쓰세요.")
     found = {}
     for line in re.findall(r"^- .*$", body, re.M):
         name, colon, value = (part.strip() for part in line[2:].partition(":"))
         if not colon or not name:
-            raise ValueError(f"{where}의 '## {heading}'에서 '{line}' 줄을 '- 이름: 값' 꼴로 고치세요.")
+            wide = " 쌍점은 전각 '：' 대신 반각 ':'을 쓰세요." if "：" in line else ""
+            raise ValueError(f"{where}의 '## {heading}'에서 '{line}' 줄을 '- 이름: 값' 꼴로 고치세요.{wide} "
+                             "이름과 값이 아닌 메모는 들여 쓰거나 '- ' 없이 적으세요.")
         if name in found or not value:
             raise ValueError(f"{where}의 '## {heading}'에 '{name}' 줄을 하나만 두고 값을 채우세요.")
         found[name] = value
     return found
 
 
+def revision_text(spec: str) -> str | None:
+    """'리비전:경로'의 내용. 리비전이 빈 값이면 스테이징한 내용이다. 줄끝은 \n으로 바꾸고 UTF-8이 아닌 바이트는
+    치환 문자로 읽는다. 그 경로가 없으면 None."""
+    shown = subprocess.run(["git", "cat-file", "blob", spec], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace")
+    return None if shown.returncode else shown.stdout
+
+
 def committed_config(rev: str) -> dict[str, dict[str, str]]:
     """rev가 빈 값이면 스테이징한 PROJECT-CONFIG.md를 읽는다."""
-    shown = subprocess.run(["git", "show", rev + ":PROJECT-CONFIG.md"], capture_output=True)
-    text = "" if shown.returncode else shown.stdout.decode(errors="replace")
     where = rev + ":PROJECT-CONFIG.md"
+    text = revision_text(where) or ""
     try:
-        core = entries(text, "핵심 기능", where)
+        core = entries(text, "핵심 기능", where, marks=True)
         reserved = [name for name in VERDICT_LINES if name in core]
         if reserved:
             raise ValueError(f"{where}의 '## 핵심 기능'에 {', '.join(reserved)}은 판정 절의 다른 줄 이름이라 쓸 수 없습니다. "
                              "다른 이름으로 바꾸세요.")
-        return {"core": core, "situations": entries(text, "계획 때 답할 상황", where) if core else {}}
+        return {"core": core, "situations": entries(text, "계획 때 답할 상황", where, marks=True) if core else {}}
     except ValueError as error:
         if not rev:
             raise
-        raise ValueError(f"{error} 문서 계획을 등록해 PROJECT-CONFIG.md를 고쳐 커밋하세요.") from None
+        raise ValueError(f"{error} 문서 계획을 등록해 PROJECT-CONFIG.md를 고쳐 커밋하세요.") from error
+
+
+def project_config(config: dict) -> dict[str, dict[str, str]]:
+    """설치 설정 config에 따른 프로젝트 설정. 작업 분리 검사로 설치한 저장소면 HEAD 설정이고 아니면 빈 설정이다.
+    켠 프로젝트는 여기서 읽은 핵심 기능이 있는 프로젝트다."""
+    return committed_config("HEAD") if config.get("separate_changes") else {"core": {}, "situations": {}}
 
 
 def core_features(config: dict) -> list[str]:
-    """켠 프로젝트(작업 분리 검사로 설치하고 HEAD에 핵심 기능을 커밋했다)의 핵심 기능 이름. 꺼졌으면 빈 목록."""
-    return sorted(committed_config("HEAD")["core"]) if config.get("separate_changes") else []
+    return sorted(project_config(config)["core"])
 
 
 def answers(plan: Path, names, known=()) -> dict[str, str]:
@@ -168,7 +188,7 @@ def confirmations(name: str, value: str) -> tuple[list[tuple[str, str]], bool]:
     try:
         tests = [test_reference(detail) for kind, detail in checks if kind == "시험"]
     except ValueError as error:
-        raise ValueError(f"상황 '{name}'의 확인 시험 {error}") from None
+        raise ValueError(f"상황 '{name}'의 확인 시험 {error}") from error
     return tests, any(kind == "실기기" for kind, _ in checks)
 
 
@@ -190,10 +210,10 @@ def inside(path: str) -> bool:
 def test_reference(value: str) -> tuple[str, str]:
     """'저장소 안 경로::시험 이름' 값의 경로와 이름."""
     path, _, name = (part.strip() for part in value.partition("::"))
-    if (not path or not inside(path) or str(PurePosixPath(path)) != path or "`" in value or "::" in name
-            or not re.search(r"[^\W_]", name.rstrip("."))):
-        raise ValueError(f"'{value}'은 '저장소 안 상대 경로::시험 이름'으로 적으세요. 경로는 절대 경로, '..', './', '//' 없이 "
-                         "쓰고, 시험 이름은 파일에 그대로 있는 이름 하나를 역따옴표 없이 적습니다.")
+    if (not path or not inside(path) or str(PurePosixPath(path)) != path or path == "." or ".git" in PurePosixPath(path).parts
+            or "`" in value or "::" in name or not re.search(r"[^\W_]", name.rstrip("."))):
+        raise ValueError(f"'{value}'은 '저장소 안 상대 경로::시험 이름'으로 적으세요. 경로는 절대 경로, '..', './', '//', "
+                         "'.git' 없이 파일까지 쓰고, 시험 이름은 파일에 그대로 있는 이름 하나를 역따옴표 없이 적습니다.")
     return path, name
 
 
@@ -203,8 +223,8 @@ def mentions(text: str, name: str) -> bool:
 
 
 def has_test(commit: str, path: str, name: str) -> bool:
-    shown = subprocess.run(["git", "cat-file", "blob", f"{commit}:{path}"], capture_output=True)
-    return not shown.returncode and mentions(shown.stdout.decode(errors="replace"), name)
+    text = revision_text(f"{commit}:{path}")
+    return text is not None and mentions(text, name)
 
 
 def check_situation_tests(situations: dict[str, str], commit: str) -> None:
@@ -385,11 +405,11 @@ def check_plan_kind(criteria: str, committed: dict) -> None:
         raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
 
 
-def new_rules(plan: Path, kind: str, device: str, previous: dict) -> dict:
-    """작업 분리 저장소의 계획 기록에 더할 키. previous는 같은 계획의 등록 기록이나 마지막 커밋 증명이다."""
+def new_rules(plan: Path, kind: str, device: str, previous: dict, installed: dict) -> dict:
+    """계획 기록에 더할 키. previous는 같은 계획의 등록 기록이나 커밋 기록이고 installed는 설치 설정이다."""
     if kind in ("문서", "도구") or (previous and "core" not in previous):
         return {}
-    config = committed_config("HEAD")
+    config = project_config(installed)
     if not config["core"]:
         return {}
     rules = {"core": sorted(config["core"])}
@@ -555,7 +575,7 @@ def register(plan: Path, files: list[str]) -> None:
             committed = last_proofs(config["initial"]).get(str(plan), {})
             check_plan_kind(record["criteria"], committed)
             record.update(kind=kind)
-            record.update(new_rules(plan, kind, criteria["실기기 확인"], previous or committed))
+            record.update(new_rules(plan, kind, criteria["실기기 확인"], previous or committed, config))
         if "kind" in record and whole_project(config):
             record["design"] = design(plan, kind)
         save(state / "tasks" / (key + ".json"), record)
@@ -1046,8 +1066,8 @@ def main() -> None:
         finish(plan, head)
         print("완료 기록 확인", head[:12])
     elif args.action == "situations":
-        project = committed_config("HEAD")["situations"] if settings().get("separate_changes") else {}
-        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in {**SITUATIONS, **project}.items()),
+        listed = project_config(settings())["situations"]
+        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in {**SITUATIONS, **listed}.items()),
               sep="\n")
     elif args.action == "release":
         settings()
