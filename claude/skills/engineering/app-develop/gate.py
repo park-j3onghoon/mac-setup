@@ -32,7 +32,7 @@ CLOSE_BY_TESTS = {"대상 커밋": "이 마감을 확인한 커밋의 전체 해
                   "수정 전 실패 시험": "이 계획의 커밋이 더하거나 고친 시험의 '저장소 안 경로::시험 이름'",
                   "실패 출력": "수정 전 커밋에서 그 시험이 실패한 출력을 담은 계획 폴더 안 파일 이름",
                   "실기기 회귀 확인": "수정 판을 실기기에서 돌려 다른 동작이 나빠지지 않았음을 본 절차와 결과"}
-PLACEHOLDER_WORDS = r"n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+"
+PLACEHOLDER_WORDS = r"n/a|미정|미확인|추후|보류|해당 없음|없음"
 VERDICT_LINES = ("남긴 대가", "대상 커밋")
 DECISION_ITEMS = ("검증 방법", "완료 범위", "실기기 확인", "다른 작업")
 DECISION_FORM = "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'"
@@ -43,8 +43,11 @@ FAILURE_OUTPUT_LIMIT = 4 * 1024 * 1024
 # 이 줄은 entries가 읽지 않아 그 이름이 조용히 빠진다.
 WRONG_MARK = re.compile(r"^(?: [-*+]| ?[*+]| ?\d{1,3}[.)])[^\S\n]+[^:：\s][^:：\n]*[:：].*$|^-(?=[^ -])[^:：\n]*[:：].*$",
                         re.M)
-BLOCK_LINE = re.compile(r"^ {0,3}(?:```|~~~)|^[ \t]*<!--", re.M)
-FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")
+# 설정 두 절과 그 앞에 둘 수 없는 줄: 코드 블록 표시, 주석이 든 줄, HTML로 시작하는 줄. 화면이 실제로 가리는지는
+# 따지지 않는다. 역따옴표 표시는 뒤에 역따옴표가 없을 때만 본다(줄 머리 인라인 코드는 받는다).
+BOUNDARY = re.compile(r"^(?:[ \t]*(?:`{3,}[^`\n]*|~{3,}.*)|.*<!--.*| {0,3}<[A-Za-z/!?].*)$", re.M)
+# CommonMark 자동 링크. 자리가 아니라 꺾쇠를 뺀 글로 본다.
+AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^\s<>]*)>")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 WIDE_COLON = " 쌍점은 전각 '：' 대신 반각 ':'을 쓰세요."
 NOTE = " 이름과 값이 아닌 메모는 들여 쓰거나 '- ' 없이 적으세요."
@@ -107,7 +110,7 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
         if len(values) != 1 or not values[0].strip():
             raise ValueError(f"{heading}의 '{key}' 항목을 한 줄로 채우세요.")
         value = values[0].strip()
-        if re.fullmatch(r"(?i)todo.*|tbd.*|<.*>|\{.*\}|" + PLACEHOLDER_WORDS, value):
+        if re.fullmatch(r"(?i)todo.*|tbd.*|<.*>|\{.*\}|[-.?!…]+|" + PLACEHOLDER_WORDS, value):
             if (key, value) not in (("결정 대기", "없음"), ("실기기", "해당 없음"), ("실기기 확인", "해당 없음"),
                                     ("실기기 근거", "해당 없음")):
                 raise ValueError(f"'{key}'에 실제 내용이 필요합니다.")
@@ -116,17 +119,21 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
 
 
 def placeholder(reason: str) -> bool:
-    """근거 글 전체가 자리표시인지. 근거는 문장이라 todo와 tbd는 그 낱말만이거나 바로 뒤에 쌍점이 올 때만 본다.
-    안에 같은 괄호가 없는 <…>와 {…}는 자리로 보고 지운 뒤 남은 글로 판정한다."""
-    text, previous = reason, None
-    while text != previous:
-        previous, text = text, re.sub(r"<[^<>]*>|\{[^{}]*\}", " ", text)
-    return bool(re.fullmatch(r"(?i)(?:(?:todo|tbd)(?:[:：].*)?|" + PLACEHOLDER_WORDS + r")?[\s.!?…。]*", text.strip()))
+    """근거 글 전체가 자리표시인지. 자동 링크는 꺾쇠만 벗기고, 안에 같은 괄호가 없는 <…>와 {…}는 자리로 보고 네 겹까지
+    지운다. 남은 글이 todo나 tbd와 바로 뒤 쌍점으로 시작하거나, 자리표시 낱말을 지우면 빈칸과 문장부호만 남으면
+    자리표시다. 근거는 문장이라 todo와 tbd 뒤에 다른 글이 이어지면 받는다."""
+    text = AUTOLINK.sub(r"\1", reason)
+    # 겹친 깊이만큼 되풀이하면 긴 글에서 시간이 제곱으로 는다.
+    for _ in range(4):
+        text = re.sub(r"<[^<>]*>|\{[^{}]*\}", " ", text)
+    if re.match(r"(?i)\s*(?:todo|tbd)[:：]", text):
+        return True
+    return re.fullmatch(r"[\s\-.!?…。,]*", re.sub(r"(?i)todo|tbd|" + PLACEHOLDER_WORDS, " ", text)) is not None
 
 
 def entries(text: str, heading: str, where: str, *, marks: bool = False) -> dict[str, str]:
-    """'## heading' 절의 '- 이름: 값' 줄. marks면 다른 목록 표시로 적은 '이름: 값' 줄, 절 안의 코드 블록과 주석,
-    코드 블록이나 주석 안의 절 제목도 막는다."""
+    """'## heading' 절의 '- 이름: 값' 줄. marks면 글의 처음부터 절 끝까지의 경계 줄(BOUNDARY)과 절 안에서 다른 목록
+    표시로 적은 '이름: 값' 줄도 막는다."""
     headers = list(re.finditer(r"^## " + re.escape(heading) + r"[ \t]*$", text, re.M))
     if len(headers) > 1:
         raise ValueError(f"{where}에 '## {heading}' 절을 하나만 두세요.")
@@ -134,7 +141,7 @@ def entries(text: str, heading: str, where: str, *, marks: bool = False) -> dict
         return {}
     body = re.split(r"^#+ ", text[headers[0].end():], maxsplit=1, flags=re.M)[0]
     if marks:
-        check_marks(text[:headers[0].start()], body, text.count("\n", 0, headers[0].end()), f"{where}의 '## {heading}'")
+        check_marks(text[:headers[0].end() + len(body)], body, f"{where}의 '## {heading}'")
     found = {}
     for line in re.findall(r"^- .*$", body, re.M):
         name, colon, value = (part.strip() for part in line[2:].partition(":"))
@@ -147,17 +154,15 @@ def entries(text: str, heading: str, where: str, *, marks: bool = False) -> dict
     return found
 
 
-def check_marks(before: str, body: str, heading_line: int, where: str) -> None:
-    """설정 절 body에 코드 블록, 주석이나 '- '가 아닌 목록 표시의 '이름: 값' 줄이 있거나, 제목 앞 글 before가
-    코드 블록이나 주석을 연 채 끝나면 그 줄을 짚어 막는다. heading_line은 제목의 줄 번호다."""
-    hidden = enclosing(before)
-    if hidden:
-        raise ValueError(f"{where} 제목이 {hidden}줄에서 연 코드 블록이나 주석 안에 있습니다. "
-                         "끄려면 절을 지우고 예시는 다른 제목으로 적으세요.")
-    block = BLOCK_LINE.search(body)
-    if block:
-        line = heading_line + body.count("\n", 0, block.start()) + 1
-        raise ValueError(f"{where} {line}줄: 이 절에는 '- 이름: 값' 줄과 들여 쓴 메모만 두고 예시는 절 밖에 적으세요.")
+def check_marks(scanned: str, body: str, where: str) -> None:
+    """설정 글의 처음부터 절 끝까지인 scanned에 경계 줄이 있거나 절 body에 '- '가 아닌 목록 표시의 '이름: 값' 줄이
+    있으면 그 줄을 짚어 막는다."""
+    boundary = BOUNDARY.search(scanned)
+    if boundary:
+        line = scanned.count("\n", 0, boundary.start()) + 1
+        raise ValueError(f"{where}: {line}줄에 코드 블록 표시, '<!--'나 '<'로 시작하는 HTML 줄이 있습니다. "
+                         "'## 핵심 기능'과 '## 계획 때 답할 상황'은 파일에서 그런 줄보다 앞에 두고 두 절 안에는 그런 줄을 "
+                         "두지 마세요. 절을 끄려면 절을 지우고, 예시와 주석은 두 절 뒤에 적으세요.")
     wrong = WRONG_MARK.search(body)
     if wrong:
         hints = WIDE_COLON if "：" in wrong[0] else ""
@@ -166,23 +171,6 @@ def check_marks(before: str, body: str, heading_line: int, where: str) -> None:
         if wrong[0].startswith(" "):
             hints += " 줄 머리 빈칸을 지우세요. 하위 메모면 두 칸 이상 들여 쓰세요."
         raise ValueError(f"{where}에 '{wrong[0]}' 줄이 있습니다. 줄 머리를 '- '로 쓰세요.{hints}{NOTE}")
-
-
-def enclosing(before: str) -> int:
-    """before가 코드 블록이나 주석을 연 채 끝나면 그 여는 줄의 번호, 아니면 0. 코드 블록은 CommonMark 펜스처럼
-    같은 문자를 연 길이 이상 적고 뒤에 빈칸만 둔 줄이 닫는다."""
-    fence, fence_line, comment_line = "", 0, 0
-    for number, line in enumerate(before.split("\n"), 1):
-        if fence:
-            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*", line):
-                fence, fence_line = "", 0
-        elif comment_line and "-->" not in line:
-            continue
-        elif comment_line or re.match(r" {0,3}<!--", line):
-            comment_line = number if line.rfind("<!--") > line.rfind("-->") else 0
-        elif FENCE_OPEN.match(line):
-            fence, fence_line = FENCE_OPEN.match(line)[1], number
-    return fence_line or comment_line
 
 
 def revision_text(spec: str) -> str | None:
@@ -620,7 +608,9 @@ def register(plan: Path, files: list[str]) -> None:
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or path.is_dir() or path.parts[0] == ".git" or not path.resolve().is_relative_to(Path.cwd()):
             raise ValueError("저장소 안의 개별 파일 경로가 필요합니다. " + name)
-        if CONTROL.search(name):
+        # 이력 읽기를 지키는 검사라 설치한 저장소의 새 경로만 막는다. 이미 추적 중인 이름은 막아도 이력에 남는다.
+        if config and CONTROL.search(name) and subprocess.run(["git", "cat-file", "-e", f"HEAD:{path}"],
+                                                               capture_output=True).returncode:
             raise ValueError(f"파일 이름에 제어 문자가 있습니다. 이름을 바꾸세요. {name!r}")
         names.add(str(path))
     state = task_state()
@@ -942,7 +932,10 @@ def check_close_by_tests(plan: Path, commit: str) -> None:
         raise ValueError(f"실패 출력 {output}의 끝 줄에 첫 줄 명령의 종료 코드를 'exit {{코드}}'로 두세요.")
     if int(ended[1]) == 0:
         raise ValueError(f"실패 출력 {output}의 끝 줄이 'exit 0'입니다. 수정 전 커밋에서 그 시험이 실패한 실행의 출력을 "
-                         "두세요. 명령을 파이프로 이었으면 마지막 명령이 아니라 시험 명령의 종료 코드를 적으세요.")
+                         "두세요. 출력을 tee 같은 명령에 파이프로 넘겼으면 그 명령이 아니라 시험 명령의 종료 코드를 적으세요. "
+                         "시험이 실패해도 0으로 끝나는 러너(adb shell am instrument 등)는 결과 줄을 확인해 실패를 0이 아닌 "
+                         "종료 코드로 바꾸는 명령까지 한 줄로 돌리고 그 코드를 적으세요. "
+                         "~/.claude/skills/app-develop/gates.md의 시험 근거 마감 문단을 보세요.")
     if not mentions("\n".join(lines[1:]), name):
         raise ValueError(f"실패 출력 {output}의 첫 줄(실행한 명령) 아래에 시험 이름 {name}이 없습니다. 첫 줄에는 실행한 "
                          "명령을 한 줄로, 그 아래에는 수정 전 커밋에서 그 시험을 돌린 출력을 두세요.")
@@ -963,8 +956,9 @@ def check_core_verdict(plan: Path, core: list[str], commit: str) -> None:
         if placeholder(judged[2]):
             raise ValueError(f"핵심 기능 '{name}'의 판정 근거가 자리표시입니다. 전후를 견준 결과를 적으세요. " + guide)
     cost = verdict.get("남긴 대가", "")
-    # Markdown 링크의 목적지는 수치를 찾는 글에서 뺀다. 목적지 안 괄호는 한 단계까지 짝을 맞춘다.
-    prose = re.sub(r"\]\((?:[^()]|\([^()]*\))*\)", "]", cost)
+    # 주소로 시작하고 빈칸이 없는 Markdown 링크의 목적지는 수치를 찾는 글에서 뺀다. 목적지 안 괄호는 한 단계까지
+    # 짝을 맞추고 \로 이스케이프한 글자를 받는다.
+    prose = re.sub(r"\]\(https?://(?:\\.|[^()\s\\]|\([^()\s]*\))*\)", "]", cost)
     if cost != "없음" and not (re.search(URL, cost) and re.search(r"\d", re.sub(URL, "", prose))):
         raise ValueError("남긴 대가에는 없음이나 수치와 개선 카드 주소를 함께 적으세요. 주소는 호스트까지 적습니다. " + guide)
     unknown = sorted(set(verdict).difference(core, VERDICT_LINES))
