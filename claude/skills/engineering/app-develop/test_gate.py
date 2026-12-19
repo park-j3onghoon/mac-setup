@@ -1,5 +1,5 @@
-import hashlib
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 
 GATE = Path(__file__).with_name("gate.py").resolve()
@@ -38,6 +39,7 @@ CONFIG = "# 예시\n\n## 핵심 기능\n\n- 주문 표시: 주문 금액이 그�
 NOTICE = "\n## 계획 때 답할 상황\n\n- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n"
 TWO_CORE = CONFIG + "- 결제 표시: 결제 금액이 그대로 보인다.\n"
 REGRESSION = "def rejects_other_account(): pass\n"
+FAIL_LOG = "python3 -m unittest order_test\nFAIL: rejects_other_account\nexit 1\n"
 DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 order_test::shows_order"
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 # af7722c에서 켠 저장소의 문서 계획과 기능 계획을 등록할 때 잰 git branch --show-current 호출 수다.
@@ -73,6 +75,9 @@ class HookConfigurationTest(unittest.TestCase):
                 questions = [] if codex else [("PreToolUse", "^AskUserQuestion$")]
                 self.assertCountEqual(attached, [("PreToolUse", edits), ("PostToolUse", after),
                                                  ("UserPromptSubmit", None), ("Stop", None), *questions])
+                asks = [hook["command"] for group in events["PreToolUse"] if group.get("matcher") == "^AskUserQuestion$"
+                        for hook in group["hooks"]]
+                self.assertTrue(all(command.endswith(" || exit 1") for command in asks), asks)
 
 
 class GateTest(unittest.TestCase):
@@ -81,7 +86,7 @@ class GateTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OPTIONAL_LOCKS"):
             self.env.pop(key, None)
         self.make_repo("example", "remote")
 
@@ -927,7 +932,7 @@ with Path({str(tracker)!r}).open("a") as log:
             (self.repo / path).write_text(content)
         self.git("add", *files)
         heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
-        field = {"기능": "합의한 변경", "버그": "재현과 수정", "문서": "문서 범위", "도구": "도구 변경"}[kind]
+        field = {"기능": "합의한 변경", "버그": "재현과 수정", "문서": "문서 범위", "도구": "도구 변경", "성능": "측정 차이"}[kind]
         self.append(plan, f"\n{heading}\n- 커밋 제목: [{kind}] 주문 금액을 보인다\n- {field}: 주문 금액을 보였다.\n")
         self.git("commit", "-qm", f"[{kind}] 주문 금액을 보인다")
         return self.git("rev-parse", "HEAD")
@@ -1147,8 +1152,8 @@ with Path({str(tracker)!r}).open("a") as log:
                 self.assertEqual("order_test::shows_order" in self.cli("finish", parent, ok=kept), not kept)
                 child_log.write_text(log)
 
-    def git_calls(self, *args, only=""):
-        """gate.py 명령 하나가 부른 git 가운데 인자에 only가 든 횟수. 명령은 성공해야 한다."""
+    def git_calls(self, *args, only="", data=None):
+        """gate.py 명령 하나가 부른 git 가운데 인자에 only가 든 횟수. data는 표준 입력이다. 명령은 성공해야 한다."""
         shim = self.root / "shim"
         shim.mkdir(exist_ok=True)
         calls = self.root / "calls"
@@ -1157,7 +1162,7 @@ with Path({str(tracker)!r}).open("a") as log:
                                   f"exec {shlex.quote(shutil.which('git'))} \"$@\"\n")
         (shim / "git").chmod(0o755)
         env = {**self.env, "PATH": f"{shim}:{self.env['PATH']}"}
-        result = subprocess.run([sys.executable, "-I", "-B", GATE, *args], cwd=self.repo, env=env,
+        result = subprocess.run([sys.executable, "-I", "-B", GATE, *args], input=data, cwd=self.repo, env=env,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return sum(only in line for line in calls.read_text().splitlines())
@@ -1225,7 +1230,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.separate("버그")
         plan.write_text(self.plan.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
         plan.with_name("bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
-        plan.with_name("before.log").write_text("FAIL: rejects_other_account\n")
+        plan.with_name("before.log").write_text(FAIL_LOG)
 
     def close_by_tests(self, plan, head, **values):
         """시험 근거로 최종 판정을 적는다. 값이 None인 항목은 뺀다."""
@@ -1255,7 +1260,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.device_bug(self.plan)
         self.commit_files(self.plan, {"order_test": REGRESSION}, "버그")
         tip = self.commit_files(self.plan, {"order": "fixed"}, "버그")
-        (self.root / "pass.log").write_text("ok: shows_order\n")
+        (self.root / "pass.log").write_text("python3 -m unittest order_test\nok: shows_order\nexit 1\n")
         log = self.review.read_text()
         same = "이전 판 폰에서 계정 전환을 10회 했지만 증상이 나오지 않았다."
         form = "'저장소 안 상대 경로::시험 이름'"
@@ -1296,7 +1301,7 @@ with Path({str(tracker)!r}).open("a") as log:
     def test_test_evidence_reads_the_kind_from_the_plan_without_separate_changes(self):
         self.plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 버그").replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
         (self.root / "bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
-        (self.root / "before.log").write_text("FAIL: rejects_other_account\n")
+        (self.root / "before.log").write_text(FAIL_LOG)
         self.cli("start", self.plan, "order", "order_test")
         self.source.write_text("fixed")
         (self.repo / "order_test").write_text(REGRESSION)
@@ -1404,6 +1409,8 @@ with Path({str(tracker)!r}).open("a") as log:
         self.core_verdict(new_child)
         self.review.write_text(self.review.read_text().replace(str(old_child), str(new_child)))
         self.assertIn(last[:12], self.cli("finish", parent))
+        self.decide("- 메모 줄", plan=parent)
+        self.assertIn(last[:12], self.cli("finish", parent))
 
     def test_handover_closed_on_test_evidence_reads_the_parents_committed_kind(self):
         for kind in ("버그", "기능"):
@@ -1428,7 +1435,7 @@ with Path({str(tracker)!r}).open("a") as log:
         child.parent.mkdir()
         child.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 버그").replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
         child.with_name("bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
-        child.with_name("before.log").write_text("FAIL: rejects_other_account\n")
+        child.with_name("before.log").write_text(FAIL_LOG)
         commits = {}
         for plan, path, content in ((self.plan, "order", "parent"), (child, "order_test", REGRESSION)):
             self.cli("start", plan, path)
@@ -1489,13 +1496,15 @@ with Path({str(tracker)!r}).open("a") as log:
         self.device_bug(plan)
         tip = self.commit_files(plan, {"order": "fixed", "order_test": REGRESSION}, "버그")
         review = plan.with_name("review-log.md")
-        (self.root / "before.log").write_text("FAIL: rejects_other_account\n")
+        (self.root / "before.log").write_text(FAIL_LOG)
         (self.root / "outside.log").write_text("FAIL: rejects_other_account\n")
         (plan.parent / "link.log").symlink_to(self.root / "outside.log")
         os.link(review, plan.parent / "hard.log")
         line = "FAIL: rejects_other_account\n"
         (plan.parent / "big.log").write_text(line + "x" * (4 * 1024 * 1024 + 1 - len(line)))
-        (plan.parent / "limit.log").write_text(line + "x" * (4 * 1024 * 1024 - len(line)))
+        head, tail = FAIL_LOG.rpartition("exit 1\n")[0], "\nexit 1\n"
+        (plan.parent / "limit.log").write_text(head + "x" * (4 * 1024 * 1024 - len(head) - len(tail)) + tail)
+        self.assertEqual((plan.parent / "limit.log").stat().st_size, 4 * 1024 * 1024)
         (plan.parent / "sub").mkdir()
         log = review.read_text()
         own, folder = "시험 이름이 늘 적혀 있어", "계획 폴더"
@@ -1505,8 +1514,13 @@ with Path({str(tracker)!r}).open("a") as log:
                 review.write_text(log)
                 self.close_by_tests(plan, tip, **{"실패 출력": output})
                 self.assertIn(error, self.cli("finish", plan, ok=False))
+        self.assertIn("첫 줄의 명령", self.cli("finish", plan, ok=False))
         plan.with_name("bug-verify.md").write_text("수정 전 출력: FAIL: rejects_other_account\n")
-        for output in ("bug-verify.md", "limit.log"):
+        review.write_text(log)
+        self.close_by_tests(plan, tip, **{"실패 출력": "bug-verify.md"})
+        self.assertIn("끝 줄에 첫 줄 명령의 종료 코드", self.cli("finish", plan, ok=False))
+        plan.with_name("run.log").write_text(FAIL_LOG)
+        for output in ("run.log", "limit.log"):
             with self.subTest(output=output):
                 review.write_text(log)
                 self.close_by_tests(plan, tip, **{"실패 출력": output})
@@ -1588,7 +1602,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.skip_hooks(CONFIG)
         self.plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 버그").replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
         (self.root / "bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
-        (self.root / "before.log").write_text("FAIL: rejects_other_account\n")
+        (self.root / "before.log").write_text(FAIL_LOG)
         self.cli("start", self.plan, "order", "order_test")
         self.source.write_text("fixed")
         (self.repo / "order_test").write_text(REGRESSION)
@@ -1795,7 +1809,7 @@ with Path({str(tracker)!r}).open("a") as log:
         denied = self.ask("홈 복귀")["hookSpecificOutput"]
         self.assertEqual(denied["permissionDecision"], "deny")
         for part in (str(self.plan), "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'", "빠진 이름: 홈 복귀",
-                     "계획, 정책과 마감 규칙으로 정할 수 있으면 묻지 않고 진행한다", "'등록 뒤 질문' 절"):
+                     "계획, 정책과 마감 규칙으로 정할 수 있는 결정이면 묻지 않고 정해서 진행한다", "'등록 뒤 질문' 절"):
             self.assertIn(part, denied["permissionDecisionReason"])
         self.assertEqual(self.ask("홈 복귀", session="other"), {})
         text = self.plan.read_text()
@@ -1848,7 +1862,7 @@ with Path({str(tracker)!r}).open("a") as log:
         tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
         self.close(self.plan, tip)
         self.core_verdict(self.plan)
-        output = self.cli("finish", self.plan)
+        output = self.cli("finish", self.plan).splitlines()
         self.assertIn("기록된 중간 결정 0건", output)
         self.assertIn("다른 작업 0건", output)
         text = self.plan.read_text()
@@ -1857,6 +1871,7 @@ with Path({str(tracker)!r}).open("a") as log:
         unknown = "- 결제 순서: 결제 정렬. 계획 때 결제 화면을 보지 않았다."
         self.commit_config(CONFIG)
         self.review.with_name("myplan.md").write_text("# 다른 계획\n")
+        self.env["HOME"] = str(self.root)
         for error, lines in ((None, [recorded]), ("문서 계획으로 PROJECT-CONFIG.md의 '## 계획 때 답할 상황'에 더해", [unknown]),
                              ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴."]), ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴. TODO"]),
                              ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴. 미확인."]),
@@ -1867,6 +1882,9 @@ with Path({str(tracker)!r}).open("a") as log:
                              ("다른 작업입니다", [f"- 새 카드: 다른 작업. {self.review.with_name('myplan.md')}"]),
                              (None, [f"- 새 카드: 다른 작업. {other}에서 다룬다."]),
                              (None, ["- 새 카드: 다른 작업. https://trello.com/c/abc"]),
+                             (None, ["- 새 카드: 다른 작업. ~/other/plan.md에서 다룬다."]),
+                             ("다른 작업입니다", ["- 새 카드: 다른 작업. ~/missing/plan.md"]),
+                             ("다른 작업입니다", ["- 새 카드: 다른 작업. ~/plan.md"]),
                              ("하나만", [recorded, recorded.replace("계획 때", "등록 때")])):
             with self.subTest(lines=lines):
                 self.plan.write_text(text)
@@ -1876,11 +1894,15 @@ with Path({str(tracker)!r}).open("a") as log:
                 else:
                     self.assertEqual(self.git_calls("finish", self.plan, only="HEAD:PROJECT-CONFIG.md"), 0)
         self.plan.write_text(text)
+        self.decide(recorded)
+        self.decide(recorded.replace("알림 묶음", "알림 소리"))
+        self.assertIn("하나만", self.cli("finish", self.plan, ok=False))
+        self.plan.write_text(text)
         self.decide(recorded, unknown, "- 새 카드: 다른 작업. https://trello.com/c/abc")
         self.commit_config(CONFIG + "\n## 계획 때 답할 상황\n\n- 결제 정렬: 결제가 여러 건일 때 보이는 순서\n")
         output = self.cli("finish", self.plan)
-        self.assertIn("기록된 중간 결정 2건 알림 묶음 결제 순서", output)
-        self.assertIn("다른 작업 1건 새 카드", output)
+        self.assertIn("기록된 중간 결정 2건: 알림 묶음, 결제 순서", output)
+        self.assertIn("다른 작업 1건: 새 카드", output)
 
     def test_old_and_document_plans_close_with_any_decision_section(self):
         self.separate()
@@ -1905,9 +1927,13 @@ with Path({str(tracker)!r}).open("a") as log:
         unmarked = stop("다 고쳤습니다.\n덮개를 바로 띄울까요?")
         self.assertEqual(unmarked.get("decision"), "block")
         self.assertIn("'결정 질문(이름):' 줄로 묻는다", unmarked["reason"])
-        self.assertEqual(stop("덮개를 바로 띄울까요？").get("decision"), "block")
+        for message in ("덮개를 바로 띄울까요？", "**덮개를 바로 띄울까요?**", "_덮개를 바로 띄울까요？_", "덮개를 바로 띄울까요? "):
+            with self.subTest(message=message):
+                self.assertEqual(stop(message).get("decision"), "block")
+        self.assertIn("빠진 이름: 새 이름", stop("결정 질문(새 이름)： 덮개를 바로 띄울까요?")["reason"])
         self.assertIn("빠진 이름: 홈 복귀", stop("**결정 질문(홈 복귀)**: 덮개를 바로 띄울까요?")["reason"])
-        for message in ("다 고쳤습니다.", "```\nvalue = flag ? 1 : 0 ?\n```\n다 고쳤습니다.", None, 3):
+        for message in ("다 고쳤습니다.", "```\nvalue = flag ? 1 : 0 ?\n```\n다 고쳤습니다.", None, 3,
+                        "~~~\n결정 질문(새 이름): 예시로 띄울까요?\n~~~\n다 고쳤습니다.", "값은 `flag ? a : b`"):
             with self.subTest(message=message):
                 self.assertEqual(stop(message), {})
         self.assertEqual(self.event("Stop"), {})
@@ -1947,7 +1973,7 @@ with Path({str(tracker)!r}).open("a") as log:
                          "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
 
     def slow_stop(self, slow, session="current", **fields):
-        """git의 slow 명령이 끝나지 않는 종료 훅. 출력, 걸린 초, 종료 코드를 돌려준다."""
+        """git의 slow 명령이 끝나지 않는 종료 훅. 출력, 걸린 초, 종료 코드, 표준 오류를 돌려준다."""
         shim = self.root / "slow"
         shim.mkdir(exist_ok=True)
         (shim / "git").write_text(f'#!/bin/sh\n[ "$2" = {slow} ] && exec sleep 60\nexec {shlex.quote(shutil.which("git"))} "$@"\n')
@@ -1977,15 +2003,41 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertLess(seconds, STOP_SECONDS + 1)
         self.assertEqual(self.event("Stop"), {})
 
+    def stop_in_process(self, gate, retry=False, message=None, session="session-x"):
+        """불러온 gate로 이 프로세스에서 종료 검사를 돌려 출력을 돌려준다. 끝난 뒤 타이머가 꺼졌는지 본다."""
+        self.addCleanup(os.chdir, os.getcwd())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            gate.check_stop(self.root, session, retry, message)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        return output.getvalue().strip()
+
     def test_a_retried_stop_never_blocks_for_time(self):
-        self.committed_edit()
-        output, _, code, error = self.slow_stop("show", stop_hook_active=True)
-        self.assertEqual((output, code, error), ({}, 0, ""))
+        gate = load_gate()
+        gate.STOP_SECONDS = 0.2
+        gate.text_question = lambda *args: time.sleep(1) or ""
+        self.assertEqual(self.stop_in_process(gate, retry=True, message="끝"), "{}")
 
     def test_a_question_and_running_out_of_time_are_reported_together(self):
         self.implementing()
-        output, seconds, code, error = self.slow_stop("status", last_assistant_message="덮개를 바로 띄울까요?")
+        # git status가 읽는 제외 목록을 FIFO로 바꿔 실제 git을 멈춘다. 시간 초과로 끊겨도 index 잠금이 남지 않아야 한다.
+        exclude = self.repo / ".git/info/exclude"
+        exclude.unlink()
+        os.mkfifo(exclude)
+        self.addCleanup(lambda: exclude.unlink() if exclude.is_fifo() else None)
+        payload = json.dumps(dict(cwd=str(self.root), session_id="current", hook_event_name="Stop",
+                                  last_assistant_message="덮개를 바로 띄울까요?"))
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, "-I", "-B", GATE, "assistant"], input=payload, cwd=self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=STOP_SECONDS + 30)
+        seconds = time.monotonic() - started
+        exclude.unlink()
+        exclude.write_text("")
+        output, code, error = json.loads(result.stdout or "null"), result.returncode, result.stderr
         self.assertEqual((code, error), (0, ""))
+        self.assertFalse((self.repo / ".git/index.lock").exists())
+        self.source.write_text("staged")
+        self.git("add", "order")
         for part in ("'결정 질문(이름):' 줄로 묻는다", f"{STOP_SECONDS:g}초 안에 끝나지 않아", str(self.plan),
                      "gate.py finish {계획}"):
             self.assertIn(part, output["reason"])
@@ -2013,7 +2065,201 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertEqual(run(lambda *args: (_ for _ in ()).throw(ValueError("broken"))), "")
         late = json.loads(run(lambda *args: time.sleep(5)))
         self.assertIn("0.2초 안에 끝나지 않아", late["reason"])
-        time.sleep(0.4)
+
+    def test_a_retried_stop_still_checks_marked_questions_but_does_not_ask_again(self):
+        self.implementing()
+        marked = "결정 질문(새 이름): 덮개를 바로 띄울까요?"
+        stop = lambda message, **fields: self.event("Stop", last_assistant_message=message, **fields)
+        self.assertEqual(stop("덮개를 바로 띄울까요?")["decision"], "block")
+        self.assertIn("빠진 이름: 새 이름", stop(marked, stop_hook_active=True)["reason"])
+        self.assertEqual(stop("덮개를 바로 띄울까요?", stop_hook_active=True), {})
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.source.write_text("unsaved")
+        self.assertTrue(stop("다 고쳤습니다.")["reason"].startswith("이번 편집의 미커밋 변경"))
+        self.assertIn("빠진 이름: 새 이름", stop(marked, stop_hook_active=True)["reason"])
+        self.decide("- 새 이름: 떠났다 돌아옴. 계획 때 덮개를 띄우는 시점을 보지 않았다.")
+        self.assertEqual(stop(marked, stop_hook_active=True), {})
+
+    def test_edits_after_a_retried_stop_are_checked_by_the_next_stop(self):
+        self.implementing()
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        stop = lambda message, **fields: self.event("Stop", last_assistant_message=message, **fields)
+        self.assertEqual(stop("덮개를 바로 띄울까요?")["decision"], "block")
+        self.event("PreToolUse", **edit)
+        self.source.write_text("unsaved")
+        self.assertEqual(stop("다 고쳤습니다.", stop_hook_active=True), {})
+        self.assertTrue(stop("다 고쳤습니다.")["reason"].startswith("이번 편집의 미커밋 변경"))
+        self.assertEqual(stop("다 고쳤습니다."), {})
+        self.event("PreToolUse", **edit)
+        payload = json.dumps(dict(cwd=str(self.root), session_id="current", hook_event_name="Stop",
+                                  last_assistant_message="다 고쳤습니다.", stop_hook_active=True))
+        self.assertEqual(self.git_calls("assistant", data=payload), 0)
+
+    def test_edits_after_a_retried_stop_of_a_session_without_a_plan_in_progress_are_checked_next(self):
+        self.cli("start", self.plan, "order")
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.event("PreToolUse", **edit)
+        self.source.write_text("unsaved")
+        self.assertEqual(self.event("Stop")["decision"], "block")
+        self.event("PreToolUse", **edit)
+        self.source.write_text("unsaved again")
+        self.assertEqual(self.event("Stop", stop_hook_active=True), {})
+        self.assertEqual(self.event("Stop")["decision"], "block")
+
+    def test_a_stop_reads_the_edits_only_under_the_edit_lock(self):
+        self.cli("start", self.plan, "order")
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        marker = self.repo / ".git/app-develop" / ("session-" + hashlib.sha256(b"current").hexdigest())
+        holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time\nlock = open(sys.argv[1], 'a')\n"
+                                   "fcntl.flock(lock, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(0.5)",
+                                   str(self.repo / ".git/app-develop/lock")], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdout.close)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        gate = load_gate()
+        gate.STOP_SECONDS = 0.2
+        output = json.loads(self.stop_in_process(gate, message="다 고쳤습니다.", session=marker.name))
+        self.assertIn("0.2초 안에 끝나지 않아", output["reason"])
+        self.assertTrue(marker.is_file())
+
+    def test_a_timer_that_rings_while_it_is_turned_off_is_reported(self):
+        gate = load_gate()
+        gate.STOP_SECONDS = 0.2
+        gate.uncommitted = lambda *args: False
+        rung = []
+        recorder = lambda signum, frame: rung.append(signum)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, recorder))
+
+        def setitimer(which, seconds):
+            previous = signal.setitimer(which, seconds)
+            if seconds == 0:
+                os.kill(os.getpid(), signal.SIGALRM)
+            return previous
+
+        gate.signal = types.SimpleNamespace(**{**vars(signal), "setitimer": setitimer})
+        output = json.loads(self.stop_in_process(gate))
+        self.assertIn("0.2초 안에 끝나지 않아", output["reason"])
+        self.assertEqual(rung, [])
+        self.assertIs(signal.getsignal(signal.SIGALRM), recorder)
+
+    def test_running_out_of_time_in_the_question_check_is_reported(self):
+        gate = load_gate()
+        gate.STOP_SECONDS = 0.2
+        gate.text_question = lambda *args: time.sleep(1) or ""
+        reason = json.loads(self.stop_in_process(gate, message="끝"))["reason"]
+        for part in ("편집 표시를 읽기 전에 멈춰 알 수 없음", "0.2초 안에 끝나지 않아"):
+            self.assertIn(part, reason)
+
+    def test_question_reasons_say_how_to_ask_for_approval_and_how_to_release_a_stopped_plan(self):
+        self.implementing()
+        release = f"{self.repo}에서 python3 -I -B ~/.claude/skills/app-develop/gate.py release {self.plan}"
+        shared = (f"구현 중인 계획({self.plan})", "이미 끝나거나 취소된", release, "~/.claude/skills/app-develop/gates.md")
+        for header in ("push 승인", "폰 사용", "계속 진행", "다른 카드"):
+            with self.subTest(header=header):
+                reason = self.ask(header)["hookSpecificOutput"]["permissionDecisionReason"]
+                for part in (*shared, "승인과 확인 요청", "글로 묻고", "승인을 받기 전에는 그 행동을 하지"):
+                    self.assertIn(part, reason)
+                self.assertNotIn("쌍점을 뺀", reason)
+        reason = self.event("Stop", last_assistant_message="덮개를 바로 띄울까요?")["reason"]
+        for part in (*shared, "결정을 묻는 것이 아니면(승인과 확인 요청 포함) 그대로 끝낸다", "'결정 질문(이름):' 줄로 묻는다"):
+            self.assertIn(part, reason)
+
+    def test_a_name_with_a_colon_is_asked_again_under_another_name(self):
+        self.implementing()
+        ask = lambda: self.ask("결제:순서")["hookSpecificOutput"]["permissionDecisionReason"]
+        stop = lambda: self.event("Stop", last_assistant_message="결정 질문(결제:순서): 결제를 먼저 보일까요?",
+                                  stop_hook_active=True)["reason"]
+        for reason in (ask(), stop()):
+            self.assertIn("쌍점을 뺀 이름으로 다시 묻는다", reason)
+        self.assertNotIn("쌍점을 뺀", self.ask("새 이름")["hookSpecificOutput"]["permissionDecisionReason"])
+        self.decide("- 결제:순서: 다른 작업. https://trello.com/c/abc")
+        for reason in (ask(), stop()):
+            self.assertIn("쌍점을 뺀 이름으로 다시 묻는다", reason)
+
+    def test_a_plan_registered_again_after_the_core_features_are_turned_off_is_not_in_progress(self):
+        self.implementing()
+        self.commit_config("# 예시\n")
+        self.cli("release", self.plan)
+        self.cli("start", self.plan, "order")
+        self.assertNotIn("core", self.record(self.plan))
+        self.assertIn(str(self.plan), self.working_file().read_text())
+        self.assertEqual(self.ask("홈 복귀"), {})
+        self.assertEqual(self.event("Stop", last_assistant_message="덮개를 바로 띄울까요?"), {})
+
+    @unittest.skipIf(os.geteuid() == 0, "root는 파일 권한이 막지 않는다")
+    def test_an_unreadable_plan_does_not_block_questions(self):
+        self.implementing()
+        self.decide("- 홈 복귀: 떠났다 돌아옴. 계획 때 덮개를 띄우는 시점을 보지 않았다.")
+        self.plan.chmod(0)
+        self.addCleanup(self.plan.chmod, 0o644)
+        self.assertEqual(self.ask("홈 복귀"), {})
+        self.assertEqual(self.event("Stop", last_assistant_message="결정 질문(홈 복귀): 덮개를 바로 띄울까요?"), {})
+
+    def test_hooks_read_names_loosely_but_only_from_headings_and_marked_lines(self):
+        self.implementing()
+        self.decide("- 홈 복귀: 떠났다 돌아옴. 계획 때 덮개를 띄우는 시점을 보지 않았다.")
+        self.decide("- 결제 순서: 완료 범위. 계획 때 결제 화면을 보지 않았다.")
+        for header in ("결제 순서", " 홈 복귀 "):
+            with self.subTest(header=header):
+                self.assertEqual(self.ask(header), {})
+        self.plan.write_bytes(self.plan.read_bytes() + b"\n\xff\n")
+        self.assertEqual(self.ask("홈 복귀"), {})
+        self.assertIn("빠진 이름: 화면 크기", self.ask("화면 크기")["hookSpecificOutput"]["permissionDecisionReason"])
+        self.review.write_text("메모: ## 최종 판정 은 아직 적지 않았다.\n")
+        self.assertIn("hookSpecificOutput", self.ask("화면 크기"))
+
+    def test_a_plan_without_recorded_situations_may_name_a_common_situation(self):
+        self.enable()
+        plan = self.kind_plan("성능", "perf")
+        plan.with_name("perf-compare.md").write_text("주문 목록을 여는 시간을 10회씩 쟀다.")
+        tip = self.commit_files(plan, {"order": "faster"}, "성능")
+        self.assertNotIn("situations", self.record(plan))
+        self.close(plan, tip)
+        self.core_verdict(plan)
+        self.decide("- 흐름 확인: 주된 흐름. 계획 때 목록을 여는 흐름을 보지 않았다.", plan=plan)
+        self.assertIn("기록된 중간 결정 1건: 흐름 확인", self.cli("finish", plan))
+
+    def test_the_question_hook_command_denies_as_before_and_lets_a_missing_gate_through(self):
+        config = json.loads((GATE.parents[4] / "claude/settings.json").read_text())
+        command = next(hook["command"] for group in config["hooks"]["PreToolUse"]
+                       if group.get("matcher") == "^AskUserQuestion$" for hook in group["hooks"])
+        self.implementing()
+        home = self.root / "home"
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/app-develop").symlink_to(GATE.parent)
+        (self.root / "empty").mkdir()
+        payload = json.dumps(dict(cwd=str(self.root), session_id="current", hook_event_name="PreToolUse",
+                                  tool_name="AskUserQuestion", tool_input={"questions": [{"header": "홈 복귀"}]}))
+        run = lambda folder: subprocess.run(["/bin/sh", "-c", command], input=payload, cwd=self.repo,
+                                            env={**self.env, "HOME": str(folder)}, capture_output=True, text=True)
+        denied = run(home)
+        self.assertEqual(denied.returncode, 0, denied.stderr)
+        self.assertEqual(json.loads(denied.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        missing = run(self.root / "empty")
+        self.assertEqual((missing.returncode, missing.stdout), (1, ""))
+
+    def test_failure_output_needs_the_test_below_the_command_and_a_failing_exit_code(self):
+        plan = self.root / "bug/plan.md"
+        self.device_bug(plan)
+        tip = self.commit_files(plan, {"order": "fixed", "order_test": REGRESSION}, "버그")
+        review = plan.with_name("review-log.md")
+        log = review.read_text()
+        command = "python3 -m unittest order_test.OrderTest.rejects_other_account\n"
+        failed = "FAIL: rejects_other_account\n"
+        below, ending, passed = "첫 줄(실행한 명령) 아래에 시험 이름", "끝 줄에 첫 줄 명령의 종료 코드", "끝 줄이 'exit 0'"
+        for error, text in ((below, command + "SyntaxError: invalid syntax\nexit 1\n"),
+                            (below, "\n" + command + "SyntaxError: invalid syntax\nexit 1\n"),
+                            (ending, failed), (ending, command + failed), (passed, command + failed + "exit 0\n"),
+                            (ending, command + failed + "exit code 1\n"), (ending, command + failed + "exit\n"),
+                            (None, command + failed + "exit 1\n"), (None, command + failed + "exit 1\n\n\n")):
+            with self.subTest(text=text):
+                plan.with_name("run.log").write_text(text)
+                review.write_text(log)
+                self.close_by_tests(plan, tip, **{"실패 출력": "run.log"})
+                if error:
+                    self.assertIn(error, self.cli("finish", plan, ok=False))
+                else:
+                    self.assertIn(tip[:12], self.cli("finish", plan))
 
     def skip_hooks(self, text, path="PROJECT-CONFIG.md"):
         """훅을 건너뛴 커밋으로 path를 넣는다. 다른 클론에서 받은 파일도 같은 상태다."""

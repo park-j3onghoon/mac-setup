@@ -155,7 +155,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant || exit 1",
             "timeout": 5,
             "statusMessage": "구현 중인 계획의 중간 결정 확인"
           }
