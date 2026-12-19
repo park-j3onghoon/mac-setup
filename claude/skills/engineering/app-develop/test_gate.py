@@ -30,6 +30,8 @@ if not sys.argv[1:] or Path("order").read_text() == "broken":
 """
 CONFIG = "# 예시\n\n## 핵심 기능\n\n- 주문 표시: 주문 금액이 그대로 보인다.\n"
 NOTICE = "\n## 계획 때 답할 상황\n\n- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n"
+TWO_CORE = CONFIG + "- 결제 표시: 결제 금액이 그대로 보인다.\n"
+REGRESSION = "def rejects_other_account(): pass\n"
 DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 order_test::shows_order"
 
 
@@ -892,15 +894,16 @@ with Path({str(tracker)!r}).open("a") as log:
         name = hashlib.sha256(str(plan).encode()).hexdigest() + ".json"
         return json.loads((self.repo / ".git/app-develop/tasks" / name).read_text())
 
-    def commit_files(self, plan, files):
-        """files(경로: 내용)를 한 기능 커밋으로 등록하고 커밋한다."""
+    def commit_files(self, plan, files, kind="기능"):
+        """files(경로: 내용)를 kind 작업의 한 커밋으로 등록하고 커밋한다."""
         self.cli("start", plan, *files)
         for path, content in files.items():
             (self.repo / path).write_text(content)
         self.git("add", *files)
         heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
-        self.append(plan, f"\n{heading}\n- 커밋 제목: [기능] 주문 금액을 보인다\n- 합의한 변경: 주문 금액을 보였다.\n")
-        self.git("commit", "-qm", "[기능] 주문 금액을 보인다")
+        field = {"기능": "합의한 변경", "버그": "재현과 수정", "문서": "문서 범위", "도구": "도구 변경"}[kind]
+        self.append(plan, f"\n{heading}\n- 커밋 제목: [{kind}] 주문 금액을 보인다\n- {field}: 주문 금액을 보였다.\n")
+        self.git("commit", "-qm", f"[{kind}] 주문 금액을 보인다")
         return self.git("rev-parse", "HEAD")
 
     def test_enabled_feature_plan_registers_only_with_situations(self):
@@ -983,6 +986,7 @@ with Path({str(tracker)!r}).open("a") as log:
         tip = self.commit_files(self.plan, {"order_test": "def shows_order(): pass\n"})
         log = self.review.read_text()
         self.close(self.plan, tip, "통과")
+        self.core_verdict(self.plan)
         verdict = self.review.read_text()[len(log):]
         self.cli("finish", self.plan)
         self.plan.write_text(self.plan.read_text().replace("비용에 닿는 코드가 없다", "비용이 늘지 않는다"))
@@ -995,6 +999,7 @@ with Path({str(tracker)!r}).open("a") as log:
                 log = self.review.read_text().replace(verdict, "")
                 self.review.write_text(log)
                 self.close(self.plan, tip, "통과")
+                self.core_verdict(self.plan)
                 verdict = self.review.read_text()[len(log):]
                 self.cli("finish", self.plan, ok=test != "tools::check-change")
 
@@ -1034,6 +1039,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.commit_config(CONFIG + NOTICE.replace("알림 순서", "알림 정렬") + cancel)
         self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}), {})
         self.close(self.plan, self.commit_files(self.plan, {"order": "second"}))
+        self.core_verdict(self.plan)
         self.cli("finish", self.plan)
         later = self.root / "later/plan.md"
         later.parent.mkdir()
@@ -1101,6 +1107,7 @@ with Path({str(tracker)!r}).open("a") as log:
                 tip = self.commit_files(child, {"order_test": order_test, "child_test": child_test})
                 log = child_log.read_text()
                 self.close(child, tip)
+                self.core_verdict(child)
                 kept = "shows_order" in order_test
                 self.assertEqual("order_test::shows_order" in self.cli("finish", parent, ok=kept), not kept)
                 child_log.write_text(log)
@@ -1174,3 +1181,185 @@ with Path({str(tracker)!r}).open("a") as log:
         self.append(other, f"\n{heading}\n- 커밋 제목: [기능] 주문 파일 이름을 바꾼다\n- 합의한 변경: 이름만 바꿨다.\n")
         self.git("commit", "-qm", "[기능] 주문 파일 이름을 바꾼다")
         self.assertIn("같은 파일", self.cli("finish", self.plan, ok=False))
+
+    def device_bug(self, plan):
+        """실기기 확인이 필요한 버그 계획을 plan에 쓴다."""
+        plan.parent.mkdir(exist_ok=True)
+        self.separate("버그")
+        plan.write_text(self.plan.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        plan.with_name("bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
+        plan.with_name("before.log").write_text("FAIL: rejects_other_account\n")
+
+    def close_by_tests(self, plan, head, **values):
+        """시험 근거로 최종 판정을 적는다. 값이 None인 항목은 뺀다."""
+        fields = {"재현 시도": "이전 판 폰에서 계정 전환을 10회 했지만 증상이 나오지 않았다.",
+                  "수정 전 실패 시험": "order_test::rejects_other_account",
+                  "실패 출력": "before.log",
+                  "실기기 회귀 확인": "수정 판 폰에서 주문 목록과 결제 화면이 그대로인 것을 봤다."}
+        fields.update(values)
+        self.close(plan, head, "시험 근거")
+        self.append(plan, "\n## 시험 근거 마감\n" + "".join(f"- {k}: {v}\n" for k, v in fields.items() if v is not None))
+
+    def core_verdict(self, plan, **values):
+        """핵심 기능 판정 절을 더한다. 값이 None인 줄은 뺀다."""
+        lines = {"주문 표시": "그대로. 계정 전환 뒤 주문 금액 10건이 전후 같다.", "남긴 대가": "없음"}
+        lines.update(values)
+        self.append(plan, "\n## 핵심 기능 판정\n" + "".join(f"- {k}: {v}\n" for k, v in lines.items() if v is not None))
+
+    def test_a_device_bug_can_close_on_test_evidence_in_a_disabled_project(self):
+        self.device_bug(self.plan)
+        self.commit_config("# 예시\n")
+        tip = self.commit_files(self.plan, {"order": "fixed", "order_test": REGRESSION}, "버그")
+        self.close_by_tests(self.plan, tip)
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+
+    def test_test_evidence_needs_every_item_to_hold(self):
+        self.device_bug(self.plan)
+        self.commit_files(self.plan, {"order_test": REGRESSION}, "버그")
+        tip = self.commit_files(self.plan, {"order": "fixed"}, "버그")
+        (self.root / "pass.log").write_text("ok: shows_order\n")
+        log = self.review.read_text()
+        same = "이전 판 폰에서 계정 전환을 10회 했지만 증상이 나오지 않았다."
+        form = "'저장소 안 상대 경로::시험 이름'"
+        for error, values in (("'- 재현 시도:'", {"재현 시도": None}), ("'- 수정 전 실패 시험:'", {"수정 전 실패 시험": None}),
+                              ("'- 실패 출력:'", {"실패 출력": None}), ("'- 실기기 회귀 확인:'", {"실기기 회귀 확인": None}),
+                              ("근거를 따로", {"실기기 회귀 확인": same}), (form, {"수정 전 실패 시험": "order_test"}),
+                              ("커밋에 없습니다", {"수정 전 실패 시험": "order_test::missing_case"}),
+                              ("바꾼 파일이 아닙니다", {"수정 전 실패 시험": "tools/check-change.py::argv"}),
+                              (form, {"수정 전 실패 시험": "../example/order_test::rejects_other_account"}),
+                              (form, {"수정 전 실패 시험": "./order_test::rejects_other_account"}),
+                              (form, {"수정 전 실패 시험": "order_test::`rejects_other_account`"}),
+                              (form, {"수정 전 실패 시험": "order_test::Orders::rejects_other_account"}),
+                              (form, {"수정 전 실패 시험": "order_test::..."}),
+                              ("계획 폴더", {"실패 출력": "missing.log"}),
+                              ("계획 폴더", {"실패 출력": str(self.root / "before.log")}),
+                              ("계획 폴더", {"실패 출력": "../before.log"}), ("에 시험 이름", {"실패 출력": "pass.log"})):
+            with self.subTest(values=values):
+                self.review.write_text(log)
+                self.close_by_tests(self.plan, tip, **values)
+                self.assertIn(error, self.cli("finish", self.plan, ok=False))
+        self.review.write_text(log)
+        self.close_by_tests(self.plan, tip)
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+
+    def test_only_device_bug_plans_close_on_test_evidence(self):
+        for kind, device in (("기능", "필요"), ("버그", "해당 없음")):
+            with self.subTest(kind=kind, device=device):
+                plan = self.root / f"{kind}-{device}/plan.md"
+                self.device_bug(plan)
+                plan.write_text(plan.read_text().replace("작업 종류: 버그", "작업 종류: " + kind)
+                                .replace("실기기 확인: 필요", "실기기 확인: " + device))
+                tip = self.commit_files(plan, {"order": plan.parent.name, "order_test": REGRESSION + plan.parent.name},
+                                        kind)
+                self.close_by_tests(plan, tip)
+                self.assertIn("버그이고 실기기 확인이 필요인 계획만", self.cli("finish", plan, ok=False))
+
+    def test_test_evidence_reads_the_kind_from_the_plan_without_separate_changes(self):
+        self.plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 버그").replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        (self.root / "bug-verify.md").write_text("수정 전 다른 계정의 주문이 잠깐 보였다는 제보가 있다.")
+        (self.root / "before.log").write_text("FAIL: rejects_other_account\n")
+        self.cli("start", self.plan, "order", "order_test")
+        self.source.write_text("fixed")
+        (self.repo / "order_test").write_text(REGRESSION)
+        self.git("add", "order", "order_test")
+        self.git("commit", "-qm", "fixed")
+        self.review = self.root / "review-log.md"
+        self.close_by_tests(self.plan, self.git("rev-parse", "HEAD"))
+        self.cli("finish", self.plan)
+
+    def test_enabled_feature_plan_closes_only_when_every_core_feature_held(self):
+        self.enable(TWO_CORE)
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.close(self.plan, tip)
+        log = self.review.read_text()
+        held = "그대로. 결제 금액 10건이 전후 같다."
+        for values in ({"결제 표시": None, "주문 표시": None, "남긴 대가": None}, {"결제 표시": None},
+                       {"결제 표시": "나빠짐. 결제 금액이 늦게 보인다."}, {"결제 표시": "그대로."},
+                       {"결제 표시": held, "남긴 대가": None},
+                       {"결제 표시": held, "남긴 대가": "https://example.com/card/123"},
+                       {"결제 표시": held, "남긴 대가": "CPU avg가 4.1%p 높다"},
+                       {"결제 표시": held, "알림 표시": "그대로. 알림이 전후 같다."},
+                       {"결제 표시": "그대로. 계정 전환 뒤 주문 금액 10건이 전후 같다."}):
+            with self.subTest(values=values):
+                self.review.write_text(log)
+                self.core_verdict(self.plan, **values)
+                error = self.cli("finish", self.plan, ok=False)
+                if "나빠짐" in str(values):
+                    self.assertIn("핵심 기능이 나빠졌으면 마감하지 않고 고치세요", error)
+        for cost in ("없음", "CPU avg가 통과선보다 4.1%p 높다 https://example.com/card/abc"):
+            with self.subTest(cost=cost):
+                self.review.write_text(log)
+                self.core_verdict(self.plan, **{"결제 표시": "나아짐. 결제 금액이 0.2초 빨리 보인다.", "남긴 대가": cost})
+                self.cli("finish", self.plan)
+
+    def test_documents_tools_and_old_plans_close_without_a_core_verdict(self):
+        self.separate()
+        self.plan.write_text(self.plan.read_text())
+        self.commit_task(self.plan, "first")
+        self.commit_config(CONFIG)
+        plans = {}
+        for kind in ("문서", "도구"):
+            plans[kind] = self.root / kind / "plan.md"
+            plans[kind].parent.mkdir()
+            plans[kind].write_text(self.plan.read_text().replace("작업 종류: 기능", "작업 종류: " + kind))
+            self.commit_files(plans[kind], {kind: kind}, kind)
+            self.assertEqual(self.record(plans[kind])["core"], [])
+        tips = {self.root / "config/plan.md": self.git("log", "-1", "--format=%H", "--", "PROJECT-CONFIG.md")}
+        for kind, plan in plans.items():
+            tips[plan] = self.git("log", "-1", "--format=%H", "--", kind)
+        tips[self.plan] = self.commit_task(self.plan, "second")
+        for plan, tip in tips.items():
+            self.close(plan, tip)
+            self.assertIn(tip[:12], self.cli("finish", plan))
+        self.approve(self.plan)
+        self.git("push", "origin", "main")
+
+    def test_old_device_bug_closing_on_tests_needs_the_current_core_verdict(self):
+        self.device_bug(self.plan)
+        tip = self.commit_files(self.plan, {"order": "fixed", "order_test": REGRESSION}, "버그")
+        self.commit_config(CONFIG)
+        self.close_by_tests(self.plan, tip)
+        self.assertIn("핵심 기능 '주문 표시'", self.cli("finish", self.plan, ok=False))
+        self.core_verdict(self.plan)
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+
+    def test_handover_keeps_the_core_verdict_of_a_new_parent(self):
+        self.separate()
+        text = self.plan.read_text()
+        old_child = self.root / "old-child/plan.md"
+        old_child.parent.mkdir()
+        old_child.write_text(text)
+        self.cli("start", old_child, "child_file")
+        self.commit_config(CONFIG)
+        new_child = self.root / "new-child/plan.md"
+        new_child.parent.mkdir()
+        new_child.write_text(text + self.situations())
+        parent = self.plan
+        parent.write_text(text + self.situations())
+        last = self.commit_files(parent, {"order": "parent", "order_test": "def shows_order(): pass\n"})
+        parent.write_text(parent.read_text().replace("마지막 주문의 금액", "마지막 주문의 수량"))
+        tip = self.commit_files(old_child, {"child_file": "old"})
+        self.close(old_child, tip)
+        self.hand_over(parent, old_child, last)
+        self.assertIn("핵심 기능 판정까지", self.cli("finish", parent, ok=False))
+        tip = self.commit_files(new_child, {"child_file": "new"})
+        self.close(new_child, tip)
+        self.core_verdict(new_child)
+        self.review.write_text(self.review.read_text().replace(str(old_child), str(new_child)))
+        self.assertIn(last[:12], self.cli("finish", parent))
+
+    def test_handover_closed_on_test_evidence_needs_a_bug_parent(self):
+        self.separate()
+        parent = self.plan
+        parent.write_text(parent.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        child = self.root / "child/plan.md"
+        self.device_bug(child)
+        parent.write_text(parent.read_text().replace("작업 종류: 버그", "작업 종류: 기능"))
+        last = self.commit_files(parent, {"order": "parent"})
+        parent.write_text(parent.read_text().replace("마지막 주문의 금액", "마지막 주문의 수량"))
+        self.hand_over(parent, child, last)
+        self.close_by_tests(child, self.commit_files(child, {"order_test": REGRESSION}, "버그"))
+        self.assertIn("이 계획도 버그 계획이어야", self.cli("finish", parent, ok=False))
+        parent.write_text(parent.read_text().replace("작업 종류: 기능", "작업 종류: 버그"))
+        self.assertIn(last[:12], self.cli("finish", parent))

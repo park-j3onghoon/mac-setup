@@ -7,7 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
@@ -26,6 +26,10 @@ RECHECK = {"재검증 커밋": "이 작업 뒤 같은 파일을 마지막으로 
            "재실행 시험": "그 커밋에서 다시 돌린 시험과 출력 위치",
            "실기기 근거": "그 커밋 판의 폰 확인 근거(실기기 확인이 해당 없음인 계획만 해당 없음)",
            "겹친 변경 리뷰": "같은 파일을 바꾼 변경을 이 작업의 동작으로 본 리뷰 기록"}
+CLOSE_BY_TESTS = {"재현 시도": "실기기에서 이전 판으로 증상을 내 보려 한 절차와 결과",
+                  "수정 전 실패 시험": "이 계획의 커밋이 더하거나 고친 시험의 '저장소 안 경로::시험 이름'",
+                  "실패 출력": "수정 전 커밋에서 그 시험이 실패한 출력을 담은 계획 폴더 안 파일 이름",
+                  "실기기 회귀 확인": "수정 판을 실기기에서 돌려 다른 동작이 나빠지지 않았음을 본 절차와 결과"}
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
@@ -148,7 +152,7 @@ def confirmations(name: str, value: str) -> tuple[list[tuple[str, str]], bool]:
         raise ValueError(f"상황 '{name}'의 값은 '영향 없음. 근거'나 '정함. 동작과 출처 확인 시험 경로::시험 이름'으로 "
                          "적으세요. 확인은 ' 확인 실기기 절차'를 포함해 여러 개 이어 쓸 수 있습니다.")
     for path, _ in tests:
-        if Path(path).is_absolute() or ".." in Path(path).parts:
+        if not inside(path):
             raise ValueError(f"상황 '{name}'의 확인 시험 경로는 저장소 안 상대 경로로 적으세요. {path}")
     return tests, any(kind == "실기기" for kind, _ in checks)
 
@@ -163,11 +167,29 @@ def check_answers(values: dict[str, str], device: str) -> None:
         raise ValueError("확인 실기기를 적은 계획은 작업 기준의 실기기 확인을 필요로 두세요.")
 
 
+def inside(path: str) -> bool:
+    """기준 폴더 안을 가리키는 상대 경로인지."""
+    return not Path(path).is_absolute() and ".." not in Path(path).parts
+
+
+def test_reference(value: str) -> tuple[str, str]:
+    """'저장소 안 경로::시험 이름' 값의 경로와 이름."""
+    path, _, name = (part.strip() for part in value.partition("::"))
+    if (not path or not inside(path) or str(PurePosixPath(path)) != path or "`" in value or "::" in name
+            or not re.search(r"[^\W_]", name.rstrip("."))):
+        raise ValueError(f"'{value}'은 '저장소 안 상대 경로::시험 이름'으로 적으세요. 경로는 절대 경로, '..', './', '//' 없이 "
+                         "쓰고, 시험 이름은 파일에 그대로 있는 이름 하나를 역따옴표 없이 적습니다.")
+    return path, name
+
+
+def mentions(text: str, name: str) -> bool:
+    """앞뒤가 글자, 숫자, 밑줄이 아닌 자리에 시험 이름이 있는지. 이름 끝의 마침표는 문장 끝으로 본다."""
+    return bool(re.search(r"(?<!\w)" + re.escape(name.rstrip(".")) + r"(?!\w)", text))
+
+
 def has_test(commit: str, path: str, name: str) -> bool:
-    """commit의 path 파일에 앞뒤가 글자, 숫자, 밑줄이 아닌 자리의 시험 이름이 있는지. 이름 끝의 마침표는 문장 끝으로 본다."""
     shown = subprocess.run(["git", "cat-file", "blob", f"{commit}:{path}"], capture_output=True, text=True)
-    pattern = r"(?<!\w)" + re.escape(name.rstrip(".")) + r"(?!\w)"
-    return not shown.returncode and bool(re.search(pattern, shown.stdout))
+    return not shown.returncode and mentions(shown.stdout, name)
 
 
 def check_situation_tests(situations: dict[str, str], commit: str) -> None:
@@ -656,6 +678,13 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
         raise ValueError("이 계획은 실기기 확인이 필요하므로 이어받은 계획도 실기기 확인을 마쳐야 합니다.")
     # 이 계획의 글은 커밋 뒤에 바뀌었을 수 있으므로 커밋 기록의 시험만 이어받은 결과에서 찾는다.
     check_situation_tests(task.get("situations", {}), tip)
+    if task.get("core") and not verified_change(tip)[1].get("core"):
+        raise ValueError("이 계획은 핵심 기능 판정을 받는 계획이므로 이어받은 계획도 켠 프로젝트의 새 계획으로 등록해 "
+                         "핵심 기능 판정까지 마쳐야 합니다.")
+    if (section(child.with_name("review-log.md"), "최종 판정", ("실기기",))["실기기"] == "시험 근거"
+            and section(plan, "작업 기준", ("작업 종류",))["작업 종류"] != "버그"):
+        raise ValueError("이어받은 계획이 시험 근거로 마감했으므로 이 계획도 버그 계획이어야 합니다. "
+                         "버그가 아닌 계획은 이어받은 계획이 실기기 확인을 마쳐야 합니다.")
 
 
 def finish(plan: Path, head: str) -> None:
@@ -679,9 +708,77 @@ def finish(plan: Path, head: str) -> None:
     report = section(plan.with_name("review-log.md"), "최종 판정", required)
     if "전체 검토" in report:
         quality(report, task["kind"])
+    by_tests = report["실기기"] == "시험 근거"
+    if by_tests and (fields["작업 종류"], fields["실기기 확인"]) != ("버그", "필요"):
+        raise ValueError("'- 실기기: 시험 근거'는 작업 종류가 버그이고 실기기 확인이 필요인 계획만 씁니다. "
+                         "이 계획은 실기기 확인 결과를 적으세요.")
     expected = "통과" if fields["실기기 확인"] == "필요" else "해당 없음"
-    if report["대상 커밋"] != head or report["리뷰"] != "통과" or report["실기기"] != expected:
+    if report["대상 커밋"] != head or report["리뷰"] != "통과" or report["실기기"] not in (expected, "시험 근거"):
         raise ValueError("이번 커밋의 리뷰와 비교, 실기기 확인 결과를 대조하세요.")
+    if by_tests:
+        check_close_by_tests(plan, head)
+    core = task.get("core") or (core_features(settings()) if by_tests else [])
+    if core:
+        check_core_verdict(plan, core)
+
+
+def plan_files(plan: Path, commit: str) -> set[str]:
+    """commit과 그 조상 가운데 이 계획의 커밋이 바꾼 파일."""
+    changes = {change[0]: change for change in history(project()["initial"])}
+    files = set()
+    while commit in changes:
+        _, parents, tree, _, names = changes[commit]
+        proof = STATE / "proofs" / f"{'-'.join(parents)}-{tree}.json"
+        if proof.is_file() and json.loads(proof.read_text())["plan"] == str(plan):
+            files.update(names)
+        commit = parents[0] if parents else ""
+    return files
+
+
+def check_close_by_tests(plan: Path, commit: str) -> None:
+    report = plan.with_name("review-log.md")
+    guide = (f"{report}의 '## 시험 근거 마감' 절에 "
+             + ", ".join(f"'- {key}:'에 {meaning}" for key, meaning in CLOSE_BY_TESTS.items()) + "을 한 줄씩 적으세요.")
+    try:
+        fields = section(report, "시험 근거 마감", tuple(CLOSE_BY_TESTS))
+    except ValueError as error:
+        raise ValueError(f"{error} {guide}") from error
+    if len(set(fields.values())) != len(fields):
+        raise ValueError("시험 근거 마감의 각 항목에 그 항목의 근거를 따로 적으세요. " + guide)
+    try:
+        path, name = test_reference(fields["수정 전 실패 시험"])
+    except ValueError as error:
+        raise ValueError(f"수정 전 실패 시험 {error} {guide}") from error
+    if not has_test(commit, path, name):
+        raise ValueError(f"수정 전 실패 시험 {path}::{name}이 {commit[:12]} 커밋에 없습니다. 커밋한 시험의 경로와 이름을 적으세요.")
+    if path not in plan_files(plan, commit):
+        raise ValueError(f"수정 전 실패 시험 {path}은 이 계획의 커밋이 바꾼 파일이 아닙니다. "
+                         "이 작업에서 더하거나 고친 회귀 시험을 적으세요.")
+    output = plan.parent / fields["실패 출력"]
+    if not inside(fields["실패 출력"]) or not output.is_file():
+        raise ValueError(f"실패 출력에는 계획 폴더 {plan.parent} 안에 둔 파일 이름을 적으세요. {fields['실패 출력']}")
+    if not mentions(output.read_text(errors="replace"), name):
+        raise ValueError(f"실패 출력 {output}에 시험 이름 {name}이 없습니다. 수정 전 커밋에서 그 시험을 돌린 출력을 두세요.")
+
+
+def check_core_verdict(plan: Path, core: list[str]) -> None:
+    report = plan.with_name("review-log.md")
+    form = ", ".join(f"'- {name}: 그대로. 근거'나 '- {name}: 나아짐. 근거'" for name in core)
+    guide = (f"{report}의 '## 핵심 기능 판정' 절에 {form}, 그리고 '- 남긴 대가: 없음'이나 못 미친 기준과 "
+             "늘어난 비용의 수치와 개선 카드 주소를 한 줄씩 적으세요.")
+    verdict = entries(report.read_text(), "핵심 기능 판정", str(report))
+    for name in core:
+        if not re.fullmatch(r"(그대로|나아짐)\. \S.*", verdict.get(name, "")):
+            raise ValueError(f"핵심 기능 '{name}'의 판정이 없거나 그대로, 나아짐이 아닙니다. 핵심 기능이 나빠졌으면 "
+                             "마감하지 않고 고치세요. " + guide)
+    cost = verdict.get("남긴 대가", "")
+    if cost != "없음" and not (re.search(r"https?://", cost) and re.search(r"\d", re.sub(r"https?://\S*", "", cost))):
+        raise ValueError("남긴 대가에는 없음이나 수치와 개선 카드 주소를 함께 적으세요. " + guide)
+    unknown = sorted(set(verdict).difference(core, ("남긴 대가",)))
+    if unknown:
+        raise ValueError(f"핵심 기능 판정에 핵심 기능이 아닌 줄이 있습니다. {', '.join(unknown)}. " + guide)
+    if len(set(verdict.values())) != len(verdict):
+        raise ValueError("핵심 기능 판정의 각 줄에 그 기능의 근거를 따로 적으세요. " + guide)
 
 
 def check_push(remote: str, url: str) -> None:
