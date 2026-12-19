@@ -29,6 +29,19 @@ RECHECK = {"재검증 커밋": "이 작업 뒤 같은 파일을 마지막으로 
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
+SITUATIONS = {"주된 흐름": "이 변경을 쓰는 대표 흐름에서 사용자가 보는 결과",
+              "처음 값과 기존 값": "처음 쓰는 사람의 값과 이미 저장된 값의 처리",
+              "떠났다 돌아옴": "화면이나 앱을 떠났다 돌아오거나 다시 시작한 뒤의 상태",
+              "실패와 중단": "권한 거부, 오류, 시간 초과나 도중에 끊겼을 때 남는 것",
+              "동시와 순서": "입력이 겹치거나 순서가 바뀌거나 빠르게 반복될 때의 결과",
+              "경계 입력": "비었거나 아주 길거나 아주 많거나 범위 끝인 입력의 결과",
+              "환경 차이": "기기, 화면 크기와 방향, 글자 크기, 운영체제나 브라우저 판이 다를 때 보이는 모습과 동작",
+              "권한과 동의": "새로 필요한 권한, 동의와 밖으로 나가는 자료",
+              "끄기와 되돌리기": "사용자가 끄거나 되돌렸을 때 남는 것",
+              "기존 기능과 겹침": "같은 화면과 값을 쓰는 기존 기능과 설정 조합에서 달라지는 것",
+              "보이는 글": "사용자에게 보이는 글과 이름",
+              "비용": "CPU, 메모리, 배터리, 응답 시간과 돈이 늘어도 되는 한도"}
+CONFIRM = re.compile(r" 확인 (시험|실기기) ")
 QUALITY = ("전체 검토", "시스템 검증", "데이터 검증", "리팩터링 판정")
 CHANGED = "경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요."
 # Bash는 고친 파일을 알 수 없어 도구 실행 시작보다 이 초만큼 앞선 때부터 바뀐 등록 계획을 본다.
@@ -72,6 +85,104 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
                 raise ValueError(f"'{key}'에 실제 내용이 필요합니다.")
         fields[key] = value
     return fields
+
+
+def entries(text: str, heading: str, where: str) -> dict[str, str]:
+    """'## heading' 절의 '- 이름: 값' 줄. 절이 없으면 빈 사전."""
+    headers = list(re.finditer(r"^## " + re.escape(heading) + r"[ \t]*$", text, re.M))
+    if len(headers) > 1:
+        raise ValueError(f"{where}에 '## {heading}' 절을 하나만 두세요.")
+    if not headers:
+        return {}
+    body = re.split(r"^#+ ", text[headers[0].end():], maxsplit=1, flags=re.M)[0]
+    found = {}
+    for name, value in re.findall(r"^- ([^:\n]+):[ \t]*(.*)$", body, re.M):
+        name = name.strip()
+        if name in found or not value.strip():
+            raise ValueError(f"{where}의 '## {heading}'에 '{name}' 줄을 하나만 두고 값을 채우세요.")
+        found[name] = value.strip()
+    return found
+
+
+def committed_config(rev: str) -> dict[str, dict[str, str]]:
+    """rev(빈 값이면 스테이징)에 있는 PROJECT-CONFIG.md의 핵심 기능과 프로젝트 상황."""
+    shown = subprocess.run(["git", "show", rev + ":PROJECT-CONFIG.md"], capture_output=True, text=True)
+    text = "" if shown.returncode else shown.stdout
+    where = rev + ":PROJECT-CONFIG.md"
+    return {"core": entries(text, "핵심 기능", where), "situations": entries(text, "계획 때 답할 상황", where)}
+
+
+def core_features(config: dict) -> list[str]:
+    """켠 프로젝트(작업 분리 검사로 설치하고 HEAD에 핵심 기능을 커밋했다)의 핵심 기능 이름. 꺼졌으면 빈 목록."""
+    return sorted(committed_config("HEAD")["core"]) if config.get("separate_changes") else []
+
+
+def situation_list(core: list[str]) -> dict[str, str]:
+    """계획이 답할 상황 이름과 질문. 꺼진 프로젝트는 공통 상황만."""
+    return {**SITUATIONS, **(committed_config("HEAD")["situations"] if core else {})}
+
+
+def answers(plan: Path, names, known=()) -> dict[str, str]:
+    """계획의 상황 점검에서 names의 값. known을 주면 names와 known에 없는 줄도 막는다."""
+    found = entries(plan.read_text(), "상황 점검", str(plan))
+    missing = [name for name in names if name not in found]
+    if missing:
+        raise ValueError(f"{plan}의 '## 상황 점검'에 {', '.join(missing)} 줄을 채우세요. "
+                         "저장소 루트에서 gate.py situations로 목록을 뽑아 붙여 넣으세요.")
+    unknown = sorted(set(found).difference(names, known)) if known else []
+    if unknown:
+        raise ValueError(f"{plan}의 '## 상황 점검'에 목록에 없는 상황이 있습니다. {', '.join(unknown)}. "
+                         "gate.py situations의 이름으로 고치세요.")
+    return {name: found[name] for name in names}
+
+
+def confirmations(name: str, value: str) -> tuple[list[tuple[str, str]], bool]:
+    """상황 값의 확인 시험(경로, 시험 이름) 목록과 확인 실기기가 있는지. 영향 없음이면 둘 다 없다."""
+    lead, *rest = CONFIRM.split(value)
+    checks = list(zip(rest[::2], (detail.strip() for detail in rest[1::2])))
+    tests = [tuple(part.strip() for part in detail.split("::", 1)) for kind, detail in checks if kind == "시험"]
+    impact = not checks and re.fullmatch(r"영향 없음\. \S.*", lead)
+    decided = checks and re.fullmatch(r"정함\. \S.*", lead) and all(detail for _, detail in checks) and all(
+        len(test) == 2 and all(test) for test in tests)
+    if not impact and not decided:
+        raise ValueError(f"상황 '{name}'의 값은 '영향 없음. 근거'나 '정함. 동작과 출처 확인 시험 경로::시험 이름'으로 "
+                         "적으세요. 확인은 ' 확인 실기기 절차'를 포함해 여러 개 이어 쓸 수 있습니다.")
+    for path, _ in tests:
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError(f"상황 '{name}'의 확인 시험 경로는 저장소 안 상대 경로로 적으세요. {path}")
+    return tests, any(kind == "실기기" for kind, _ in checks)
+
+
+def check_answers(values: dict[str, str], device: str) -> None:
+    found = {name: confirmations(name, value) for name, value in values.items()}
+    if len(set(values.values())) != len(values):
+        raise ValueError("상황 점검의 각 상황에 그 상황의 근거나 동작을 따로 적으세요.")
+    if not any(tests or on_device for tests, on_device in found.values()):
+        raise ValueError("상황 점검에 정한 동작과 확인 방법을 하나 이상 적으세요.")
+    if device != "필요" and any(on_device for _, on_device in found.values()):
+        raise ValueError("확인 실기기를 적은 계획은 작업 기준의 실기기 확인을 필요로 두세요.")
+
+
+def has_test(commit: str, path: str, name: str) -> bool:
+    """commit의 path 파일에 앞뒤가 글자, 숫자, 밑줄이 아닌 자리의 시험 이름이 있는지. 이름 끝의 마침표는 문장 끝으로 본다."""
+    shown = subprocess.run(["git", "cat-file", "blob", f"{commit}:{path}"], capture_output=True, text=True)
+    pattern = r"(?<!\w)" + re.escape(name.rstrip(".")) + r"(?!\w)"
+    return not shown.returncode and bool(re.search(pattern, shown.stdout))
+
+
+def check_situation_tests(situations: dict[str, str], commit: str) -> None:
+    for name, value in situations.items():
+        for path, test in confirmations(name, value)[0]:
+            if not has_test(commit, path, test):
+                raise ValueError(f"상황 '{name}'의 확인 시험 {path}::{test}이 {commit[:12]} 커밋에 없습니다. "
+                                 "계획에 적은 경로와 이름으로 시험을 커밋하세요.")
+
+
+def check_situations(plan: Path, task: dict, commit: str) -> None:
+    if answers(plan, task["situations"]) != task["situations"]:
+        raise ValueError(f"{plan}의 상황 점검이 커밋 때와 다릅니다. 정한 동작이나 시험 이름을 바꿨으면 "
+                         "다시 등록하고 시험을 계획에 맞춰 고쳐 커밋하세요.")
+    check_situation_tests(task["situations"], commit)
 
 
 def brief(plan: Path) -> dict[str, str]:
@@ -191,21 +302,40 @@ def design(plan: Path, kind: str) -> str:
     return digest(json.dumps(details))
 
 
-def committed_criteria(initial: str) -> dict[str, str]:
-    """계획마다 마지막 커밋에서 검사한 작업 기준의 지문."""
+def last_proofs(initial: str) -> dict[str, dict]:
+    """계획마다 마지막 커밋의 검사 기록."""
     found = {}
     for row in git("log", "--format=%P %T", initial + "..HEAD").splitlines():
         proof = STATE / "proofs" / (row.replace(" ", "-") + ".json")
         if proof.is_file():
             previous = json.loads(proof.read_text())
-            found.setdefault(previous["plan"], previous["criteria"])
+            found.setdefault(previous["plan"], previous)
     return found
 
 
-def check_plan_kind(plan: Path, criteria: str, initial: str) -> None:
+def committed_criteria(initial: str) -> dict[str, str]:
+    """계획마다 마지막 커밋에서 검사한 작업 기준의 지문."""
+    return {plan: proof["criteria"] for plan, proof in last_proofs(initial).items()}
+
+
+def check_plan_kind(criteria: str, committed: dict) -> None:
     # 등록을 해제해도 이전 커밋과 연결된 기준과 검토 기록을 덮어쓸 수 없다.
-    if committed_criteria(initial).get(str(plan), criteria) != criteria:
+    if committed.get("criteria", criteria) != criteria:
         raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
+
+
+def new_rules(plan: Path, criteria: dict[str, str], previous: dict, config: dict) -> dict:
+    """켠 프로젝트의 새 계획 기록에 더할 키. 앞선 기록에 core가 없는 옛 계획과 꺼진 프로젝트는 빈 사전."""
+    core = core_features(config)
+    if not core or (previous and "core" not in previous):
+        return {}
+    kind = criteria["작업 종류"]
+    rules = {"core": [] if kind in ("문서", "도구") else core}
+    if kind in ("기능", "버그"):
+        listing = situation_list(core)
+        rules["situations"] = answers(plan, previous.get("situations", listing), listing)
+        check_answers(rules["situations"], criteria["실기기 확인"])
+    return rules
 
 
 def changed_after_commit(config: dict) -> list[str]:
@@ -348,9 +478,11 @@ def register(plan: Path, files: list[str]) -> None:
     (state / "tasks").mkdir(parents=True, exist_ok=True)
     with (state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        for task in tasks():
-            if task["plan"] == str(plan) and task.get("kind", kind) != kind:
-                raise ValueError("진행 중인 작업의 종류를 바꿀 수 없습니다. 다른 목적은 별도 계획으로 분리하세요.")
+        existing = tasks()
+        previous = next((task for task in existing if task["plan"] == str(plan)), {})
+        if previous.get("kind", kind) != kind:
+            raise ValueError("진행 중인 작업의 종류를 바꿀 수 없습니다. 다른 목적은 별도 계획으로 분리하세요.")
+        for task in existing:
             if task["plan"] != str(plan) and not names.isdisjoint(task["paths"]) and names.intersection(active_files(task)):
                 raise ValueError("먼저 등록한 작업과 범위가 겹칩니다. " + task["plan"])
         key = digest(str(plan))
@@ -358,12 +490,17 @@ def register(plan: Path, files: list[str]) -> None:
         if not config:
             record.update(kind=kind, branch=git("branch", "--show-current"))
         elif config.get("separate_changes"):
-            check_plan_kind(plan, record["criteria"], config["initial"])
+            committed = last_proofs(config["initial"]).get(str(plan), {})
+            check_plan_kind(record["criteria"], committed)
             record.update(kind=kind)
+            record.update(new_rules(plan, criteria, previous or committed, config))
         if "kind" in record and whole_project(config):
             record["design"] = design(plan, kind)
         save(state / "tasks" / (key + ".json"), record)
     print(f"작업 기준 등록 완료. {plan} ({len(names)}개 경로)")
+    if "core" in record:
+        print(f"새 계획 규칙 적용. 상황 점검 {len(record.get('situations', {}))}개, "
+              f"마감 때 판정할 핵심 기능: {', '.join(record['core']) or '없음'}")
 
 
 def require_task(names: set[str]) -> dict:
@@ -380,6 +517,8 @@ def require_task(names: set[str]) -> dict:
                     raise ValueError("프로젝트에 맞는 확인 항목을 보완하고 다시 등록하세요. " + HELP)
                 if "design" in task and design(Path(task["plan"]), task["kind"]) != task["design"]:
                     raise ValueError("설계 점검을 보완하고 다시 등록하세요. " + HELP)
+                if "situations" in task and answers(Path(task["plan"]), task["situations"]) != task["situations"]:
+                    raise ValueError("등록 후 상황 점검이 바뀌었습니다. 다시 등록하세요. " + HELP)
             return task
     raise ValueError(HELP + " 대상 " + ", ".join(sorted(names)[:5]))
 
@@ -404,6 +543,8 @@ def check_commit() -> None:
     if kind == "리팩터링":
         print("리팩터링 전 검사", parent[:12], flush=True)
         check_snapshot(paths, kind, parent)
+    if "PROJECT-CONFIG.md" in paths and settings().get("separate_changes"):
+        committed_config("")
     check_snapshot(paths, kind)
     if parent != git("rev-parse", "HEAD") or tree != git("write-tree") or task != require_task(paths):
         raise ValueError("검사 중 커밋 대상이 바뀌었습니다. 다시 검사하세요.")
@@ -489,6 +630,8 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
     finish(child, tip)
     if section(plan, "작업 기준", ("실기기 확인",))["실기기 확인"] == "필요" and brief(child)["실기기 확인"] != "필요":
         raise ValueError("이 계획은 실기기 확인이 필요하므로 이어받은 계획도 실기기 확인을 마쳐야 합니다.")
+    # 이 계획의 글은 커밋 뒤에 바뀌었을 수 있으므로 커밋 기록의 시험만 이어받은 결과에서 찾는다.
+    check_situation_tests(task.get("situations", {}), tip)
 
 
 def finish(plan: Path, head: str) -> None:
@@ -505,6 +648,8 @@ def finish(plan: Path, head: str) -> None:
         if design(plan, task["kind"]) != task["design"]:
             raise ValueError("커밋에서 확인한 시스템 설계와 데이터 수명을 대조하세요.")
         check_record(task)
+        if "situations" in task:
+            check_situations(plan, task, head)
         if task["kind"] != "문서":
             required += QUALITY
     report = section(plan.with_name("review-log.md"), "최종 판정", required)
@@ -708,7 +853,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("install").add_argument("--separate-changes", action="store_true")
-    for name in ("assistant", "status"):
+    for name in ("assistant", "status", "situations"):
         actions.add_parser(name)
     verify = actions.add_parser("check-message")
     verify.add_argument("plan", type=Path)
@@ -737,6 +882,9 @@ def main() -> None:
         head = latest_commit(plan)
         finish(plan, head)
         print("완료 기록 확인", head[:12])
+    elif args.action == "situations":
+        listing = situation_list(core_features(settings()))
+        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in listing.items()), sep="\n")
     elif args.action == "release":
         settings()
         state = task_state()

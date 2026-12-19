@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,9 @@ import sys
 if not sys.argv[1:] or Path("order").read_text() == "broken":
     raise SystemExit(23)
 """
+CONFIG = "# 예시\n\n## 핵심 기능\n\n- 주문 표시: 주문 금액이 그대로 보인다.\n"
+NOTICE = "\n## 계획 때 답할 상황\n\n- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n"
+DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 order_test::shows_order"
 
 
 class HookConfigurationTest(unittest.TestCase):
@@ -856,3 +860,244 @@ with Path({str(tracker)!r}).open("a") as log:
         context = self.cli("assistant", data=payload)
         self.assertIn("작업 기준", context)
         self.assertNotIn("비공개 내용", context)
+
+    def commit_config(self, text, ok=True):
+        """작업 분리 검사를 거친 문서 계획으로 PROJECT-CONFIG.md를 커밋한다."""
+        plan = self.root / "config/plan.md"
+        plan.parent.mkdir(exist_ok=True)
+        plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 문서"))
+        self.cli("start", plan, "PROJECT-CONFIG.md")
+        (self.repo / "PROJECT-CONFIG.md").write_text(text)
+        self.git("add", "PROJECT-CONFIG.md")
+        heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(plan, f"\n{heading}\n- 커밋 제목: [문서] 프로젝트 설정을 바꾼다\n- 문서 범위: 설정 파일만 바꿨다.\n")
+        return self.git("commit", "-qm", "[문서] 프로젝트 설정을 바꾼다", ok=ok)
+
+    def enable(self, config=CONFIG):
+        self.separate()
+        self.commit_config(config)
+
+    def situations(self, **values):
+        """gate.py situations 목록을 채운 상황 점검 절. 값이 None인 상황은 뺀다."""
+        names = [line[2:].partition(":")[0] for line in self.cli("situations").splitlines() if line.startswith("- ")]
+        answers = {name: f"영향 없음. {name}에 닿는 코드가 없다." for name in names}
+        answers[names[0]] = DECIDED
+        answers.update(values)
+        return "\n## 상황 점검\n\n" + "".join(f"- {name}: {value}\n" for name, value in answers.items() if value is not None)
+
+    def record(self, plan):
+        name = hashlib.sha256(str(plan).encode()).hexdigest() + ".json"
+        return json.loads((self.repo / ".git/app-develop/tasks" / name).read_text())
+
+    def commit_files(self, plan, files):
+        """files(경로: 내용)를 한 기능 커밋으로 등록하고 커밋한다."""
+        self.cli("start", plan, *files)
+        for path, content in files.items():
+            (self.repo / path).write_text(content)
+        self.git("add", *files)
+        heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(plan, f"\n{heading}\n- 커밋 제목: [기능] 주문 금액을 보인다\n- 합의한 변경: 주문 금액을 보였다.\n")
+        self.git("commit", "-qm", "[기능] 주문 금액을 보인다")
+        return self.git("rev-parse", "HEAD")
+
+    def test_enabled_feature_plan_registers_only_with_situations(self):
+        self.enable()
+        self.assertIn("gate.py situations", self.cli("start", self.plan, "order", ok=False))
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        self.assertIn("새 계획 규칙 적용. 상황 점검 12개, 마감 때 판정할 핵심 기능: 주문 표시",
+                      self.cli("start", self.plan, "order"))
+
+    def test_situations_name_every_missing_or_unknown_line(self):
+        self.enable(CONFIG + NOTICE)
+        base = self.plan.read_text()
+        for name, value in (("비용", None), ("알림 순서", None), ("알림 정렬", "영향 없음. 알림을 바꾸지 않는다.")):
+            with self.subTest(name=name):
+                self.plan.write_text(base + self.situations(**{name: value}))
+                error = self.cli("start", self.plan, "order", ok=False)
+                self.assertIn(name, error)
+                self.assertIn("gate.py situations", error)
+        self.plan.write_text(base + self.situations())
+        self.cli("start", self.plan, "order")
+
+    def test_situation_values_need_a_reason_or_a_decided_check(self):
+        self.enable()
+        base = self.plan.read_text()
+        copied = "영향 없음. 보이는 글에 닿는 코드가 없다."
+        for values in ({"비용": "영향 없음."}, {"주된 흐름": "정함. 주문을 열면 금액이 보인다."},
+                       {"주된 흐름": "영향 없음. 주문 화면을 바꾸지 않는다."}, {"비용": copied},
+                       {"주된 흐름": "정함. 금액이 보인다. 확인 시험 /tmp/order_test::shows_order"},
+                       {"주된 흐름": "정함. 금액이 보인다. 확인 시험 app/../order_test::shows_order"},
+                       {"주된 흐름": "정함. 금액이 보인다. 확인 시험 order_test"}):
+            with self.subTest(values=values):
+                self.plan.write_text(base + self.situations(**values))
+                self.cli("start", self.plan, "order", ok=False)
+        self.plan.write_text(base + self.situations(**{"주된 흐름": DECIDED + " 확인 시험 order_test::hides_other"}))
+        self.cli("start", self.plan, "order")
+
+    def test_device_confirmation_needs_a_device_check_in_the_brief(self):
+        self.enable()
+        value = DECIDED + " 확인 실기기 홈 버튼을 누르고 3초 뒤 돌아온다"
+        self.plan.write_text(self.plan.read_text() + self.situations(**{"주된 흐름": value}))
+        self.assertIn("실기기 확인을 필요로", self.cli("start", self.plan, "order", ok=False))
+        self.plan.write_text(self.plan.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        self.cli("start", self.plan, "order")
+
+    def test_record_keys_follow_the_kind(self):
+        self.enable()
+        (self.root / "perf-compare.md").write_text("수정 전 주문 화면 120ms")
+        for kind in ("기능", "버그", "성능", "리팩터링", "문서", "도구"):
+            with self.subTest(kind=kind):
+                self.separate(kind)
+                if kind in ("기능", "버그"):
+                    self.plan.write_text(self.plan.read_text() + self.situations())
+                self.cli("start", self.plan, "order")
+                record = self.record(self.plan)
+                self.assertEqual(record["core"], [] if kind in ("문서", "도구") else ["주문 표시"])
+                self.assertEqual("situations" in record, kind in ("기능", "버그"))
+                self.cli("release", self.plan)
+
+    def test_changed_situation_blocks_edits_until_registered_again(self):
+        self.enable()
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        self.cli("start", self.plan, "order")
+        self.plan.write_text(self.plan.read_text().replace("비용에 닿는 코드가 없다", "비용이 늘지 않는다"))
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.assertEqual(self.event("PreToolUse", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.cli("start", self.plan, "order")
+        self.assertEqual(self.event("PreToolUse", **edit), {})
+
+    def test_finish_needs_each_decided_test_in_the_last_commit(self):
+        self.enable()
+        self.plan.write_text(self.plan.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        base = self.plan.read_text()
+        self.plan.write_text(base + self.situations(**{"주된 흐름": DECIDED + "."}))
+        self.commit_files(self.plan, {"order": "first"})
+        self.assertIn("order_test::shows_order", self.cli("finish", self.plan, ok=False))
+        for content in ("def other(): pass\n", "def shows_order_total(): pass\n"):
+            with self.subTest(content=content):
+                self.commit_files(self.plan, {"order_test": content})
+                self.assertIn("order_test::shows_order", self.cli("finish", self.plan, ok=False))
+        tip = self.commit_files(self.plan, {"order_test": "def shows_order(): pass\n"})
+        log = self.review.read_text()
+        self.close(self.plan, tip, "통과")
+        verdict = self.review.read_text()[len(log):]
+        self.cli("finish", self.plan)
+        self.plan.write_text(self.plan.read_text().replace("비용에 닿는 코드가 없다", "비용이 늘지 않는다"))
+        self.assertIn("시험을 계획에 맞춰", self.cli("finish", self.plan, ok=False))
+        for test, content in (("tools::check-change", "second"), ("order_test::shows_order", "third")):
+            with self.subTest(test=test):
+                value = f"정함. 주문을 열면 금액이 보인다. 확인 시험 {test} 확인 실기기 홈 버튼을 누르고 돌아온다"
+                self.plan.write_text(base + self.situations(**{"주된 흐름": value}))
+                tip = self.commit_files(self.plan, {"order": content})
+                log = self.review.read_text().replace(verdict, "")
+                self.review.write_text(log)
+                self.close(self.plan, tip, "통과")
+                verdict = self.review.read_text()[len(log):]
+                self.cli("finish", self.plan, ok=test != "tools::check-change")
+
+    def test_plans_started_before_enabling_keep_the_old_rules(self):
+        self.separate()
+        plans = {}
+        for name in ("waiting", "released", "fresh"):
+            plans[name] = self.root / name / "plan.md"
+            plans[name].parent.mkdir()
+            plans[name].write_text(self.plan.read_text())
+        self.commit_task(self.plan, "first")
+        self.cli("start", plans["waiting"], "other")
+        self.cli("start", plans["released"], "spare")
+        self.cli("release", plans["released"])
+        (self.repo / "PROJECT-CONFIG.md").write_text(CONFIG)
+        self.assertNotIn("새 계획 규칙", self.cli("start", plans["fresh"], "fresh"))
+        self.assertNotIn("core", self.record(plans["fresh"]))
+        self.cli("release", plans["fresh"])
+        self.commit_config(CONFIG)
+        for plan, path in ((self.plan, "order"), (plans["waiting"], "other")):
+            with self.subTest(plan=plan):
+                self.assertNotIn("새 계획 규칙", self.cli("start", plan, path))
+                self.assertFalse({"core", "situations"}.intersection(self.record(plan)))
+        for name, path in (("released", "spare"), ("fresh", "fresh")):
+            with self.subTest(plan=name):
+                self.assertIn("gate.py situations", self.cli("start", plans[name], path, ok=False))
+        self.close(self.plan, self.commit_task(self.plan, "second"))
+        self.cli("finish", self.plan)
+
+    def test_situation_names_stay_fixed_for_a_registered_plan(self):
+        self.enable(CONFIG + NOTICE)
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.cli("start", self.plan, "order")
+        cancel = "- 결제 취소: 결제를 취소했을 때 남는 것\n"
+        self.commit_config(CONFIG + NOTICE + cancel)
+        self.commit_config(CONFIG + NOTICE.replace("알림 순서", "알림 정렬") + cancel)
+        self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}), {})
+        self.close(self.plan, self.commit_files(self.plan, {"order": "second"}))
+        self.cli("finish", self.plan)
+        later = self.root / "later/plan.md"
+        later.parent.mkdir()
+        later.write_text(self.plan.read_text())
+        error = self.cli("start", later, "later", ok=False)
+        self.assertIn("알림 정렬", error)
+        self.assertIn("결제 취소", error)
+
+    def test_situations_command_lists_common_then_project_questions(self):
+        self.enable(CONFIG + "\n## 계획 때 답할 상황\n\n- 환경 차이: 큰 글자 설정에서 보이는 모습\n"
+                    "- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n")
+        lines = self.cli("situations").splitlines()
+        self.assertEqual(lines[:2], ["## 상황 점검", ""])
+        names = [line[2:].partition(":")[0] for line in lines[2:]]
+        self.assertEqual((len(names), names.index("환경 차이"), names[-1]), (13, 6, "알림 순서"))
+        self.assertIn("- 환경 차이: <큰 글자 설정에서 보이는 모습>", lines)
+
+    def test_disabled_repositories_register_without_situations(self):
+        def registers_as_before(name, path):
+            plan = self.root / name / "plan.md"
+            plan.parent.mkdir()
+            plan.write_text(self.plan.read_text())
+            self.assertNotIn("새 계획 규칙", self.cli("start", plan, path))
+            self.assertFalse({"core", "situations"}.intersection(self.record(plan)))
+            self.assertEqual(len(self.cli("situations").splitlines()), 14)
+        (self.repo / "PROJECT-CONFIG.md").write_text(CONFIG + NOTICE)
+        self.git("add", "PROJECT-CONFIG.md")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qm", "test setup")
+        registers_as_before("installed", "order")
+        self.separate()
+        self.commit_config("# 예시\n" + NOTICE)
+        registers_as_before("no-section", "first")
+        self.commit_config("# 예시\n\n## 핵심 기능\n\n기준은 아직 없다.\n" + NOTICE)
+        registers_as_before("no-lines", "second")
+        self.plain_repo()
+        (self.repo / "PROJECT-CONFIG.md").write_text(CONFIG + NOTICE)
+        self.git("add", "PROJECT-CONFIG.md")
+        self.git("commit", "-qm", "setup")
+        self.plan.write_text(self.plan.read_text() + "\n## 설계 점검\n- 전체 탐색: 주문 목록과 상세 화면 확인\n"
+                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n")
+        registers_as_before("plain-plan", "order.py")
+
+    def test_duplicate_core_feature_names_are_rejected_with_the_config_file(self):
+        self.separate()
+        self.assertIn("PROJECT-CONFIG.md", self.commit_config(CONFIG + "- 주문 표시: 다른 기준\n", ok=False))
+        self.git("-c", "core.hooksPath=unused", "commit", "-qm", "test setup")
+        self.assertIn("PROJECT-CONFIG.md", self.cli("start", self.plan, "order", ok=False))
+
+    def test_handover_finds_the_parents_recorded_tests_in_the_childs_last_commit(self):
+        self.enable()
+        parent = self.plan
+        child = self.root / "child/plan.md"
+        child.parent.mkdir()
+        child.write_text(parent.read_text() + self.situations(
+            **{"주된 흐름": "정함. 수량이 보인다(요청 원문). 확인 시험 child_test::shows_count"}))
+        parent.write_text(parent.read_text() + self.situations())
+        last = self.commit_files(parent, {"order": "parent", "order_test": "def shows_order(): pass\n"})
+        parent.write_text(parent.read_text().replace("마지막 주문의 금액", "마지막 주문의 수량")
+                          .replace("비용에 닿는 코드가 없다", "비용이 늘지 않는다"))
+        self.hand_over(parent, child, last)
+        child_log = child.with_name("review-log.md")
+        for order_test in ("def shows_count(): pass\n", "def shows_order(): pass\n"):
+            with self.subTest(order_test=order_test):
+                child_test = order_test + "def shows_count(): pass\n"
+                tip = self.commit_files(child, {"order_test": order_test, "child_test": child_test})
+                log = child_log.read_text()
+                self.close(child, tip)
+                kept = "shows_order" in order_test
+                self.assertEqual("order_test::shows_order" in self.cli("finish", parent, ok=kept), not kept)
+                child_log.write_text(log)
