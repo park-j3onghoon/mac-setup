@@ -36,7 +36,7 @@ DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 �
 
 
 class HookConfigurationTest(unittest.TestCase):
-    def test_each_event_calls_the_gate_once_and_only_edits_match_pre_tool_use(self):
+    def test_each_event_calls_the_gate_once_and_pre_tool_use_matches_edits_and_claude_questions(self):
         root = GATE.parents[4]
         configs = [root / "claude/settings.json", root / "codex/hooks.json"]
         private = root / "private/claude/settings.json"
@@ -50,8 +50,9 @@ class HookConfigurationTest(unittest.TestCase):
                 codex = config.name == "hooks.json"
                 edits = "^apply_patch$" if codex else "^(Edit|Write|MultiEdit|NotebookEdit)$"
                 after = "^(Bash|apply_patch)$" if codex else "^(Bash|Edit|Write|MultiEdit)$"
+                questions = [] if codex else [("PreToolUse", "^AskUserQuestion$")]
                 self.assertCountEqual(attached, [("PreToolUse", edits), ("PostToolUse", after),
-                                                 ("UserPromptSubmit", None), ("Stop", None)])
+                                                 ("UserPromptSubmit", None), ("Stop", None), *questions])
 
 
 class GateTest(unittest.TestCase):
@@ -1702,6 +1703,204 @@ with Path({str(tracker)!r}).open("a") as log:
         self.commit_config(CONFIG)
         self.assertNotIn("새 계획 규칙", self.cli("start", self.plan, "order"))
         self.assertNotIn("core", self.record(self.plan))
+
+    def implementing(self, session="current"):
+        """켠 프로젝트의 새 기능 계획을 등록하고 session이 그 작업 파일을 편집 훅으로 허용받은 상태."""
+        self.enable()
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        self.cli("start", self.plan, "order")
+        self.assertEqual(self.event("PreToolUse", session, tool_name="Edit", tool_input={"file_path": str(self.source)}), {})
+
+    def ask(self, *headers, session="current", questions=None):
+        """질문 창 이벤트. questions를 주면 그 값을 그대로 넣는다."""
+        if questions is None:
+            questions = [{"header": header, "question": header + "을 어떻게 할까요?", "options": []} for header in headers]
+        return self.event("PreToolUse", session, tool_name="AskUserQuestion", tool_input={"questions": questions})
+
+    def decide(self, *lines, plan=None):
+        plan = plan or self.plan
+        plan.write_text(plan.read_text() + "\n## 중간 결정\n\n" + "".join(line + "\n" for line in lines))
+
+    def working_file(self, session="current"):
+        return self.repo / ".git/app-develop/working" / ("session-" + hashlib.sha256(session.encode()).hexdigest())
+
+    def test_questions_pass_without_a_plan_in_progress_or_with_broken_input(self):
+        self.assertEqual(self.ask("홈 복귀"), {})
+        self.implementing()
+        payload = dict(cwd=str(self.root), hook_event_name="PreToolUse", tool_name="AskUserQuestion",
+                       tool_input={"questions": [{"header": "홈 복귀"}]})
+        self.assertEqual(self.cli("assistant", data=json.dumps(payload)), "")
+        for tool_input in (None, {}, {"questions": None}, {"questions": "홈 복귀"}, {"questions": {"header": "홈 복귀"}}):
+            with self.subTest(tool_input=tool_input):
+                self.assertEqual(self.event("PreToolUse", tool_name="AskUserQuestion", tool_input=tool_input), {})
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        for broken in ("{", '{"plan": 1}', "[1, null]", '["' + str(self.root / "missing/plan.md") + '"]'):
+            with self.subTest(broken=broken):
+                self.working_file().write_text(broken)
+                self.assertEqual(self.ask("홈 복귀"), {})
+                self.assertEqual(self.event("Stop", last_assistant_message="덮개를 바로 띄울까요?"), {})
+                self.assertEqual(self.event("PreToolUse", **edit), {})
+                self.assertIn("hookSpecificOutput", self.ask("홈 복귀"))
+        listed = self.root / "listed.json"
+        listed.write_text(json.dumps([str(self.plan)]))
+        self.working_file().unlink()
+        self.working_file().symlink_to(listed)
+        self.assertEqual(self.ask("홈 복귀"), {})
+
+    def test_a_session_implementing_an_enabled_plan_records_each_decision_before_asking(self):
+        self.implementing()
+        denied = self.ask("홈 복귀")["hookSpecificOutput"]
+        self.assertEqual(denied["permissionDecision"], "deny")
+        for part in (str(self.plan), "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'", "빠진 이름: 홈 복귀",
+                     "계획, 정책과 마감 규칙으로 정할 수 있으면 묻지 않고 진행한다", "'등록 뒤 질문' 절"):
+            self.assertIn(part, denied["permissionDecisionReason"])
+        self.assertEqual(self.ask("홈 복귀", session="other"), {})
+        text = self.plan.read_text()
+        self.decide("- 홈 복귀: 떠났다 돌아옴. 계획은 영향 없음으로 적었는데 덮개가 늦게 뜨는 것을 봤다.",
+                    "- 결제 순서: 완료 범위.", "- 알림 묶음: 계획 때 몰랐다", "- 화면 크기: 환경 차이. TODO")
+        self.assertEqual(self.ask("홈 복귀"), {})
+        for header in ("결제 순서", "알림 묶음", "주된 흐름"):
+            with self.subTest(header=header):
+                self.assertIn(f"빠진 이름: {header}.", self.ask(header)["hookSpecificOutput"]["permissionDecisionReason"])
+        reason = self.ask("홈 복귀", "결제 순서")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("빠진 이름: 결제 순서.", reason)
+        self.assertNotIn("홈 복귀", reason.split("빠진 이름:")[1])
+        self.plan.write_text(text)
+
+    def test_old_documents_and_tools_plans_are_not_in_progress(self):
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.commit_config(CONFIG)
+        self.cli("start", self.plan, "order")
+        edits = {self.plan: self.source}
+        for kind in ("문서", "도구"):
+            plan = self.kind_plan(kind, kind)
+            self.cli("start", plan, kind)
+            (self.repo / kind).write_text(kind)
+            edits[plan] = self.repo / kind
+        for plan, path in edits.items():
+            with self.subTest(plan=plan):
+                self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(path)}), {})
+                self.assertEqual(self.ask("홈 복귀"), {})
+        self.assertFalse(self.working_file().exists())
+
+    def test_a_closed_released_or_removed_plan_is_no_longer_in_progress(self):
+        self.implementing()
+        for heading in ("최종 판정", "이어받음"):
+            with self.subTest(heading=heading):
+                self.review.write_text(f"## {heading}\n")
+                self.assertEqual(self.ask("홈 복귀"), {})
+                self.review.write_text("")
+                self.assertIn("hookSpecificOutput", self.ask("홈 복귀"))
+        self.cli("release", self.plan)
+        self.assertEqual(self.ask("홈 복귀"), {})
+        self.cli("start", self.plan, "order")
+        self.assertIn("hookSpecificOutput", self.ask("홈 복귀"))
+        self.plan.rename(self.root / "moved.md")
+        self.assertEqual(self.ask("홈 복귀"), {})
+
+    def test_finish_reads_each_decision_and_counts_them(self):
+        self.enable(CONFIG + NOTICE)
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.close(self.plan, tip)
+        self.core_verdict(self.plan)
+        output = self.cli("finish", self.plan)
+        self.assertIn("기록된 중간 결정 0건", output)
+        self.assertIn("다른 작업 0건", output)
+        text = self.plan.read_text()
+        other = self.kind_plan("문서", "other")
+        recorded = "- 알림 묶음: 알림 순서. 계획 때 묶음 표시를 생각하지 못했다."
+        unknown = "- 결제 순서: 결제 정렬. 계획 때 결제 화면을 보지 않았다."
+        self.commit_config(CONFIG)
+        self.review.with_name("myplan.md").write_text("# 다른 계획\n")
+        for error, lines in ((None, [recorded]), ("문서 계획으로 PROJECT-CONFIG.md의 '## 계획 때 답할 상황'에 더해", [unknown]),
+                             ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴."]), ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴. TODO"]),
+                             ("꼴로 고치세요", ["- 홈 복귀: 계획 때 몰랐다"]),
+                             ("다른 작업입니다", ["- 새 카드: 다른 작업. 다음에 한다."]),
+                             ("다른 작업입니다", [f"- 새 카드: 다른 작업. {self.plan}"]),
+                             ("다른 작업입니다", [f"- 새 카드: 다른 작업. {self.root / 'missing/plan.md'}"]),
+                             ("다른 작업입니다", [f"- 새 카드: 다른 작업. {self.review.with_name('myplan.md')}"]),
+                             (None, [f"- 새 카드: 다른 작업. {other}에서 다룬다."]),
+                             (None, ["- 새 카드: 다른 작업. https://trello.com/c/abc"]),
+                             ("하나만", [recorded, recorded.replace("계획 때", "등록 때")])):
+            with self.subTest(lines=lines):
+                self.plan.write_text(text)
+                self.decide(*lines)
+                if error:
+                    self.assertIn(error, self.cli("finish", self.plan, ok=False))
+                else:
+                    self.assertEqual(self.git_calls("finish", self.plan, only="HEAD:PROJECT-CONFIG.md"), 0)
+        self.plan.write_text(text)
+        self.decide(recorded, unknown, "- 새 카드: 다른 작업. https://trello.com/c/abc")
+        self.commit_config(CONFIG + "\n## 계획 때 답할 상황\n\n- 결제 정렬: 결제가 여러 건일 때 보이는 순서\n")
+        output = self.cli("finish", self.plan)
+        self.assertIn("기록된 중간 결정 2건 알림 묶음 결제 순서", output)
+        self.assertIn("다른 작업 1건 새 카드", output)
+
+    def test_old_and_document_plans_close_with_any_decision_section(self):
+        self.separate()
+        old = self.commit_task(self.plan, "first")
+        self.commit_config(CONFIG)
+        document = self.kind_plan("문서", "notes")
+        tips = {self.plan: old, document: self.commit_files(document, {"notes": "notes"}, "문서")}
+        for plan, tip in tips.items():
+            with self.subTest(plan=plan):
+                self.close(plan, tip)
+                self.decide("- 메모 줄", "- 홈 복귀: 없는 항목. 까닭", plan=plan)
+                output = self.cli("finish", plan)
+                self.assertIn(tip[:12], output)
+                self.assertNotIn("중간 결정", output)
+
+    def test_stop_asks_again_for_a_text_question_of_a_plan_in_progress(self):
+        self.implementing()
+        stop = lambda message, **fields: self.event("Stop", last_assistant_message=message, **fields)
+        missing = stop("홈 복귀를 정해야 합니다.\n- **결정 질문(홈 복귀):** 덮개를 바로 띄울까요?")
+        self.assertEqual(missing["decision"], "block")
+        self.assertIn("빠진 이름: 홈 복귀", missing["reason"])
+        unmarked = stop("다 고쳤습니다.\n덮개를 바로 띄울까요?")
+        self.assertEqual(unmarked.get("decision"), "block")
+        self.assertIn("'결정 질문(이름):' 줄로 묻는다", unmarked["reason"])
+        self.assertEqual(stop("덮개를 바로 띄울까요？").get("decision"), "block")
+        self.assertIn("빠진 이름: 홈 복귀", stop("**결정 질문(홈 복귀)**: 덮개를 바로 띄울까요?")["reason"])
+        for message in ("다 고쳤습니다.", "```\nvalue = flag ? 1 : 0 ?\n```\n다 고쳤습니다.", None, 3):
+            with self.subTest(message=message):
+                self.assertEqual(stop(message), {})
+        self.assertEqual(self.event("Stop"), {})
+        self.assertEqual(stop("덮개를 바로 띄울까요?", stop_hook_active=True), {})
+        self.assertEqual(self.event("Stop", "other", last_assistant_message="덮개를 바로 띄울까요?"), {})
+        self.decide("- 홈 복귀: 떠났다 돌아옴. 계획은 영향 없음으로 적었는데 덮개가 늦게 뜨는 것을 봤다.")
+        self.assertEqual(stop("1. 결정 질문(홈 복귀): 덮개를 바로 띄울까요?"), {})
+
+    def test_codex_edits_and_stop_check_text_questions_the_same_way(self):
+        self.implementing(session="codex")
+        patch = f"*** Begin Patch\n*** Update File: {self.source}\n@@\n-base\n+next\n*** End Patch\n"
+        self.assertEqual(self.event("PreToolUse", "codex-other", tool_name="apply_patch", tool_input={"command": patch}), {})
+        for session in ("codex", "codex-other"):
+            with self.subTest(session=session):
+                result = self.event("Stop", session, last_assistant_message="결정 질문(홈 복귀): 덮개를 바로 띄울까요?")
+                self.assertEqual(result.get("decision"), "block")
+
+    def test_stop_joins_the_pending_reminder_and_the_question_and_survives_its_errors(self):
+        self.implementing()
+        self.source.write_text("unsaved")
+        joined = self.event("Stop", last_assistant_message="덮개를 바로 띄울까요?")
+        self.assertTrue(joined["reason"].startswith("이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다."))
+        self.assertIn("'결정 질문(이름):' 줄로 묻는다", joined["reason"])
+        marker = self.repo / ".git/app-develop" / ("session-" + hashlib.sha256(b"current").hexdigest())
+        marker.write_text("{")
+        broken = self.event("Stop", last_assistant_message="덮개를 바로 띄울까요?")
+        self.assertEqual(broken["decision"], "block")
+        self.assertIn("미커밋 확인은 오류로 끝나 확인하지 못했습니다. JSONDecodeError", broken["reason"])
+        marker.write_text("{")
+        payload = dict(cwd=str(self.root), session_id="current", hook_event_name="Stop", last_assistant_message="끝")
+        self.assertIn("작업 검사 실패.", self.cli("assistant", data=json.dumps(payload), ok=False))
+        self.assertEqual(self.event("Stop", "other"), {})
+        self.event("PreToolUse", "plain", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        reminder = self.event("Stop", "plain", last_assistant_message="다 고쳤습니다.")
+        self.assertEqual(reminder["reason"], "이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
+                         "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
+                         "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
 
     def skip_hooks(self, text, path="PROJECT-CONFIG.md"):
         """훅을 건너뛴 커밋으로 path를 넣는다. 다른 클론에서 받은 파일도 같은 상태다."""

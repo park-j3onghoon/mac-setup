@@ -33,6 +33,9 @@ CLOSE_BY_TESTS = {"대상 커밋": "이 마감을 확인한 커밋의 전체 해
                   "실기기 회귀 확인": "수정 판을 실기기에서 돌려 다른 동작이 나빠지지 않았음을 본 절차와 결과"}
 PLACEHOLDER = r"n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+|<.*>|\{.*\}"
 VERDICT_LINES = ("남긴 대가", "대상 커밋")
+DECISION_ITEMS = ("검증 방법", "완료 범위", "실기기 확인", "다른 작업")
+DECISION_FORM = "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'"
+DECISION_LINE = re.compile(r"^- ([^:\n]*[^:\s])[ \t]*:[ \t]*(\S[^\n]*?)\. +\S", re.M)
 FAILURE_OUTPUT_LIMIT = 4 * 1024 * 1024
 # 설정의 두 절에서 '- ' 아닌 목록 표시로 적은 '이름: 값' 줄. 이 줄은 entries가 읽지 않아 그 이름이 조용히 빠진다.
 WRONG_MARK = re.compile(r"^(?:(?:[*+]|\d{1,3}[.)])[ \t]+[^:：\s][^:：\n]*|-(?=[^ -])[^:：\n]*)[:：].*$", re.M)
@@ -57,6 +60,9 @@ QUALITY = ("전체 검토", "시스템 검증", "데이터 검증", "리팩터�
 CHANGED = "경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요."
 # Bash는 고친 파일을 알 수 없어 도구 실행 시작보다 이 초만큼 앞선 때부터 바뀐 등록 계획을 본다.
 RECENT = 5
+PENDING = ("이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
+           "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
+           "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
 HELP = ("app-develop의 작업 기준과 변경 경로를 확인하세요. 저장소 루트에서 "
         "python3 -I -B ~/.claude/skills/app-develop/gate.py start <plan.md> <변경 파일...>로 등록하세요.")
 
@@ -709,7 +715,55 @@ def handover(plan: Path) -> dict[str, str] | None:
     return section(report, "이어받음", HANDOVER)
 
 
-def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) -> bool:
+def decision_names(plan: Path) -> set[str]:
+    """훅이 대조할 '## 중간 결정'의 이름. 꼴이 맞는 줄만 세고 읽지 못하면 빈 집합이다."""
+    try:
+        text = plan.read_text(errors="replace")
+    except OSError:
+        return set()
+    names = set()
+    for header in re.finditer(r"^## 중간 결정[ \t]*$", text, re.M):
+        body = re.split(r"^#+ ", text[header.end():], maxsplit=1, flags=re.M)[0]
+        names.update(match[1].strip() for match in DECISION_LINE.finditer(body))
+    return names
+
+
+def decisions(plan: Path) -> dict[str, str]:
+    """'## 중간 결정'의 이름별 계획 항목. 줄이 꼴에 맞지 않으면 그 줄을 짚는다."""
+    found = {}
+    for name, value in entries(plan.read_text(), "중간 결정", str(plan)).items():
+        item, dot, reason = (part.strip() for part in value.partition(". "))
+        if not dot or not item or not reason or placeholder(reason):
+            raise ValueError(f"{plan}의 '## 중간 결정'에서 '{name}' 줄을 {DECISION_FORM} 꼴로 고치세요.")
+        found[name] = item
+        if item == "다른 작업" and not other_work(plan, reason):
+            raise ValueError(f"{plan}의 '## 중간 결정'에서 '{name}'은 다른 작업입니다. 까닭 자리에 그 작업의 plan.md "
+                             "절대경로(이 계획이 아닌 것)나 카드 주소를 적으세요.")
+    return found
+
+
+def other_work(plan: Path, reason: str) -> bool:
+    if re.search(URL, reason):
+        return True
+    paths = (Path(word) for word in re.findall(r"/\S*plan\.md", reason))
+    return any(path.name == "plan.md" and path.is_file() and not path.samefile(plan) for path in paths)
+
+
+def check_decisions(plan: Path, task: dict) -> dict[str, str]:
+    found = decisions(plan)
+    known = {*task.get("situations", {}), *SITUATIONS, *DECISION_ITEMS}
+    # 설정은 앞 목록에 없는 항목이 있을 때만 읽는다. 종료 훅과 push가 계획마다 finish를 부르므로 git 호출을 늘리지 않는다.
+    if not set(found.values()) <= known:
+        known.update(project_config(settings())["situations"])
+    unknown = sorted(name for name, item in found.items() if item not in known)
+    if unknown:
+        raise ValueError(f"{plan}의 '## 중간 결정'에서 {', '.join(unknown)}의 계획 항목이 상황 이름이나 "
+                         f"{', '.join(DECISION_ITEMS)}이 아닙니다. 새 상황이면 문서 계획으로 PROJECT-CONFIG.md의 "
+                         "'## 계획 때 답할 상황'에 더해 커밋한다. 그래야 다음 계획부터 처음에 답합니다.")
+    return found
+
+
+def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) -> tuple[bool, None]:
     # 하위 계획이 이 계획의 마지막 커밋을 이어받아 마감했으면 이 계획의 작업 기준과 최종 판정 대신 하위 마감을 대조한다.
     child = Path(taken["이어받은 계획"])
     if task["plan"] != str(plan) or taken["이어받은 커밋"] != head:
@@ -721,7 +775,7 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
     tip = latest_commit(child, recheck=False)
     if subprocess.run(["git", "merge-base", "--is-ancestor", head, tip]).returncode:
         raise ValueError("이어받은 계획의 마지막 커밋이 이 계획의 마지막 커밋 뒤에 있어야 합니다.")
-    by_tests = finish(child, tip)
+    by_tests, _ = finish(child, tip)
     if section(plan, "작업 기준", ("실기기 확인",))["실기기 확인"] == "필요" and brief(child)["실기기 확인"] != "필요":
         raise ValueError("이 계획은 실기기 확인이 필요하므로 이어받은 계획도 실기기 확인을 마쳐야 합니다.")
     # 이 계획의 글은 커밋 뒤에 바뀌었을 수 있으므로 커밋 기록의 시험만 이어받은 결과에서 찾는다.
@@ -732,11 +786,12 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
     # 이 계획의 글은 커밋 기록과 대조되지 않으므로 종류는 기록에서 읽고, 기록에 없을 때(작업 분리 없는 설치)만 글을 본다.
     if by_tests and (task.get("kind") or section(plan, "작업 기준", ("작업 종류",))["작업 종류"]) != "버그":
         raise ValueError("이어받은 계획이 시험 근거로 마감했습니다. 버그가 아닌 계획은 이어받은 계획이 실기기 확인을 마쳐야 합니다.")
-    return by_tests
+    return by_tests, None
 
 
-def finish(plan: Path, head: str) -> bool:
-    """head까지의 마감을 확인하고 시험 근거로 마감했는지 돌려준다. 이어받음으로 닫으면 이어받은 계획의 값이다."""
+def finish(plan: Path, head: str) -> tuple[bool, dict[str, str] | None]:
+    """head까지의 마감을 확인하고 시험 근거로 마감했는지와 중간 결정(이름별 계획 항목)을 돌려준다.
+    시험 근거는 이어받음으로 닫으면 이어받은 계획의 값이다. 중간 결정은 기록에 핵심 기능 이름이 없거나 이어받음으로 닫으면 None이다."""
     _, task = verified_change(head)
     taken = handover(plan)
     if taken:
@@ -768,7 +823,7 @@ def finish(plan: Path, head: str) -> bool:
     core = task.get("core") or (core_features(settings()) if by_tests else [])
     if core:
         check_core_verdict(plan, core, head)
-    return by_tests
+    return by_tests, check_decisions(plan, task) if task.get("core") else None
 
 
 def plan_files(plan: Path, commit: str) -> set[str]:
@@ -892,9 +947,119 @@ def remember_edits(session: str, task: dict, paths: set[str]) -> None:
         record = edits.setdefault(task["plan"], {"base": git("rev-parse", "HEAD"), "files": []})
         record["files"] = sorted(paths.union(record["files"]))
         save(marker, edits)
+        if task.get("core"):
+            remember_working(session, task["plan"])
 
 
-def check_stop(cwd: Path, session: str, retry: bool) -> None:
+def remember_working(session: str, plan: str) -> None:
+    """질문 확인이 볼 이 세션의 구현 중인 계획에 plan을 더한다. 편집을 막지 않도록 오류는 버린다."""
+    path = STATE / "working" / session
+    try:
+        plans = json.loads(path.read_text()) if path.is_file() else []
+    except (OSError, ValueError):
+        plans = []
+    if not isinstance(plans, list):
+        plans = []
+    if plan not in plans:
+        try:
+            path.parent.mkdir(exist_ok=True)
+            save(path, plans + [plan])
+        except OSError:
+            pass
+
+
+def working_plans(cwd: Path, session: str) -> list[Path]:
+    """이 세션이 편집 훅을 거쳐 고친 켠 계획 가운데 등록이 남았고 최종 판정과 이어받음이 없는 것."""
+    found = []
+    for root in dict.fromkeys((cwd, *cwd.parents, *(path.parent for path in cwd.glob("*/.git")))):
+        marker = root / STATE / "working" / session
+        if not marker.is_file() or marker.is_symlink():
+            continue
+        names = json.loads(marker.read_text())
+        for name in names if isinstance(names, list) else []:
+            plan = Path(name) if isinstance(name, str) else None
+            if (plan and plan.is_file() and (root / STATE / "tasks" / (digest(name) + ".json")).is_file()
+                    and not closed(plan)):
+                found.append(plan)
+    return found
+
+
+def closed(plan: Path) -> bool:
+    report = plan.with_name("review-log.md")
+    return report.is_file() and bool(re.search(r"^## (최종 판정|이어받음)[ \t]*$", report.read_text(errors="replace"), re.M))
+
+
+def question_check(cwd: Path, session: str, headers: list[str]) -> str:
+    """구현 중인 계획의 중간 결정에 없는 질문 이름을 짚는 사유. 구현 중인 계획이 없거나 모두 있으면 빈 글이다."""
+    plans = working_plans(cwd, session)
+    if not plans:
+        return ""
+    names = set().union(*(decision_names(plan) for plan in plans))
+    missing = list(dict.fromkeys(name for name in headers if name not in names))
+    if not missing:
+        return ""
+    return (f"구현 중인 계획({', '.join(map(str, plans))})의 결정을 묻기 전에 그 계획의 '## 중간 결정'에 "
+            f"{DECISION_FORM} 줄을 적으세요. 빠진 이름: {', '.join(missing) or '(빈 이름)'}. 계획 항목은 상황 이름, "
+            f"{', '.join(DECISION_ITEMS)} 가운데 하나입니다. 계획, 정책과 마감 규칙으로 정할 수 있으면 묻지 않고 "
+            "진행한다. gates.md의 '등록 뒤 질문' 절을 보세요.")
+
+
+def text_question(cwd: Path, session: str, message) -> str:
+    """종료 훅이 낼 글 질문 사유. 어떤 오류에서도 빈 글이다."""
+    try:
+        if not isinstance(message, str) or not working_plans(cwd, session):
+            return ""
+        lines, fenced = [], False
+        for line in message.splitlines():
+            if re.match(r"[ \t]*(```|~~~)", line):
+                fenced = not fenced
+            elif not fenced:
+                lines.append(line)
+        asked = re.findall(r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\*\*|__)?결정 질문\(([^()\n]+)\)(?:\*\*|__)?[ \t]*[:：]",
+                           "\n".join(lines), re.M)
+        if asked:
+            return question_check(cwd, session, [name.strip() for name in asked])
+        if any(line.rstrip().endswith(("?", "？")) for line in lines):
+            return ("구현 중인 계획의 결정을 묻는 것이면 먼저 정할 수 있는지 보고, "
+                    "그래도 물어야 하면 중간 결정에 적고 '결정 질문(이름):' 줄로 묻는다. 결정을 묻는 것이 아니면 "
+                    "그대로 끝낸다.")
+        return ""
+    except Exception:
+        return ""
+
+
+def ask_check(cwd: Path, session: str | None, data: dict) -> None:
+    """질문 창 입력의 header가 구현 중인 계획의 중간 결정에 없으면 거부한다. 어떤 오류에서도 아무것도 내지 않는다."""
+    try:
+        questions = (data.get("tool_input") or {}).get("questions") if session else None
+        if not isinstance(questions, list):
+            return
+        headers = [str(question.get("header") or "").strip() if isinstance(question, dict) else ""
+                   for question in questions]
+        reason = question_check(cwd, session, headers)
+    except Exception:
+        return
+    if reason:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": data["hook_event_name"], "permissionDecision": "deny",
+                          "permissionDecisionReason": reason}}, ensure_ascii=False))
+
+
+def check_stop(cwd: Path, session: str, retry: bool, message=None) -> None:
+    question = "" if retry else text_question(cwd, session, message)
+    try:
+        pending = uncommitted(cwd, session, retry)
+    except Exception as error:
+        if not question:
+            raise
+        question += f" 미커밋 확인은 오류로 끝나 확인하지 못했습니다. {type(error).__name__}: {error}"
+        pending = False
+    reasons = [PENDING] if pending else []
+    reasons += [question] if question else []
+    print(json.dumps({"decision": "block", "reason": " ".join(reasons)}, ensure_ascii=False) if reasons else "{}")
+
+
+def uncommitted(cwd: Path, session: str, retry: bool) -> bool:
+    """이 세션이 편집한 파일에 미커밋 변경이나 최종 판정 누락이 있는지. 표시 파일은 읽고 지운다."""
     markers = [root / STATE / session for root in (cwd, *cwd.parents)]
     if not any(path.is_file() for path in markers):
         markers = list(cwd.glob(f"*/{STATE}/{session}"))
@@ -918,13 +1083,7 @@ def check_stop(cwd: Path, session: str, retry: bool) -> None:
                     finish(Path(plan), latest_commit(Path(plan)))
                 except (OSError, ValueError, subprocess.CalledProcessError):
                     pending = True
-    if pending:
-        reason = ("이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
-                  "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
-                  "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
-        print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
-    else:
-        print("{}")
+    return pending
 
 
 def edited_files(tool: str, args) -> list[str] | None:
@@ -969,7 +1128,7 @@ def assistant(data: dict) -> None:
     session = "session-" + digest(data["session_id"]) if data.get("session_id") else None
     if event == "Stop":
         if session:
-            check_stop(cwd, session, data.get("stop_hook_active", False))
+            check_stop(cwd, session, data.get("stop_hook_active", False), data.get("last_assistant_message"))
         else:
             print("{}")
         return
@@ -995,6 +1154,9 @@ def assistant(data: dict) -> None:
         warn_changed_plans(cwd, data)
         return
     if event != "PreToolUse":
+        return
+    if data.get("tool_name") == "AskUserQuestion":
+        ask_check(cwd, session, data)
         return
     files = edited_files(data["tool_name"], data["tool_input"])
     if files is None:
@@ -1063,8 +1225,13 @@ def main() -> None:
     elif args.action == "finish":
         plan = args.plan.resolve(strict=True)
         head = latest_commit(plan)
-        finish(plan, head)
+        _, decided = finish(plan, head)
         print("완료 기록 확인", head[:12])
+        if decided is not None:
+            other = [name for name, item in decided.items() if item == "다른 작업"]
+            asked = [name for name in decided if name not in other]
+            print(f"기록된 중간 결정 {len(asked)}건", *asked)
+            print(f"다른 작업 {len(other)}건", *other)
     elif args.action == "situations":
         listed = project_config(settings())["situations"]
         print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in {**SITUATIONS, **listed}.items()),
