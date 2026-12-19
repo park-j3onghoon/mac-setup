@@ -1,16 +1,22 @@
 import hashlib
+import contextlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 GATE = Path(__file__).with_name("gate.py").resolve()
+STOP_SECONDS = float(re.search(r"^STOP_SECONDS = ([\d.]+)$", GATE.read_text(), re.M)[1])
 BRIEF = """## 작업 기준
 
 - 작업 종류: 기능
@@ -50,6 +56,9 @@ class HookConfigurationTest(unittest.TestCase):
                 codex = config.name == "hooks.json"
                 edits = "^apply_patch$" if codex else "^(Edit|Write|MultiEdit|NotebookEdit)$"
                 after = "^(Bash|apply_patch)$" if codex else "^(Bash|Edit|Write|MultiEdit)$"
+                stops = [hook["timeout"] for group in events["Stop"] for hook in group["hooks"]
+                         if "app-develop/gate.py" in hook.get("command", "")]
+                self.assertTrue(stops and all(limit >= STOP_SECONDS + 1 for limit in stops), stops)
                 questions = [] if codex else [("PreToolUse", "^AskUserQuestion$")]
                 self.assertCountEqual(attached, [("PreToolUse", edits), ("PostToolUse", after),
                                                  ("UserPromptSubmit", None), ("Stop", None), *questions])
@@ -1901,6 +1910,77 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertEqual(reminder["reason"], "이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
                          "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
                          "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
+
+    def slow_stop(self, slow, session="current", **fields):
+        """git의 slow 명령이 끝나지 않는 종료 훅. 출력, 걸린 초, 종료 코드를 돌려준다."""
+        shim = self.root / "slow"
+        shim.mkdir(exist_ok=True)
+        (shim / "git").write_text(f'#!/bin/sh\n[ "$2" = {slow} ] && exec sleep 60\nexec {shlex.quote(shutil.which("git"))} "$@"\n')
+        (shim / "git").chmod(0o755)
+        payload = json.dumps(dict(cwd=str(self.root), session_id=session, hook_event_name="Stop", **fields))
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, "-I", "-B", GATE, "assistant"], input=payload, cwd=self.repo,
+                                env={**self.env, "PATH": f"{shim}:{self.env['PATH']}"}, capture_output=True, text=True,
+                                timeout=STOP_SECONDS + 30)
+        return json.loads(result.stdout or "null"), time.monotonic() - started, result.returncode, result.stderr
+
+    def committed_edit(self):
+        """편집 훅을 거친 뒤 커밋해 종료 훅이 finish까지 가는 상태."""
+        self.cli("start", self.plan, "order")
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.source.write_text("changed")
+        self.git("commit", "-qam", "done")
+
+    def test_stop_reports_a_check_that_runs_out_of_time(self):
+        self.committed_edit()
+        output, seconds, code, error = self.slow_stop("show")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(output["decision"], "block")
+        for part in (f"{STOP_SECONDS:g}초 안에 끝나지 않아", str(self.plan), "gate.py finish {계획}"):
+            self.assertIn(part, output["reason"])
+        self.assertNotIn("미커밋 확인은 오류로 끝나", output["reason"])
+        self.assertLess(seconds, STOP_SECONDS + 1)
+        self.assertEqual(self.event("Stop"), {})
+
+    def test_a_retried_stop_never_blocks_for_time(self):
+        self.committed_edit()
+        output, _, code, error = self.slow_stop("show", stop_hook_active=True)
+        self.assertEqual((output, code, error), ({}, 0, ""))
+
+    def test_a_question_and_running_out_of_time_are_reported_together(self):
+        self.implementing()
+        output, seconds, code, error = self.slow_stop("status", last_assistant_message="덮개를 바로 띄울까요?")
+        self.assertEqual((code, error), (0, ""))
+        for part in ("'결정 질문(이름):' 줄로 묻는다", f"{STOP_SECONDS:g}초 안에 끝나지 않아", str(self.plan),
+                     "gate.py finish {계획}"):
+            self.assertIn(part, output["reason"])
+        self.assertNotIn("미커밋 확인은 오류로 끝나", output["reason"])
+        self.assertLess(seconds, STOP_SECONDS + 1)
+
+    def test_the_stop_timer_is_off_after_every_ending(self):
+        spec = importlib.util.spec_from_file_location("gate_in_process", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        gate.STOP_SECONDS = 0.2
+        original = signal.getsignal(signal.SIGALRM)
+
+        def run(check):
+            gate.uncommitted = check
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    gate.check_stop(self.root, "session-x", False, None)
+                except ValueError:
+                    pass
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            self.assertIs(signal.getsignal(signal.SIGALRM), original)
+            return output.getvalue()
+
+        self.assertEqual(run(lambda *args: False).strip(), "{}")
+        self.assertEqual(run(lambda *args: (_ for _ in ()).throw(ValueError("broken"))), "")
+        late = json.loads(run(lambda *args: time.sleep(5)))
+        self.assertIn("0.2초 안에 끝나지 않아", late["reason"])
+        time.sleep(0.4)
 
     def skip_hooks(self, text, path="PROJECT-CONFIG.md"):
         """훅을 건너뛴 커밋으로 path를 넣는다. 다른 클론에서 받은 파일도 같은 상태다."""

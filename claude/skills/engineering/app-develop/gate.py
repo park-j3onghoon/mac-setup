@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,8 @@ QUALITY = ("전체 검토", "시스템 검증", "데이터 검증", "리팩터�
 CHANGED = "경고: 커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 다루세요."
 # Bash는 고친 파일을 알 수 없어 도구 실행 시작보다 이 초만큼 앞선 때부터 바뀐 등록 계획을 본다.
 RECENT = 5
+# 설정의 종료 훅 시간 제한(5초)보다 1초 짧다. 제한을 넘긴 훅의 출력은 버려지므로 그 전에 검사를 끊고 알린다.
+STOP_SECONDS = 4
 PENDING = ("이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
            "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
            "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
@@ -1044,22 +1047,47 @@ def ask_check(cwd: Path, session: str | None, data: dict) -> None:
                           "permissionDecisionReason": reason}}, ensure_ascii=False))
 
 
+class StopDeadline(BaseException):
+    """종료 검사의 시간 초과. except Exception과 OSError 처리가 삼키지 않도록 Exception 밖에 둔다."""
+
+
+def stop_deadline(signum, frame) -> None:
+    raise StopDeadline
+
+
 def check_stop(cwd: Path, session: str, retry: bool, message=None) -> None:
-    question = "" if retry else text_question(cwd, session, message)
+    seen, question, late, pending = [], "", False, False
+    previous = signal.signal(signal.SIGALRM, stop_deadline)
+    signal.setitimer(signal.ITIMER_REAL, STOP_SECONDS)
     try:
-        pending = uncommitted(cwd, session, retry)
-    except Exception as error:
-        if not question:
-            raise
-        question += f" 미커밋 확인은 오류로 끝나 확인하지 못했습니다. {type(error).__name__}: {error}"
-        pending = False
+        question = "" if retry else text_question(cwd, session, message)
+        try:
+            pending = uncommitted(cwd, session, retry, seen)
+        except Exception as error:
+            if not question:
+                raise
+            question += f" 미커밋 확인은 오류로 끝나 확인하지 못했습니다. {type(error).__name__}: {error}"
+    except StopDeadline:
+        late = not retry
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     reasons = [PENDING] if pending else []
     reasons += [question] if question else []
+    reasons += [overdue(seen)] if late else []
     print(json.dumps({"decision": "block", "reason": " ".join(reasons)}, ensure_ascii=False) if reasons else "{}")
 
 
-def uncommitted(cwd: Path, session: str, retry: bool) -> bool:
-    """이 세션이 편집한 파일에 미커밋 변경이나 최종 판정 누락이 있는지. 표시 파일은 읽고 지운다."""
+def overdue(plans: list[str]) -> str:
+    listed = ", ".join(plans) or "편집 표시를 읽기 전에 멈춰 알 수 없음(이번 턴에 편집한 계획 모두)"
+    return (f"종료 검사가 {STOP_SECONDS}초 안에 끝나지 않아 이번 편집의 미커밋 변경과 최종 판정 누락을 확인하지 "
+            f"못했습니다. 확인하지 못한 계획: {listed}. 계획마다 저장소 루트에서 "
+            "python3 -I -B ~/.claude/skills/app-develop/gate.py finish {계획}과 git status로 직접 확인하세요. "
+            "이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
+
+
+def uncommitted(cwd: Path, session: str, retry: bool, seen: list[str]) -> bool:
+    """이 세션이 편집한 파일에 미커밋 변경이나 최종 판정 누락이 있는지. 표시 파일은 읽고 지우며 읽은 계획을 seen에 더한다."""
     markers = [root / STATE / session for root in (cwd, *cwd.parents)]
     if not any(path.is_file() for path in markers):
         markers = list(cwd.glob(f"*/{STATE}/{session}"))
@@ -1072,6 +1100,7 @@ def uncommitted(cwd: Path, session: str, retry: bool) -> bool:
             continue
         os.chdir(root)
         edits = json.loads(marker.read_text())
+        seen.extend(edits)
         marker.unlink()
         if retry:
             continue
