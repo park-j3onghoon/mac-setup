@@ -114,6 +114,12 @@
             "command": "bash \"$HOME\"/.claude/hooks/block-dangerous-git.sh",
             "timeout": 5,
             "statusMessage": "되돌릴 수 없는 git 명령 차단"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/wait_for_completion.py\"",
+            "timeout": 5,
+            "statusMessage": "Claude 작업 완료 대기 확인"
           }
         ]
       },
