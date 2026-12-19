@@ -65,6 +65,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/policy-record`](claude/skills/engineering/policy-record/SKILL.md) | 개인 프로젝트에서 개발 정책이나 도메인 정책을 정하거나 바꿨을 때 기록한다. 개발 정책은 저장소 정책 파일에만 적고 Trello에는 그 파일 링크 카드만 둔다. 도메인 정책은 Trello 정책 리스트의 상위 카드에 정해진 정책 문장을, 정책마다 하위 카드에 정한 상황, 시각, 근거와 바뀐 이력을 승인받아 올린다. 정책을 정하는 질문에는 쓰지 않는다. |
 | [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다. |
 | [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
+| [`/card-priority`](claude/skills/engineering/card-priority/SKILL.md) | 개인 프로젝트 Trello 할 일 리스트에 카드를 만들거나 할 일로 되돌렸을 때 그 카드를 우선순위 자리에 끼워 넣고, 요청하면 리스트 전체를 다시 줄 세운다. 카드 글 작성과 진행 기록에는 쓰지 않는다. |
 | [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
 | [`/statechart`](claude/skills/engineering/statechart/SKILL.md) | 기능 명세나 구현에서 사용자 관점의 상태도를 만들고 지켜야 할 조건을 검사한다. 요청이나 함수의 호출 순서만 설명할 때는 쓰지 않는다. |
 | [`/test-app-deploy`](claude/skills/engineering/test-app-deploy/SKILL.md) | 개인 프로젝트의 테스트 앱 배포를 요청하면 버전과 서명을 확인해 지정한 테스트 트랙에 게시하고 Trello에 기록한다. 이미 게시한 버전의 동작 확인 요청은 재배포 없이 결과만 갱신한다. 배포 여부 조회와 회사 서비스 배포에는 쓰지 않는다. |
