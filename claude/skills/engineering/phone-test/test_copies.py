@@ -170,15 +170,18 @@ class CopiesTest(PhoneCase):
             during_first = phone.settings['enabled_accessibility_services']
             copies.use_app(state, 'fix2')
             during_second = phone.settings['enabled_accessibility_services']
+            copied_data = phone.apps[APP + '.fix1']['data']
+            copies.use_app(state, 'app')
+            copies.remove_copies(state, [])
             copies.end_test(self.folder, state)
 
         self.assertEqual(during_first, f'{OTHER_SERVICE}:{service("fix1")}')
         self.assertEqual(during_second, f'{OTHER_SERVICE}:{service("fix2")}')
-        self.assertEqual(phone.apps[APP + '.fix1']['data'], phone.apps[APP]['data'])
+        self.assertEqual(copied_data, phone.apps[APP]['data'])
         self.assertEqual(phone.settings, before)
         self.assertFalse((self.folder / 'device-backup').exists())
         self.assertTrue(json.loads((self.folder / 'phone.json').read_text())['ended'])
-        self.assertEqual(set(phone.apps), {APP, APP + '.fix1', APP + '.fix2'})
+        self.assertEqual(set(phone.apps), {APP})
 
     def test_installing_the_same_build_again_copies_the_current_user_data(self):
         phone = FakePhone()
@@ -245,6 +248,41 @@ class CopiesTest(PhoneCase):
 
         self.assertIn(APP + '.fix1', str(stopped.exception))
         self.assertEqual(set(phone.apps), {APP, APP + '.fix1', APP + '.fix2'})
+
+    def test_end_refuses_while_a_copy_installed_in_this_test_is_on_the_phone(self):
+        phone = FakePhone()
+        phone.installed_copy('old')
+        apk = self.apk(phone, 'fix1.apk', APP + '.fix1')
+
+        with self.connected(phone):
+            state = self.begin()
+            copies.install_copy(state, 'fix1', apk, [])
+            phone.settings['enabled_accessibility_services'] = service('fix1')
+            with self.assertRaises(SystemExit) as stopped:
+                copies.end_test(self.folder, state)
+
+        self.assertIn(APP + '.fix1', str(stopped.exception))
+        self.assertNotIn(APP + '.old', str(stopped.exception))
+        self.assertIn('remove', str(stopped.exception))
+        self.assertEqual(phone.settings['enabled_accessibility_services'], service('fix1'))
+        self.assertTrue((self.folder / 'device-backup').exists())
+        self.assertFalse(json.loads((self.folder / 'phone.json').read_text())['ended'])
+        self.assertEqual(set(phone.apps), {APP, APP + '.old', APP + '.fix1'})
+
+    def test_end_after_remove_succeeds_and_a_kept_copy_does_not_block(self):
+        phone = FakePhone()
+        phone.installed_copy('old')
+        first, second = self.apk(phone, 'fix1.apk', APP + '.fix1'), self.apk(phone, 'fix2.apk', APP + '.fix2')
+
+        with self.connected(phone):
+            state = self.begin()
+            copies.install_copy(state, 'fix1', first, [])
+            copies.install_copy(state, 'fix2', second, [])
+            copies.remove_copies(state, ['old', 'fix2'])
+            copies.end_test(self.folder, state)
+
+        self.assertEqual(set(phone.apps), {APP, APP + '.old', APP + '.fix2'})
+        self.assertTrue(json.loads((self.folder / 'phone.json').read_text())['ended'])
 
     def test_end_keeps_the_backup_when_the_user_data_changed(self):
         phone = FakePhone()
@@ -332,6 +370,8 @@ class PlayBuildTest(PhoneCase):
             state = self.begin()
             copies.install_copy(state, 'fix1', apk, [])
             copies.use_app(state, 'fix1')
+            copies.use_app(state, 'app')
+            copies.remove_copies(state, [])
             copies.end_test(self.folder, state)
 
         self.assertEqual(phone.settings, before)

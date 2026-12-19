@@ -57,7 +57,7 @@ def main():
     {
         'install': lambda: install_copy(state, arguments.name, arguments.apk, arguments.settings),
         'use': lambda: use_app(state, arguments.name),
-        'remove': lambda: remove_copies(state, arguments.keep),
+        'remove': lambda: (remove_copies(state, arguments.keep), write_state(arguments.folder, state)),
         'end': lambda: end_test(arguments.folder, state),
         'status': lambda: print(json.dumps(read_status(state), ensure_ascii=False, indent=1), flush=True),
     }[arguments.command]()
@@ -79,7 +79,8 @@ def begin_test(folder, config):
         target = backup / PurePosixPath(path).name
         target.write_bytes(content)
         target.chmod(0o600)
-    state = {**config, 'before': read_phone_state(config, data), 'ended': False}
+    state = {**config, 'before': read_phone_state(config, data), 'ended': False, 'kept': [],
+             'copies_before': sorted(read_copy_packages(config))}
     write_state(folder, state)
     if not config['debuggable']:
         print(f"{config['app']} is not debuggable: no data backup; compared by version and install times", flush=True)
@@ -184,10 +185,16 @@ def remove_copies(state, keep):
                          + '; ask the user before removing them, or pass them to --keep')
     for package in removing:
         adb('uninstall', package, timeout=120)
+    state['kept'] = sorted(set(state.get('kept', [])) | kept)
     print(json.dumps({'removed': removing, 'kept': sorted(kept)}, ensure_ascii=False), flush=True)
 
 
 def end_test(folder, state):
+    left = sorted(read_copy_packages(state) - set(state.get('copies_before', [])) - set(state.get('kept', [])))
+    if left:
+        raise SystemExit('Copies installed during this test are still on the phone: ' + ', '.join(left)
+                         + f'; run `copies.py --folder {folder} remove [--keep NAME ...]` first, then end'
+                         ' (end cannot be followed by remove)')
     before = state['before']
     write_services(before['enabled_accessibility_services'])
     shell('settings put secure accessibility_enabled ' + before['accessibility_enabled'])
@@ -303,6 +310,10 @@ def read_setting(name):
 
 def read_installed_packages():
     return {line.removeprefix('package:') for line in shell('pm list packages --user 0').split()}
+
+
+def read_copy_packages(config):
+    return {package for package in read_installed_packages() if package.startswith(config['app'] + '.')}
 
 
 def read_installed_apk_sha256(package):
