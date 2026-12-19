@@ -26,10 +26,15 @@ RECHECK = {"재검증 커밋": "이 작업 뒤 같은 파일을 마지막으로 
            "재실행 시험": "그 커밋에서 다시 돌린 시험과 출력 위치",
            "실기기 근거": "그 커밋 판의 폰 확인 근거(실기기 확인이 해당 없음인 계획만 해당 없음)",
            "겹친 변경 리뷰": "같은 파일을 바꾼 변경을 이 작업의 동작으로 본 리뷰 기록"}
-CLOSE_BY_TESTS = {"재현 시도": "실기기에서 이전 판으로 증상을 내 보려 한 절차와 결과",
+CLOSE_BY_TESTS = {"대상 커밋": "이 마감을 확인한 커밋의 전체 해시(최종 판정의 대상 커밋과 같은 값)",
+                  "재현 시도": "실기기에서 이전 판으로 증상을 내 보려 한 절차와 결과",
                   "수정 전 실패 시험": "이 계획의 커밋이 더하거나 고친 시험의 '저장소 안 경로::시험 이름'",
                   "실패 출력": "수정 전 커밋에서 그 시험이 실패한 출력을 담은 계획 폴더 안 파일 이름",
                   "실기기 회귀 확인": "수정 판을 실기기에서 돌려 다른 동작이 나빠지지 않았음을 본 절차와 결과"}
+PLACEHOLDER = r"n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+|<.*>|\{.*\}"
+VERDICT_LINES = ("남긴 대가", "대상 커밋")
+FAILURE_OUTPUT_LIMIT = 4 * 1024 * 1024
+URL = r"https?://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]*"
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
@@ -83,12 +88,17 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
         if len(values) != 1 or not values[0].strip():
             raise ValueError(f"{heading}의 '{key}' 항목을 한 줄로 채우세요.")
         value = values[0].strip()
-        if re.fullmatch(r"(?i)todo.*|tbd.*|n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+|<.*>|\{.*\}", value):
+        if re.fullmatch(r"(?i)todo.*|tbd.*|" + PLACEHOLDER, value):
             if (key, value) not in (("결정 대기", "없음"), ("실기기", "해당 없음"), ("실기기 확인", "해당 없음"),
                                     ("실기기 근거", "해당 없음")):
                 raise ValueError(f"'{key}'에 실제 내용이 필요합니다.")
         fields[key] = value
     return fields
+
+
+def placeholder(reason: str) -> bool:
+    """근거 글 전체가 자리표시인지. 근거는 문장이라 todo와 tbd는 그 낱말만이거나 바로 뒤에 쌍점이 올 때만 본다."""
+    return bool(re.fullmatch(r"(?i)(?:todo|tbd)(?::.*)?|" + PLACEHOLDER, reason))
 
 
 def entries(text: str, heading: str, where: str) -> dict[str, str]:
@@ -116,6 +126,10 @@ def committed_config(rev: str) -> dict[str, dict[str, str]]:
     where = rev + ":PROJECT-CONFIG.md"
     try:
         core = entries(text, "핵심 기능", where)
+        reserved = [name for name in VERDICT_LINES if name in core]
+        if reserved:
+            raise ValueError(f"{where}의 '## 핵심 기능'에 {', '.join(reserved)}은 판정 절의 다른 줄 이름이라 쓸 수 없습니다. "
+                             "다른 이름으로 바꾸세요.")
         return {"core": core, "situations": entries(text, "계획 때 답할 상황", where) if core else {}}
     except ValueError as error:
         if not rev:
@@ -146,11 +160,11 @@ def confirmations(name: str, value: str) -> tuple[list[tuple[str, str]], bool]:
     """상황 값의 확인 시험(경로, 시험 이름) 목록과 확인 실기기가 있는지."""
     lead, *rest = CONFIRM.split(value)
     checks = list(zip(rest[::2], (detail.strip() for detail in rest[1::2])))
-    impact = not checks and re.fullmatch(r"영향 없음\. \S.*", lead)
-    decided = checks and re.fullmatch(r"정함\. \S.*", lead) and all(detail for _, detail in checks)
-    if not impact and not decided:
-        raise ValueError(f"상황 '{name}'의 값은 '영향 없음. 근거'나 '정함. 동작과 출처 확인 시험 경로::시험 이름'으로 "
-                         "적으세요. 확인은 ' 확인 실기기 절차'를 포함해 여러 개 이어 쓸 수 있습니다.")
+    impact = not checks and re.fullmatch(r"영향 없음\. (\S.*)", lead)
+    decided = checks and all(detail for _, detail in checks) and re.fullmatch(r"정함\. (\S.*)", lead)
+    if not impact and not decided or placeholder((impact or decided)[1]):
+        raise ValueError(f"상황 '{name}'의 값은 '영향 없음. <근거>'나 '정함. <동작과 출처> 확인 시험 <경로>::<시험 이름>'으로 "
+                         "자리표시 없이 적으세요. 확인은 ' 확인 실기기 <절차>'를 포함해 여러 개 이어 쓸 수 있습니다.")
     try:
         tests = [test_reference(detail) for kind, detail in checks if kind == "시험"]
     except ValueError as error:
@@ -675,7 +689,7 @@ def handover(plan: Path) -> dict[str, str] | None:
     return section(report, "이어받음", HANDOVER)
 
 
-def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) -> None:
+def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) -> bool:
     # 하위 계획이 이 계획의 마지막 커밋을 이어받아 마감했으면 이 계획의 작업 기준과 최종 판정 대신 하위 마감을 대조한다.
     child = Path(taken["이어받은 계획"])
     if task["plan"] != str(plan) or taken["이어받은 커밋"] != head:
@@ -687,7 +701,7 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
     tip = latest_commit(child, recheck=False)
     if subprocess.run(["git", "merge-base", "--is-ancestor", head, tip]).returncode:
         raise ValueError("이어받은 계획의 마지막 커밋이 이 계획의 마지막 커밋 뒤에 있어야 합니다.")
-    finish(child, tip)
+    by_tests = finish(child, tip)
     if section(plan, "작업 기준", ("실기기 확인",))["실기기 확인"] == "필요" and brief(child)["실기기 확인"] != "필요":
         raise ValueError("이 계획은 실기기 확인이 필요하므로 이어받은 계획도 실기기 확인을 마쳐야 합니다.")
     # 이 계획의 글은 커밋 뒤에 바뀌었을 수 있으므로 커밋 기록의 시험만 이어받은 결과에서 찾는다.
@@ -695,18 +709,18 @@ def finish_taken_over(plan: Path, head: str, task: dict, taken: dict[str, str]) 
     if task.get("core") and not verified_change(tip)[1].get("core"):
         raise ValueError("이 계획은 핵심 기능 판정을 받는 계획이므로 이어받은 계획도 켠 프로젝트의 새 계획으로 등록해 "
                          "핵심 기능 판정까지 마쳐야 합니다.")
-    if (section(child.with_name("review-log.md"), "최종 판정", ("실기기",))["실기기"] == "시험 근거"
-            and section(plan, "작업 기준", ("작업 종류",))["작업 종류"] != "버그"):
-        raise ValueError("이어받은 계획이 시험 근거로 마감했으므로 이 계획도 버그 계획이어야 합니다. "
-                         "버그가 아닌 계획은 이어받은 계획이 실기기 확인을 마쳐야 합니다.")
+    # 이 계획의 글은 커밋 기록과 대조되지 않으므로 종류는 기록에서 읽고, 기록에 없을 때(작업 분리 없는 설치)만 글을 본다.
+    if by_tests and (task.get("kind") or section(plan, "작업 기준", ("작업 종류",))["작업 종류"]) != "버그":
+        raise ValueError("이어받은 계획이 시험 근거로 마감했습니다. 버그가 아닌 계획은 이어받은 계획이 실기기 확인을 마쳐야 합니다.")
+    return by_tests
 
 
-def finish(plan: Path, head: str) -> None:
+def finish(plan: Path, head: str) -> bool:
+    """head까지의 마감을 확인하고 시험 근거로 마감했는지 돌려준다. 이어받음으로 닫으면 이어받은 계획의 값이다."""
     _, task = verified_change(head)
     taken = handover(plan)
     if taken:
-        finish_taken_over(plan, head, task, taken)
-        return
+        return finish_taken_over(plan, head, task, taken)
     fields = brief(plan)
     if task["plan"] != str(plan) or task["criteria"] != digest(json.dumps(fields)):
         raise ValueError("이 커밋에서 검증한 작업과 기준을 확인하세요.")
@@ -733,7 +747,8 @@ def finish(plan: Path, head: str) -> None:
         check_close_by_tests(plan, head)
     core = task.get("core") or (core_features(settings()) if by_tests else [])
     if core:
-        check_core_verdict(plan, core)
+        check_core_verdict(plan, core, head)
+    return by_tests
 
 
 def plan_files(plan: Path, commit: str) -> set[str]:
@@ -757,6 +772,8 @@ def check_close_by_tests(plan: Path, commit: str) -> None:
         fields = section(report, "시험 근거 마감", tuple(CLOSE_BY_TESTS))
     except ValueError as error:
         raise ValueError(f"{error} {guide}") from error
+    if fields.pop("대상 커밋") != commit:
+        raise ValueError(f"시험 근거 마감의 대상 커밋이 {commit}이 아닙니다. 이 커밋에서 다시 확인해 적으세요. " + guide)
     if len(set(fields.values())) != len(fields):
         raise ValueError("시험 근거 마감의 각 항목에 그 항목의 근거를 따로 적으세요. " + guide)
     try:
@@ -769,30 +786,41 @@ def check_close_by_tests(plan: Path, commit: str) -> None:
         raise ValueError(f"수정 전 실패 시험 {path}은 이 계획의 커밋이 바꾼 파일이 아닙니다. "
                          "이 작업에서 더하거나 고친 회귀 시험을 적으세요.")
     output = plan.parent / fields["실패 출력"]
-    if not inside(fields["실패 출력"]) or not output.is_file():
+    if not inside(fields["실패 출력"]) or not output.is_file() or not output.resolve().is_relative_to(plan.parent.resolve()):
         raise ValueError(f"실패 출력에는 계획 폴더 {plan.parent} 안에 둔 파일 이름을 적으세요. {fields['실패 출력']}")
+    if output.samefile(report) or output.samefile(plan):
+        raise ValueError(f"실패 출력에는 {report.name}이나 {plan.name}이 아닌 수정 전 출력 파일을 적으세요. "
+                         "두 파일에는 시험 이름이 늘 적혀 있어 출력을 대신하지 못합니다.")
+    if output.stat().st_size > FAILURE_OUTPUT_LIMIT:
+        raise ValueError(f"실패 출력 {output}이 4MiB를 넘습니다. 그 시험이 실패한 부분만 담아 두세요.")
     if not mentions(output.read_text(errors="replace"), name):
         raise ValueError(f"실패 출력 {output}에 시험 이름 {name}이 없습니다. 수정 전 커밋에서 그 시험을 돌린 출력을 두세요.")
 
 
-def check_core_verdict(plan: Path, core: list[str]) -> None:
+def check_core_verdict(plan: Path, core: list[str], commit: str) -> None:
     report = plan.with_name("review-log.md")
-    form = ", ".join(f"'- {name}: 그대로. 근거'나 '- {name}: 나아짐. 근거'" for name in core)
-    guide = (f"{report}의 '## 핵심 기능 판정' 절에 {form}, 그리고 '- 남긴 대가: 없음'이나 못 미친 기준과 "
-             "늘어난 비용의 수치와 개선 카드 주소를 한 줄씩 적으세요.")
+    form = ", ".join(f"'- {name}: 그대로. <근거>'나 '- {name}: 나아짐. <근거>'" for name in core)
+    guide = (f"{report}의 '## 핵심 기능 판정' 절에 '- 대상 커밋: {commit}', {form}, 그리고 '- 남긴 대가: 없음'이나 "
+             "못 미친 기준과 늘어난 비용의 수치와 개선 카드 주소를 한 줄씩 적으세요.")
     verdict = entries(report.read_text(), "핵심 기능 판정", str(report))
+    target = verdict.pop("대상 커밋", "")
     for name in core:
-        if not re.fullmatch(r"(그대로|나아짐)\. \S.*", verdict.get(name, "")):
+        judged = re.fullmatch(r"(그대로|나아짐)\. (\S.*)", verdict.get(name, ""))
+        if not judged:
             raise ValueError(f"핵심 기능 '{name}'의 판정이 없거나 그대로, 나아짐이 아닙니다. 핵심 기능이 나빠졌으면 "
                              "마감하지 않고 고치세요. " + guide)
+        if placeholder(judged[2]):
+            raise ValueError(f"핵심 기능 '{name}'의 판정 근거가 자리표시입니다. 전후를 견준 결과를 적으세요. " + guide)
     cost = verdict.get("남긴 대가", "")
-    if cost != "없음" and not (re.search(r"https?://", cost) and re.search(r"\d", re.sub(r"https?://\S*", "", cost))):
-        raise ValueError("남긴 대가에는 없음이나 수치와 개선 카드 주소를 함께 적으세요. " + guide)
+    if cost != "없음" and not (re.search(URL, cost) and re.search(r"\d", re.sub(URL, "", cost))):
+        raise ValueError("남긴 대가에는 없음이나 수치와 개선 카드 주소를 함께 적으세요. 주소는 호스트까지 적습니다. " + guide)
     unknown = sorted(set(verdict).difference(core, ("남긴 대가",)))
     if unknown:
         raise ValueError(f"핵심 기능 판정에 핵심 기능이 아닌 줄이 있습니다. {', '.join(unknown)}. " + guide)
     if len(set(verdict.values())) != len(verdict):
         raise ValueError("핵심 기능 판정의 각 줄에 그 기능의 근거를 따로 적으세요. " + guide)
+    if target != commit:
+        raise ValueError(f"핵심 기능 판정의 대상 커밋이 {commit}이 아닙니다. 이 커밋에서 다시 확인해 적으세요. " + guide)
 
 
 def check_push(remote: str, url: str) -> None:
