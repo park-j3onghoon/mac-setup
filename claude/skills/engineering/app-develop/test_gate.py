@@ -39,6 +39,17 @@ NOTICE = "\n## 계획 때 답할 상황\n\n- 알림 순서: 알림이 여러 개
 TWO_CORE = CONFIG + "- 결제 표시: 결제 금액이 그대로 보인다.\n"
 REGRESSION = "def rejects_other_account(): pass\n"
 DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 order_test::shows_order"
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+# af7722c에서 켠 저장소의 문서 계획과 기능 계획을 등록할 때 잰 git branch --show-current 호출 수다.
+BRANCH_READS = 1
+
+
+def load_gate():
+    """gate.py를 이 프로세스에 새로 불러온다. 모듈 값을 바꾸는 시험이 다른 시험에 닿지 않는다."""
+    spec = importlib.util.spec_from_file_location("gate_in_process", GATE)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
 
 
 class HookConfigurationTest(unittest.TestCase):
@@ -1309,7 +1320,7 @@ with Path({str(tracker)!r}).open("a") as log:
         for error, values in (("핵심 기능이 나빠졌으면 마감하지 않고 고치세요", {"결제 표시": "나빠짐. 결제 금액이 늦게 보인다."}),
                               ("'결제 표시'" + form, {"결제 표시": "그대로."}), (stub, {"결제 표시": copied}),
                               (stub, {"결제 표시": "그대로. TODO"}), (stub, {"결제 표시": "나아짐. -"}),
-                              (stub, {"결제 표시": "그대로. 미확인"}),
+                              (stub, {"결제 표시": "그대로. 미확인"}), (stub, {"결제 표시": "그대로. 미확인."}),
                               ("'주문 표시'" + form, {"결제 표시": held, "주문 표시": "나빠짐. 주문 금액이 늦게 보인다."}),
                               (cost, {"결제 표시": held, "남긴 대가": None}),
                               (cost, {"결제 표시": held, "남긴 대가": "https://example.com/card/123"}),
@@ -1318,6 +1329,8 @@ with Path({str(tracker)!r}).open("a") as log:
                               (cost, {"결제 표시": held, "남긴 대가": "0 https://"}),
                               (cost, {"결제 표시": held, "남긴 대가": "https://card 1"}),
                               (cost, {"결제 표시": held, "남긴 대가": "[카드](https://trello.com/c/123)"}),
+                              (cost, {"결제 표시": held, "남긴 대가": "[카드](https://trello.com/c/abc/주문2차)"}),
+                              (cost, {"결제 표시": held, "남긴 대가": "[카드](https://example.org/(주문)2차)"}),
                               ("핵심 기능이 아닌 줄", {"결제 표시": held, "알림 표시": "그대로. 알림이 전후 같다."}),
                               ("근거를 따로", {"결제 표시": "그대로. 계정 전환 뒤 주문 금액 10건이 전후 같다."})):
             with self.subTest(values=values):
@@ -1329,7 +1342,9 @@ with Path({str(tracker)!r}).open("a") as log:
                                    "CPU avg가 통과선보다 4.1%p 높다 https://example.com/card/abc"),
                                   ("그대로. todo 목록 화면은 바꾸지 않는다", "[카드](https://trello.com/c/abc)보다 4%p 높다"),
                                   ("그대로. 결제 화면을 바꾸지 않아 영향 없음", "https://trello.com/c/abc에서4.1%p"),
-                                  ("그대로. 결제 금액 10건이 전후 같다", "카드(https://trello.com/c/abc)4%p 높다")):
+                                  ("그대로. 결제 금액 10건이 전후 같다", "카드(https://trello.com/c/abc)4%p 높다"),
+                                  ("그대로. 결제 금액 10건이 전후 같다", "[카드](https://trello.com/c/abc/주문2차)보다 4%p 높다"),
+                                  ("그대로. 결제 금액 10건이 전후 같다", "[카드](https://example.org/(주문)2차)보다 4%p 높다")):
             with self.subTest(judged=judged, remaining=remaining):
                 self.review.write_text(log)
                 self.core_verdict(self.plan, **{"결제 표시": judged, "남긴 대가": remaining})
@@ -1478,28 +1493,37 @@ with Path({str(tracker)!r}).open("a") as log:
         (self.root / "outside.log").write_text("FAIL: rejects_other_account\n")
         (plan.parent / "link.log").symlink_to(self.root / "outside.log")
         os.link(review, plan.parent / "hard.log")
-        (plan.parent / "big.log").write_text("FAIL: rejects_other_account\n" + "x" * 4 * 1024 * 1024)
+        line = "FAIL: rejects_other_account\n"
+        (plan.parent / "big.log").write_text(line + "x" * (4 * 1024 * 1024 + 1 - len(line)))
+        (plan.parent / "limit.log").write_text(line + "x" * (4 * 1024 * 1024 - len(line)))
+        (plan.parent / "sub").mkdir()
         log = review.read_text()
         own, folder = "시험 이름이 늘 적혀 있어", "계획 폴더"
         for error, output in ((own, "review-log.md"), (own, "plan.md"), (own, "hard.log"), (folder, "link.log"),
-                              (folder, "../before.log"), ("4MiB를 넘습니다", "big.log")):
+                              (folder, "../before.log"), (folder, "sub/../before.log"), ("4MiB를 넘습니다", "big.log")):
             with self.subTest(output=output):
                 review.write_text(log)
                 self.close_by_tests(plan, tip, **{"실패 출력": output})
                 self.assertIn(error, self.cli("finish", plan, ok=False))
         plan.with_name("bug-verify.md").write_text("수정 전 출력: FAIL: rejects_other_account\n")
-        review.write_text(log)
-        self.close_by_tests(plan, tip, **{"실패 출력": "bug-verify.md"})
-        self.assertIn(tip[:12], self.cli("finish", plan))
+        for output in ("bug-verify.md", "limit.log"):
+            with self.subTest(output=output):
+                review.write_text(log)
+                self.close_by_tests(plan, tip, **{"실패 출력": output})
+                self.assertIn(tip[:12], self.cli("finish", plan))
 
     def test_situation_values_need_more_than_a_placeholder(self):
         self.enable()
         names = [line[2:].partition(":")[0] for line in self.cli("situations").splitlines() if line.startswith("- ")]
         text = self.plan.read_text()
-        for value in ("영향 없음. <근거>", "영향 없음. 미확인", "정함. TODO 확인 시험 order_test::shows_order"):
+        for value in ("영향 없음. <근거>", "영향 없음. 미확인", "정함. TODO 확인 시험 order_test::shows_order",
+                      "영향 없음. 미확인.", "정함. TODO  확인 시험 order_test::shows_order"):
             with self.subTest(value=value):
                 self.plan.write_text(text + self.situations(**{names[1]: value}))
                 self.assertIn("자리표시 없이", self.cli("start", self.plan, "order", ok=False))
+        device = text.replace("실기기 확인: 해당 없음", "실기기 확인: 필요")
+        self.plan.write_text(device + self.situations(**{names[1]: "정함. 주문 순서 확인 실기기 TODO"}))
+        self.assertIn("자리표시 없이", self.cli("start", self.plan, "order", ok=False))
         self.plan.write_text(text + self.situations(**{names[1]: "영향 없음. 화면을 바꾸지 않아 영향 없음"}))
         self.cli("start", self.plan, "order")
 
@@ -1599,7 +1623,8 @@ with Path({str(tracker)!r}).open("a") as log:
         other.write_text(self.plan.read_text().replace("작업 종류: 버그", "작업 종류: 기능"))
         tip = self.commit_files(self.plan, {"order": "fixed", "order_test": REGRESSION}, "버그")
         self.close_by_tests(self.plan, tip)
-        forged = self.commit_files(other, {"!\x1e" + self.base: "x", self.base + " x": "x", "zz": "x", "zzz": "x"})
+        self.cli("start", other, "zz")
+        forged = self.commit_as_before(other, "[기능] 주문 금액을 보인다", "!\x1e" + self.base, self.base + " x", "zz", "zzz")
         self.close(other, forged, "통과")
         self.approve(other)
         self.assertIn("이력을 읽지 못했습니다", self.cli("finish", self.plan, ok=False, timeout=30))
@@ -1630,15 +1655,24 @@ with Path({str(tracker)!r}).open("a") as log:
         heading = "# 예시\n\n## 핵심 기능\n\n"
         for config, line in [(heading + line + "\n", line) for line in
                              ("* 주문 표시: 기준", "+ 주문 표시: 기준", "1. 주문 표시: 기준", "1) 주문 표시: 기준",
-                              "-주문 표시: 기준", "-\t주문 표시: 기준", "* 주문 표시： 기준")] + [
+                              "-주문 표시: 기준", "-\t주문 표시: 기준", "* 주문 표시： 기준", " - 알림 표시: 기준",
+                              " * 알림: 기준", "*\u3000알림: 기준", "*\u00a0알림: 기준", "-\u00a0알림: 기준",
+                              "12. 주문 표시: 기준", "123) 주문 표시: 기준")] + [
                 (CONFIG + "* 알림 순서: 기준\n", "* 알림 순서: 기준"),
-                (CONFIG + "\n## 계획 때 답할 상황\n\n- 알림 순서: 질문\n1. 결제 순서: 질문\n", "1. 결제 순서: 질문")]:
+                (CONFIG + "\n## 계획 때 답할 상황\n\n- 알림 순서: 질문\n1. 결제 순서: 질문\n", "1. 결제 순서: 질문"),
+                (CONFIG + "\n## 계획 때 답할 상황\n\n - 알림 순서: 질문\n", " - 알림 순서: 질문")]:
             with self.subTest(line=line):
                 error = self.commit_config(config, ok=False)
                 self.assertIn(f"'{line}' 줄이 있습니다. 줄 머리를 '- '로 쓰세요", error)
+                self.assertIn("이름과 값이 아닌 메모는 들여 쓰거나 '- ' 없이 적으세요", error)
                 self.assertNotIn("문서 계획을 등록해", error)
+                hints = {"반각 ':'": "：" in line, "표시 뒤에는 반각 빈칸 하나를": re.search("[\t\u3000\u00a0]", line),
+                         "줄 머리 빈칸을 지우세요": line.startswith(" ")}
+                for hint, shown in hints.items():
+                    (self.assertIn if shown else self.assertNotIn)(hint, error)
         notes = ("---", "* * *", "12. 19 기준 측정값은 그대로다.", "-5도에서도 가린다.", "+ 0.5%p 늘었다.", "-> 다음 절 참고",
-                 "*참고*: 기준은 정책에 있다", "**굵게 쓴 문단**: 설명", "  - 하위 목록: 값", "  * 하위 목록: 값")
+                 "*참고*: 기준은 정책에 있다", "**굵게 쓴 문단**: 설명", "  - 하위 목록: 값", "  * 하위 목록: 값",
+                 "\t- 메모: 값", " -5도: 정상", " -> 다음: 참고", "-- 이름: 값")
         self.commit_config(CONFIG + "".join(line + "\n" for line in notes) + NOTICE + "*참고*: 질문은 정책에 있다\n")
         listing = self.cli("situations")
         self.assertIn("- 알림 순서:", listing)
@@ -1693,11 +1727,11 @@ with Path({str(tracker)!r}).open("a") as log:
         self.enable()
         base = self.plan.read_text()
         lead = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 "
-        for path in (".", ".git/config"):
+        for path in (".", ".git/config", "a/.git/x", ".git", ".GIT/config", ".Git/HEAD"):
             with self.subTest(path=path):
                 self.plan.write_text(base + self.situations(**{"주된 흐름": lead + path + "::shows_order"}))
                 self.assertIn("'.git' 없이", self.cli("start", self.plan, "order", ok=False))
-        for path in (".github/workflows/OrderTest.kt", ".gitignore"):
+        for path in (".github/workflows/OrderTest.kt", ".gitignore", "a/.gitkeep"):
             with self.subTest(path=path):
                 self.plan.write_text(base + self.situations(**{"주된 흐름": lead + path + "::shows_order"}))
                 self.cli("start", self.plan, "order")
@@ -1825,6 +1859,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.review.with_name("myplan.md").write_text("# 다른 계획\n")
         for error, lines in ((None, [recorded]), ("문서 계획으로 PROJECT-CONFIG.md의 '## 계획 때 답할 상황'에 더해", [unknown]),
                              ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴."]), ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴. TODO"]),
+                             ("꼴로 고치세요", ["- 홈 복귀: 떠났다 돌아옴. 미확인."]),
                              ("꼴로 고치세요", ["- 홈 복귀: 계획 때 몰랐다"]),
                              ("다른 작업입니다", ["- 새 카드: 다른 작업. 다음에 한다."]),
                              ("다른 작업입니다", [f"- 새 카드: 다른 작업. {self.plan}"]),
@@ -1958,9 +1993,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertLess(seconds, STOP_SECONDS + 1)
 
     def test_the_stop_timer_is_off_after_every_ending(self):
-        spec = importlib.util.spec_from_file_location("gate_in_process", GATE)
-        gate = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(gate)
+        gate = load_gate()
         gate.STOP_SECONDS = 0.2
         original = signal.getsignal(signal.SIGALRM)
 
@@ -2108,13 +2141,16 @@ with Path({str(tracker)!r}).open("a") as log:
         self.plan.write_text(self.plan.read_text() + self.situations())
         self.close(self.plan, self.base)
         self.core_verdict(self.plan)
-        for path, content, decision in (("order", "first", "block"), ("order_test", "def shows_order(): pass\n", None)):
+        for path, content, blocked in (("order", "first", True), ("order_test", "def shows_order(): pass\n", False)):
             with self.subTest(path=path):
                 self.cli("start", self.plan, path)
                 self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / path)})
                 self.reclose(self.plan, self.commit_files(self.plan, {path: content}))
                 result = self.event("Stop")
-                self.assertEqual(result.get("decision"), decision, result)
+                if blocked:
+                    self.assertEqual(result.get("decision"), "block", result)
+                else:
+                    self.assertEqual(result, {})
 
     def test_a_test_file_with_bytes_that_are_not_utf8_still_holds_the_name(self):
         self.enable()
@@ -2133,7 +2169,7 @@ with Path({str(tracker)!r}).open("a") as log:
         fresh = self.kind_plan("기능", "fresh")
         fresh.write_text(fresh.read_text() + self.situations())
         for args, count in (((self.plan, "order"), 0), ((self.kind_plan("문서", "notes"), "notes"), 0),
-                            ((fresh, "fresh"), 1)):
+                            ((self.kind_plan("도구", "tooling"), "tooling"), 0), ((fresh, "fresh"), 1)):
             with self.subTest(plan=args[0]):
                 self.assertEqual(self.git_calls("start", *args, only=read), count)
         self.assertEqual(self.git_calls("situations", only=read), 1)
@@ -2148,9 +2184,9 @@ with Path({str(tracker)!r}).open("a") as log:
         self.append(plan, f"\n{heading}\n- 커밋 제목: {title}\n- 합의한 변경: 주문을 바꿨다.\n")
         self.git("commit", "-qm", title)
 
-    def raw_commit(self, message, *names):
-        """훅 없이 message(바이트) 제목의 커밋을 만들고 names(바이트) 이름의 파일을 더한다. 새 커밋 해시를 돌려준다."""
-        blob = self.git("hash-object", "-w", "--stdin", data="x")
+    def raw_commit(self, message, *names, content="x"):
+        """훅 없이 message(바이트) 제목의 커밋을 만들고 names(바이트) 이름의 파일을 content로 둔다. 새 커밋 해시를 돌려준다."""
+        blob = self.git("hash-object", "-w", "--stdin", data=content)
         for name in names:
             subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob.encode() + b"," + name],
                            cwd=self.repo, env=self.env, check=True)
@@ -2162,30 +2198,52 @@ with Path({str(tracker)!r}).open("a") as log:
         self.git("update-ref", "refs/heads/main", commit)
         return commit
 
+    def commit_as_before(self, plan, title, *names, content="x"):
+        """앞 판의 검사를 거쳐 커밋했을 plan의 커밋과 기록을 남긴다. 지금 판이 막는 제어 문자의 제목과 이름을 쓰므로
+        훅 없이 커밋하고, 그때 pre-commit이 남겼을 기록은 같은 함수로 만든다. 새 커밋 해시를 돌려준다."""
+        heading = "커밋 점검 " + hashlib.sha256("\0".join((title, *names)).encode()).hexdigest()
+        self.append(plan, f"\n## {heading}\n- 커밋 제목: {title}\n- 합의한 변경: 주문을 바꿨다.\n")
+        task = {**self.record(plan), "paths": sorted(names)}
+        parent = self.git("rev-parse", "HEAD")
+        commit = self.raw_commit(title.encode(), *(name.encode() for name in names), content=content)
+        proof = self.repo / ".git/app-develop/proofs" / f"{parent}-{self.git('rev-parse', commit + '^{tree}')}.json"
+        proof.write_text(json.dumps({**task, "review": load_gate().review_commit(task, heading)}, ensure_ascii=False))
+        return commit
+
     def test_a_separator_in_a_later_title_still_reads_the_history(self):
         self.separate()
         other = self.other_plan()
         self.close(self.plan, self.commit_task(self.plan, "first"))
-        self.commit_reviewed(other, {"other": "other"}, "[기능] 주문을 a\x1eb로 바꾼다")
+        self.cli("start", other, "other")
+        self.commit_as_before(other, "[기능] 주문을 a\x1eb로 바꾼다", "other")
         self.assertIn("완료 기록 확인", self.cli("finish", self.plan))
         self.assertIn(str(other), self.cli("status"))
+        self.change_criteria(self.plan)
+        self.assertIn("커밋한 계획의 작업 기준이 커밋 때와 다릅니다", self.cli("status"))
 
     def test_a_separator_in_a_later_file_name_keeps_the_whole_file_set(self):
         self.separate()
         other = self.other_plan()
         self.close(self.plan, self.commit_task(self.plan, "first"))
-        self.commit_reviewed(other, {"a\x1eb": "only"}, "[기능] 구분 문자가 든 파일만 바꾼다")
+        self.cli("start", other, "other")
+        self.commit_as_before(other, "[기능] 구분 문자가 든 파일만 바꾼다", "a\x1eb", content="only")
         self.assertIn("완료 기록 확인", self.cli("finish", self.plan))
-        self.commit_reviewed(other, {"a\x1eb": "both", "order": "both"}, "[기능] 주문도 함께 바꾼다")
+        self.commit_as_before(other, "[기능] 주문도 함께 바꾼다", "a\x1eb", "order", content="both")
         self.assertIn("이후 다른 작업이 같은 파일을 바꿨습니다", self.cli("finish", self.plan, ok=False))
 
     def test_bytes_that_are_not_utf8_in_earlier_names_and_titles_keep_registration(self):
         self.separate()
+        other = self.other_plan()
+        self.commit_task(other, "first", path="other")
+        self.change_criteria(other)
         for message, names in ((b"raw \xff title", ()), (b"external with a raw name", (b"bad\xffname",))):
             with self.subTest(message=message):
                 self.raw_commit(message, *names)
                 self.cli("start", self.plan, "order")
-                self.assertIn(str(self.plan), self.cli("status"))
+                status = self.cli("status")
+                self.assertIn(str(self.plan), status)
+                self.assertIn("커밋한 계획의 작업 기준이 커밋 때와 다릅니다. 이 계획은 고치지 말고 바뀐 목적은 새 계획 폴더에서 "
+                              "다루세요. " + str(other), status)
                 self.cli("release", self.plan)
 
     def test_a_title_or_names_that_forge_a_record_stop_with_an_unreadable_history(self):
@@ -2201,8 +2259,11 @@ with Path({str(tracker)!r}).open("a") as log:
             with self.subTest(message=message):
                 self.git("update-ref", "refs/heads/main", tip)
                 self.git("read-tree", tip)
-                self.raw_commit(message, *names)
-                self.assertIn("이력을 읽지 못했습니다", self.cli("finish", self.plan, ok=False))
+                commit = self.raw_commit(message, *names)
+                error = self.cli("finish", self.plan, ok=False)
+                self.assertIn("이력을 읽지 못했습니다", error)
+                if message == forged:
+                    self.assertIn(f"{commit[:12]} 커밋의 제목이나 파일 이름에", error)
 
     def test_sha256_repositories_split_records_by_their_own_hash_length(self):
         probe = subprocess.run(["git", "init", "-q", "--object-format=sha256", str(self.root / "probe")],
@@ -2218,6 +2279,8 @@ with Path({str(tracker)!r}).open("a") as log:
         self.cli("start", other, "other")
         self.assertIn(tip[:12], self.cli("finish", self.plan))
         self.assertIn(str(other), self.cli("status"))
+        self.change_criteria(self.plan)
+        self.assertIn("커밋한 계획의 작업 기준이 커밋 때와 다릅니다", self.cli("status"))
 
     def test_history_outside_the_installed_range_is_checked_one_commit_at_a_time(self):
         raw = self.raw_commit(b"raw \xff title")
@@ -2231,3 +2294,285 @@ with Path({str(tracker)!r}).open("a") as log:
             with self.subTest(head=head):
                 self.git("update-ref", "refs/heads/main", head)
                 self.assertIn(error, self.cli("finish", self.plan, ok=False))
+
+    def test_placeholders_with_trailing_marks_or_slots_are_still_placeholders(self):
+        placeholder = load_gate().placeholder
+        for value in ("미확인.", "미확인!", "미확인?", "미확인…", "미정。", "미확인 .", "TODO.", "tbd", "TBD.", "없음.", "N/A.",
+                      "<근거>.", "TODO：", "TODO: 나중에", " 미확인 ", "{동작과 출처}", "<근거> <출처>", "{근거}. {출처}", "{{근거}}",
+                      "<근거> TODO <출처>", "<b>미확인</b>", "TODO <나중에>"):
+            with self.subTest(value=value):
+                self.assertTrue(placeholder(value))
+        for value in ("todo 목록 화면은 그대로다", "TODO 나중에", "TBD 표기는 없다", "합계가 2회 모두 같다.", "화면을 바꾸지 않아 영향 없음.",
+                      "<b>합계가 2회 모두 같다</b>", "{a}보다 {b}가 낮다", "<Foo> 컴포넌트가 그대로다", "{3ms} → <5ms>",
+                      "a < b 이고 c > d", "-5도에서도 가린다", "todo 목록 화면은 바꾸지 않는다", "TBD 상태 칸이 전후 같다",
+                      "-1초 차이 안이다", "…중략 뒤 10건이 같다", "결제 화면을 바꾸지 않아 영향 없음.", "미확인 경로 없음.",
+                      "없음 (측정 전)", "계정 전환 뒤 주문 금액 10건이 전후 같다."):
+            with self.subTest(value=value):
+                self.assertFalse(placeholder(value))
+        self.plan.write_text(BRIEF.replace("목적: 알림을 놓쳐도 주문 내역을 다시 확인한다.", "목적: <b>굵은 글</b>"))
+        self.assertIn("'목적'에 실제 내용이 필요합니다", self.cli("start", self.plan, "order", ok=False))
+
+    def rewrite_situations(self, plan, **values):
+        """plan의 커밋 기록과 계획 글의 상황 값을 values로 바꾼다. 앞 판이 받은 값이 커밋 기록에 남은 상태다."""
+        for proof in (self.repo / ".git/app-develop/proofs").glob("*.json"):
+            record = json.loads(proof.read_text())
+            if record["plan"] == str(plan):
+                record["situations"].update(values)
+                proof.write_text(json.dumps(record, ensure_ascii=False))
+        text = plan.read_text()
+        for name, value in values.items():
+            text = re.sub(rf"^- {re.escape(name)}: .*$", lambda _: f"- {name}: {value}", text, flags=re.M)
+        plan.write_text(text)
+
+    def test_committed_situation_values_are_not_rechecked_for_their_form(self):
+        self.enable()
+        names = [line[2:].partition(":")[0] for line in self.cli("situations").splitlines() if line.startswith("- ")]
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.close(self.plan, tip)
+        self.core_verdict(self.plan)
+        self.rewrite_situations(self.plan, **{names[1]: "영향 없음. 미확인."})
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+        lead = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 "
+        for test, kept in (("order_test::", False), ("order_test::missing", False),
+                           ("order_test :: shows_order  확인 실기기 홈 버튼을 누르고 돌아온다", True)):
+            with self.subTest(test=test):
+                self.rewrite_situations(self.plan, **{names[0]: lead + test})
+                output = self.cli("finish", self.plan, ok=kept)
+                self.assertIn(tip[:12] if kept else "커밋에 없습니다", output)
+
+    def test_a_handed_over_parent_is_not_rechecked_for_the_form_of_its_recorded_values(self):
+        self.enable()
+        names = [line[2:].partition(":")[0] for line in self.cli("situations").splitlines() if line.startswith("- ")]
+        parent = self.plan
+        child = self.root / "child/plan.md"
+        child.parent.mkdir()
+        parent.write_text(parent.read_text() + self.situations())
+        child.write_text(parent.read_text())
+        last = self.commit_files(parent, {"order": "parent", "order_test": "def shows_order(): pass\n"})
+        self.rewrite_situations(parent, **{names[1]: "영향 없음. 미확인."})
+        self.hand_over(parent, child, last)
+        tip = self.commit_files(child, {"order": "child"})
+        self.close(child, tip)
+        self.core_verdict(child)
+        self.assertIn(last[:12], self.cli("finish", parent))
+
+    def test_a_two_step_handover_reads_only_the_device_check_of_the_middle_plan(self):
+        self.separate()
+        a = self.plan
+        a.write_text(a.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: 필요"))
+        b = self.root / "child/plan.md"
+        c = self.root / "child/grand/plan.md"
+        c.parent.mkdir(parents=True)
+        b.write_text(a.read_text())
+        c.write_text(a.read_text())
+        last_a = self.commit_task(a, "parent")
+        last_b = self.commit_task(b, "child")
+        tip_c = self.commit_task(c, "grand")
+        self.close(c, tip_c, "통과")
+        self.hand_over(b, c, last_b)
+        self.hand_over(a, b, last_a)
+        text = b.read_text()
+        b.write_text(text.replace("결정 대기: 없음", "결정 대기: 문구 선택"))
+        self.assertIn(last_a[:12], self.cli("finish", a))
+        b.write_text(text.replace("실기기 확인: 필요", "실기기 확인: 해당 없음"))
+        self.assertIn("이어받은 계획도 실기기 확인을 마쳐야 합니다", self.cli("finish", a, ok=False))
+
+    def test_a_bug_chain_closed_on_test_evidence_pushes_and_stops_quietly(self):
+        a = self.root / "bug/plan.md"
+        b = a.parent / "child/plan.md"
+        c = b.parent / "grand/plan.md"
+        c.parent.mkdir(parents=True)
+        for plan in (a, b, c):
+            self.device_bug(plan)
+        self.cli("start", a, "bug_a")
+        self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / "bug_a")})
+        marker, = (self.repo / ".git/app-develop").glob("session-*")
+        edits = marker.read_text()
+        last_a = self.commit_files(a, {"bug_a": "parent"}, "버그")
+        last_b = self.commit_files(b, {"bug_b": "child"}, "버그")
+        tip_c = self.commit_files(c, {"bug_c": REGRESSION}, "버그")
+        self.close_by_tests(c, tip_c, **{"수정 전 실패 시험": "bug_c::rejects_other_account"})
+        self.close(b, last_b, "통과")
+        self.hand_over(b, c, last_b)
+        self.hand_over(a, b, last_a)
+        self.approve(c)
+        self.git("push", "origin", "main")
+        self.assertEqual(self.event("Stop"), {})
+        log = c.with_name("review-log.md")
+        log.write_text(re.sub(r"^- 수정 전 실패 시험: .*\n", "", log.read_text(), flags=re.M))
+        marker.write_text(edits)
+        self.assertEqual(self.event("Stop").get("decision"), "block")
+
+    def sign_commits(self):
+        """ssh 키로 커밋에 서명하고 git log와 git show가 서명 검사 결과를 출력하게 둔다."""
+        key = self.root / "signing"
+        made = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(key)],
+                              capture_output=True)
+        if made.returncode:
+            self.skipTest("ssh-keygen으로 서명 키를 만들지 못한다.")
+        signers = self.root / "allowed-signers"
+        signers.write_text("test@example.com " + key.with_name("signing.pub").read_text())
+        for name, value in (("gpg.format", "ssh"), ("user.signingkey", str(key)), ("gpg.ssh.allowedSignersFile", str(signers)),
+                            ("commit.gpgsign", "true"), ("log.showSignature", "true")):
+            self.git("config", name, value)
+
+    def test_signed_commits_read_the_same_history_when_git_shows_signatures(self):
+        self.separate()
+        self.sign_commits()
+        other = self.other_plan()
+        tip = self.commit_task(self.plan, "first")
+        self.assertIn("signature", self.git("log", "-1", "--format=%H"))
+        self.close(self.plan, tip)
+        self.cli("start", other, "order")
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+        self.assertIn(str(other), self.cli("status"))
+        self.git("push", "origin", "main")
+
+    def test_a_checked_commit_whose_title_is_not_utf8_still_closes(self):
+        self.cli("start", self.plan, "order")
+        self.source.write_text("changed")
+        self.git("add", "order")
+        subprocess.run([b"git", b"commit", b"-qm", b"raw \xff title"], cwd=self.repo, env=self.env, check=True,
+                       capture_output=True)
+        head = self.git("rev-parse", "HEAD")
+        self.close(self.plan, head)
+        self.assertIn(head[:12], self.cli("finish", self.plan))
+
+    def test_text_before_the_first_record_names_the_git_setting(self):
+        gate = load_gate()
+        gate.raw_git = lambda *args: 'Good "git" signature for test@example.com\n\x1e' + "a" * 40 + "\0\0" + "b" * 40 + "\0제목\0\0"
+        with self.assertRaises(ValueError) as caught:
+            gate.history("c" * 40)
+        self.assertIn("log.showSignature", str(caught.exception))
+        self.assertIn('Good "git" signature', str(caught.exception))
+
+    def test_control_characters_in_new_names_and_titles_are_refused_but_earlier_records_close(self):
+        self.separate()
+        self.assertIn("제어 문자", self.cli("start", self.plan, "a\x1eb", ok=False))
+        named = "주문 목록 🧾.txt"
+        self.cli("start", self.plan, "order", named)
+        self.source.write_text("changed")
+        (self.repo / named).write_text("목록")
+        self.git("add", "order", named)
+        heading = next(line for line in self.cli("inspect", self.plan).splitlines() if line.startswith("## 커밋 점검 "))
+        for title in ("[기능] 주문을 a\x1eb로 바꾼다", "[기능] 주문\t금액을 보인다", "[기능] 주문\x7f금액을 보인다",
+                      "[기능] 주문 목록 🧾을 보인다"):
+            with self.subTest(title=title):
+                self.review.write_text(f"{heading}\n- 커밋 제목: {title}\n- 합의한 변경: 주문 목록을 바꿨다.\n")
+                refused = CONTROL_CHARACTER.search(title)
+                output = self.git("commit", "-qm", title, ok=not refused)
+                if refused:
+                    self.assertIn("제어 문자", output)
+        tab = "[기능] 주문\t금액을 보인다"
+        earlier = self.commit_as_before(self.plan, tab, "order", content="earlier")
+        self.close(self.plan, earlier)
+        self.assertIn(earlier[:12], self.cli("finish", self.plan))
+        self.git("push", "origin", "main")
+        self.cli("start", self.plan, "order")
+        self.source.write_text("later")
+        self.git("add", "order")
+        heading = next(line for line in self.cli("inspect", self.plan).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(self.plan, f"\n{heading}\n- 커밋 제목: {tab}\n- 합의한 변경: 주문을 다시 바꿨다.\n")
+        self.assertIn("제어 문자", self.git("commit", "-qm", tab, ok=False))
+
+    def test_config_sections_read_names_and_list_marks_like_markdown(self):
+        entries = load_gate().entries
+
+        def read(lines, heading="핵심 기능"):
+            return entries(f"## {heading}\n\n" + "".join(line + "\n" for line in lines), heading, "설정", marks=True)
+
+        self.assertEqual(read(["- 결제: 10:30 기준", "- 주된 흐름: 정함. 결제： 10:30 기준", "- \u00a0이름: 값", "-- 이름: 값",
+                               "  - 하위 목록: 값", "\t- 메모: 값", " -5도: 정상", " -> 다음: 참고"]),
+                         {"결제": "10:30 기준", "주된 흐름": "정함. 결제： 10:30 기준", "이름": "값"})
+        for line in ("- 결제： 10:30 기준", "- 결제： 링크 https://example.org"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(ValueError, f"'{line}' 줄을 '- 이름: 값' 꼴로 고치세요. 쌍점은 전각"):
+                    read([line])
+
+    def test_config_sections_block_code_blocks_and_comments(self):
+        entries = load_gate().entries
+        section = "## 핵심 기능\n\n- 결제: 기준\n"
+        hidden = "제목이 (\\d+)줄에서 연 코드 블록이나 주석 안에 있습니다"
+        for before, line in (("```\n", 1), ("```markdown\n", 1), ("<!--\n", 1), ("A --> B\n<!--\n", 2),
+                             ("```mermaid\nA --> B\n```\n<!--\n", 4), ("````\n```\n", 1), ("```\n~~~\n", 1),
+                             ("```\n```json\n", 1), ("<!-- 첫 메모 --> <!-- 예시\n", 1), ("<!--\n--> <!-- 예시\n", 2)):
+            with self.subTest(before=before):
+                with self.assertRaisesRegex(ValueError, hidden) as caught:
+                    entries(before + section + "```\n-->\n", "핵심 기능", "설정", marks=True)
+                self.assertEqual(re.search(hidden, str(caught.exception))[1], str(line))
+        with self.assertRaisesRegex(ValueError, hidden):
+            entries("```\n## 핵심 기능\n## 계획 때 답할 상황\n```\n", "핵심 기능", "설정", marks=True)
+        for body, line in (("<!-- 메모 -->\n- 결제: 기준\n", 3), ("- 결제: 기준\n```\n- 예시: 값\n# 주석\n* 예시: 값\n```\n", 4),
+                           ("- 결제: 기준\n~~~\n- 예시: 값\n~~~\n", 4), ("- 결제: 기준\n  <!--\n- 예시: 값\n-->\n", 4)):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, f"'## 핵심 기능' {line}줄: 이 절에는 '- 이름: 값' 줄과 들여 쓴 메모만"):
+                    entries("## 핵심 기능\n\n" + body, "핵심 기능", "설정", marks=True)
+        for before in ("```\n- 예시: 값\n```\n<!-- 메모 -->\n<!--\n여러 줄\n-->\n", "`<!--`를 예로 든다\n", "```html\n<!--\n```\n",
+                       "````\n```\n````\n", "```gate.py``` 를 쓴다\n", "<!-- 메모 -->\n", "<!-->\n"):
+            with self.subTest(before=before):
+                text = before + "\n## 핵심 기능\n\n- 결제: A --> B\n- 주문: 기준 <!-- 메모 -->\n\n## 다음\n\n```\n<!--\n"
+                self.assertEqual(entries(text, "핵심 기능", "설정", marks=True), {"결제": "A --> B", "주문": "기준 <!-- 메모 -->"})
+
+    def test_a_heading_inside_a_code_block_stops_the_commit_and_new_plans(self):
+        self.separate()
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        for config in ("```markdown\n## 핵심 기능\n\n- 주문 표시: 기준\n```\n",
+                       CONFIG + "\n## 다음\n\n```\n## 계획 때 답할 상황\n\n- 알림 순서: 질문\n```\n"):
+            with self.subTest(config=config):
+                self.assertIn("코드 블록이나 주석 안에 있습니다", self.commit_config(config, ok=False))
+                self.skip_hooks(config)
+                output = self.cli("start", self.plan, "order", ok=False)
+                self.assertIn("코드 블록이나 주석 안에 있습니다", output)
+                self.assertIn("문서 계획을 등록해", output)
+                self.skip_hooks("# 예시\n")
+
+    def test_a_verdict_section_may_hold_other_list_marks_and_code_blocks(self):
+        self.enable()
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.close(self.plan, tip)
+        self.core_verdict(self.plan)
+        self.append(self.plan, "* 참고: 전후 녹화는 계획 폴더에 있다\n```\n주문 표시 10건 같음\n```\n")
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+
+    def test_a_config_that_starts_with_a_bom_is_read(self):
+        self.separate()
+        bom = "\ufeff## 핵심 기능\n\n"
+        self.assertIn("'* 주문 표시: 기준' 줄이 있습니다", self.commit_config(bom + "* 주문 표시: 기준\n", ok=False))
+        self.skip_hooks(bom + "- 주문 표시: 기준\n")
+        self.assertIn("'## 상황 점검'", self.cli("start", self.plan, "order", ok=False))
+        self.plan.write_text(self.plan.read_text() + self.situations())
+        self.skip_hooks("\ufeffdef shows_order(): pass\n", "order_test")
+        tip = self.commit_files(self.plan, {"order": "first"})
+        self.close(self.plan, tip)
+        self.core_verdict(self.plan)
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+
+    def test_a_broken_config_in_head_or_only_in_the_index_is_caught(self):
+        self.separate()
+        heading = "# 예시\n\n## 핵심 기능\n\n"
+        self.skip_hooks(heading + "* 주문 표시: 기준\n")
+        output = self.cli("start", self.plan, "order", ok=False)
+        self.assertIn("'* 주문 표시: 기준' 줄이 있습니다", output)
+        self.assertIn("문서 계획을 등록해", output)
+        self.skip_hooks("# 예시\n")
+        plan = self.root / "config/plan.md"
+        plan.parent.mkdir()
+        plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: 문서"))
+        self.cli("start", plan, "PROJECT-CONFIG.md")
+        config = self.repo / "PROJECT-CONFIG.md"
+        config.write_text(heading + "* 주문 표시: 기준\n")
+        self.git("add", "PROJECT-CONFIG.md")
+        config.write_text(CONFIG)
+        heading_line = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(plan, f"\n{heading_line}\n- 커밋 제목: [문서] 프로젝트 설정을 바꾼다\n- 문서 범위: 설정 파일만 바꿨다.\n")
+        self.assertIn("'* 주문 표시: 기준' 줄이 있습니다", self.git("commit", "-qm", "[문서] 프로젝트 설정을 바꾼다", ok=False))
+
+    def test_registering_a_feature_plan_reads_the_branch_as_often_as_a_document_plan(self):
+        self.enable()
+        feature = self.kind_plan("기능", "feature")
+        feature.write_text(feature.read_text() + self.situations())
+        counts = [self.git_calls("start", plan, path, only="branch --show-current")
+                  for plan, path in ((self.kind_plan("문서", "notes"), "notes"), (feature, "feature"))]
+        self.assertEqual(counts, [BRANCH_READS, BRANCH_READS])
