@@ -22,6 +22,10 @@ HOOKS = ("pre-commit", "pre-push")
 BRIEF = ("작업 종류", "실기기 확인", "목적", "현재 상황", "기대 동작", "예외와 유지 조건", "검증 방법", "완료 범위", "결정 대기")
 REVIEW = ("대상 커밋", "리뷰", "비교 근거", "실기기")
 HANDOVER = ("이어받은 계획", "이어받은 커밋", "이어받은 근거")
+RECHECK = {"재검증 커밋": "이 작업 뒤 같은 파일을 마지막으로 바꾼 커밋의 전체 해시",
+           "재실행 시험": "그 커밋에서 다시 돌린 시험과 출력 위치",
+           "실기기 근거": "그 커밋 판의 폰 확인 근거(실기기 확인이 해당 없음인 계획만 해당 없음)",
+           "겹친 변경 리뷰": "같은 파일을 바꾼 변경을 이 작업의 동작으로 본 리뷰 기록"}
 EVIDENCE = {"기능": "합의한 변경", "버그": "재현과 수정", "리팩터링": "동작 보존",
             "성능": "측정 차이", "도구": "도구 변경", "문서": "문서 범위"}
 DESIGN = ("전체 탐색", "시스템 설계", "데이터 수명")
@@ -63,7 +67,8 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
             raise ValueError(f"{heading}의 '{key}' 항목을 한 줄로 채우세요.")
         value = values[0].strip()
         if re.fullmatch(r"(?i)todo.*|tbd.*|n/a|미정|미확인|추후|보류|해당 없음|없음|[-.?!…]+|<.*>|\{.*\}", value):
-            if (key, value) not in (("결정 대기", "없음"), ("실기기", "해당 없음"), ("실기기 확인", "해당 없음")):
+            if (key, value) not in (("결정 대기", "없음"), ("실기기", "해당 없음"), ("실기기 확인", "해당 없음"),
+                                    ("실기기 근거", "해당 없음")):
                 raise ValueError(f"'{key}'에 실제 내용이 필요합니다.")
         fields[key] = value
     return fields
@@ -424,7 +429,8 @@ def verified_change(commit: str) -> tuple[str, dict]:
 def latest_commit(plan: Path, *, recheck: bool = True) -> str:
     initial = project()["initial"]
     current = git("rev-parse", "HEAD")
-    later = set()
+    later = {}
+    touched = set()
     tip = None
     while current != initial:
         parent, task = verified_change(current)
@@ -432,14 +438,33 @@ def latest_commit(plan: Path, *, recheck: bool = True) -> str:
             tip = tip or current
             if not later or not recheck:
                 return tip
-            if later.intersection(changed_files(parent, current)) and not handover(plan):
-                raise ValueError("이후 다른 작업이 같은 파일을 바꿨습니다. 다시 검증하고 리뷰하세요.")
+            touched.update(changed_files(parent, current))
         elif not tip:
-            later.update(changed_files(parent, current))
+            later[current] = changed_files(parent, current)
         current = parent
     if not tip:
         raise ValueError("이 작업에서 검사한 커밋이 없습니다.")
+    overlap = next((commit for commit, files in later.items() if touched.intersection(files)), None)
+    if overlap and not handover(plan):
+        check_recheck(plan, overlap)
     return tip
+
+
+def check_recheck(plan: Path, overlap: str) -> None:
+    report = plan.with_name("review-log.md")
+    guide = (f"{overlap}에서 시험과 실기기 확인을 다시 하고 겹친 변경을 리뷰한 뒤 {report}의 '## 재검증' 절에 "
+             + ", ".join(f"'- {key}:'에 {meaning}" for key, meaning in RECHECK.items()) + "을 한 줄씩 적으세요.")
+    if not report.is_file() or not re.search(r"^## 재검증[ \t]*$", report.read_text(), re.M):
+        raise ValueError("이후 다른 작업이 같은 파일을 바꿨습니다. " + guide)
+    try:
+        fields = section(report, "재검증", tuple(RECHECK))
+    except ValueError as error:
+        raise ValueError(f"{error} {guide}") from error
+    if fields["재검증 커밋"] != overlap:
+        raise ValueError(f"재검증 커밋 {fields['재검증 커밋']}은 이 작업 뒤 같은 파일을 마지막으로 바꾼 커밋이 아닙니다. "
+                         + guide)
+    if fields["실기기 근거"] == "해당 없음" and section(plan, "작업 기준", ("실기기 확인",))["실기기 확인"] == "필요":
+        raise ValueError("이 계획은 실기기 확인이 필요하므로 실기기 근거에 재검증 커밋 판의 폰 확인 근거를 적으세요.")
 
 
 def handover(plan: Path) -> dict[str, str] | None:

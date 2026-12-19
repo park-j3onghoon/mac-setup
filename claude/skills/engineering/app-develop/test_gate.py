@@ -303,6 +303,58 @@ with Path({str(tracker)!r}).open("a") as log:
         parent, _, _ = self.taken_over(child_device="해당 없음")
         self.assertIn("실기기", self.cli("finish", parent, ok=False))
 
+    def recheck(self, plan, commit, device="폰 final 판에서 주문 목록을 닫았다 열었다"):
+        self.append(plan, f"\n## 재검증\n- 재검증 커밋: {commit}\n- 재실행 시험: 그 커밋 사본 check.sh 통과, check.log\n"
+                    f"- 실기기 근거: {device}\n- 겹친 변경 리뷰: 뒤 작업 리뷰가 주문 금액 표시를 바꾸지 않음을 봤다.\n")
+
+    def overlapped(self, device="해당 없음"):
+        """앞 계획이 커밋하고 마감한 뒤 뒤 계획이 같은 파일을 두 번 바꾼 이력."""
+        self.separate()
+        self.plan.write_text(self.plan.read_text().replace("실기기 확인: 해당 없음", "실기기 확인: " + device))
+        later = self.root / "later/plan.md"
+        later.parent.mkdir()
+        later.write_text(self.plan.read_text())
+        head = self.commit_task(self.plan, "first")
+        self.close(self.plan, head, "통과" if device == "필요" else "해당 없음")
+        older = self.commit_task(later, "later")
+        newest = self.commit_task(later, "latest")
+        return head, older, newest
+
+    def test_a_task_rechecked_at_the_last_overlapping_commit_is_closed(self):
+        head, _, newest = self.overlapped()
+        self.assertIn(newest, self.cli("finish", self.plan, ok=False))
+        self.recheck(self.plan, newest)
+        self.assertIn(head[:12], self.cli("finish", self.plan))
+
+    def test_recheck_must_name_the_last_overlapping_commit(self):
+        _, older, newest = self.overlapped()
+        side = self.git("commit-tree", newest + "^{tree}", "-p", self.base, "-m", "side")
+        for commit in (newest[:12], "0" * 40, side, older):
+            with self.subTest(commit=commit):
+                review = self.review.read_text().split("\n## 재검증")[0]
+                self.review.write_text(review)
+                self.recheck(self.plan, commit)
+                error = self.cli("finish", self.plan, ok=False)
+                self.assertIn("마지막으로 바꾼 커밋이 아닙니다", error)
+                self.assertIn(newest, error)
+
+    def test_recheck_needs_every_field(self):
+        _, _, newest = self.overlapped()
+        original = self.review.read_text()
+        self.recheck(self.plan, newest)
+        complete = self.review.read_text()
+        for line in complete[len(original):].splitlines(keepends=True)[2:]:
+            with self.subTest(line=line):
+                self.review.write_text(complete.replace(line, ""))
+                self.assertIn("'- 겹친 변경 리뷰:'에", self.cli("finish", self.plan, ok=False))
+
+    def test_recheck_cannot_drop_a_required_device_check(self):
+        head, _, newest = self.overlapped(device="필요")
+        self.recheck(self.plan, newest, device="해당 없음")
+        self.assertIn("폰 확인 근거", self.cli("finish", self.plan, ok=False))
+        self.review.write_text(self.review.read_text().replace("실기기 근거: 해당 없음", "실기기 근거: 폰 final 판 확인"))
+        self.assertIn(head[:12], self.cli("finish", self.plan))
+
     def test_status_warns_when_a_committed_plan_changes_its_criteria(self):
         self.separate()
         warning = "커밋한 계획의 작업 기준이 커밋 때와 다릅니다"
