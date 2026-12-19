@@ -59,12 +59,16 @@ class GateTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.repo = self.root / "example"
-        self.repo.mkdir()
         self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             self.env.pop(key, None)
-        self.git("init", "-qb", "main")
+        self.make_repo("example", "remote")
+
+    def make_repo(self, name, remote, *formats):
+        """설치까지 마친 시험 저장소 name과 원격 remote를 root 아래 만든다. formats는 git init에 더할 인자다."""
+        self.repo = self.root / name
+        self.repo.mkdir()
+        self.git("init", "-qb", "main", *formats)
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "Tests")
         self.source = self.repo / "order"
@@ -74,8 +78,8 @@ class GateTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "initial")
         self.base = self.git("rev-parse", "HEAD")
-        self.git("init", "--bare", "-q", str(self.root / "remote"))
-        self.git("remote", "add", "origin", str(self.root / "remote"))
+        self.git("init", "--bare", "-q", *formats, str(self.root / remote))
+        self.git("remote", "add", "origin", str(self.root / remote))
         self.git("push", "-q", "origin", "main")
         self.plan = self.root / "plan.md"
         self.plan.write_text(BRIEF)
@@ -1528,3 +1532,97 @@ with Path({str(tracker)!r}).open("a") as log:
             with self.subTest(plan=args[0]):
                 self.assertEqual(self.git_calls("start", *args, only=read), count)
         self.assertEqual(self.git_calls("situations", only=read), 1)
+
+    def commit_reviewed(self, plan, files, title):
+        """files(경로: 내용)를 검사를 거친 title 커밋으로 남긴다."""
+        self.cli("start", plan, *files)
+        for path, content in files.items():
+            (self.repo / path).write_text(content)
+        self.git("add", *files)
+        heading = next(line for line in self.cli("inspect", plan).splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(plan, f"\n{heading}\n- 커밋 제목: {title}\n- 합의한 변경: 주문을 바꿨다.\n")
+        self.git("commit", "-qm", title)
+
+    def raw_commit(self, message, *names):
+        """훅 없이 message(바이트) 제목의 커밋을 만들고 names(바이트) 이름의 파일을 더한다. 새 커밋 해시를 돌려준다."""
+        blob = self.git("hash-object", "-w", "--stdin", data="x")
+        for name in names:
+            subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob.encode() + b"," + name],
+                           cwd=self.repo, env=self.env, check=True)
+        tree = self.git("write-tree")
+        body = (f"tree {tree}\nparent {self.git('rev-parse', 'HEAD')}\n"
+                "author t <t@example.com> 0 +0000\ncommitter t <t@example.com> 0 +0000\n\n").encode() + message + b"\n"
+        commit = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], input=body, cwd=self.repo,
+                                env=self.env, capture_output=True, check=True).stdout.decode().strip()
+        self.git("update-ref", "refs/heads/main", commit)
+        return commit
+
+    def test_a_separator_in_a_later_title_still_reads_the_history(self):
+        self.separate()
+        other = self.other_plan()
+        self.close(self.plan, self.commit_task(self.plan, "first"))
+        self.commit_reviewed(other, {"other": "other"}, "[기능] 주문을 a\x1eb로 바꾼다")
+        self.assertIn("완료 기록 확인", self.cli("finish", self.plan))
+        self.assertIn(str(other), self.cli("status"))
+
+    def test_a_separator_in_a_later_file_name_keeps_the_whole_file_set(self):
+        self.separate()
+        other = self.other_plan()
+        self.close(self.plan, self.commit_task(self.plan, "first"))
+        self.commit_reviewed(other, {"a\x1eb": "only"}, "[기능] 구분 문자가 든 파일만 바꾼다")
+        self.assertIn("완료 기록 확인", self.cli("finish", self.plan))
+        self.commit_reviewed(other, {"a\x1eb": "both", "order": "both"}, "[기능] 주문도 함께 바꾼다")
+        self.assertIn("이후 다른 작업이 같은 파일을 바꿨습니다", self.cli("finish", self.plan, ok=False))
+
+    def test_bytes_that_are_not_utf8_in_earlier_names_and_titles_keep_registration(self):
+        self.separate()
+        for message, names in ((b"raw \xff title", ()), (b"external with a raw name", (b"bad\xffname",))):
+            with self.subTest(message=message):
+                self.raw_commit(message, *names)
+                self.cli("start", self.plan, "order")
+                self.assertIn(str(self.plan), self.cli("status"))
+                self.cli("release", self.plan)
+
+    def test_a_title_or_names_that_forge_a_record_stop_with_an_unreadable_history(self):
+        self.separate()
+        self.commit_task(self.plan, "first")
+        tip = self.commit_task(self.plan, "second", path="+order")
+        self.close(self.plan, tip)
+        forged = b"0\x1e" + b"a" * 40
+        lookalikes = (b"0" + b"1" * 39, b"1" + b"2" * 39)
+        for message, names in ((forged, ()), (b"only name", (forged,)),
+                               (b"names after", (forged, *lookalikes, b"2subject", b"order")),
+                               (b"names last", (b"+order", forged, *lookalikes, b"2subject"))):
+            with self.subTest(message=message):
+                self.git("update-ref", "refs/heads/main", tip)
+                self.git("read-tree", tip)
+                self.raw_commit(message, *names)
+                self.assertIn("이력을 읽지 못했습니다", self.cli("finish", self.plan, ok=False))
+
+    def test_sha256_repositories_split_records_by_their_own_hash_length(self):
+        probe = subprocess.run(["git", "init", "-q", "--object-format=sha256", str(self.root / "probe")],
+                               env=self.env, capture_output=True)
+        if probe.returncode:
+            self.skipTest("설치된 git이 SHA-256 저장소를 만들지 못한다.")
+        self.make_repo("sha256", "sha256-remote", "--object-format=sha256")
+        self.separate()
+        other = self.other_plan()
+        tip = self.commit_task(self.plan, "first")
+        self.assertEqual(len(tip), 64)
+        self.close(self.plan, tip)
+        self.cli("start", other, "other")
+        self.assertIn(tip[:12], self.cli("finish", self.plan))
+        self.assertIn(str(other), self.cli("status"))
+
+    def test_history_outside_the_installed_range_is_checked_one_commit_at_a_time(self):
+        raw = self.raw_commit(b"raw \xff title")
+        self.git("-c", "core.hooksPath=unused", "commit", "--allow-empty", "-qm", "before install")
+        (self.repo / ".git/app-develop/project.json").unlink()
+        self.separate()
+        self.close(self.plan, self.commit_task(self.plan, "first"))
+        orphan = self.git("commit-tree", "HEAD^{tree}", "-m", "orphan")
+        merged = "검증하지 않은 이력이나 병합 커밋이 포함됐습니다."
+        for head, error in ((orphan, merged), (self.base, merged), (raw, "검증 기록이 없는 커밋이 포함됐습니다. " + raw[:12])):
+            with self.subTest(head=head):
+                self.git("update-ref", "refs/heads/main", head)
+                self.assertIn(error, self.cli("finish", self.plan, ok=False))

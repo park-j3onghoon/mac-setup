@@ -325,16 +325,28 @@ def design(plan: Path, kind: str) -> str:
     return digest(json.dumps(details))
 
 
+def raw_git(*args: str) -> str:
+    """UTF-8이 아닌 제목과 파일 이름도 같은 이름끼리 같게 비교되도록 surrogateescape로 읽는다."""
+    return subprocess.run(["git", "--literal-pathspecs", *args], check=True,
+                          stdout=subprocess.PIPE).stdout.decode(errors="surrogateescape")
+
+
 def history(initial: str) -> list[tuple[str, list[str], str, str, set[str]]]:
     """initial 뒤부터 HEAD까지 커밋마다 해시, 부모들, 트리, 제목, 바뀐 파일을 git log 순서(최신부터)로."""
-    changes = []
-    output = git("log", "--no-renames", "--name-only", "-z", "--format=%x1e%H%x00%P%x00%T%x00%s%x00",
-                 initial + "..HEAD")
-    for record in output.split("\x1e")[1:]:
-        commit, parents, tree, subject, names = record.split("\0", 4)
-        files = set(names.removeprefix("\0").removeprefix("\n").split("\0")) - {""}
-        changes.append((commit, parents.split(), tree, subject, files))
-    return changes
+    output = raw_git("log", "--no-renames", "--name-only", "-z", "--format=%x1e%H%x00%P%x00%T%x00%s%x00",
+                     initial + "..HEAD")
+    # 제목과 파일 이름에는 NUL이 없으므로 구분 문자 뒤에 해시와 NUL이 오는 자리만 레코드의 시작이다.
+    # 이름 칸은 파일이 없으면 "\0", 있으면 "\0\n"으로 시작한다. 빈 이름은 없으므로 꾸민 레코드는 이 꼴이 될 수 없다.
+    commit_hash = f"[0-9a-f]{{{len(initial)}}}"
+    lead, *records = re.split(rf"\x1e(?={commit_hash}\0)", output)
+    rows = [record.split("\0", 4) for record in records]
+    if lead or any(len(row) != 5 or not all(re.fullmatch(commit_hash, value) for value in (row[2], *row[1].split()))
+                   or not (row[4] == "\0" or row[4].startswith("\0\n")) for row in rows):
+        raise ValueError(f"{initial}..HEAD 이력을 읽지 못했습니다. 제목이나 파일 이름에 구분 문자 0x1E와 "
+                         "해시 꼴의 글이 이어진 커밋이 있는지 확인하세요.")
+    return [(commit, parents.split(), tree, subject,
+             set(names.removeprefix("\0").removeprefix("\n").split("\0")) - {""})
+            for commit, parents, tree, subject, names in rows]
 
 
 def last_proofs(initial: str) -> dict[str, dict]:
@@ -602,7 +614,7 @@ def checked_change(commit: str, parents: list[str], tree: str, subject: str) -> 
 
 
 def verified_change(commit: str) -> tuple[str, dict]:
-    parents, tree, subject = git("show", "-s", "--format=%P%x00%T%x00%s", commit).split("\0")
+    parents, tree, subject = raw_git("show", "-s", "--format=%P%x00%T%x00%s", commit).rstrip("\n").split("\0")
     task = checked_change(commit, parents.split(), tree, subject)
     return parents.split()[0], task
 
