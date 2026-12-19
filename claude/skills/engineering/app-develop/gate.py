@@ -92,7 +92,6 @@ def section(path: Path, heading: str, keys: tuple[str, ...], *, exclusive: bool 
 
 
 def entries(text: str, heading: str, where: str) -> dict[str, str]:
-    """'## heading' 절의 '- 이름: 값' 줄. 절이 없으면 빈 사전."""
     headers = list(re.finditer(r"^## " + re.escape(heading) + r"[ \t]*$", text, re.M))
     if len(headers) > 1:
         raise ValueError(f"{where}에 '## {heading}' 절을 하나만 두세요.")
@@ -100,30 +99,33 @@ def entries(text: str, heading: str, where: str) -> dict[str, str]:
         return {}
     body = re.split(r"^#+ ", text[headers[0].end():], maxsplit=1, flags=re.M)[0]
     found = {}
-    for name, value in re.findall(r"^- ([^:\n]+):[ \t]*(.*)$", body, re.M):
-        name = name.strip()
-        if name in found or not value.strip():
+    for line in re.findall(r"^- .*$", body, re.M):
+        name, colon, value = (part.strip() for part in line[2:].partition(":"))
+        if not colon or not name:
+            raise ValueError(f"{where}의 '## {heading}'에서 '{line}' 줄을 '- 이름: 값' 꼴로 고치세요.")
+        if name in found or not value:
             raise ValueError(f"{where}의 '## {heading}'에 '{name}' 줄을 하나만 두고 값을 채우세요.")
-        found[name] = value.strip()
+        found[name] = value
     return found
 
 
 def committed_config(rev: str) -> dict[str, dict[str, str]]:
-    """rev(빈 값이면 스테이징)에 있는 PROJECT-CONFIG.md의 핵심 기능과 프로젝트 상황."""
-    shown = subprocess.run(["git", "show", rev + ":PROJECT-CONFIG.md"], capture_output=True, text=True)
-    text = "" if shown.returncode else shown.stdout
+    """rev가 빈 값이면 스테이징한 PROJECT-CONFIG.md를 읽는다."""
+    shown = subprocess.run(["git", "show", rev + ":PROJECT-CONFIG.md"], capture_output=True)
+    text = "" if shown.returncode else shown.stdout.decode(errors="replace")
     where = rev + ":PROJECT-CONFIG.md"
-    return {"core": entries(text, "핵심 기능", where), "situations": entries(text, "계획 때 답할 상황", where)}
+    try:
+        core = entries(text, "핵심 기능", where)
+        return {"core": core, "situations": entries(text, "계획 때 답할 상황", where) if core else {}}
+    except ValueError as error:
+        if not rev:
+            raise
+        raise ValueError(f"{error} 문서 계획을 등록해 PROJECT-CONFIG.md를 고쳐 커밋하세요.") from None
 
 
 def core_features(config: dict) -> list[str]:
     """켠 프로젝트(작업 분리 검사로 설치하고 HEAD에 핵심 기능을 커밋했다)의 핵심 기능 이름. 꺼졌으면 빈 목록."""
     return sorted(committed_config("HEAD")["core"]) if config.get("separate_changes") else []
-
-
-def situation_list(core: list[str]) -> dict[str, str]:
-    """계획이 답할 상황 이름과 질문. 꺼진 프로젝트는 공통 상황만."""
-    return {**SITUATIONS, **(committed_config("HEAD")["situations"] if core else {})}
 
 
 def answers(plan: Path, names, known=()) -> dict[str, str]:
@@ -141,19 +143,18 @@ def answers(plan: Path, names, known=()) -> dict[str, str]:
 
 
 def confirmations(name: str, value: str) -> tuple[list[tuple[str, str]], bool]:
-    """상황 값의 확인 시험(경로, 시험 이름) 목록과 확인 실기기가 있는지. 영향 없음이면 둘 다 없다."""
+    """상황 값의 확인 시험(경로, 시험 이름) 목록과 확인 실기기가 있는지."""
     lead, *rest = CONFIRM.split(value)
     checks = list(zip(rest[::2], (detail.strip() for detail in rest[1::2])))
-    tests = [tuple(part.strip() for part in detail.split("::", 1)) for kind, detail in checks if kind == "시험"]
     impact = not checks and re.fullmatch(r"영향 없음\. \S.*", lead)
-    decided = checks and re.fullmatch(r"정함\. \S.*", lead) and all(detail for _, detail in checks) and all(
-        len(test) == 2 and all(test) for test in tests)
+    decided = checks and re.fullmatch(r"정함\. \S.*", lead) and all(detail for _, detail in checks)
     if not impact and not decided:
         raise ValueError(f"상황 '{name}'의 값은 '영향 없음. 근거'나 '정함. 동작과 출처 확인 시험 경로::시험 이름'으로 "
                          "적으세요. 확인은 ' 확인 실기기 절차'를 포함해 여러 개 이어 쓸 수 있습니다.")
-    for path, _ in tests:
-        if not inside(path):
-            raise ValueError(f"상황 '{name}'의 확인 시험 경로는 저장소 안 상대 경로로 적으세요. {path}")
+    try:
+        tests = [test_reference(detail) for kind, detail in checks if kind == "시험"]
+    except ValueError as error:
+        raise ValueError(f"상황 '{name}'의 확인 시험 {error}") from None
     return tests, any(kind == "실기기" for kind, _ in checks)
 
 
@@ -188,8 +189,8 @@ def mentions(text: str, name: str) -> bool:
 
 
 def has_test(commit: str, path: str, name: str) -> bool:
-    shown = subprocess.run(["git", "cat-file", "blob", f"{commit}:{path}"], capture_output=True, text=True)
-    return not shown.returncode and mentions(shown.stdout, name)
+    shown = subprocess.run(["git", "cat-file", "blob", f"{commit}:{path}"], capture_output=True)
+    return not shown.returncode and mentions(shown.stdout.decode(errors="replace"), name)
 
 
 def check_situation_tests(situations: dict[str, str], commit: str) -> None:
@@ -358,17 +359,18 @@ def check_plan_kind(criteria: str, committed: dict) -> None:
         raise ValueError("이미 커밋한 계획의 작업 기준입니다. 다른 목적은 별도 폴더의 계획으로 분리하세요.")
 
 
-def new_rules(plan: Path, criteria: dict[str, str], previous: dict, config: dict) -> dict:
-    """켠 프로젝트의 새 계획 기록에 더할 키. 앞선 기록에 core가 없는 옛 계획과 꺼진 프로젝트는 빈 사전."""
-    core = core_features(config)
-    if not core or (previous and "core" not in previous):
+def new_rules(plan: Path, kind: str, device: str, previous: dict) -> dict:
+    """작업 분리 저장소의 계획 기록에 더할 키. previous는 같은 계획의 등록 기록이나 마지막 커밋 증명이다."""
+    if kind in ("문서", "도구") or (previous and "core" not in previous):
         return {}
-    kind = criteria["작업 종류"]
-    rules = {"core": [] if kind in ("문서", "도구") else core}
+    config = committed_config("HEAD")
+    if not config["core"]:
+        return {}
+    rules = {"core": sorted(config["core"])}
     if kind in ("기능", "버그"):
-        listing = situation_list(core)
+        listing = {**SITUATIONS, **config["situations"]}
         rules["situations"] = answers(plan, previous.get("situations", listing), listing)
-        check_answers(rules["situations"], criteria["실기기 확인"])
+        check_answers(rules["situations"], device)
     return rules
 
 
@@ -527,14 +529,14 @@ def register(plan: Path, files: list[str]) -> None:
             committed = last_proofs(config["initial"]).get(str(plan), {})
             check_plan_kind(record["criteria"], committed)
             record.update(kind=kind)
-            record.update(new_rules(plan, criteria, previous or committed, config))
+            record.update(new_rules(plan, kind, criteria["실기기 확인"], previous or committed))
         if "kind" in record and whole_project(config):
             record["design"] = design(plan, kind)
         save(state / "tasks" / (key + ".json"), record)
     print(f"작업 기준 등록 완료. {plan} ({len(names)}개 경로)")
     if "core" in record:
         print(f"새 계획 규칙 적용. 상황 점검 {len(record.get('situations', {}))}개, "
-              f"마감 때 판정할 핵심 기능: {', '.join(record['core']) or '없음'}")
+              f"마감 때 판정할 핵심 기능: {', '.join(record['core'])}")
 
 
 def require_task(names: set[str]) -> dict:
@@ -1004,8 +1006,9 @@ def main() -> None:
         finish(plan, head)
         print("완료 기록 확인", head[:12])
     elif args.action == "situations":
-        listing = situation_list(core_features(settings()))
-        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in listing.items()), sep="\n")
+        project = committed_config("HEAD")["situations"] if settings().get("separate_changes") else {}
+        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in {**SITUATIONS, **project}.items()),
+              sep="\n")
     elif args.action == "release":
         settings()
         state = task_state()
