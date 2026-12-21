@@ -178,6 +178,16 @@
             "statusMessage": "이번 편집의 미커밋 변경과 최종 확인 누락 점검"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/korean_reply.py\"",
+            "timeout": 5,
+            "statusMessage": "답이 한국어인지 점검"
+          }
+        ]
       }
     ],
     "PostToolUse": [
