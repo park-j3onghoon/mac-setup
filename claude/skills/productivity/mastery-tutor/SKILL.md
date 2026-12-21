@@ -7,8 +7,6 @@ effort: high
 
 스킬 자체의 수정을 요청받으면 해당 수정을 수행한다. 학습할 때는 `~/.claude/lib/answer-style.md`를 Read하고 저장하는 정리를 포함한 튜터의 글에 적용한다. `~/.claude/skills/mastery-tutor/references/learning-records.md`를 Read하고 기록의 저장, 재사용, 이어 하기를 그 절차로 한다.
 
-Codex 자동 계정 터미널에서는 `$mastery-tutor`로 시작하거나 스킬 목록에서 선택하면 GPT-6.2 Sol과 effort `high`로 학습을 시작한다.
-
 Claude Code에서 `/mastery-tutor`로 시작하면 주제나 목적을 확인하는 첫 질문부터 학습이 끝나거나 사용자가 멈출 때까지 `AskUserQuestion`으로 한 번에 한 질문을 묻고, 받은 답을 같은 턴에서 처리한다. 서술형 문제는 질문창에서 직접 입력하게 하고, 선택지에는 `힌트 보기`, `잠시 쉬기`를 둔다. 질문창을 쓸 수 없으면 채팅으로 묻고, 같은 모델과 effort로 이어 가려면 `/mastery-tutor <답변>`으로 답할 수 있다고 안내한다.
 
 ## 1. 자료와 목적
