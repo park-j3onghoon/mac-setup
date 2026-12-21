@@ -307,7 +307,8 @@ def poll(args, state_dir):
 def retry_request(request, entry):
     failures = entry.get('failuresByAccount', {})
     previous = entry.get('lastReviewer')
-    if not failures and entry['attempts'] and entry['note'].startswith('API 오류:') and entry.get('account'):
+    if (not failures and entry['attempts'] and entry.get('account')
+            and entry['note'].startswith(('API 오류:', '검토 미완료:'))):
         previous = Reviewer(entry['provider'], entry['account']).key
         failures = {previous: entry['attempts']}
     return {**request, 'failuresByAccount': failures, 'previousReviewer': previous}

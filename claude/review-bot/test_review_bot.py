@@ -296,6 +296,26 @@ class ReviewBotTest(unittest.TestCase):
         self.assertEqual(self.entry()['status'], 'posted')
         self.assertEqual(len(self.sent), 1)
 
+    def test_incomplete_review_without_account_counts_uses_remaining_attempt_before_switching(self):
+        self.subscriptions.write_text(json.dumps({'subscribed': ['codex.company', 'claude.company']}))
+        self.codex_usage(55, 100)
+        self.state_dir.mkdir()
+        entry = {'request': REQUESTED_AT, 'requester': 'alice', 'status': 'failed', 'head': HEAD,
+                 'provider': 'codex', 'account': 'company', 'attempts': 2, 'note': '검토 미완료: 실행 이력 확인 필요'}
+        review_bot.save_state(self.state_dir, {'prs': {f'{REPO}#7': entry}})
+        self.run_codex.return_value = review_bot.ReviewRun(0, '', (), error='검토 미완료: 실행 이력 확인 필요')
+        self.run_codex.side_effect = None
+
+        self.run_bot()
+        self.assertEqual(self.entry().get('failuresByAccount'), {'codex.company': 3})
+        self.run_bot()
+        self.run_bot()
+
+        self.run_codex.assert_called_once()
+        self.run_claude.assert_called_once()
+        self.assertEqual((self.entry()['status'], self.entry()['attempts']), ('draft', 4))
+        self.assertFalse(self.sent)
+
     def test_no_fourth_attempt_and_no_starvation_of_another_review(self):
         self.codex_usage(5, 1)
         self.subscriptions.write_text(json.dumps({'subscribed': ['codex.company', 'claude.company']}))
