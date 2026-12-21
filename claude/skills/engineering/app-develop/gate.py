@@ -567,7 +567,14 @@ def quality(report: dict, kind: str) -> None:
         raise ValueError(f"이 작업의 리팩터링 판정은 {' 또는 '.join(allowed)}와 근거를 적으세요.")
 
 
+def merge_head_file() -> Path:
+    return Path(git("rev-parse", "--git-path", "MERGE_HEAD"))
+
+
 def commit(plan: Path, message: Path | None = None) -> None:
+    if merge_head_file().is_file():
+        raise ValueError("머지 중에는 gate.py commit을 쓰지 않습니다. 원격 기본 브랜치를 머지했으면 충돌을 풀고 git add한 뒤 "
+                         "gate.py merge-commit을 실행하세요.")
     task = registered(plan)
     paths = set(task["paths"])
     parent = head()
@@ -592,6 +599,35 @@ def commit(plan: Path, message: Path | None = None) -> None:
             raise ValueError("다른 작업의 스테이징과 같은 파일의 미등록 변경이 함께 있습니다. 검토한 변경을 분리하세요.")
         args += ["--only", "--", *sorted(paths)]
     subprocess.run(args, check=True)
+
+
+def commit_default_branch_merge() -> None:
+    merging = merge_head_file()
+    if not merging.is_file():
+        raise ValueError("진행 중인 머지가 없습니다. gate.py merge-commit은 원격 기본 브랜치를 git merge로 받다 충돌을 푼 뒤에만 "
+                         "씁니다. 다른 변경은 gate.py start, inspect, commit으로 커밋하세요.")
+    found = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], capture_output=True, text=True)
+    if found.returncode:
+        raise ValueError("origin/HEAD가 없어 원격 기본 브랜치를 알 수 없습니다. git remote set-head origin --auto로 기록한 뒤 "
+                         "다시 실행하세요.")
+    default = found.stdout.strip()
+    name = default.removeprefix("refs/remotes/")
+    parent = head()
+    merged = set()
+    for incoming in merging.read_text().split():
+        if subprocess.run(["git", "merge-base", "--is-ancestor", incoming, default]).returncode:
+            raise ValueError(f"머지하는 커밋 {incoming[:12]}이 {name}에 없습니다. gate.py merge-commit은 원격 기본 브랜치의 "
+                             f"커밋을 머지할 때만 씁니다. git fetch origin 뒤 {name}을 머지했는지 확인하세요. 다른 브랜치의 "
+                             "머지는 git merge --abort로 취소하고 사용자에게 확인받으세요.")
+        merged |= changed_files(git("merge-base", parent, incoming), incoming)
+    unresolved = set(git("diff", "--name-only", "--diff-filter=U", "-z").split("\0")) - {""}
+    if unresolved:
+        raise ValueError(f"충돌을 풀지 않은 파일이 있습니다. {', '.join(sorted(unresolved))}. 풀고 git add한 뒤 다시 실행하세요.")
+    extra = changed_files(parent, git("write-tree")) - merged
+    if extra:
+        raise ValueError(f"{name}이 바꾸지 않은 파일이 스테이징돼 있습니다. {', '.join(sorted(extra))}. "
+                         "git restore --staged -- <경로>로 빼고 머지 커밋 뒤 gate.py start, inspect, commit으로 따로 커밋하세요.")
+    subprocess.run(["git", "commit", "--no-edit"], check=True)
 
 
 def register(plan: Path, files: list[str]) -> None:
@@ -1322,7 +1358,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("install").add_argument("--separate-changes", action="store_true")
-    for name in ("assistant", "status", "situations"):
+    for name in ("assistant", "status", "situations", "merge-commit"):
         actions.add_parser(name)
     verify = actions.add_parser("check-message")
     verify.add_argument("plan", type=Path)
@@ -1342,6 +1378,8 @@ def main() -> None:
         install(args.separate_changes)
     elif args.action in ("commit", "check-message"):
         commit(args.plan.resolve(strict=True), getattr(args, "message", None))
+    elif args.action == "merge-commit":
+        commit_default_branch_merge()
     elif args.action == "inspect":
         inspect(args.plan.resolve(strict=True))
     elif args.action == "start":

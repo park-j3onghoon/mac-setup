@@ -117,9 +117,22 @@ class ChangePurposeTests(unittest.TestCase):
             'git show --format=%s HEAD',
             'git status && python3 -I -B ~/.claude/skills/app-develop/gate.py commit /tmp/plan.md',
             'echo "git commit -m example"',
+            'python3 -I -B ~/.claude/skills/app-develop/gate.py merge-commit',
+            'git merge origin/main',
+            'git merge --abort',
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(decision(command))
+
+    def test_agent_finishes_a_merge_only_through_the_gate(self):
+        for command in [
+            'git merge --continue',
+            'GIT_EDITOR=true git merge --continue',
+            'git -C /tmp/repo merge --continue',
+            'bash -c "git merge --continue"',
+        ]:
+            with self.subTest(command=command):
+                self.assertIn("gate.py merge-commit", decision(command) or "")
 
 
 class ForcePushTests(unittest.TestCase):

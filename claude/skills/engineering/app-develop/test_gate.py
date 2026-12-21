@@ -660,6 +660,102 @@ with Path({str(tracker)!r}).open("a") as log:
         self.cli("start", self.plan, "order.py", ok=False)
         self.assertTrue(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.source)}))
 
+    def diverged_repo(self):
+        """원격 기본 브랜치 main과 작업 브랜치 topic이 order.py를 서로 다르게 바꾼 일반 저장소. 작업 브랜치에 선다."""
+        self.plain_repo()
+        self.source.write_text("base")
+        self.git("add", "order.py")
+        self.git("commit", "-qm", "base")
+        self.git("init", "--bare", "-q", str(self.root / "plain-remote"))
+        self.git("remote", "add", "origin", str(self.root / "plain-remote"))
+        self.git("switch", "-qc", "main")
+        self.source.write_text("main")
+        self.git("commit", "-qam", "main")
+        self.git("push", "-q", "origin", "main")
+        self.git("remote", "set-head", "origin", "main")
+        self.git("switch", "-q", "topic")
+        self.source.write_text("topic")
+        self.git("commit", "-qam", "topic")
+        return self.git("rev-parse", "HEAD")
+
+    def other_branch(self):
+        """원격 기본 브랜치에 없는 커밋으로 order.py를 바꾼 브랜치 other를 만들고 작업 브랜치로 돌아온다."""
+        self.git("switch", "-qc", "other", "HEAD~1")
+        self.source.write_text("other")
+        self.git("commit", "-qam", "other")
+        self.git("switch", "-q", "topic")
+
+    def resolve_merge(self, branch):
+        self.git("merge", branch, ok=False)
+        self.source.write_text("resolved")
+        self.git("add", "order.py")
+
+    def test_merge_commit_finishes_a_resolved_merge_of_the_remote_default_branch(self):
+        topic = self.diverged_repo()
+        self.resolve_merge("origin/main")
+
+        self.cli("merge-commit")
+
+        self.assertEqual(self.git("rev-list", "--parents", "-1", "HEAD").split()[1:],
+                         [topic, self.git("rev-parse", "origin/main")])
+        self.assertEqual(self.git("show", "HEAD:order.py"), "resolved")
+
+    def test_merge_commit_rejects_a_merge_of_a_branch_outside_the_remote_default_branch(self):
+        topic = self.diverged_repo()
+        self.other_branch()
+        self.resolve_merge("other")
+
+        result = self.cli("merge-commit", ok=False)
+
+        self.assertIn("origin/main", result)
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
+    def test_merge_commit_rejects_unresolved_conflicts(self):
+        topic = self.diverged_repo()
+        self.git("merge", "origin/main", ok=False)
+
+        result = self.cli("merge-commit", ok=False)
+
+        self.assertIn("order.py", result)
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
+    def test_merge_commit_needs_a_merge_in_progress(self):
+        topic = self.diverged_repo()
+        (self.repo / "other.py").write_text("other task")
+        self.git("add", "other.py")
+
+        self.assertIn("진행 중인 머지", self.cli("merge-commit", ok=False))
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
+    def test_merge_commit_rejects_staged_files_the_merged_branch_did_not_change(self):
+        topic = self.diverged_repo()
+        self.resolve_merge("origin/main")
+        (self.repo / "other.py").write_text("other task")
+        self.git("add", "other.py")
+
+        result = self.cli("merge-commit", ok=False)
+
+        self.assertIn("other.py", result)
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
+    def test_merge_commit_needs_the_recorded_remote_default_branch(self):
+        topic = self.diverged_repo()
+        self.git("remote", "set-head", "origin", "--delete")
+        self.resolve_merge("origin/main")
+
+        self.assertIn("set-head", self.cli("merge-commit", ok=False))
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
+    def test_reviewed_commit_does_not_finish_a_merge(self):
+        topic = self.diverged_repo()
+        self.other_branch()
+        self.cli("start", self.plan, "order.py")
+        self.resolve_merge("other")
+        self.inspect()
+
+        self.assertIn("merge-commit", self.cli("commit", self.plan, ok=False))
+        self.assertEqual(self.git("rev-parse", "HEAD"), topic)
+
     def test_uninstalled_personal_project_requires_project_wide_evidence(self):
         self.plain_repo()
         (self.repo / "PROJECT-CONFIG.md").write_text("# 개인 프로젝트\n")

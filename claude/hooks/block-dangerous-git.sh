@@ -28,8 +28,11 @@ GIT='git'"$OPT"'*[[:space:]]+'
 if [[ "$CMD" == *commit* ]]; then
   START="(^|[[:space:];|&(]|-[lc]*c[[:space:]]+[\"'])"
   if grep -qE "$START"'([^[:space:];|&]*/)?'"$GIT"'commit([[:space:];|&)]|$)' <<<"$CMD"; then
-    deny "한 목적의 변경만 커밋하세요. ~/.claude/lib/pr-rules.md의 작업 분리 절을 따라 gate.py start와 inspect로 확인한 뒤 python3 -I -B ~/.claude/skills/app-develop/gate.py commit <계획 경로>를 실행하세요."
+    deny "한 목적의 변경만 커밋하세요. ~/.claude/lib/pr-rules.md의 작업 분리 절을 따라 gate.py start와 inspect로 확인한 뒤 python3 -I -B ~/.claude/skills/app-develop/gate.py commit <계획 경로>를 실행하세요. 원격 기본 브랜치를 머지하다 푼 충돌은 git add 뒤 python3 -I -B ~/.claude/skills/app-develop/gate.py merge-commit으로 마치세요."
   fi
+fi
+if grep -qE "$GIT"'merge([[:space:]]+[^|;&]*)?[[:space:]]--continue([[:space:];|&\"'\'')]|$)' <<<"$CMD"; then
+  deny "머지 커밋은 원격 기본 브랜치를 머지할 때만 만듭니다. 충돌을 풀고 git add한 뒤 python3 -I -B ~/.claude/skills/app-develop/gate.py merge-commit을 실행하세요. 다른 브랜치의 머지는 사용자에게 확인받아 사용자가 '! <명령>' 으로 마칩니다."
 fi
 
 # push 전 검사 훅을 끄는 설정 키. -c 값은 따옴표 안에 공백이 있어도 한 덩어리로 본다.
