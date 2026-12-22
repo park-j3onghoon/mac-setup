@@ -1051,11 +1051,11 @@ def review_prompt(url, head, since, run_dir, codex):
 
 def clone_path(repo):
     owner, name = repo.split('/')
-    return HOME / owner.lower() / name  # ai-review lib/review/prepare.md의 메인 클론 위치
+    return HOME / owner.lower() / name  # lib/review/sources.md Git 최신화 절의 클론 위치
 
 
 def review_worktree(repo, number):
-    return clone_path(repo) / '.claude/worktrees' / f'review-{number}'  # 같은 문서 3절의 리뷰 worktree
+    return clone_path(repo) / '.claude/worktrees' / f'review-{number}'  # lib/review/prepare.md의 리뷰 worktree
 
 
 def sandbox_settings(repo, number, run_dir, codex, servers=None):
