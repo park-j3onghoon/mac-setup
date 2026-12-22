@@ -6,34 +6,15 @@
 - Slack, Confluence, Linear: PR 제목, 본문, 브랜치, 커밋에 있는 카드 ID와 링크는 항상 원문을 읽는다. 설계 배경, 결정 이력, 정책이 판단에 필요하면 검색해 읽는다. Slack 스레드는 답글과 첨부까지 읽는다.
 - Git 코드: 리뷰 대상 레포와 다른 레포(호출부, proto, 의존 패키지, 배포 설정)를 아래 절로 최신화해 읽는다.
 
-`review_sources` 도구가 연결된 실행(리뷰 봇)은 정산 지식과 Git을 그 도구로 읽는다. 도구가 아래 절의 최신화를 맡는다. 브랜치를 정하지 않으면 기본값을, 정했으면 `branch`를, 의존 패키지 버전은 패키지가 정한 정확한 `tag`를 준다.
+정산 지식과 Git은 `review_sources` 도구(`list_sources`, `find_files`, `read_file`)로 읽는다. 도구가 클론, 최신화와 브랜치별 읽기를 맡는다. 브랜치를 정하지 않으면 기본값을, 정했으면 `branch`를, 의존 패키지 버전은 패키지가 정한 정확한 `tag`를 준다. 직접 리뷰에서 본문을 글자로 찾을 때는 도구가 답한 `revision`의 커밋으로 `git -C {클론} grep {패턴} {커밋}`을 쓴다. 도구가 없거나 레포를 거절하면(개인 레포) 아래 절로 읽는다.
 
 ## Git 최신화
 
 클론은 `~/{owner 소문자}/{repo}`다. 없으면 `gh repo clone {owner}/{repo} {클론}`으로 받는다. 리뷰할 PR 자체는 `~/.claude/lib/review/prepare.md`로 준비한다.
 
-브랜치를 정하지 않았으면 로컬 기본 브랜치(main, master)를 원격과 맞추고 읽는다.
-
-```bash
-git -C {클론} fetch origin --prune --quiet
-git -C {클론} symbolic-ref --short refs/remotes/origin/HEAD   # origin/{기본}
-git -C {클론} worktree list --porcelain                        # {기본}을 체크아웃한 worktree 찾기
-```
-
-- `{기본}`을 체크아웃한 worktree가 없으면 `git -C {클론} fetch origin {기본}:{기본}`으로 옮긴다.
-- 체크아웃한 worktree가 있고 `git -C {그 worktree} status --porcelain --untracked-files=no`가 비었으면 `git -C {그 worktree} merge --ff-only origin/{기본}`으로 옮긴다.
-- 로컬 커밋이나 미커밋 변경이 있어 fast-forward할 수 없으면 로컬은 그대로 두고 `origin/{기본}`을 읽는다. 리뷰에 그 사실을 적는다.
-
-읽을 때는 커밋을 지정한다(`git -C {클론} show {커밋}:{경로}`, `git -C {클론} grep {패턴} {커밋}`).
-
-브랜치나 태그를 정했으면 받아 온 커밋으로 worktree를 만들어 읽고, 다 읽으면 `git -C {클론} worktree remove {worktree}`로 지운다.
-
-```bash
-git -C {클론} fetch origin {브랜치}          # 태그는 fetch origin tag {태그}
-git -C {클론} worktree add --detach {클론}/.claude/worktrees/ref-{브랜치나 태그의 /를 -로} origin/{브랜치}
-```
-
-그 worktree가 이미 있으면 `git -C {worktree} checkout --detach origin/{브랜치}`로 받아 온 커밋에 맞춘다.
+1. `git -C {클론} fetch origin --prune --quiet`로 받는다. 태그는 `git -C {클론} fetch origin tag {태그}`로 받는다.
+2. 로컬 기본 브랜치(main, master)를 `origin/{기본}`으로 fast-forward한다. 로컬 커밋이나 미커밋 변경이 있으면 로컬은 그대로 두고 리뷰에 그 사실을 적는다.
+3. 받아 온 커밋(`origin/{기본}`, 정한 브랜치나 태그)을 지정해 읽는다: `git -C {클론} show {커밋}:{경로}`, `git -C {클론} grep {패턴} {커밋}`.
 
 ## 못 읽은 근거와 공개
 
