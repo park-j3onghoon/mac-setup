@@ -1397,7 +1397,7 @@ def main() -> None:
     elif args.action == "situations":
         config = project_config(settings())
         print("## 상황 점검\n", *(f"- {name}: <{question}>"
-                                for name, question in {**SITUATIONS, **config["situations"]}.items()), sep="\n")
+                                for name, question in {**SITUATIONS, **config["situations"]}.items()), sep="\n", flush=True)
         # 표준 출력은 계획에 그대로 붙여 넣으므로 핵심 기능은 표준 오류로 알린다.
         print("마감 때 판정할 핵심 기능:", ", ".join(config["core"]) or "없음", file=sys.stderr)
     elif args.action == "release":

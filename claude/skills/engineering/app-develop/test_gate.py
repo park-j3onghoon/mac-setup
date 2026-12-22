@@ -1193,6 +1193,17 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertIn("- 환경 차이: <큰 글자 설정에서 보이는 모습>", lines)
         self.assertEqual(lines[-1], "마감 때 판정할 핵심 기능: 주문 표시")
 
+    def test_situations_command_keeps_the_core_names_out_of_the_list_to_paste(self):
+        self.enable(CONFIG)
+        core = "마감 때 판정할 핵심 기능: 주문 표시\n"
+        command = [sys.executable, "-I", "-B", str(GATE), "situations"]
+        apart = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True, check=True)
+        self.assertNotIn("핵심 기능", apart.stdout)
+        self.assertEqual(apart.stderr, core)
+        together = subprocess.run(command, cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, check=True)
+        self.assertEqual(together.stdout, apart.stdout + core)
+
     def test_disabled_repositories_register_without_situations(self):
         def registers_as_before(name, path):
             plan = self.root / name / "plan.md"
