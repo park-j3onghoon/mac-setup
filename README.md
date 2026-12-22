@@ -67,7 +67,6 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
 | [`/card-priority`](claude/skills/engineering/card-priority/SKILL.md) | 개인 프로젝트 Trello 할 일 리스트에 카드를 만들거나 할 일로 되돌렸을 때 그 카드를 우선순위 자리에 끼워 넣고, 요청하면 리스트 전체를 다시 줄 세운다. 카드 글 작성과 진행 기록에는 쓰지 않는다. |
 | [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
-| [`/statechart`](claude/skills/engineering/statechart/SKILL.md) | 기능 명세나 구현에서 사용자 관점의 상태도를 만들고 지켜야 할 조건을 검사한다. 요청이나 함수의 호출 순서만 설명할 때는 쓰지 않는다. |
 | [`/test-app-deploy`](claude/skills/engineering/test-app-deploy/SKILL.md) | 개인 프로젝트의 테스트 앱 배포를 요청하면 버전과 서명을 확인해 지정한 테스트 트랙에 게시하고 Trello에 기록한다. 이미 게시한 버전의 동작 확인 요청은 재배포 없이 결과만 갱신한다. 배포 여부 조회와 회사 서비스 배포에는 쓰지 않는다. |
 
 기본 흐름은 `/implement`(테스트·구현 커밋) → `/implement-review`(테스트·별도 수정 커밋) → `/push-commit` → `/pr-create`(Draft 생성, AI 리뷰 요청과 지적 대응)다.
@@ -78,7 +77,6 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 
 | 스킬 | 하는 일 |
 |---|---|
-| [`/compare-options`](claude/skills/productivity/compare-options/SKILL.md) | 사용자가 직접 호출하면 현재 상황과 문제의 원인을 짚고 해결 대안을 최대 5개까지 각각의 장단점과 함께 비교한다. |
 | [`/explain-issue`](claude/skills/productivity/explain-issue/SKILL.md) | 문제의 경위를 설명할 때 현재 상황, 처음 문제가 생긴 이유, 실제로 취한 조치, 조치 뒤에 생기거나 남은 문제를 정리한다. |
 | [`/explain-html`](claude/skills/productivity/explain-html/SKILL.md) | 개념·설계·코드 흐름을 그림이 든 HTML 해설서로 설명해 달라고 할 때, 주제를 조사해 인라인 SVG 도식이 들어간 단일 파일 HTML 해설서를 만들고 ~/plans에 저장한 뒤 브라우저로 연다. 채팅 답으로 충분한 설명에는 쓰지 않는다. |
 | [`/mastery-tutor`](claude/skills/productivity/mastery-tutor/SKILL.md) | 슬랙 스레드나 개념을 배울 목적에 맞춰 나머지를 여는 핵심을 최대 3개로 좁히고, 아직 확인되지 않은 실제 판단만 한 번에 하나씩 묻는다. 틀린 답은 그 답을 만든 가정을 짚어 다시 생각하게 하고, 문제를 마칠 때마다 전문가의 판단 과정을 보인 모범 풀이와 진척을 보인다. 학습 정리·오답·진행 상황을 Codex와 Claude 공용 로컬 기록에 저장해 이전 학습을 재사용하고 중단 뒤 이어서 할 수 있다. "완전히 이해할 때까지 질문해", "퀴즈로 공부하자", "전에 하던 학습 이어서"에 쓴다. 단순 요약이나 일회성 개념 설명에는 쓰지 않는다. |

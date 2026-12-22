@@ -29,11 +29,7 @@ while IFS= read -r f; do
   head=$(awk 'NR>1 && /^---/{exit} NR>1{print}' "$f")
   grep -q '^name:' <<<"$head"        || { note "name 없음: $f"; fail=1; }
   grep -q '^description:' <<<"$head" || { note "description 없음: $f"; fail=1; }
-  if [[ "$f" == */productivity/compare-options/SKILL.md ]]; then
-    grep -qx 'disable-model-invocation: true' <<<"$head" || { note "수동 호출 설정 누락: $f"; fail=1; }
-  elif grep -q '^disable-model-invocation:' <<<"$head"; then
-    note "자동 선택 스킬에 disable-model-invocation 설정: $f"; fail=1
-  fi
+  grep -q '^disable-model-invocation:' <<<"$head" && { note "자동 선택 스킬에 disable-model-invocation 설정: $f"; fail=1; }
   if grep -q '^user-invocable:' <<<"$head" && ! grep -qE '^user-invocable: (true|false)$' <<<"$head"; then
     note "user-invocable 은 true/false: $f"; fail=1
   fi
