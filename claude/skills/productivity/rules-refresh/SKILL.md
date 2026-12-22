@@ -16,7 +16,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
   - instructions `~/git/mac-setup/private/claude/instructions/`
   - 스킬 `~/git/mac-setup/claude/skills/`, `~/git/mac-setup/private/claude/skills/`(각 스킬의 agents/openai.yaml 포함)
   - 검사 스크립트 `~/git/mac-setup/scripts/`
-- 고치지 않고 제안만 하는 것: 이 스킬 디렉터리, 기준 두 파일, settings.json, 훅(`claude/hooks/`, `private/claude/hooks/`, `codex/hooks/`, `codex/hooks.json`, `codex/config.toml`), 승인·권한·보안 규칙(승인을 받게 하거나 면제하는 문장, 권한·접근을 정하는 문장, `private/claude/lib/security/`, `claude/lib/review/security-gate.md`, `claude/lib/owasp.md`, cso·sec-review 스킬).
+- 고치지 않고 제안만 하는 것: 이 스킬 디렉터리, 기준 두 파일, settings.json, 훅(`claude/hooks/`, `private/claude/hooks/`, `codex/hooks/`, `codex/hooks.json`, `codex/config.toml`), 승인·권한·보안 규칙(승인을 받게 하거나 면제하는 문장, 권한·접근을 정하는 문장, `private/claude/lib/security/`, `claude/lib/review/security-gate.md`, `claude/lib/owasp.md`, cso 스킬).
 - 업무 레포의 CLAUDE.md·AGENTS.md·스킬은 보지 않는다. 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 `.env`는 읽지 않는다.
 
 ## 1. 준비
