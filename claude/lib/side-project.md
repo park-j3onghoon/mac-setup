@@ -42,7 +42,7 @@
 1. 쓰기 전에 설정 파일의 보드를 `trelloReadBoard`로 읽는다. Trello 도구가 없거나 보드를 읽지 못하면 올릴 글 전부를 산출물 폴더의 `trello-pending.md`에 보드, 리스트, 카드 이름, 위치, 본문과 남긴 이유로 적고 알린다. 기록이 아닌 단계는 이어간다. 다음에 보드를 읽으면 연결 실패로 남은 항목부터 올리고 올린 항목에 카드 URL을 적는다. 다른 이유로 남은 항목은 사용자가 정할 때까지 둔다.
 2. 카드 글은 `~/.claude/lib/document-tone.md`를 Read하고 따른다. 시각은 사용자 시간대로 바꿔 `2026-12-08 14:03 KST`처럼 시간대 이름을 붙인다. 카드 글, 계획 파일과 보고에 적는 지금 시각은 쓰기 직전에 `date`로 읽는다.
 3. 카드에는 작업 내용만 쓴다. 개인 화면 캡처, 기기 일련번호, 네트워크 이름, 사용자가 입력한 개인 목록, 설치된 다른 앱 목록, 회사 이름은 빼고 올린다. 사용자가 버그나 요청을 알리며 보낸 화면 캡처는 그 카드에 첨부한다.
-4. Trello 도구에 없는 일(파일 첨부)은 REST API로 한다. key와 token은 키체인 `trello-api-key`, `trello-api-token`에 있다. `security find-generic-password -s <이름> -w`로 꺼내 `Authorization: OAuth oauth_consumer_key="<key>", oauth_token="<token>"` 헤더를 `curl -K -`의 표준 입력으로 넘기고, 두 값은 출력하지 않는다. 첨부는 `POST https://api.trello.com/1/cards/{카드 shortLink}/attachments`에 `-F file=@<경로>`로 올린 뒤 `trelloReadCard`의 `list_attachments`로 확인한다.
+4. 파일 첨부는 `python3 ~/.claude/lib/trello/attach.py <카드 주소> <파일 경로>`로 한다.
 
 ## 정책을 말할 때
 
