@@ -50,7 +50,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/ai-review`](claude/skills/engineering/ai-review/SKILL.md) | 다른 사람의 PR에 리뷰를 달아 달라고 할 때, PR을 위험도에 맞춘 리뷰어로 리뷰하고 코드는 고치지 않은 채 결과를 GitHub 리뷰 한 건으로 단다. 승인할 때는 함께 올릴 코멘트를 고르고, CRITICAL이 있으면 CRITICAL 코멘트만 달아 수정을 요청한다. 올리기 전에 초안을 승인받는다. 내 PR을 고치는 리뷰와 GitHub에 올리지 않는 읽기 전용 리뷰에는 쓰지 않는다. |
 | [`/app-develop`](claude/skills/engineering/app-develop/SKILL.md) | 사용자가 개인 사이드 프로젝트의 기능 구현, 버그 수정, 리팩터링, 성능 개선을 맡기거나 이어 달라고 할 때 결정, 계획, 구현, 이전 버전과의 비교, 구현 리뷰, 최종 비교를 거쳐 개인 저장소 push까지 진행하고 Trello에 작업과 정책을 기록한다. 진행 중인 작업은 앞 단계의 결과를 확인해 처음 빠진 단계부터 이어간다. 테스트 앱 배포와 회사 저장소 작업에는 쓰지 않는다. |
 | [`/bug-verify`](claude/skills/engineering/bug-verify/SKILL.md) | 개인 프로젝트의 버그 수정을 확인할 때 수정 전 커밋에서 같은 조건으로 버그를 재현하고 수정 커밋에서 같은 절차로 고쳐졌는지 확인한 뒤 두 버전, 절차, 결과와 판정을 Trello 작업 카드에 기록한다. 원인을 찾는 조사에는 쓰지 않는다. |
-| [`/cso`](claude/skills/engineering/cso/SKILL.md) | 레포 전체 보안 감사를 해 달라고 할 때, Read-only로 시크릿·공급망·CI/CD·OWASP·STRIDE를 훑어 exploitable한 발견만 보고서로 낸다. 브랜치 변경분만 보는 보안 점검에는 쓰지 않는다. |
+| [`/cso`](claude/skills/engineering/cso/SKILL.md) | 레포 전체 보안 감사를 해 달라고 할 때, Read-only로 시크릿·공급망·CI/CD·OWASP·STRIDE를 훑어 exploitable한 발견과 없앨 수 있는 의존성·외부 서비스를 보고서로 낸다. 브랜치 변경분만 보는 보안 점검에는 쓰지 않는다. |
 | [`/diagnose`](claude/skills/engineering/diagnose/SKILL.md) | 이상 현상·오류·불일치에 대해 "분석해줘", "확인해줘"처럼 문제 여부와 대응 판단을 요청받았을 때, 근거를 조사해 상황·원인·문제 판단·영향·복구·근본 해결·검증을 정리한다. 단순 현황 조회, 일반 데이터 분석, 수정 실행만 요청한 경우에는 쓰지 않는다. |
 | [`/front`](claude/skills/engineering/front/SKILL.md) | 개발 작업을 결정부터 PR의 AI 리뷰 대응, 운영 배포와 모니터링까지 맡기거나 그 과정을 이어 달라고 할 때 쓴다. 진행 중인 작업은 앞 단계의 결과를 확인해 처음 빠진 단계부터 이어간다. |
 | [`/grill`](claude/skills/engineering/grill/SKILL.md) | 계획·초안·주제의 결정을 확인해 달라고 할 때 결정을 끝까지 캐묻는다. 사실은 내가 찾고, 갈림길은 한 턴에 하나씩 묻고, 합의된 결정을 decisions.md로 남긴다. 답이 하나로 정해지는 사실 질문에는 쓰지 않는다. |
