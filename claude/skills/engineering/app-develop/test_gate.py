@@ -1939,15 +1939,19 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertNotIn("홈 복귀", reason.split("빠진 이름:")[1])
         self.plan.write_text(text)
 
-    def test_a_broken_record_hides_only_its_own_plan_from_the_question_check(self):
+    def test_a_broken_record_or_marker_hides_only_its_own_plan_or_repo_from_the_question_check(self):
         self.implementing()
         other = self.kind_plan("기능", "other")
         self.cli("start", other, "other")
         self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / "other")}), {})
+        neighbor = self.root / "neighbor/.git/app-develop/working" / self.working_file().name
+        neighbor.parent.mkdir(parents=True)
+        neighbor.write_text("{")
         records = self.repo / ".git/app-develop/tasks"
         record = next(path for path in records.glob("*.json") if json.loads(path.read_text())["plan"] == str(self.plan))
-        for broken in ("{", "[]", "null", "", None):
-            with self.subTest(broken=broken):
+        self.assertIn(str(self.plan), self.ask("홈 복귀")["hookSpecificOutput"]["permissionDecisionReason"])
+        for broken in ("{", "[]", "null", "", "[" * 100000 + "]" * 100000, None):
+            with self.subTest(broken=broken and broken[:9]):
                 record.unlink() if broken is None else record.write_text(broken)
                 asked = self.ask("홈 복귀")["hookSpecificOutput"]["permissionDecisionReason"]
                 stopped = self.event("Stop", last_assistant_message="결정 질문(홈 복귀): 어떻게 할까요?")["reason"]
@@ -2877,7 +2881,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.append(self.plan, f"\n{heading}\n- 커밋 제목: {tab}\n- 합의한 변경: 주문을 다시 바꿨다.\n")
         self.assertIn("제어 문자", self.git("commit", "-qm", tab, ok=False))
 
-    def test_control_characters_in_names_are_refused_only_for_new_paths_of_an_installed_repo(self):
+    def test_an_installed_repo_refuses_control_characters_in_new_names_and_tracked_names_that_break_the_history(self):
         self.plain_repo()
         tracked = "dir/\x08name.yaml"
         (self.repo / "dir").mkdir()
@@ -2888,15 +2892,16 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / tracked)}), {})
         self.make_repo("installed", "installed-remote")
         crafted = "x\x1e" + "a" * 40
-        self.raw_commit(b"tracked", b"a\tb", b"e\tf/inside", crafted.encode())
+        self.raw_commit(b"tracked", b"a\tb", b"g\x1eh", b"e\tf/inside", crafted.encode())
         # make_repo가 이미 설치했으므로 설정을 지우고 다시 설치해 위 커밋을 설치 전 이력으로 둔다.
         (self.repo / ".git/app-develop/project.json").unlink()
         self.separate()
-        self.cli("start", self.plan, "a\tb")
+        self.cli("start", self.plan, "a\tb", "g\x1eh")
         self.cli("release", self.plan)
-        for name in ("c\td", "c\x1ed", "e\tf", crafted):
+        for name in ("c\td", "c\x1ed", "e\tf"):
             with self.subTest(name=name):
-                self.assertIn("제어 문자", self.cli("start", self.plan, name, ok=False))
+                self.assertIn("제어 문자가 있습니다", self.cli("start", self.plan, name, ok=False))
+        self.assertIn("0x1E와 해시 꼴", self.cli("start", self.plan, crafted, ok=False))
 
     def test_config_sections_read_names_and_list_marks_like_markdown(self):
         entries = load_gate().entries

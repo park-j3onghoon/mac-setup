@@ -48,6 +48,8 @@ WRONG_MARK = re.compile(r"^(?: [-*+]| ?[*+]| ?\d{1,3}[.)])[^\S\n]+[^:：\s][^:�
 BOUNDARY = re.compile(r"^(?:[ \t]*(?:`{3,}[^`\n]*|~{3,}.*)|.*<!--.*| {0,3}<[A-Za-z/!?].*)$", re.M)
 # CommonMark 자동 링크. 자리가 아니라 꺾쇠를 뺀 글로 본다.
 AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^\s<>]*)>")
+# JSON 파일을 읽다 나는 오류. 깊게 중첩된 글은 RecursionError를 낸다.
+UNREADABLE = (OSError, ValueError, RecursionError)
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 WIDE_COLON = " 쌍점은 전각 '：' 대신 반각 ':'을 쓰세요."
 NOTE = " 이름과 값이 아닌 메모는 들여 쓰거나 '- ' 없이 적으세요."
@@ -649,11 +651,11 @@ def register(plan: Path, files: list[str]) -> None:
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or path.is_dir() or path.parts[0] == ".git" or not path.resolve().is_relative_to(Path.cwd()):
             raise ValueError("저장소 안의 개별 파일 경로가 필요합니다. " + name)
-        # 이력 읽기(history)를 지키는 검사라 설치한 저장소만 막는다. 레코드 구분 문자가 든 이름은 추적 중이어도 막는다.
+        # 이력 읽기(history)를 지키는 검사라 설치한 저장소만 막는다. 레코드의 시작으로 읽히는 이름은 추적 중이어도 막는다.
         # 설치 뒤 처음 바꾸는 커밋이 그 이름을 이력 읽기 범위에 넣는다.
-        if config and "\x1e" in name:
-            raise ValueError("파일 이름에 제어 문자 0x1E가 있습니다. 새 파일이면 이름을 바꾸세요. 이미 추적 중인 파일은 "
-                             f"바꾸거나 지운 커밋이 이 저장소의 이력 읽기를 막을 수 있어 등록하지 않습니다. {name!r}")
+        if config and re.search(rf"\x1e[0-9a-f]{{{len(config['initial'])}}}$", name):
+            raise ValueError("파일 이름이 제어 문자 0x1E와 해시 꼴의 글로 끝납니다. 새 파일이면 이름을 바꾸세요. 이미 추적 중인 "
+                             f"파일은 바꾸거나 지운 커밋이 이 저장소의 이력 읽기를 막아 등록하지 않습니다. {name!r}")
         if config and CONTROL.search(name) and not tracked_file(path):
             raise ValueError(f"파일 이름에 제어 문자가 있습니다. 이름을 바꾸세요. {name!r}")
         names.add(str(path))
@@ -1094,7 +1096,7 @@ def working_plans(cwd: Path, session: str) -> list[tuple[Path, Path]]:
             continue
         try:
             names = json.loads(marker.read_text())
-        except (OSError, ValueError):
+        except UNREADABLE:
             continue
         found += [(root, Path(name)) for name in (names if isinstance(names, list) else []) if in_progress(root, name)]
     return found
@@ -1106,7 +1108,7 @@ def in_progress(root: Path, name) -> bool:
         plan = Path(name)
         task = json.loads((root / STATE / "tasks" / (digest(name) + ".json")).read_text())
         return plan.is_file() and bool(task.get("core")) and not closed(plan)
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (*UNREADABLE, TypeError, AttributeError):
         return False
 
 
