@@ -12,7 +12,7 @@ red-team 관점으로 파고들고 blue-team 관점으로 보고한다. 코드�
 0. 위협 모델: 대상 레포의 README와 주요 설정을 읽고 컴포넌트 연결, 신뢰 경계, 사용자 입력의 진입점·유출점을 적는다. → 완료: 세 항목이 각각 채워짐.
 1. 공격 표면 매핑: `~/.claude/skills/cso/scan-commands.md`를 Read하고, 엔드포인트·인증 경계·외부 통합·웹훅 핸들러를 열거해 `ATTACK SURFACE MAP`을 채운다. → 완료: 찾은 라우트가 `ATTACK SURFACE MAP`의 칸 중 하나에 전부 배정됨.
 2. 시크릿 발굴: `~/.claude/skills/cso/scan-commands.md`의 `시크릿 발굴 git 3종` 명령으로 이력과 추적 파일을 훑고, `.env`가 `.gitignore`에 있는지와 CI 설정에 인라인 시크릿이 있는지 본다. → 완료: 이력·추적 파일·CI 설정 3경로가 전부 스캔됨.
-3. 의존성 공급망: 패키지 매니저의 audit을 돌리고, 락파일이 있고 git에 추적되는지 본다. → 완료: audit 출력과 락파일 상태가 확인됨.
+3. 의존성 공급망: 패키지 매니저의 audit을 돌리고, 락파일이 있고 git에 추적되는지 본다. 선언한 의존성과 연결한 외부 서비스를 실제 사용처에 대조해 쓰지 않거나 역할이 겹치는 것과 그것이 가진 키와 권한을 적는다. → 완료: audit 출력과 락파일 상태가 확인됐고, 의존성과 외부 서비스마다 사용처가 있거나 줄일 후보에 있음.
 4. CI/CD 파이프라인: `.github/workflows/`의 워크플로마다 `~/.claude/skills/cso/scan-commands.md`의 `GitHub Actions 3종 점검`을 적용한다. → 완료: 워크플로 파일 전부가 3종 점검을 거침.
 5. OWASP Top 10: `~/.claude/lib/owasp.md`를 Read하고 A01·A03·A05·A07·A10을 그 문서의 항목과 증명 방식으로 판정한다. → 완료: 5개 모두 발견 또는 PASS 또는 해당 없음으로 판정됨.
 6. STRIDE 위협 모델: `~/.claude/skills/cso/scan-commands.md`의 `STRIDE 6축` 템플릿을 컴포넌트마다 채운다. → 완료: Phase 0에서 잡은 컴포넌트 전부가 템플릿을 갖춤.
@@ -40,5 +40,7 @@ SECURITY FINDINGS
 ──  ────   ────   ──────     ────────   ───────                 ─────────
 1   CRIT   9/10   VERIFIED   Secrets    git 이력에 AWS 키        .env:3
 ```
+
+발견 표 아래에 `공격 표면을 줄일 후보`로 3단계에서 찾은 의존성과 외부 서비스, 사용처를 확인한 근거, 없앨 때 폐기할 키와 권한을 적는다. 이 목록에는 보고 게이트와 심각도를 적용하지 않는다. 후보가 없으면 없음으로 적는다.
 
 심각도는 CRIT/HIGH/MED/LOW, 신뢰도는 `n/10`. 발견마다 공격 시나리오 · 영향 · 권장 조치(구체적 수정 + 예시)를 붙인다. 보고서는 채팅으로 내고, 사용자가 파일을 요청하면 `security-report.md`로 남긴다. 저장 경로는 `~/.claude/lib/plans-path.md`를 Read하고 그 규칙을 따른다.
