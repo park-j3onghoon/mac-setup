@@ -2,6 +2,7 @@
 # 설치·포인터·frontmatter 검사. 사용: bash scripts/verify.sh  (문제가 있으면 exit 1)
 
 set -uo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
 fail=0
 note() { echo "  $*"; }
 
@@ -16,7 +17,7 @@ done
 
 echo "== 1b. ~/.claude 최상위 .md"
 top=0
-for f in "$HOME"/.claude/*.md "$HOME/git/mac-setup/claude"/*.md "$HOME/git/mac-setup/private/claude"/*.md; do
+for f in "$HOME"/.claude/*.md "$repo/claude"/*.md "$repo/private/claude"/*.md; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   [ "${f##*/}" = CLAUDE.md ] && continue
   note "CLAUDE.md 밖 최상위 .md: $f"; top=$((top+1)); fail=1
@@ -40,23 +41,23 @@ while IFS= read -r f; do
   grep -q '^version:' <<<"$head"     && { note "version 잔존: $f"; fail=1; }
   grep -q '^context:' <<<"$head"     && { note "context 잔존: $f"; fail=1; }
   # allowed-tools 는 전역 allow 에 없는 도구를 그 스킬 범위에서만 열 때만 쓴다. 비공개 스킬은 install.sh 가 링크하는 비공개 settings.json 과 대조한다.
-  case "$f" in "$HOME/git/mac-setup/private/"*) allow="$HOME/git/mac-setup/private/claude/settings.json";; *) allow="$HOME/git/mac-setup/claude/settings.json";; esac
+  case "$f" in "$repo/private/"*) allow="$repo/private/claude/settings.json";; *) allow="$repo/claude/settings.json";; esac
   while IFS= read -r t; do
     jq -e --arg t "$t" '.permissions.allow | index($t)' \
       "$allow" >/dev/null 2>&1 \
       && { note "allowed-tools 가 전역 allow 와 중복: $t  ($f)"; fail=1; }
   done < <(sed -n '/^allowed-tools:/,/^[a-z-]*:/p' <<<"$head" | grep -oE '^\s*-\s*\S+' | sed 's/^[[:space:]]*-[[:space:]]*//')
-done < <(find "$HOME/git/mac-setup/claude/skills" "$HOME/git/mac-setup/private/claude/skills" -maxdepth 3 -name SKILL.md 2>/dev/null)
+done < <(find "$repo/claude/skills" "$repo/private/claude/skills" -maxdepth 3 -name SKILL.md 2>/dev/null)
 
 # 문체와 규칙 포인터는 에이전트가 읽는 지침과 스킬에서 검사한다.
-rules=("$HOME/git/mac-setup/claude/CLAUDE.md" "$HOME/git/mac-setup/claude/lib" "$HOME/git/mac-setup/claude/skills"
-       "$HOME/git/mac-setup/private/claude/lib" "$HOME/git/mac-setup/private/claude/skills" "$HOME/git/mac-setup/private/claude/instructions")
+rules=("$repo/claude/CLAUDE.md" "$repo/claude/lib" "$repo/claude/skills"
+       "$repo/private/claude/lib" "$repo/private/claude/skills" "$repo/private/claude/instructions")
 
 echo "== 2b. em-dash (answer-style 「문장부호」)"
 em=0
 while IFS= read -r f; do
   n=$(grep -o '—' "$f" | wc -l | tr -d ' ')
-  [ "$n" -gt 0 ] && { note "$n 건  ${f#$HOME/git/mac-setup/}"; em=$((em+n)); fail=1; }
+  [ "$n" -gt 0 ] && { note "$n 건  ${f#$repo/}"; em=$((em+n)); fail=1; }
 done < <(find "${rules[@]}" \( -name '*.md' -o -name '*.html' \) 2>/dev/null \
          | grep -vE 'lib/answer-style\.md')
 [ "$em" -eq 0 ] && note "없음"
@@ -64,20 +65,20 @@ done < <(find "${rules[@]}" \( -name '*.md' -o -name '*.html' \) 2>/dev/null \
 echo "== 2c. 완료 줄 표기 (→ 완료:)"
 lbl=0
 while IFS= read -r hit; do
-  note "${hit#$HOME/git/mac-setup/}"; lbl=$((lbl+1)); fail=1
+  note "${hit#$repo/}"; lbl=$((lbl+1)); fail=1
 done < <(grep -rnE '^[[:space:]]*완료( 기준| 조건)?[[:space:]]*[:=]' "${rules[@]}" --include='*.md' --include='*.html' 2>/dev/null)
 [ "$lbl" -eq 0 ] && note "없음"
 
 echo "== 2d. 장식 기호 (§ · 「」 · ①ⓐ)"
 dec=0
 while IFS= read -r hit; do
-  note "${hit#$HOME/git/mac-setup/}"; dec=$((dec+1)); fail=1
+  note "${hit#$repo/}"; dec=$((dec+1)); fail=1
 done < <(grep -rnE '§|「|」|①|②|③|④|⑤|ⓐ|ⓑ|ⓒ' "${rules[@]}" --include='*.md' --include='*.html' 2>/dev/null \
            | grep -v '/lib/skill-writing\.md:')
 [ "$dec" -eq 0 ] && note "없음"
 
 echo "== 2e. 공개 스킬 README 링크와 설명"
-ruby -ryaml - "$HOME/git/mac-setup" <<'RUBY' || fail=1
+ruby -ryaml - "$repo" <<'RUBY' || fail=1
 Dir.chdir(ARGV.fetch(0))
 skills = Dir.glob("claude/skills/*/*/SKILL.md")
 abort "공개 SKILL.md를 찾을 수 없습니다" if skills.empty?
@@ -117,7 +118,7 @@ done < <(find "${rules[@]}" -name '*.md' 2>/dev/null | grep -vE '/plans/')
 echo "== 3b. 포인터 표기 (/Users/…/.claude 대신 ~/.claude)"
 abs=0
 while IFS= read -r hit; do
-  note "${hit#$HOME/git/mac-setup/}"; abs=$((abs+1)); fail=1
+  note "${hit#$repo/}"; abs=$((abs+1)); fail=1
 done < <(grep -rnoE '`/Users/[^/`]+/\.claude/[^`]*`' "${rules[@]}" --include='*.md' 2>/dev/null)
 [ "$abs" -eq 0 ] && note "없음"
 
@@ -132,18 +133,18 @@ done < <(find "${rules[@]}" -name '*.html' 2>/dev/null)
 [ "$hm" -eq 0 ] && note "모두 존재"
 
 echo "== 4. JSON 유효성"
-for j in "$HOME/git/mac-setup/claude/settings.json" "$HOME/git/mac-setup/codex/hooks.json"; do
+for j in "$repo/claude/settings.json" "$repo/codex/hooks.json"; do
   jq -e . "$j" >/dev/null 2>&1 && note "OK $j" || { note "INVALID $j"; fail=1; }
 done
 
 echo "== 5. 훅 존재"
-jq -e '.hooks.PreToolUse[] | select(.matcher=="Bash")' "$HOME/git/mac-setup/claude/settings.json" >/dev/null 2>&1 \
+jq -e '.hooks.PreToolUse[] | select(.matcher=="Bash")' "$repo/claude/settings.json" >/dev/null 2>&1 \
   && note "Bash 훅 있음" || { note "Bash 훅 없음"; fail=1; }
-jq -e '.hooks.PreToolUse[] | select(.matcher=="ExitPlanMode")' "$HOME/git/mac-setup/claude/settings.json" >/dev/null 2>&1 \
+jq -e '.hooks.PreToolUse[] | select(.matcher=="ExitPlanMode")' "$repo/claude/settings.json" >/dev/null 2>&1 \
   && note "plan 훅 있음" || { note "plan 훅 없음"; fail=1; }
 
 echo "== 6. 회사 트리 git 미추적"
-tracked=$(git -C "$HOME/git/mac-setup" ls-files private | head -3)
+tracked=$(git -C "$repo" ls-files private | head -3)
 if [ -n "$tracked" ]; then
   note "private 트리가 git 에 추적되고 있습니다(공개 레포):"; echo "$tracked" | sed 's/^/    /'; fail=1
 else
