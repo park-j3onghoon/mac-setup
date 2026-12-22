@@ -2,11 +2,8 @@ diff가 아래 도구를 쓰면 그 줄의 규칙을, 경로가 적힌 도구는
 
 - Sentry 호출(`sentry_sdk`, `@sentry/`, `Sentry.capture*`)이 있으면 Sentry로 보내는 에러 메시지에는 매번 바뀌는 값(id, 금액, 시각)을 넣는 대신 그 값을 `extra`에 담는다.
 - `.github/workflows/` 파일이나 `CODEOWNERS`가 있으면 `~/.claude/lib/review/tool/github-actions.md`
-- DynamoDB 호출(`dynamodb`, `TransactWriteItems`, `Query`·`Scan` 요청)이 있으면 `~/.claude/lib/review/tool/dynamodb.md`
-- Kafka producer·consumer 코드나 설정(`linger.ms`, `group.id`)이 있으면 `~/.claude/lib/review/tool/kafka.md`
 - Redis 호출이 있으면 `~/.claude/lib/review/tool/redis.md`
 - Kubernetes·Helm 파일(`charts/`, `values*.yaml`, `kind:`가 있는 매니페스트, Istio 설정)이 있으면 `~/.claude/lib/review/tool/kubernetes.md`
-- Terraform 파일(`.tf`)이나 Atlantis plan이 있으면 `~/.claude/lib/review/tool/terraform.md`
 - Athena·Trino로 실행하는 SQL(dbt 모델, 배치의 쿼리 문자열)이 있으면 쿼리는 파티션 컬럼 조건을 넣어 테이블을 읽고, 더는 쓰지 않는 피처를 계산하는 집계(`MULTIMAP_AGG`, `REDUCE`)는 쿼리에서 지운다.
 
 ## 조용한 실패와 기본값
