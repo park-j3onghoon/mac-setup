@@ -42,7 +42,7 @@ CODEX_SCRIPT=$(ls ~/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-com
    ```
    300초 미만이면 대기 명령을 다시 건다. 300초 이상이면 멈춘 job으로 보고 4로 간다.
 3. `node "$CODEX_SCRIPT" result <job-id>`로 회수한다. phase가 `failed`면 4로 간다.
-4. 멈춘 job은 `cancel <job-id>`하고, 멈추거나 실패한 job은 결과 취급 절대로 대체한다.
+4. 멈춘 job은 `cancel <job-id>`한다. 오류가 명령 실행기 `codex-code-mode-host`를 찾지 못했다는 내용이면 그 폴더의 중계 프로세스가 codex-cli를 올리기 전에 뜬 것이다. 다른 세션이 쓰는 중계는 그대로 두고, scratchpad의 빈 폴더에서 같은 작업을 다시 띄워 저장소는 `git -C {대상 경로}`로 읽게 하고 바꾼 경로와 이유를 결과에 적는다. 그 밖에 멈추거나 실패한 job은 결과 취급 절대로 대체한다.
 
 완료는 그 job-id의 phase로만 판단한다.
 
