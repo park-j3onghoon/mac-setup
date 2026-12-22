@@ -170,6 +170,12 @@
             "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant || exit 1",
             "timeout": 5,
             "statusMessage": "구현 중인 계획의 중간 결정 확인"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/claude/hooks/question_window.py\" || exit 1",
+            "timeout": 5,
+            "statusMessage": "질문 창에 질문 하나만 있는지 확인"
           }
         ]
       }
