@@ -202,6 +202,26 @@
   const COL_W = D.colWidth || 230, GAP_X = D.gapX || 104, ROW_H = 56, GAP_Y = 18, PAD = 24, HEAD_H = 58;
   const CORNER = 8, HOP_R = 5, HOP_M = 16;
   const warnings = [];
+  const requireFields = (name, item, fields) => {
+    const empty = fields.filter(field => !item[field]);
+    if (empty.length) warnings.push(`${name}: 빈 칸 ${empty.join(', ')}`);
+  };
+  const checkKind = (name, kind, kinds) => { if (kind && !kinds[kind]) warnings.push(`${name}: kinds에 없는 kind "${kind}"`); };
+  const checkColor = (name, color) => { if (!hex(color)) warnings.push(`${name}: 색 "${color ?? ''}"은 #16진수가 아니다`); };
+  requireFields('머리', D, ['title', 'lead', 'asOf', 'source']);
+  [nodeKinds, edgeKinds].forEach(group => Object.entries(group).forEach(([id, kind]) => {
+    requireFields(`kind ${id}`, kind, ['label']);
+    checkColor(`kind ${id}`, kind.color);
+  }));
+  (D.paths || []).forEach(p => { if (p.color) checkColor(`경로 ${p.title}`, p.color); });
+  (D.nodes || []).forEach(n => {
+    requireFields(`노드 ${n.id}`, n, ['col', 'row', 'title', 'tag', 'kind']);
+    checkKind(`노드 ${n.id}`, n.kind, nodeKinds);
+  });
+  (D.edges || []).forEach(e => {
+    requireFields(`화살표 ${e.from} -> ${e.to}`, e, ['kind']);
+    checkKind(`화살표 ${e.from} -> ${e.to}`, e.kind, edgeKinds);
+  });
 
   const nodes = new Map();
   (D.nodes || []).forEach(n => {

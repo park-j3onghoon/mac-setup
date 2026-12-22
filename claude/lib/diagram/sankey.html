@@ -174,7 +174,28 @@
   const W = D.width || Math.max(1100, Math.min(1440, avail)), CARD_W = D.cardWidth || 320, BAR_W = 12, CARD_GAP = 14, NODE_GAP = 18, LABEL_LH = 15, MIN_BAR = 3;
   const MIN_W = D.minWidth || 1.2;
   const LX = CARD_W + CARD_GAP, RX = W - CARD_W - CARD_GAP - BAR_W;
+  const MAX_LABEL = 30;
   const warnings = [];
+  const requireFields = (name, item, fields) => {
+    const empty = fields.filter(field => !item[field]);
+    if (empty.length) warnings.push(`${name}: 빈 칸 ${empty.join(', ')}`);
+  };
+  requireFields('머리', D, ['title', 'lead', 'unit']);
+  Object.entries(kinds).forEach(([id, kind]) => {
+    requireFields(`kind ${id}`, kind, ['label']);
+    if (!hex(kind.color)) warnings.push(`kind ${id}: 색 "${kind.color ?? ''}"은 #16진수가 아니다`);
+  });
+  [D.left, D.right].forEach(side => ((side && side.nodes) || []).forEach(n => {
+    requireFields(`노드 ${n.id}`, n, ['name']);
+    ['tone', 'badgeTone'].forEach(field => {
+      if (n[field] && !kinds[n[field]] && !NAMED[n[field]] && !hex(n[field])) warnings.push(`노드 ${n.id}: ${field} "${n[field]}"은 kind id, 색 이름, #16진수가 아니다`);
+    });
+  }));
+  (D.flows || []).forEach(f => {
+    const name = `흐름 ${f.from} -> ${f.to}`;
+    requireFields(name, f, ['kind', 'label']);
+    if ([...(f.label || '')].length > MAX_LABEL) warnings.push(`${name}: 라벨이 ${[...f.label].length}자다. ${MAX_LABEL}자 안으로 줄인다`);
+  });
 
   const nodes = new Map();
   const addSide = (side, list) => (list || []).forEach((n, idx) => nodes.set(n.id, { ...n, side, idx, out: [], in: [], value: 0 }));
