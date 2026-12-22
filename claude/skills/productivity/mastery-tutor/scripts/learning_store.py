@@ -176,18 +176,6 @@ class Store:
                 results.append(record)
         return sorted(results, key=lambda value: value.get('saved_at', ''), reverse=True)
 
-    def resume(self, record_id=None):
-        if record_id:
-            return self.read('sessions', record_id)
-        unfinished = [value for value in self.records('sessions') if value.get('status') != 'complete']
-        held_here = [value for value in unfinished if self.holder and value.get('holder') == self.holder]
-        if held_here:
-            return held_here[0]
-        if len(unfinished) > 1:
-            raise StoreError(f'{len(unfinished)} unfinished sessions and none is held by this conversation. '
-                             'Choose one from list sessions and pass --id.')
-        return unfinished[0] if unfinished else None
-
 
 def summarize(store, kind, record):
     summary = {key: record[key] for key in LIST_KEYS if key in record}
@@ -212,8 +200,6 @@ def main():
     writing.add_argument('--file', required=True, help='JSON input path, or - for stdin.')
     writing.add_argument('--take-over', action='store_true',
                          help='Save a session another conversation holds as active, after the user agrees.')
-    resuming = commands.add_parser('resume')
-    resuming.add_argument('--id')
     args = parser.parse_args()
     store = Store(args.root)
     try:
@@ -225,8 +211,6 @@ def main():
             raw = sys.stdin.read() if args.file == '-' else Path(args.file).read_text(encoding='utf-8')
             saved = store.write(args.kind, json.loads(raw), take_over=args.take_over)
             result = {key: saved[key] for key in ('id', 'revision', 'saved_at')}
-        elif args.command == 'resume':
-            result = store.resume(args.id)
         else:
             result = [summarize(store, args.kind, value) for value in store.records(args.kind, args.query)]
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -15,8 +15,7 @@ python3 scripts/learning_store.py init
 python3 scripts/learning_store.py list concepts --query "비율"
 python3 scripts/learning_store.py read concepts ratio
 python3 scripts/learning_store.py list sessions --query "클릭률"
-python3 scripts/learning_store.py resume
-python3 scripts/learning_store.py resume --id session-id
+python3 scripts/learning_store.py read sessions session-id
 python3 scripts/learning_store.py write sessions --file /path/to/session.json
 python3 scripts/learning_store.py write sessions --take-over --file /path/to/session.json
 python3 scripts/learning_store.py write concepts --file /path/to/concept.json
@@ -78,8 +77,8 @@ ID는 96자 이하의 소문자·숫자·하이픈으로 만든다. 회차에는
 
 ## 중단 뒤 이어 하기
 
-- "이어서", "전에 하던 것 계속"이면 새 설명을 만들기 전에 저장된 회차를 찾는다. 주제·회차를 지정했다면 그 기록을 우선하고, 지정하지 않았다면 `resume`을 실행한다. `resume`은 `holder`가 이 대화인 미완료 회차를 먼저 읽고, 그런 회차가 없으면 하나뿐인 미완료 회차를 읽는다. 그런 회차 없이 미완료 회차가 여럿이면 실패한다. 실패하면 `list sessions`로 미완료 회차를 보고, 주제가 없거나 주제에 맞는 회차가 여럿이면 `saved_at`이 가장 늦은 미완료 회차를 고른다.
-- 회차를 열 때는 `resume`이나 `read` 출력을 python으로 걸러 `state`에 `cores`가 있는지와 `id`, `topic`, `sources`를 먼저 보고, 새 형식일 때만 전체를 본다. 이전 형식이면 그 회차는 그대로 두고 같은 주제와 출처로 새 회차를 만든다. 개념 카드는 이전 학습 재사용 절대로 쓰고, 새로 시작한다는 것을 한 줄로 알린다.
+- "이어서", "전에 하던 것 계속"이면 새 설명을 만들기 전에 저장된 회차를 찾는다. `list sessions`로 미완료 회차를 본다. 주제·회차를 지정했다면 거기에 맞는 회차 가운데 `saved_at`이 가장 늦은 것을 고른다. 지정하지 않았다면 이 대화가 저장하던 `active` 회차(`active_elsewhere`가 false)를 먼저 고르고, 없으면 전체에서 `saved_at`이 가장 늦은 것을 고른다.
+- 회차를 열 때는 `read` 출력을 python으로 걸러 `state`에 `cores`가 있는지와 `id`, `topic`, `sources`를 먼저 보고, 새 형식일 때만 전체를 본다. 이전 형식이면 그 회차는 그대로 두고 같은 주제와 출처로 새 회차를 만든다. 개념 카드는 이전 학습 재사용 절대로 쓰고, 새로 시작한다는 것을 한 줄로 알린다.
 - 완료된 회차를 다시 공부하자는 요청이면 새 회차를 만든다.
 - `active`나 `paused`인 회차는 문제를 보이기 전에 `active`로 저장하고, 거부되면 여러 대화에서 함께 쓰기 절을 따른다. `핵심 2 적용 문제부터 이어갑니다`처럼 한 줄로 위치를 알리고 `current` 문제를 다시 보인다. 이미 낸 답은 기록에서 이어 쓴다.
 - 강제 종료 직전 도구에 저장하지 못한 답은 현재 대화에서 확인할 수 있으면 복구하고, 없으면 그 답만 요청한다. 마지막으로 실제 저장한 시점을 기준으로 설명한다.

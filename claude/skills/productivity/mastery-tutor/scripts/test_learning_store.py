@@ -34,11 +34,11 @@ class LearningStoreTests(unittest.TestCase):
             },
         }
 
-    def test_pause_resume_preserves_answers_rubrics_and_counters(self):
+    def test_paused_session_preserves_answers_rubrics_and_counters(self):
         saved = self.store.write('sessions', self.session)
         saved['status'] = 'paused'
         paused = self.store.write('sessions', saved)
-        restored = self.store.resume()
+        restored = self.store.read('sessions', 'session-a')
         self.assertEqual(restored, paused)
         self.assertEqual(restored['state'], self.session['state'])
         self.assertEqual(restored['revision'], 2)
@@ -60,11 +60,11 @@ class LearningStoreTests(unittest.TestCase):
         directory = self.root / 'sessions/session-a'
         (directory / 'state.json').write_text('{incomplete')
         (directory / 'history/99999999.json').write_text('{incomplete')
-        self.assertEqual(self.store.resume(), latest)
+        self.assertEqual(self.store.read('sessions', 'session-a'), latest)
         (directory / 'state.json').unlink()
-        self.assertEqual(self.store.resume(), latest)
+        self.assertEqual(self.store.read('sessions', 'session-a'), latest)
 
-    def test_interrupted_save_can_resume_from_committed_history(self):
+    def test_interrupted_save_is_read_from_committed_history(self):
         atomic_json = self.store.atomic_json
 
         def interrupted(path, payload):
@@ -75,19 +75,9 @@ class LearningStoreTests(unittest.TestCase):
         with patch.object(self.store, 'atomic_json', side_effect=interrupted):
             with self.assertRaisesRegex(OSError, 'simulated interruption'):
                 self.store.write('sessions', self.session)
-        recovered = self.store.resume()
+        recovered = self.store.read('sessions', 'session-a')
         self.assertEqual(recovered['revision'], 1)
         self.assertEqual(recovered['state'], self.session['state'])
-
-    def test_default_resume_uses_latest_unfinished_session(self):
-        self.store.write('sessions', self.session)
-        other = copy.deepcopy(self.session)
-        other.update(id='session-b', status='paused')
-        second = self.store.write('sessions', other)
-        self.assertEqual(self.store.resume()['id'], 'session-b')
-        second['status'] = 'complete'
-        self.store.write('sessions', second)
-        self.assertEqual(self.store.resume()['id'], 'session-a')
 
     def test_concept_notes_and_alias_search_preserve_error_history(self):
         concept = {'id': 'ratio', 'title': '비율', 'aliases': ['분자', '백분율'],
@@ -104,7 +94,7 @@ class LearningStoreTests(unittest.TestCase):
         saved = self.store.write('sessions', self.session)
         self.store.init()
         self.store.init()
-        self.assertEqual(self.store.resume(), saved)
+        self.assertEqual(self.store.read('sessions', 'session-a'), saved)
         with self.assertRaises(StoreError):
             self.store.read('concepts', '../escape')
 
@@ -115,7 +105,7 @@ class LearningStoreTests(unittest.TestCase):
 
     def test_read_only_lookup_does_not_create_a_store(self):
         missing = self.root / 'missing'
-        self.assertIsNone(Store(missing).resume())
+        self.assertIsNone(Store(missing).read('sessions', 'session-a'))
         self.assertEqual(Store(missing).records('concepts', '비율'), [])
         self.assertFalse(missing.exists())
 
@@ -127,7 +117,7 @@ class LearningStoreTests(unittest.TestCase):
         saved = subprocess.run(prefix + ['write', 'sessions', '--file', str(fixture)],
                                check=True, capture_output=True, text=True)
         self.assertEqual(json.loads(saved.stdout)['revision'], 1)
-        restored = subprocess.run(prefix + ['resume'], check=True, capture_output=True, text=True)
+        restored = subprocess.run(prefix + ['read', 'sessions', 'session-a'], check=True, capture_output=True, text=True)
         self.assertEqual(json.loads(restored.stdout)['state'], self.session['state'])
 
     def test_rejects_session_write_from_another_conversation_while_active(self):
@@ -158,29 +148,6 @@ class LearningStoreTests(unittest.TestCase):
         Store(self.root, holder='codex:tab-2').write('sessions', paused)
         # then
         self.assertEqual(self.store.read('sessions', 'session-a')['holder'], 'codex:tab-2')
-
-    def test_default_resume_prefers_session_this_conversation_holds(self):
-        """holder가 이 대화인 회차가 있으면 다른 대화가 더 나중에 저장한 회차 대신 그 회차를 이어 간다."""
-        # given
-        self.store.write('sessions', self.session)
-        other = copy.deepcopy(self.session)
-        other['id'] = 'session-b'
-        Store(self.root, holder='codex:tab-2').write('sessions', other)
-        # when
-        resumed = self.store.resume()
-        # then
-        self.assertEqual(resumed['id'], 'session-a')
-
-    def test_default_resume_fails_when_several_sessions_are_unfinished_and_none_is_held_here(self):
-        """holder가 이 대화인 회차가 없고 미완료 회차가 여럿이면 가장 최근 회차를 고르지 않고 --id를 요구하며 실패한다."""
-        # given
-        self.store.write('sessions', self.session)
-        other = copy.deepcopy(self.session)
-        other.update(id='session-b', status='paused')
-        Store(self.root, holder='codex:tab-2').write('sessions', other)
-        # when & then
-        with self.assertRaisesRegex(StoreError, '2 unfinished sessions'):
-            Store(self.root, holder='claude:tab-3').resume()
 
     def test_codex_thread_is_the_holder_when_codex_runs_inside_a_claude_session(self):
         """Claude 세션 안에서 띄운 Codex가 저장하면 Claude 세션이 아니라 Codex 대화를 holder로 남긴다."""
