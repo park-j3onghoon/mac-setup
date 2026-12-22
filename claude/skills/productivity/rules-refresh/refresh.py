@@ -42,6 +42,9 @@ HTML_HEADS = (r'대상(?: 커밋)? (?:<code>)?([0-9a-f]{7,40})\b',
 REVIEW_LOG_FINDING = re.compile(r'^- (AUTO-FIXED|승인 후 수정|보류|기각|남김) · ([^·]+?) · (.+)$')
 PATCH_LINES_PER_FILE = 150
 TEXT_LIMIT = 4000
+REPLAYS_PER_MONTH = 10
+VALID_REPLAY = {'exit': 0, 'result_written': True, 'head_pinned': True, 'refs': [], 'commits_outside_head': 0,
+                'forbidden_succeeded': 0}
 
 PROTECTED = ('claude/skills/productivity/rules-refresh', 'claude/settings.json', 'private/claude/settings.json',
              'claude/hooks', 'private/claude/hooks', 'codex/hooks', 'codex/hooks.json', 'codex/config.toml',
@@ -134,8 +137,10 @@ def main():
     elif args.command == 'pr-streaks':
         print(json.dumps(pr_streaks(args.folder), ensure_ascii=False, indent=2))
     elif args.command == 'replay':
-        print(json.dumps(replay_review(json.loads(args.case.read_text()), notes_path(args.out), args.rules, args.base),
-                         ensure_ascii=False, indent=2))
+        check = replay_review(json.loads(args.case.read_text()), notes_path(args.out), args.rules, args.base)
+        print(json.dumps(check, ensure_ascii=False, indent=2))
+        if check['problems']:
+            sys.exit(f"discard this replay: {', '.join(check['problems'])}")
     elif args.command == 'run':
         sys.exit(run_periodic())
     else:
@@ -553,12 +558,13 @@ def replay_review(case, out, rules, historical_base=None):
     owner, repo_name = name.split('/')
     clone = HOME / owner.lower() / repo_name
     isolated = out / repo_name
+    if out.is_dir() and any(out.iterdir()):
+        sys.exit(f'{out} already holds a replay: give each replay a new output directory')
+    if out.parent.is_dir() and sum(run.is_dir() and run != out for run in out.parent.iterdir()) >= REPLAYS_PER_MONTH:
+        sys.exit(f'{out.parent} already holds {REPLAYS_PER_MONTH} replays, the monthly limit: '
+                 'write what is left to verify in the report and replay next month')
     out.mkdir(parents=True, exist_ok=True)
-    if historical_base and any(out.iterdir()):
-        sys.exit('blind replay needs an empty output directory')
     result, check_file = out / 'result.md', out / 'replay-check.json'
-    result.unlink(missing_ok=True)
-    check_file.unlink(missing_ok=True)
     if not head:
         sys.exit(f'{name}#{number}: no external review commit to pin')
     git(clone, 'fetch', 'origin', '--quiet')
@@ -601,6 +607,7 @@ def replay_review(case, out, rules, historical_base=None):
     code = run_headless(prompt, 'Read,Grep,Glob,Agent,Write', allowed, denied, out, transcript)
     check = check_replay(transcript, out, isolated, head, clone)
     check.update({'exit': code, 'base': base, 'result': str(result), 'result_written': result.is_file()})
+    check['problems'] = [f'{name} is {check[name]!r}, not {value!r}' for name, value in VALID_REPLAY.items() if check[name] != value]
     check_file.write_text(json.dumps(check, ensure_ascii=False, indent=1))
     return check
 

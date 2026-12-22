@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -265,17 +266,32 @@ class RefreshTest(unittest.TestCase):
 
         with mock.patch.object(refresh, 'HOME', self.root), mock.patch.object(refresh, 'run_headless', review):
             check = refresh.replay_review(case, out, None, commits[0])
-            with self.assertRaises(SystemExit):
+            with self.assertRaisesRegex(SystemExit, 'new output directory'):
                 refresh.replay_review(case, out, None, commits[0])
             for invalid_base in commits[1:]:
                 with self.assertRaises(SystemExit):
                     refresh.replay_review(case, self.root / 'invalid', None, invalid_base)
 
-        self.assertEqual((check['base'], check['head'], check['tokens_by_model']),
-                         (commits[0], commits[1], {'main': 17, 'helper': 17}))
+        self.assertEqual((check['base'], check['head'], check['tokens_by_model'], check['problems']),
+                         (commits[0], commits[1], {'main': 17, 'helper': 17}, []))
         self.assertIn('+reviewed', (out / 'project-1.diff').read_text())
         self.assertIn('reviewed', (out / 'intent.md').read_text())
         self.assertNotIn('later fix', (out / 'intent.md').read_text())
+
+    def test_replay_command_refuses_the_eleventh_run_of_a_month_and_fails_an_unusable_one(self):
+        case = self.write('case.json', json.dumps({'pr': {'name': 'owner/project', 'number': 1}, 'first_external_commit': 'a' * 40}))
+        month = self.root / '2026-10/replay'
+        for number in range(10):
+            (month / f'project-1-{number}').mkdir(parents=True)
+        with mock.patch.object(refresh, 'NOTES', self.root):
+            with self.assertRaisesRegex(SystemExit, 'monthly limit'):
+                refresh.replay_review(json.loads(case.read_text()), month / 'project-1-10', None)
+            self.assertFalse((month / 'project-1-10').exists())
+            unusable = {'problems': ['result_written is False, not True']}
+            with mock.patch.object(refresh, 'replay_review', return_value=unusable), \
+                    mock.patch.object(sys, 'argv', ['refresh.py', 'replay', str(case), str(month / 'project-1-0')]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, 'result_written is False'):
+                refresh.main()
 
     def test_headless_run_passes_the_wait_setting_and_stops_claude_at_the_time_limit(self):
         fake = self.write('claude', '#!/bin/sh\necho "wait=$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"\n'
