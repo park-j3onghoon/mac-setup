@@ -1,12 +1,12 @@
 ---
 name: refresh-session
 description: 사용자가 새 세션에서 이어 가자고 할 때, 다음 작업을 새 프로세스의 빈 컨텍스트에서 잇는다. Claude Code·Codex 둘 다 지금 세션을 끄고 같은 cmux 탭에서 다시 띄우거나(Claude Code는 설치된 최신 버전으로) 새 탭 명령을 만든다. 지금 세션에서 이어 하는 작업에는 쓰지 않는다.
-argument-hint: "[--tab] [--model 모델] [--effort 레벨] [/스킬 인자 | 할 일]"
+argument-hint: "[--tab] [/스킬 인자 | 할 일]"
 allowed-tools:
   - Bash(bash ${CLAUDE_SKILL_DIR}/restart.sh *)
 ---
 
-인자에서 `--tab`·`--model`·`--effort`를 떼고 남은 글을 첫 프롬프트로 쓴다. 남은 글이 없으면 이 대화에서 마지막으로 안내한 다음 단계를 쓰고, 그것도 없으면 AskUserQuestion으로 무엇을 실행할지 묻는다.
+인자에서 `--tab`을 떼고 남은 글을 첫 프롬프트로 쓴다. 남은 글이 없으면 이 대화에서 마지막으로 안내한 다음 단계를 쓰고, 그것도 없으면 AskUserQuestion으로 무엇을 실행할지 묻는다.
 
 `--tab`이 있으면 새 탭, 없으면 재시작을 선택한다. 명령 인자로 넘길 {첫 프롬프트} 안의 `'`는 `'\''`로 바꾼다.
 
@@ -16,8 +16,8 @@ Codex에서는 `~/.claude/skills/refresh-session/codex.md`를 Read해 실행하�
 
 - 첫 프롬프트에 넣는 슬래시 명령은 하나로 제한한다.
 - 첫 프롬프트가 슬래시 명령이 아니면, 다음 작업에 쓰는 파일의 절대경로를 넣는다. 그 파일만으로 알 수 없는 합의나 진행 상태는 대화에서 확인해 프롬프트에 함께 적는다.
-- 모델: `--model` 값, 없으면 이 세션 모델의 별칭(`opus`·`sonnet`·`haiku`·`fable`)을 쓴다.
-- effort: `--effort` 값, 없으면 `${CLAUDE_EFFORT}`를 쓴다.
+- 모델: 이 세션 모델의 별칭(`opus`·`sonnet`·`haiku`·`fable`)을 쓴다.
+- effort: `${CLAUDE_EFFORT}`를 쓴다.
 - 권한 모드: 이 세션이 auto 모드면 `auto`, 아니면 `manual`을 쓴다.
 - 에이전트 명령: `claude --model {모델} --effort {effort} --permission-mode {권한 모드}`.
 - 디렉토리: 항상 `${CLAUDE_PROJECT_DIR}`를 쓴다.
