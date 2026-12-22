@@ -24,6 +24,7 @@ For proto files, also Read `~/.claude/lib/coding/comments-proto.md`.
   - a note that an import avoids a cycle → a type-only import or a module split
   - a business policy and its reason → a named constant and a boundary test for the value, the project's policy document for the reason
   - change history, including the error that prompted an edit and alternatives rejected in review → git log/PR body
+  - policy numbers, dates, what the user said and plan document numbers → the policy document, git log or plan that already holds them
   - comments about other code: caller info ("X 화면이 이걸 쓴다"), a description of another function's behaviour away from its own code
   - standard pattern/control-flow narration the structure already shows: `# compare-and-set 으로 중복 claim 방지`, `# try/except 로 한 항목 실패 격리`, `# 예외 시 좀비 방지 FAILED 마감`, `# 전부 SENT면 성공 아니면 실패`, `# 도메인 status → 모델 status 변환`
   - multi-line design essays ("why safe / why this design") → PR body or plan
