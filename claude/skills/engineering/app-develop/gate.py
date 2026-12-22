@@ -1178,7 +1178,7 @@ def stop_deadline(signum, frame) -> None:
 
 def check_stop(cwd: Path, session: str, retry: bool, message) -> None:
     """retry는 앞선 종료 훅이 되돌린 뒤의 종료다. 그때는 편집 표시를 읽지 않고 남겨 다음 턴의 첫 종료가 확인한다."""
-    seen, question, late, pending = [], "", False, False
+    seen, question, late, pending = [], "", False, []
     previous = signal.signal(signal.SIGALRM, stop_deadline)
     try:
         signal.setitimer(signal.ITIMER_REAL, STOP_SECONDS)
@@ -1198,7 +1198,7 @@ def check_stop(cwd: Path, session: str, retry: bool, message) -> None:
         late = not retry
     finally:
         signal.signal(signal.SIGALRM, previous)
-    reasons = [PENDING] if pending else []
+    reasons = [f"{PENDING} 확인할 계획: {', '.join(pending)}."] if pending else []
     reasons += [question] if question else []
     reasons += [overdue(seen)] if late else []
     print(json.dumps({"decision": "block", "reason": " ".join(reasons)}, ensure_ascii=False) if reasons else "{}")
@@ -1212,13 +1212,13 @@ def overdue(plans: list[str]) -> str:
             "이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
 
 
-def uncommitted(cwd: Path, session: str, seen: list[str]) -> bool:
-    """이 세션이 편집한 파일에 미커밋 변경이나 최종 판정 누락이 있는지. 표시 파일은 편집 전 훅과 같은 잠금 안에서 읽고
+def uncommitted(cwd: Path, session: str, seen: list[str]) -> list[str]:
+    """이 세션이 편집한 파일에 미커밋 변경이나 최종 판정 누락이 있는 계획과 그 저장소. 표시 파일은 편집 전 훅과 같은 잠금 안에서 읽고
     지우며 읽은 계획을 seen에 더한다. 타이머가 중간을 끊어도 부른 쪽이 읽은 계획을 알아야 하므로 목록을 받아 고친다."""
     markers = [root / STATE / session for root in (cwd, *cwd.parents)]
     if not any(path.is_file() for path in markers):
         markers = list(cwd.glob(f"*/{STATE}/{session}"))
-    pending = False
+    pending = []
     for marker in markers:
         if not marker.is_file() or marker.is_symlink():
             continue
@@ -1235,12 +1235,12 @@ def uncommitted(cwd: Path, session: str, seen: list[str]) -> bool:
             marker.unlink()
         for plan, record in edits.items():
             if git("status", "--porcelain", "--", *record["files"]):
-                pending = True
+                pending.append(f"{plan}({root}, 미커밋 변경)")
             elif git("log", "-1", "--format=%H", record["base"] + "..HEAD", "--", *record["files"]):
                 try:
                     finish(Path(plan), latest_commit(Path(plan)))
                 except (OSError, ValueError, subprocess.CalledProcessError):
-                    pending = True
+                    pending.append(f"{plan}({root}, 최종 판정 누락)")
     return pending
 
 
@@ -1395,9 +1395,11 @@ def main() -> None:
             for label, names in (("기록된 중간 결정", asked), ("다른 작업", other)):
                 print(f"{label} {len(names)}건" + (": " + ", ".join(names) if names else ""))
     elif args.action == "situations":
-        listed = project_config(settings())["situations"]
-        print("## 상황 점검\n", *(f"- {name}: <{question}>" for name, question in {**SITUATIONS, **listed}.items()),
-              sep="\n")
+        config = project_config(settings())
+        print("## 상황 점검\n", *(f"- {name}: <{question}>"
+                                for name, question in {**SITUATIONS, **config["situations"]}.items()), sep="\n")
+        # 표준 출력은 계획에 그대로 붙여 넣으므로 핵심 기능은 표준 오류로 알린다.
+        print("마감 때 판정할 핵심 기능:", ", ".join(config["core"]) or "없음", file=sys.stderr)
     elif args.action == "release":
         settings()
         state = task_state()

@@ -1188,9 +1188,10 @@ with Path({str(tracker)!r}).open("a") as log:
                     "- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n")
         lines = self.cli("situations").splitlines()
         self.assertEqual(lines[:2], ["## 상황 점검", ""])
-        names = [line[2:].partition(":")[0] for line in lines[2:]]
+        names = [line[2:].partition(":")[0] for line in lines[2:-1]]
         self.assertEqual((len(names), names.index("환경 차이"), names[-1]), (13, 6, "알림 순서"))
         self.assertIn("- 환경 차이: <큰 글자 설정에서 보이는 모습>", lines)
+        self.assertEqual(lines[-1], "마감 때 판정할 핵심 기능: 주문 표시")
 
     def test_disabled_repositories_register_without_situations(self):
         def registers_as_before(name, path):
@@ -1199,7 +1200,8 @@ with Path({str(tracker)!r}).open("a") as log:
             plan.write_text(self.plan.read_text())
             self.assertNotIn("새 계획 규칙", self.cli("start", plan, path))
             self.assertFalse({"core", "situations"}.intersection(self.record(plan)))
-            self.assertEqual(len(self.cli("situations").splitlines()), 14)
+            lines = self.cli("situations").splitlines()
+            self.assertEqual((len(lines), lines[-1]), (15, "마감 때 판정할 핵심 기능: 없음"))
         (self.repo / "PROJECT-CONFIG.md").write_text(CONFIG + NOTICE)
         self.git("add", "PROJECT-CONFIG.md")
         self.git("-c", "core.hooksPath=unused", "commit", "-qm", "test setup")
@@ -2072,7 +2074,16 @@ with Path({str(tracker)!r}).open("a") as log:
         reminder = self.event("Stop", "plain", last_assistant_message="다 고쳤습니다.")
         self.assertEqual(reminder["reason"], "이번 편집의 미커밋 변경 또는 최종 판정 누락이 있습니다. 요청 범위 안에서 변경 파일과 "
                          "검사, 리뷰를 대조하고 gate.py finish로 확인하세요. 사용자 결정이나 기기 확인이 남으면 "
-                         "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다.")
+                         "미확인으로 보고하세요. 이 알림은 커밋, 외부 전송, 기기 사용이나 배포 승인이 아닙니다. "
+                         f"확인할 계획: {self.plan.resolve()}({self.repo.resolve()}, 미커밋 변경).")
+
+    def test_the_pending_reminder_names_a_committed_plan_without_its_verdict(self):
+        self.implementing()
+        self.source.write_text("changed")
+        self.git("add", "order")
+        self.git("-c", "core.hooksPath=/dev/null", "commit", "-m", "[기능] 주문")
+        reminder = self.event("Stop", last_assistant_message="다 고쳤습니다.")
+        self.assertIn(f"확인할 계획: {self.plan.resolve()}({self.repo.resolve()}, 최종 판정 누락).", reminder["reason"])
 
     def slow_stop(self, slow, session="current", **fields):
         """git의 slow 명령이 끝나지 않는 종료 훅. 출력, 걸린 초, 종료 코드, 표준 오류를 돌려준다."""
