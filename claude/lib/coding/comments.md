@@ -14,6 +14,8 @@ For proto files, also Read `~/.claude/lib/coding/comments-proto.md`.
   - the source of a rule the code reproduces from another system, named by that system: the query, job or file it mirrors
   - doc comments that define a public API contract
   - legal and license headers, and formatter directives such as `// prettier-ignore`
+- Form of a kept comment: start it with the name of what imposes the constraint: the platform, product, vendor, protocol, standard or other system (`// Android는 화면이 회전하면 Activity를 다시 만든다`, `# MySQL unsigned smallint 최대`, `// RFC 9110 …`). Doc comments of a public API contract, license headers and directives a tool reads keep their own form.
+- Enforced form: in a personal project, the repository's check command fails on a new comment or docstring that does not start with a name on the check's list. The list holds only names of things outside the repository. Write the check as a rule in the linter the repository already runs, or as a test that reads the source. When a personal project has no such check, add it in a commit of its own before the first change that writes or deletes comments, and pin the comments already there as `~/.claude/lib/work-style.md` 코드 작업 절 describes.
 - Delete:
   - a description the name, signature, body or a called function already gives (`"X 토큰을 생성한다"` over `generate_x_token()`, `"없는 키면 None"` over `except KeyError: return None`, a `Raises: KeyError` entry for the body's own dict lookup); "X용 VO/DTO" labels on data classes
   - an invariant or design constraint of our own code (`# start <= end`) → a type that cannot hold the wrong value, a validation or a test
