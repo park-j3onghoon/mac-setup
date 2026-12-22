@@ -630,6 +630,11 @@ def commit_default_branch_merge() -> None:
     subprocess.run(["git", "commit", "--no-edit"], check=True)
 
 
+def tracked_file(path: Path) -> bool:
+    """HEAD에 path가 폴더가 아닌 파일로 있는지."""
+    return subprocess.run(["git", "cat-file", "-t", f"HEAD:{path}"], capture_output=True).stdout.strip() == b"blob"
+
+
 def register(plan: Path, files: list[str]) -> None:
     config = settings()
     plan = plan.resolve(strict=True)
@@ -644,9 +649,12 @@ def register(plan: Path, files: list[str]) -> None:
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or path.is_dir() or path.parts[0] == ".git" or not path.resolve().is_relative_to(Path.cwd()):
             raise ValueError("저장소 안의 개별 파일 경로가 필요합니다. " + name)
-        # 이력 읽기를 지키는 검사라 설치한 저장소의 새 경로만 막는다. 이미 추적 중인 이름은 막아도 이력에 남는다.
-        if config and CONTROL.search(name) and subprocess.run(["git", "cat-file", "-e", f"HEAD:{path}"],
-                                                               capture_output=True).returncode:
+        # 이력 읽기(history)를 지키는 검사라 설치한 저장소만 막는다. 레코드 구분 문자가 든 이름은 추적 중이어도 막는다.
+        # 설치 뒤 처음 바꾸는 커밋이 그 이름을 이력 읽기 범위에 넣는다.
+        if config and "\x1e" in name:
+            raise ValueError("파일 이름에 제어 문자 0x1E가 있습니다. 새 파일이면 이름을 바꾸세요. 이미 추적 중인 파일은 "
+                             f"바꾸거나 지운 커밋이 이 저장소의 이력 읽기를 막을 수 있어 등록하지 않습니다. {name!r}")
+        if config and CONTROL.search(name) and not tracked_file(path):
             raise ValueError(f"파일 이름에 제어 문자가 있습니다. 이름을 바꾸세요. {name!r}")
         names.add(str(path))
     state = task_state()
@@ -1084,14 +1092,22 @@ def working_plans(cwd: Path, session: str) -> list[tuple[Path, Path]]:
         marker = root / STATE / "working" / session
         if not marker.is_file() or marker.is_symlink():
             continue
-        names = json.loads(marker.read_text())
-        for name in names if isinstance(names, list) else []:
-            plan = Path(name) if isinstance(name, str) else None
-            task = root / STATE / "tasks" / (digest(name) + ".json") if plan else None
-            if (plan and plan.is_file() and task.is_file() and json.loads(task.read_text()).get("core")
-                    and not closed(plan)):
-                found.append((root, plan))
+        try:
+            names = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            continue
+        found += [(root, Path(name)) for name in (names if isinstance(names, list) else []) if in_progress(root, name)]
     return found
+
+
+def in_progress(root: Path, name) -> bool:
+    """name 계획의 등록 기록에 핵심 기능이 있고 아직 마감하지 않았는지. 기록을 읽지 못하면 그 계획만 아닌 것으로 본다."""
+    try:
+        plan = Path(name)
+        task = json.loads((root / STATE / "tasks" / (digest(name) + ".json")).read_text())
+        return plan.is_file() and bool(task.get("core")) and not closed(plan)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def closed(plan: Path) -> bool:

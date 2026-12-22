@@ -1939,6 +1939,22 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertNotIn("홈 복귀", reason.split("빠진 이름:")[1])
         self.plan.write_text(text)
 
+    def test_a_broken_record_hides_only_its_own_plan_from_the_question_check(self):
+        self.implementing()
+        other = self.kind_plan("기능", "other")
+        self.cli("start", other, "other")
+        self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / "other")}), {})
+        records = self.repo / ".git/app-develop/tasks"
+        record = next(path for path in records.glob("*.json") if json.loads(path.read_text())["plan"] == str(self.plan))
+        for broken in ("{", "[]", "null", "", None):
+            with self.subTest(broken=broken):
+                record.unlink() if broken is None else record.write_text(broken)
+                asked = self.ask("홈 복귀")["hookSpecificOutput"]["permissionDecisionReason"]
+                stopped = self.event("Stop", last_assistant_message="결정 질문(홈 복귀): 어떻게 할까요?")["reason"]
+                for reason in (asked, stopped):
+                    self.assertIn(str(other), reason)
+                    self.assertNotIn(str(self.plan), reason)
+
     def test_old_documents_and_tools_plans_are_not_in_progress(self):
         self.separate()
         self.cli("start", self.plan, "order")
@@ -2375,6 +2391,8 @@ with Path({str(tracker)!r}).open("a") as log:
                             (below, "\n" + command + "SyntaxError: invalid syntax\nexit 1\n"),
                             (ending, failed), (ending, command + failed), (passed, command + failed + "exit 0\n"),
                             (ending, command + failed + "exit code 1\n"), (ending, command + failed + "exit\n"),
+                            (ending, command + failed + "exit 1 done\n"), (ending, command + failed + "exit 1\nok\n"),
+                            (passed, command + failed + "exit 00\n"), (None, command + failed + "  exit 1\n"),
                             (None, command + failed + "exit 1\n"), (None, command + failed + "exit 1\n\n\n")):
             with self.subTest(text=text):
                 plan.with_name("run.log").write_text(text)
@@ -2869,11 +2887,14 @@ with Path({str(tracker)!r}).open("a") as log:
         self.cli("start", self.plan, tracked, "dir/\x08new.yaml")
         self.assertEqual(self.event("PreToolUse", tool_name="Edit", tool_input={"file_path": str(self.repo / tracked)}), {})
         self.make_repo("installed", "installed-remote")
+        crafted = "x\x1e" + "a" * 40
+        self.raw_commit(b"tracked", b"a\tb", b"e\tf/inside", crafted.encode())
+        # make_repo가 이미 설치했으므로 설정을 지우고 다시 설치해 위 커밋을 설치 전 이력으로 둔다.
+        (self.repo / ".git/app-develop/project.json").unlink()
         self.separate()
-        self.raw_commit(b"tracked", b"a\tb")
         self.cli("start", self.plan, "a\tb")
         self.cli("release", self.plan)
-        for name in ("c\td", "c\x1ed"):
+        for name in ("c\td", "c\x1ed", "e\tf", crafted):
             with self.subTest(name=name):
                 self.assertIn("제어 문자", self.cli("start", self.plan, name, ok=False))
 
