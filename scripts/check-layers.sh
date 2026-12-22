@@ -36,8 +36,8 @@ def unfence(text):
     return FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 names = "|".join(sorted(map(re.escape, skills), key=len, reverse=True))
-# 슬래시+스킬명. 뒤에 / 나 글자가 오면 경로의 일부이므로 제외한다.
-CALL = re.compile(r"(?<![\w/])/(?:%s)(?![\w/.-])" % names)
+# 슬래시+스킬명. 뒤에 / 나 영문자, 확장자가 오면 경로의 일부이므로 제외하고, 한글 조사는 이름의 끝으로 본다.
+CALL = re.compile(r"(?<![\w/])/(?:%s)(?![A-Za-z0-9_/-]|\.\w)" % names)
 ENTRY = re.compile(r"~/\.claude/skills/([\w-]+)/SKILL\.md(?![A-Za-z0-9_/-]|\.\w)")
 # 실행을 지시하는 포인터와 사용자에게 명령을 권하는 인계를 구분한다.
 STEP = r"`?\s*(?:스킬|명령)?\s*[을를]?\s*(?:Read|읽[고어]|따른다|(?:실행|호출|수행)(?:한다|하고|해|하라))"
@@ -70,15 +70,15 @@ def scan(path, is_skill, self_name=None):
             continue
         if path.name != "README.md":
             for entry in ENTRY.finditer(line):
-                report_reference("하위 모듈이 스킬 진입 파일을 가리킴", path, no, line, entry.group(0))
+                report_reference("하위 모듈이 스킬 진입 파일을 가리킴(그 스킬을 부르는 SKILL.md로 옮긴다)", path, no, line, entry.group(0))
         if CALL.search(line):
-            violations.append(("하위 모듈이 스킬을 호출/언급", path, no, line.strip()))
+            violations.append(("하위 모듈이 스킬을 호출/언급(그 문장을 부르는 SKILL.md로 옮긴다)", path, no, line.strip()))
     if not is_skill:
         first = text.split("\n", 1)[0]
         if first.startswith("#"):
             paren = re.search(r"[(（]([^)）]*)[)）]", first)
             if paren and any(n in paren.group(1) for n in skills):
-                violations.append(("하위 모듈 제목에 소비자 목록", path, 1, first.strip()))
+                violations.append(("하위 모듈 제목에 소비자 목록(제목의 괄호를 지운다)", path, 1, first.strip()))
 
 for root in SKILL_ROOTS:
     for f in root.rglob("*.md"):

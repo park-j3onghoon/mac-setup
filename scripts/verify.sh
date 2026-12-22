@@ -20,60 +20,18 @@ top=0
 for f in "$HOME"/.claude/*.md "$repo/claude"/*.md "$repo/private/claude"/*.md; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   [ "${f##*/}" = CLAUDE.md ] && continue
-  note "CLAUDE.md 밖 최상위 .md: $f"; top=$((top+1)); fail=1
+  note "CLAUDE.md 밖 최상위 .md(claude/lib로 옮긴다): $f"; top=$((top+1)); fail=1
 done
 [ "$top" -eq 0 ] && note "CLAUDE.md 하나"
 
-echo "== 2. SKILL.md frontmatter"
-while IFS= read -r f; do
-  head=$(awk 'NR>1 && /^---/{exit} NR>1{print}' "$f")
-  grep -q '^name:' <<<"$head"        || { note "name 없음: $f"; fail=1; }
-  grep -q '^description:' <<<"$head" || { note "description 없음: $f"; fail=1; }
-  grep -q '^disable-model-invocation:' <<<"$head" && { note "자동 선택 스킬에 disable-model-invocation 설정: $f"; fail=1; }
-  if grep -q '^user-invocable:' <<<"$head" && ! grep -qE '^user-invocable: (true|false)$' <<<"$head"; then
-    note "user-invocable 은 true/false: $f"; fail=1
-  fi
-  grep -qE '^argument-hint: *[^" ]' <<<"$head" && { note "argument-hint 값에 큰따옴표 없음: $f"; fail=1; }
-  grep -q '^version:' <<<"$head"     && { note "version 잔존: $f"; fail=1; }
-  grep -q '^context:' <<<"$head"     && { note "context 잔존: $f"; fail=1; }
-  # allowed-tools 는 전역 allow 에 없는 도구를 그 스킬 범위에서만 열 때만 쓴다. 비공개 스킬은 install.sh 가 링크하는 비공개 settings.json 과 대조한다.
-  case "$f" in "$repo/private/"*) allow="$repo/private/claude/settings.json";; *) allow="$repo/claude/settings.json";; esac
-  while IFS= read -r t; do
-    jq -e --arg t "$t" '.permissions.allow | index($t)' \
-      "$allow" >/dev/null 2>&1 \
-      && { note "allowed-tools 가 전역 allow 와 중복: $t  ($f)"; fail=1; }
-  done < <(sed -n '/^allowed-tools:/,/^[a-z-]*:/p' <<<"$head" | grep -oE '^\s*-\s*\S+' | sed 's/^[[:space:]]*-[[:space:]]*//')
-done < <(find "$repo/claude/skills" "$repo/private/claude/skills" -maxdepth 3 -name SKILL.md 2>/dev/null)
+echo "== 2. 규칙 표기, 절 포인터, SKILL.md 머리말"
+python3 "$repo/scripts/check-text.py" || fail=1
 
-# 문체와 규칙 포인터는 에이전트가 읽는 지침과 스킬에서 검사한다.
+# 규칙 포인터는 에이전트가 읽는 지침과 스킬에서 검사한다.
 rules=("$repo/claude/CLAUDE.md" "$repo/claude/lib" "$repo/claude/skills"
        "$repo/private/claude/lib" "$repo/private/claude/skills" "$repo/private/claude/instructions")
 
-echo "== 2b. em-dash (answer-style 「문장부호」)"
-em=0
-while IFS= read -r f; do
-  n=$(grep -o '—' "$f" | wc -l | tr -d ' ')
-  [ "$n" -gt 0 ] && { note "$n 건  ${f#$repo/}"; em=$((em+n)); fail=1; }
-done < <(find "${rules[@]}" \( -name '*.md' -o -name '*.html' \) 2>/dev/null \
-         | grep -vE 'lib/answer-style\.md')
-[ "$em" -eq 0 ] && note "없음"
-
-echo "== 2c. 완료 줄 표기 (→ 완료:)"
-lbl=0
-while IFS= read -r hit; do
-  note "${hit#$repo/}"; lbl=$((lbl+1)); fail=1
-done < <(grep -rnE '^[[:space:]]*완료( 기준| 조건)?[[:space:]]*[:=]' "${rules[@]}" --include='*.md' --include='*.html' 2>/dev/null)
-[ "$lbl" -eq 0 ] && note "없음"
-
-echo "== 2d. 장식 기호 (§ · 「」 · ①ⓐ)"
-dec=0
-while IFS= read -r hit; do
-  note "${hit#$repo/}"; dec=$((dec+1)); fail=1
-done < <(grep -rnE '§|「|」|①|②|③|④|⑤|ⓐ|ⓑ|ⓒ' "${rules[@]}" --include='*.md' --include='*.html' 2>/dev/null \
-           | grep -v '/lib/skill-writing\.md:')
-[ "$dec" -eq 0 ] && note "없음"
-
-echo "== 2e. 공개 스킬 README 링크와 설명"
+echo "== 2b. 공개 스킬 README 링크와 설명"
 ruby -ryaml - "$repo" <<'RUBY' || fail=1
 Dir.chdir(ARGV.fetch(0))
 skills = Dir.glob("claude/skills/*/*/SKILL.md")

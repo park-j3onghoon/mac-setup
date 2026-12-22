@@ -45,6 +45,19 @@ class CheckLayersTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("review/result.md:1", result.stdout)
 
+    def test_submodule_naming_a_skill_command_fails_even_with_a_korean_particle_attached(self):
+        child = self.skills / "review/result.md"
+        for line in ("검토를 마치면 `/build`를 실행한다.", "검토를 마치면 /build를 실행한다.", "다음은 /build."):
+            with self.subTest(line=line):
+                child.write_text(line + "\n")
+                result = self.check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("review/result.md:1", result.stdout)
+
+        child.write_text("`docs/build/plan.md`와 `/build/output`, `/build.log`를 읽는다.\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def pin(self, reference):
         self.checker.with_name("check-layers-pinned.txt").write_text(reference + "\n")
 
