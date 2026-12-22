@@ -28,5 +28,5 @@ Read·Grep·Glob·Bash는 평소대로 쓴다.
 Guard 모드 활성화:
 1. 위험 명령 경고: rm -rf, DROP TABLE, kubectl delete 등 실행 전 경고
 2. 편집 제한: {제한 디렉토리} 외부 파일 Edit/Write 시 확인 필요
-해제: /guard off (편집 제한만) 또는 세션 종료 (전체)
+해제: 세션 종료
 ```
