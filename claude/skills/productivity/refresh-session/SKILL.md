@@ -26,7 +26,7 @@ Codex에서는 `~/.claude/skills/refresh-session/codex.md`를 Read해 실행하�
 
 ## 2. 실행
 
-선택한 모드의 명령 하나를 Bash로 한 번 실행한다. 새 탭이면 현재 세션을 열어 둔다.
+선택한 모드의 명령 하나를 Bash로 한 번 실행한다.
 
 ```bash
 # 새 탭

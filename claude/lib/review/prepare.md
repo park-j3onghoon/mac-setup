@@ -10,7 +10,7 @@ gh pr view {링크} --json number,title,body,author,baseRefName,headRefName,addi
 
 ## 2. 클론
 
-클론은 `~/{owner 소문자}/{repo}`의 메인 클론이다. 없으면 `gh repo clone {owner}/{repo} ~/{owner 소문자}/{repo}`로 받는다. 그다음 메인 클론에서 원격 ref를 받아 온다.
+`~/.claude/lib/review/sources.md`를 Read하고 Git 최신화 절의 경로와 명령으로 메인 클론을 준비한다. 그다음 메인 클론에서 원격 ref를 받아 온다.
 
 ```bash
 git -C {클론} fetch origin --quiet

@@ -49,7 +49,7 @@ effort: xhigh
 
 계획의 결과가 갈리는 가정이 호출 순서, 시간, 스레드나 플랫폼 동작처럼 읽어서는 확인되지 않는 것이면 저장소 밖 임시 사본에 그 부분만 만들어 실행한다. 실행한 명령과 결과를 발견의 근거로 적는다. 사본에서 실행할 수 없으면 미확인으로 적고 구현의 첫 단계에서 확인할 항목으로 둔다.
 
-발견마다 실패 조건, 영향, 추천 조치를 적는다. 실제 대안이 있을 때만 선택지와 차이를 적는다. 코드 레벨은 직접 정하고 시스템·데이터 레벨의 미결정은 사용자에게 한 번에 하나씩 묻는다.
+발견마다 실패 조건, 영향, 추천 조치를 적는다. 실제 대안이 있을 때만 선택지와 차이를 적는다. 사용자에게 물을 결정은 한 번에 하나씩 묻는다.
 
 ### 추천 기준
 
@@ -58,7 +58,7 @@ effort: xhigh
 1. 품질 지적이면 `~/.claude/lib/review/claims.md`를 Read하고 품질 제안 항목을 적용한다.
 2. Prefer the option whose worst-case failure reaches the fewest users, rows or services, and name that reach in the reason.
 3. A plan step that needs a person to run, watch or repair something by hand in production is itself an issue; prefer the option that handles it automatically (an idempotent rerun, a retry, an alert).
-4. `~/.claude/lib/work-style.md`의 도구와 기술 선택 절에 따라 검토한 대안을 밝히고 같은 요구사항을 충족하는 안 중 유지할 도구, 서비스, 라이브러리와 기술스택의 종류가 적은 안을 고른다.
+4. `~/.claude/lib/work-style.md`의 도구와 기술 선택 절로 고른다.
 
 → 완료: 통합 결과를 제시했고, 코드 레벨 이슈는 추천안을 반영 목록에 넣었고, 시스템·데이터 레벨 이슈가 있으면 이슈마다 반영 여부를 받았다.
 
@@ -80,7 +80,7 @@ effort: xhigh
 
 ## 6. 교차 검증
 
-직접 리뷰는 7단계로 간다. 심층 리뷰는 `~/.claude/lib/cross-check.md`를 Read하고, 지금 에이전트에 맞는 절의 diff가 없는 파일 적대 검증 행을 5단계에서 쓴 `plan.md`의 절대경로로 실행한다. 작업 지시 끝에 "이 계획이 실제 운영에서 어떻게 깨질 수 있는지, 필요한 전제가 성립하지 않을 때 어떤 위험이 있는지 짚어라"를 더한다. 계획에 대응하는 git diff가 이미 있으면 그 diff가 체크아웃된 경로를 대상 경로로, 같은 문장을 리뷰 초점으로 넣은 diff 적대 검증 행을 쓴다. 실행·회수, 실패·중단 시 대체와 결과 취급도 그 문서를 따른다.
+직접 리뷰는 7단계로 간다. 심층 리뷰는 `~/.claude/lib/cross-check.md`를 Read하고, 지금 에이전트에 맞는 절의 diff가 없는 파일 적대 검증 행을 5단계에서 쓴 `plan.md`의 절대경로로 실행한다. 작업 지시 끝에 "이 계획이 실제 운영에서 어떻게 깨질 수 있는지, 필요한 전제가 성립하지 않을 때 어떤 위험이 있는지 짚어라"를 더한다. 계획에 대응하는 git diff가 이미 있으면 그 diff가 체크아웃된 경로를 대상 경로로, 같은 문장을 리뷰 초점으로 넣은 diff 적대 검증 행을 쓴다.
 
 새 발견은 3단계와 같은 기준으로 판정한다. 이미 다룬 발견은 기존 항목에 합치고 시스템·데이터 결정은 사용자 답을 받은 뒤 계획에 반영한다.
 

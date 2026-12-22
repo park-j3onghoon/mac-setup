@@ -1,6 +1,6 @@
 입력은 작업 트리 경로·변경 파일과 범위·연결된 계획 파일이다.
 
-1. `~/.claude/lib/coding/index.md`를 Read하고 변경이나 리뷰 발견이 닿는 분야를 목록에서 골라 Read한다. 타입이나 예외는 값을 만드는 곳부터 쓰는 곳까지 따라간다. 추상화는 호출자가 필요로 하는 보장과 더 단순한 호출 방식을 비교한다. 책임을 옮길 때는 층과 도메인 규칙으로 entity나 value object를 포함한 소유자를 확인한다.
+1. `~/.claude/lib/coding/index.md`를 Read하고 변경이나 리뷰 발견이 닿는 분야를 목록에서 골라 Read한다. 타입이나 예외는 값을 만드는 곳부터 쓰는 곳까지 따라간다.
 2. 작업 레포의 CLAUDE.md·AGENTS.md를 Read하고 그 문서가 가리키는 레포 전용 규칙도 Read한다.
 3. 레포 이름은 작업 트리에서 `git rev-parse --path-format=absolute --git-common-dir`로 얻은 공용 Git 디렉토리의 부모 디렉토리 이름으로 정한다. `~/.claude/lib/{레포 이름}-rules.md`가 있으면 Read한다.
 4. proto 메시지·RPC나 REST 경로·요청·응답 필드를 바꾸면 `~/.claude/lib/api-aip/index.md`를 Read하고 트랙과 현행 컨벤션 확정 절을 수행한 뒤 해당 트랙 파일을 Read한다. 그 절의 항목에 대해 이미 확정한 컨벤션과 승인된 보류 사유가 있으면 함께 기록한다.

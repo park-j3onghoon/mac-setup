@@ -4,7 +4,7 @@
 
 ## 2. 정확성
 
-- 타입 계약은 `~/.claude/lib/coding/types.md`를 Read하고 입력부터 반환값의 실제 소비자까지 확인한다. enum 값을 더하면 diff 밖에서 그 값으로 분기하는 곳도 확인한다.
+- 타입 계약은 `~/.claude/lib/coding/types.md`를 Read하고 입력부터 반환값과 저장하는 JSON 필드의 실제 소비자까지 확인한다. enum 값을 더하면 diff 밖에서 그 값으로 분기하는 곳도 확인한다.
 - 데이터 정의: 쿼리는 비즈니스 정의(클릭, 전환, 기여 인정)와 같은 조건으로 센다.
 - JOIN을 바꾸면 연결 순서에 따라 행이 빠지거나 늘어나는 입력을 대조한다. 집계 쿼리는 무엇을 한 건으로 세는지 정하고 1:N으로 행이 늘어나는 경우에도 GROUP BY와 DISTINCT가 그 단위의 기대 건수를 내는지 확인한다.
 - 시간 계산: floor/shift/ceil과 타임존 변환은 구간 경계에서 하루·한 칸 어긋나지 않게 계산한다.
@@ -30,13 +30,13 @@
 
 ## 6. 아키텍처
 
-- 타입·규칙 소유권과 위치: `~/.claude/lib/coding/architecture.md`(Layers 절, What a use case holds, Business rules in the domain)와 `~/.claude/lib/coding/domain.md`를 Read하고 그 기준으로 판정하며, 순환 참조가 생기지 않는지 본다.
+- 타입·규칙 소유권과 위치: `~/.claude/lib/coding/architecture.md`(Layers 절, What a use case holds, Business rules in the domain)와 `~/.claude/lib/coding/domain.md`를 Read하고 그 기준으로 판정한다.
 - 포트와 응집도: `~/.claude/lib/coding/architecture.md`의 Ports와 `~/.claude/lib/coding/design.md`의 Cohesion을 Read하고 판정한다. 도메인 요구가 그대로인데 구현 방식이 바뀌면 호출자의 코드나 계약도 바뀌어야 하는지, 타입의 이름과 위치가 실제 사용하는 도메인 책임을 드러내는지 확인한다.
 - API 필터의 참거짓 값들이 서로 독립된 조건인지 같은 상태를 중복 표현하는지 2절의 타입 계약으로 판단한다. 기존 API가 같은 계약을 제공하는지도 확인한다.
 
 ## 7. 에러 핸들링
 
-- 에러 처리: `~/.claude/lib/coding/errors.md`를 Read하고 Exception ownership·Handling policy·Failure representation으로 판정하며, 위치 이동으로 domain → application 역방향 의존이 생기지 않는지 본다.
+- 에러 처리: `~/.claude/lib/coding/errors.md`를 Read하고 Exception ownership·Handling policy·Failure representation으로 판정한다.
 - 외부 API 호출이나 DB 쓰기 또는 이를 실행하는 조건이 바뀌면 각 분기에서 실제로 일어나는 호출과 쓰기를 해당 입력의 기대 결과와 대조한다.
 - `try` 안에서 같은 예외를 낼 수 있는 호출을 각각 확인하고, 그 예외를 흡수해도 되는 호출만 그 안에 둔다. 예를 들어 `try: cancel(); close() except NotFound: pass`는 cancel에서 예외가 나면 close를 건너뛰고 close 자체의 실패도 숨길 수 있다.
 
@@ -73,7 +73,7 @@
 
 ## 11. 운영 안전성
 
-- 배포 순서: 스키마 변경을 코드보다 먼저 배포하고, 각 배포가 직전 버전과 함께 돌도록 하위 호환을 지킨다.
+- 배포 순서: 스키마나 DB enum 컬럼이 받는 값이 바뀌면 `~/.claude/lib/coding/db.md`의 Schema changes를 Read하고 적용한다. 그 밖의 변경도 각 배포가 직전 버전과 함께 돌도록 하위 호환을 지킨다.
 - DB 쿼리를 바꾸면 연결 설정이나 라우터에서 실제 읽기와 쓰기 대상을 확인한다. 쓰기 직후의 값을 반환해야 하는 경로가 replica 지연의 영향을 받는지도 본다.
 - Merge 충돌 해결 후 코드 유실 확인: `--theirs`/`--ours`로 충돌 해결 시, 해결된 파일에서 상대 브랜치의 의도된 변경이 누락되지 않았는지 확인. stacked PR에서 중간 PR을 merge했으면 하위 PR 코드까지 확인한다.
 - 다른 서비스의 변경이 있어야 동작하는 diff면 그 서비스의 PR과 배포 순서(서버 → 게이트웨이 → 화면)를 PR 본문에 적는다.
@@ -82,12 +82,5 @@
 - 배포 설정의 서비스 이름·환경 값은 PR이 바꾸려는 대상과 같게 쓴다.
 
 ## 출력 형식
-
-각 카테고리별로:
-```
-### [카테고리명]: [PASS / 해당 없음 / N건 발견]
-- [CRITICAL/INFO] file:line · 설명
-```
-발견이 없으면 `PASS`, 이 diff와 무관한 카테고리면 `해당 없음` 한 줄.
 
 설명은 `~/Downloads/Obsidian Vault/Simple Design.md` 4절대로 쓴다.

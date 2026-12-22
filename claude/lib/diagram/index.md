@@ -6,4 +6,4 @@
 
 ## 도식 파일 저장
 
-- 경로는 `~/.claude/lib/plans-path.md`를 Read하고 그 규칙과 HTML 파일 절을 따르고, 파일명은 생키 `{주제}-sankey.html`, 흐름 지도 `{주제}-flow.html`, 그 밖의 도식 `{주제}-diagram.html`이다. 호출한 쪽이 경로를 정했으면 그쪽을 쓴다. `mkdir -p`로 디렉토리를 먼저 만든다.
+- 경로는 `~/.claude/lib/plans-path.md`를 Read하고 그 규칙과 HTML 파일 절을 따르고, 파일명은 생키 `{주제}-sankey.html`, 흐름 지도 `{주제}-flow.html`, 그 밖의 도식 `{주제}-diagram.html`이다.

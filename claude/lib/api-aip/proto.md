@@ -5,7 +5,7 @@
 - 동사는 `get`·`post`·`patch`·`delete`만, `put`·`custom`은 쓰지 않는다(권장); 표준 메서드는 정해진 동사가 반드시, 커스텀 메서드는 권장.
 - URI 변수는 반드시 `{field=pattern}` 문법이고 리소스 이름은 반드시 ID만이 아니라 전체를 받는다(`{name=publishers/*/books/*}`); 중첩 필드 변수(`{book.name=...}`)도 된다.
 - ID 자리는 반드시 `*`(`/`를 뺀 URL-safe 문자에 매칭); `/`까지 받아야 하면 마지막 세그먼트에 `**`를 써도 된다.
-- `body`는 HTTP 본문이 될 최상위 필드 하나(`"*"`면 요청 메시지 전체)다; `GET`·`DELETE`는 반드시 `body` 없음, Create·Update는 반드시 정해진 body(리소스 필드), 커스텀 메서드는 정해진 body(권장).
+- `body`는 HTTP 본문이 될 최상위 필드 하나(`"*"`면 요청 메시지 전체)다.
 - `body` 필드는 반드시 중첩 필드(`.`)가 아니고, URI 변수와 같은 필드가 아니며, repeated가 아니다.
 - URI·body에 없는 필드는 쿼리 파라미터가 되고, 클라이언트는 필드 이름을 camelCase로 보낸다.
 - `json_name`으로 JSON 이름을 바꾸지 않는다(권장, 하위 호환 목적만 예외).
@@ -22,5 +22,4 @@
 - [ ] 요청에 쓰이는 메시지(리소스 포함)의 모든 필드에 `field_behavior`(`~/.claude/lib/api-aip/aip/203.md`) 명시
 - [ ] `~/.claude/lib/api-aip/index.md` 적용/보류 정책 절의 커서/offset 혼용 기준으로 List 페이지네이션 방식을 골랐고, 커서면 `page_size`/`page_token`/`next_page_token`
 - [ ] 리소스 스키마가 Get/Create/Update/List에서 동일
-- [ ] 기존 필드번호·타입·의미가 그대로다. additive-only
 - [ ] `buf lint` 경고가 없거나, 남은 경고가 전부 AIP와 부딪히는 규칙(중첩 enum 값의 `ENUM_VALUE_PREFIX` 등)에서 난다

@@ -21,18 +21,15 @@ python3 scripts/learning_store.py write sessions --take-over --file /path/to/ses
 python3 scripts/learning_store.py write concepts --file /path/to/concept.json
 ```
 
-ID는 96자 이하의 소문자·숫자·하이픈으로 만든다. 회차에는 날짜·주제·짧은 고유 접미사를 사용한다. 개념 ID는 재사용하고 별칭으로 검색하되, 의미가 다른 동명 개념은 다른 ID로 둔다.
+회차에는 날짜·주제·짧은 고유 접미사를 사용한다. 개념 ID는 재사용하고 별칭으로 검색하되, 의미가 다른 동명 개념은 다른 ID로 둔다.
 
-모든 기록의 공통 필드는 `id`, `schema_version: 1`, `revision`, `summary_markdown`이다. 신규 기록의 `revision`은 0이며, 갱신은 마지막으로 읽은 revision을 그대로 제출한다. 충돌하면 최신 기록을 다시 읽고 변경분을 병합해 저장한다.
-
-`write`는 회차의 `topic`이나 개념의 `title`이 비었거나, 회차 `status`가 `active`, `paused`, `complete`가 아니거나, 회차에 `state` 객체가 없으면 거부하고, 성공하면 `id`, `revision`, `saved_at`을 출력한다. `saved_at`과 회차의 `holder`는 도구가 채운다.
+모든 기록의 공통 필드는 `id`, `schema_version: 1`, `revision`, `summary_markdown`이다.
 
 다른 대화가 사용 중이라는 오류는 여러 대화에서 함께 쓰기 절을 따른다. 그 외 쓰기 실패는 재시도 전에 같은 ID를 읽고 방금 제출한 변경과 대조한다. 반영됐으면 그 기록에서 이어가고, 빠졌으면 오류 원인을 해결한 뒤 빠진 변경만 저장한다. 읽기가 실패해 기록을 확인할 수 없으면 어떤 내용을 확인하지 못했는지 알린다.
 
 ## 여러 대화에서 함께 쓰기
 
-- 저장 도구는 회차를 저장한 대화를 Codex는 `CODEX_THREAD_ID`, Claude는 `CLAUDE_CODE_SESSION_ID`로 구분해 `holder`에 남긴다. `holder`가 다른 대화인 `active` 회차의 저장은 `active in another conversation` 오류로 거부하고, `paused`·`complete` 회차는 어느 대화의 저장이든 받는다.
-- 저장이 이 오류로 거부되면 출제를 멈춘다. 오류의 `saved_at`으로 다른 대화가 마지막으로 저장한 시각을 알리고, 이 대화에서 아직 저장하지 못한 답이 있으면 그 답도 알린 뒤 이 대화에서 이어 갈지 묻는다.
+- 저장이 `active in another conversation` 오류로 거부되면 출제를 멈춘다. 오류의 `saved_at`으로 다른 대화가 마지막으로 저장한 시각을 알리고, 이 대화에서 아직 저장하지 못한 답이 있으면 그 답도 알린 뒤 이 대화에서 이어 갈지 묻는다.
 - 사용자가 이 대화에서 이어 가라고 하면 최신 기록을 다시 읽고, 저장하지 못한 이 대화의 답만 그 위에 더해 `--take-over`로 저장한다. `current`와 `problems`는 다시 읽은 기록에서 이어 간다.
 - 저장할 JSON 파일은 대화마다 다른 경로(Claude는 세션 scratchpad, Codex는 `mktemp -d`로 만든 디렉터리)에 만들거나 `--file -`로 표준 입력에 넘긴다.
 
