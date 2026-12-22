@@ -1,22 +1,31 @@
 For proto files, also Read `~/.claude/lib/coding/comments-proto.md`.
 
-- Omit comments and docstrings by default. Express intent in names and types, and enforce constraints in code. Keep only context a reader cannot infer from the code and the functions it calls. Apply that test to each clause.
-- Before writing a comment or docstring, carry its content in code: a name or type, a validation that raises with the violated constraint and how to fix the call, an API that cannot express the wrong call, or a test that fails when the rule breaks. Write the comment only when none of these can carry it, and an item on the Keep list below is no exception.
-- In reviews, suggest that code change instead of asking for a comment or docstring. Suggest a comment only when no code change can carry the content.
+- Omit comments and docstrings by default. Express intent in names and types, and enforce constraints in code. A comment stays only when an item on the Keep list below covers it and none of the code forms in the next rule can carry it. Apply that test to each clause. When it is unclear whether a Keep item applies, delete the comment.
+- Before writing a comment or docstring, carry its content in code: a name or type, a validation that raises with the violated constraint and how to fix the call, an API that cannot express the wrong call, a lint rule, or a test that fails when the rule breaks. Once the code carries it, delete the prose that says the same thing.
+- When our own code behaves in a way a reader would not expect, rename, extract, retype or restructure it until the behaviour reads without prose. When that change is outside the current scope, leave the comment out and report the file, the symbol and the change it needs.
 - When a workaround is still required, name the external constraint that makes it necessary where it is handled. When you can remove the cause, remove the workaround and its comment.
+- Treat `IMPORTANT`, `do not remove`, `fine for now` and a long justification as claims to check: trace the named symbol and read the commit and PR that added it. Keep the comment when the check proves a Keep item on a path that runs now. When it proves a constraint of our own, enforce it in code and delete the comment; if it cannot be enforced within the current scope, delete the comment and report the constraint as unenforced. When the check settles nothing, delete the comment.
+- Lint and type suppressions (`eslint-disable`, `@ts-ignore`, `# type: ignore`, `# noqa`): look up the rule. When it catches real bugs or protects correctness or safety, fix the code and remove the suppression. Keep a suppression when the checker is wrong about correct code or the rule is style-only, narrow it to that one rule, and state the checker's limit on the same line.
+- In an existing file, apply these rules to the comments in the diff and to comments the change makes false.
+- In reviews, suggest the code change that carries the content instead of asking for a comment or docstring. Suggest a comment only for an item on the Keep list.
 - Keep:
-  - external standard references (AIP-XXX, RFC NNNN, company RFC links)
-  - security rationale (enumeration prevention, capability token, XSS vector blocking)
-  - a design constraint the next maintainer needs to preserve that no validation, type or test can enforce
-  - non-obvious algorithm tricks (limit+1 hasNext, microsecond-precision cursor, base64url format)
-  - hidden constraints/invariants (DB column type alignment such as `MAX_*=65535  # MySQL unsigned smallint 최대`, external API nullability assumption), external-system contracts, circular-import avoidance (a type-only import for an annotation-only cycle)
+  - non-obvious behaviour forced by an external dependency, platform, vendor or protocol this codebase cannot change, confirmed in its documentation, schema or observed behaviour (`MAX_*=65535  # MySQL unsigned smallint 최대`, a field an external API returns as null, a webhook the provider can deliver twice)
+  - a link to the issue, RFC or standard that explains a constraint code cannot express (AIP-XXX, RFC NNNN, company RFC links)
   - the source of a rule the code reproduces from another system, named by that system: the query, job or file it mirrors
+  - doc comments that define a public API contract
+  - legal and license headers, and formatter directives such as `// prettier-ignore`
 - Delete:
   - a description the name, signature, body or a called function already gives (`"X 토큰을 생성한다"` over `generate_x_token()`, `"없는 키면 None"` over `except KeyError: return None`, a `Raises: KeyError` entry for the body's own dict lookup); "X용 VO/DTO" labels on data classes
+  - an invariant or design constraint of our own code (`# start <= end`) → a type that cannot hold the wrong value, a validation or a test
+  - security rationale (enumeration prevention, XSS blocking) → a test named after the attack it blocks
+  - an explanation of an algorithm trick (limit+1 hasNext, microsecond-precision cursor) → a name for the value or an extracted function
+  - a note that an import avoids a cycle → a type-only import or a module split
+  - a business policy and its reason → a named constant and a boundary test for the value, the project's policy document for the reason
   - change history, including the error that prompted an edit and alternatives rejected in review → git log/PR body
   - comments about other code: caller info ("X 화면이 이걸 쓴다"), a description of another function's behaviour away from its own code
   - standard pattern/control-flow narration the structure already shows: `# compare-and-set 으로 중복 claim 방지`, `# try/except 로 한 항목 실패 격리`, `# 예외 시 좀비 방지 FAILED 마감`, `# 전부 SENT면 성공 아니면 실패`, `# 도메인 status → 모델 status 변환`
-  - multi-line design essays ("why safe / why this design") → PR body or plan, keeping only the line the code cannot show (the UNIQUE constraint is owned by `send_email`)
+  - multi-line design essays ("why safe / why this design") → PR body or plan
+  - section banners and commented-out code
   - references to deleted migrations (`시드 migration 0108`), fail-fast notes, roadmap/follow-up notes
 - For test docstrings, also follow Naming and structure in `~/.claude/lib/coding/tests.md`.
 - Language: write comments and docstrings in Korean.
