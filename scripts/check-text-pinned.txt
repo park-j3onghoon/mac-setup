@@ -1,4 +1,1 @@
-claude/lib/side-project.md (2026-12-17 사용자
-claude/skills/engineering/app-develop/SKILL.md (2026-12-19 사용자
-claude/skills/engineering/phone-test/SKILL.md (2026-12-18 사용자
 claude/skills/engineering/card-priority/SKILL.md skill-medium
