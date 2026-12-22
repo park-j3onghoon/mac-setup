@@ -362,11 +362,11 @@ def read_bot_markers(path):
     section = path.read_text(encoding='utf-8').split('## 봇 리뷰 판별', 1)
     if len(section) == 1:
         return {}
-    markers = {}
-    for accounts, marker in re.findall(r'^\| (`[^|]+) \| `([^`]+)` \|$', section[1].split('\n## ')[0], re.M):
+    markers = defaultdict(tuple)
+    for accounts, cell in re.findall(r'^\| (`[^|]+) \| (`[^|]+`) \|$', section[1].split('\n## ')[0], re.M):
         for account in re.findall(r'`([^`]+)`', accounts):
-            markers[account] = marker
-    return markers
+            markers[account] += tuple(re.findall(r'`([^`]+)`', cell))
+    return dict(markers)
 
 
 def fetch_pr(name, number):
@@ -443,7 +443,7 @@ def classify(account, body, author, markers, ai_review=False):
     if not account or account['login'] == author:
         return None
     login = account['login']
-    if account['__typename'] == 'Bot' or (login in markers and markers[login] in body):
+    if account['__typename'] == 'Bot' or any(marker in body for marker in markers.get(login, ())):
         return 'bot'
     return 'human'
 

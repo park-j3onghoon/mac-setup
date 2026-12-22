@@ -144,7 +144,7 @@ class RefreshTest(unittest.TestCase):
             '내가 놓친 것: 맥락 밖 0 · 찾고 버림 0 · 지식 공백 0 · 탐지 공백 1', '잡은 리뷰 기준: code.md:2. 정확성 2'])
 
     def test_reviews_split_into_mine_bot_and_human(self):
-        markers = {'helper-account': 'Bot Review'}
+        markers = {'helper-account': ('Bot Review', 'Second Bot')}
         cases = [
             (account('coderabbitai', 'Bot'), 'summary', False, 'bot'),
             (account('helper-account'), 'Bot Review result', False, 'bot'),
@@ -187,9 +187,9 @@ class RefreshTest(unittest.TestCase):
                    '<p>다른 저장소 origin/HEAD 3f6d4aa3 기준</p><footer>2026-10-06 15:13 KST · head 8e1b902 · 외부 저장</footer>')
         self.assertEqual(refresh.read_review_html(self.root / 'pr_reviews', {})[('acme/shop', 10)]['commit'], '8e1b902')
         bots = self.write('bots.md', '## 봇\n\n## 봇 리뷰 판별\n\n| 계정 | 본문 표식 |\n|---|---|\n'
-                          '| `one`, `two` | `Team Bot` |\n| `three` | `three-review` |\n\n## 다음\n| `x` | `y` |\n')
+                          '| `one`, `two` | `Team Bot` |\n| `two` | `둘째 봇`, `셋째 봇` |\n\n## 다음\n| `x` | `y` |\n')
         self.assertEqual(refresh.read_bot_markers(bots),
-                         {'one': 'Team Bot', 'two': 'Team Bot', 'three': 'three-review'})
+                         {'one': ('Team Bot',), 'two': ('Team Bot', '둘째 봇', '셋째 봇')})
 
     def test_metrics_count_rule_text_and_skip_secrets(self):
         repeated = '- 같은 규칙 문장이 두 파일에 그대로 있다.'
