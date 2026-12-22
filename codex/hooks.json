@@ -38,6 +38,12 @@
             "command": "bash \"$HOME/git/athena-guard/bin/bash-hook.sh\"",
             "timeout": 15,
             "statusMessage": "athena-guard(Bash의 Redash·Athena 직접 호출)"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/codex/hooks/command_rules.py\"",
+            "timeout": 5,
+            "statusMessage": "커밋을 다시 쓰는 git 명령과 adb server 재시작 차단"
           }
         ]
       },

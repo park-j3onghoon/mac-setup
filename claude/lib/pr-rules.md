@@ -26,7 +26,7 @@ python3 -I -B "$GATE" commit "$PLAN"
 
 - 브랜치·PR 관례가 있는 레포에서는 새 브랜치를 `teddy/` prefix로 만들고(예: `teddy/abc-123-fix-duplicate-mail`), 그런 관례가 없는 레포는 기본 브랜치 하나에 커밋한다.
 - commit·merge 전 `git branch --show-current`로 현재 브랜치를 확인한다.
-- 커밋은 새 커밋으로 쌓는다: amend·reset·rebase·squash 대신 새 커밋을 만들고, 이미 커밋한 파일을 되돌릴 때도 삭제를 새 커밋으로 남긴다.
+- 이미 커밋한 파일을 되돌릴 때는 삭제를 새 커밋으로 남긴다.
 - 커밋 제목과 PR 제목·본문은 한글로 쓴다.
 - 커밋 전 검증: 코드 변경은 `~/.claude/lib/coding/tests.md`를 Read하고 Before commit의 검증을 통과시킨다. 커밋 해시와 메시지를 결과에 적는다.
 - 여러 세션이 함께 쓰는 작업 트리에서는 `git add`를 경로를 지정해 커밋 바로 앞에 하고 곧바로 커밋한다. 한 파일에 다른 세션의 줄이 섞였으면 그 줄을 뺀 내용으로 blob을 만들어 `git update-index --cacheinfo`로 내 변경만 스테이징한다.

@@ -8,7 +8,7 @@ effort: medium
 
 `~/.claude/lib/skill-agents.md`를 Read하고 `skill-medium`으로 수행한다. `~/.claude/lib/side-project.md`를 Read하고 설정 파일, 커밋, 산출물 폴더, Trello 쓰기, 작업 카드를 그 문서대로 한다.
 
-사본 빌드 명령, 폰, adb 경로, 사본 도구 `~/.claude/skills/phone-test/copies.py`의 인자는 설정 파일 이전 버전 절에 있다. 쓰는 앱은 사본 도구로만 다루고 다시 깔거나 지우거나 그 데이터를 고치지 않는다. `adb kill-server`와 `adb start-server`는 2절의 `adb_wait.py`만 보낸다.
+사본 빌드 명령, 폰, adb 경로, 사본 도구 `~/.claude/skills/phone-test/copies.py`의 인자는 설정 파일 이전 버전 절에 있다. 쓰는 앱은 사본 도구로만 다루고 다시 깔거나 지우거나 그 데이터를 고치지 않는다.
 
 ## 1. 빌드와 검사
 

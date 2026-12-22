@@ -131,6 +131,12 @@
             "command": "/usr/bin/python3 \"$HOME/git/mac-setup/codex/hooks/rm_mv_temp_only.py\"",
             "timeout": 5,
             "statusMessage": "임시 폴더 밖 rm과 mv 차단"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/git/mac-setup/codex/hooks/command_rules.py\"",
+            "timeout": 5,
+            "statusMessage": "커밋을 다시 쓰는 git 명령과 adb server 재시작 차단"
           }
         ]
       },

@@ -13,7 +13,7 @@ GUARDED = re.compile(r"\b(?:rebase|reset|squash|kill-server|start-server)\b")
 GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--config-env", "--git-dir", "--namespace", "--work-tree"}
 REBASE_EXITS = {"--abort", "--quit", "--show-current-patch"}
 NEW_COMMITS_ONLY = (
-    "이미 만든 커밋을 다시 쓰는 명령입니다({command}). 커밋은 새 커밋으로 쌓습니다(~/.claude/lib/pr-rules.md 브랜치·커밋 절). "
+    "이미 만든 커밋을 다시 쓰는 명령입니다({command}). 커밋은 새 커밋으로 쌓습니다. "
     "고칠 것은 새 커밋으로 남기고, 원격 기본 브랜치는 git merge로 받으세요. 스테이징만 내리려면 "
     "git reset -- <파일>을 쓰세요. 꼭 필요하면 사용자가 `! <명령>`으로 직접 실행합니다."
 )
