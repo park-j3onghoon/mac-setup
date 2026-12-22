@@ -30,23 +30,23 @@
 
 ## AIP 세부
 
-설계가 아래 항목에 걸리면 그 파일을 Read하고 따른다. 파일 안의 반드시는 must, 권장은 should, 해도 된다는 may다.
+설계가 아래 항목에 걸리면 그 파일이나 공식 문서를 읽고 따른다. 파일 안의 반드시는 must, 권장은 should, 해도 된다는 may다.
 
-- 리소스 계층·스키마·이름·ID·참조 필드: `~/.claude/lib/api-aip/aip/122.md`
-- declarative-friendly 인터페이스: `~/.claude/lib/api-aip/aip/128.md`
+- 리소스 계층·스키마·이름·ID·참조 필드: https://google.aip.dev/122
+- declarative-friendly 인터페이스: https://google.aip.dev/128
 - 표준 메서드(Get·List·Create·Update·Delete): `~/.claude/lib/api-aip/aip/131-135.md`
 - 커스텀 메서드: `~/.claude/lib/api-aip/aip/136.md`
-- 필드 이름·표준 필드·필드 형식(`field_info`)·만료 시각·TTL: `~/.claude/lib/api-aip/aip/148.md`
-- 장기 실행 작업(LRO): `~/.claude/lib/api-aip/aip/151.md`
-- etag: `~/.claude/lib/api-aip/aip/154.md`
-- singleton 리소스: `~/.claude/lib/api-aip/aip/156.md`
-- 부분 응답(필드 마스크·view): `~/.claude/lib/api-aip/aip/157.md`
+- 필드 이름·표준 필드·필드 형식(`field_info`)·만료 시각·TTL: https://google.aip.dev/148
+- 장기 실행 작업(LRO): https://google.aip.dev/151
+- etag: https://google.aip.dev/154
+- singleton 리소스: https://google.aip.dev/156
+- 부분 응답(필드 마스크·view): https://google.aip.dev/157
 - 페이지네이션: `~/.claude/lib/api-aip/aip/158.md`
-- 필터링: `~/.claude/lib/api-aip/aip/160.md`
-- 리소스 revision 이력: `~/.claude/lib/api-aip/aip/162.md`
-- soft delete·복구·영구 삭제: `~/.claude/lib/api-aip/aip/164.md`
+- 필터링: https://google.aip.dev/160
+- 리소스 revision 이력: https://google.aip.dev/162
+- soft delete·복구·영구 삭제: https://google.aip.dev/164
 - 하위 호환성: `~/.claude/lib/api-aip/aip/180.md`
 - 오류·클라이언트 자동 재시도: `~/.claude/lib/api-aip/aip/193.md`
 - field_behavior: `~/.claude/lib/api-aip/aip/203.md`
-- 유니코드 길이·정규화: `~/.claude/lib/api-aip/aip/210.md`
+- 유니코드 길이·정규화: https://google.aip.dev/210
 - 상태 enum: `~/.claude/lib/api-aip/aip/216.md`

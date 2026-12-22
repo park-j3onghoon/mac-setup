@@ -1,6 +1,6 @@
 ## 형태
 
-- 리소스 메시지: 식별 필드는 relative resource name을 담는 `name` 하나, 사람용 이름은 `display_name`, 시간은 `create_time`/`update_time`(`OUTPUT_ONLY`), 낙관적 동시성은 `etag`(`~/.claude/lib/api-aip/aip/154.md`). `google.api.resource` 옵션에 `type`·`pattern`·`singular`·`plural`.
+- 리소스 메시지: 식별 필드는 relative resource name을 담는 `name` 하나, 사람용 이름은 `display_name`, 시간은 `create_time`/`update_time`(`OUTPUT_ONLY`), 낙관적 동시성은 `etag`(https://google.aip.dev/154). `google.api.resource` 옵션에 `type`·`pattern`·`singular`·`plural`.
 - 모든 RPC에 반드시 `google.api.http`로 HTTP 메서드·경로를 정의한다; 양방향 스트리밍만 예외로 `google.api.http`를 달지 않고(권장) 스트리밍 없는 대체 RPC를 둔다(권장).
 - 동사는 `get`·`post`·`patch`·`delete`만, `put`·`custom`은 쓰지 않는다(권장); 표준 메서드는 정해진 동사가 반드시, 커스텀 메서드는 권장.
 - URI 변수는 반드시 `{field=pattern}` 문법이고 리소스 이름은 반드시 ID만이 아니라 전체를 받는다(`{name=publishers/*/books/*}`); 중첩 필드 변수(`{book.name=...}`)도 된다.
