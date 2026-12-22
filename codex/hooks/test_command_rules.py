@@ -63,6 +63,19 @@ class CommandRulesTest(unittest.TestCase):
                            "adb_wait.py")
         self.assert_allowed(["adb devices", "adb shell am start-activity app", "echo adb kill-server"])
 
+    def test_denies_a_gitploy_dry_run_that_would_really_deploy(self):
+        self.assert_denied([
+            "gitploy deploy alice/repo --env staging --ref main --dry-run",
+            "GITPLOY_DEFAULT_OWNER=alice gitploy deployment create alice/repo --dry-run=true --env staging",
+            "cd /repo && gitploy --dry-run deploy",
+        ], "gitploy config")
+        self.assert_allowed([
+            "gitploy deployment create alice/repo --env staging --ref main --type branch",
+            "gitploy config alice/repo",
+            "helm upgrade app . --dry-run && gitploy deployment list alice/repo",
+            "echo gitploy deploy --dry-run",
+        ])
+
     def test_hook_prints_a_deny_decision_only_for_a_denied_command(self):
         for command, expected in (("git rebase main", "deny"), ("git status", None)):
             payload = {"tool_input": {"command": command}, "cwd": self.cwd}

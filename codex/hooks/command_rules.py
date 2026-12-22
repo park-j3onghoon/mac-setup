@@ -1,4 +1,5 @@
-"""Deny Bash commands that the rules forbid: rewriting commits and restarting the adb server."""
+"""Deny Bash commands that the rules forbid: rewriting commits, restarting the adb server
+and dry-running a gitploy deployment."""
 
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 from permissions import SHELLS, command_positions, is_separator, shell_tokens, split_heredocs
 
 
-GUARDED = re.compile(r"\b(?:rebase|reset|squash|kill-server|start-server)\b")
+GUARDED = re.compile(r"\b(?:rebase|reset|squash|kill-server|start-server|gitploy)\b")
 GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--config-env", "--git-dir", "--namespace", "--work-tree"}
 REBASE_EXITS = {"--abort", "--quit", "--show-current-patch"}
 NEW_COMMITS_ONLY = (
@@ -21,6 +22,11 @@ ADB_WAIT_ONLY = (
     "adb server를 직접 내리거나 띄우지 않습니다({command}). 다른 세션이 쓰는 연결까지 끊깁니다"
     "(~/.claude/skills/phone-test/SKILL.md). python3 -I -B ~/.claude/skills/phone-test/adb_wait.py --sdk <SDK> "
     "--timeout <초>로 기다리면 필요할 때 이 도구가 server를 다시 띄웁니다."
+)
+
+NO_DRY_RUN = (
+    "gitploy에는 시험 배포가 없습니다({command}). --dry-run을 무시하고 실제로 배포한 버전이 있습니다. "
+    "배포 전 확인은 gitploy config <owner>/<repo>로 환경 설정을 읽고, 실제 배포는 --dry-run 없이 승인받은 대상에만 하세요."
 )
 
 
@@ -66,6 +72,8 @@ def segment_reason(words, bodies, cwd):
             return next(filter(None, nested), None)
         if name == "adb" and {"kill-server", "start-server"} & set(args):
             return ADB_WAIT_ONLY.format(command=" ".join(words[index:]))
+        if name == "gitploy" and any(word.split("=")[0] == "--dry-run" for word in args):
+            return NO_DRY_RUN.format(command=" ".join(words[index:]))
         if name == "git" and rewrites_commits(args, cwd):
             return NEW_COMMITS_ONLY.format(command=" ".join(words[index:]))
     return None
