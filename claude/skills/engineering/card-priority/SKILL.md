@@ -2,7 +2,7 @@
 name: card-priority
 description: 개인 프로젝트 Trello 할 일 리스트에 카드를 만들거나 할 일로 되돌렸을 때 그 카드를 우선순위 자리에 끼워 넣고, 요청하면 리스트 전체를 다시 줄 세운다. 카드 글 작성과 진행 기록에는 쓰지 않는다.
 argument-hint: "[카드 URL ... | --all]"
-model: claude-opus-5-5
+model: sonnet
 effort: medium
 ---
 
