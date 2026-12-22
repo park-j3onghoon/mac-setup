@@ -220,6 +220,19 @@ class CopiesTest(PhoneCase):
 
         self.assertEqual(set(phone.apps), {APP, APP + '.fix2', APP + '.fix3'})
 
+    def test_remove_keeps_every_copy_named_by_a_repeated_keep(self):
+        phone = FakePhone()
+        for name in ('fix1', 'fix2', 'fix3', 'fix4'):
+            phone.installed_copy(name)
+
+        with self.connected(phone), contextlib.redirect_stdout(io.StringIO()):
+            self.begin()
+            argv = ['copies.py', '--folder', str(self.folder), 'remove', '--keep', 'fix1', '--keep', 'fix2', 'fix3']
+            with mock.patch('sys.argv', argv):
+                copies.main()
+
+        self.assertEqual(set(phone.apps), {APP, APP + '.fix1', APP + '.fix2', APP + '.fix3'})
+
     def test_remove_given_copy_names_stops_before_removing_and_says_to_use_keep_or_no_arguments(self):
         phone = FakePhone()
         phone.installed_copy('fix1')

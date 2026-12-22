@@ -39,7 +39,7 @@ def main():
     use = commands.add_parser('use', help=f'사본 하나나 쓰는 앱({USER_APP})의 접근성 서비스만 켠다')
     use.add_argument('name')
     remove = commands.add_parser('remove', help='--keep에 없는 사본을 지운다')
-    remove.add_argument('--keep', nargs='*', default=[])
+    remove.add_argument('--keep', nargs='*', action='extend', default=[])
     remove.add_argument('names', nargs='*', help=argparse.SUPPRESS)
     commands.add_parser('end', help='테스트 전 상태로 되돌리고 같은지 확인한다')
     commands.add_parser('status', help='쓰는 앱과 사본의 버전, 켜짐과 실행 여부를 보인다')
