@@ -91,6 +91,8 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 |---|---|
 | [`lib/work-style.md`](claude/lib/work-style.md) | 일하는 규칙: 묻는 범위(시스템·데이터 레벨만), 요청 읽기, 알리기, 맡기기, 운영 (`~/.claude/CLAUDE.md`가 import해 모든 작업에 적용) |
 | [`lib/answer-style.md`](claude/lib/answer-style.md) | 답변·문서 작성 규칙 (`~/.claude/CLAUDE.md`가 import해 모든 답변에 적용) |
+| [`lib/slack.md`](claude/lib/slack.md) | Slack 초안의 꼴, 승인 없이 보내는 요청과 그 밖의 전송 승인 절차 |
+| [`lib/mac-tools.md`](claude/lib/mac-tools.md) | 맥 도구 설치 규칙(brew 먼저, 공식 문서의 명령만) · 로컬 docker가 연결되지 않을 때 켜는 법 |
 | [`lib/debug.md`](claude/lib/debug.md) | 문제 원인을 찾고 고치는 순서: 증상 → 이론과 코드 → 원인 후보 → 실험 → 수정 → 판정 |
 | [`lib/document-tone.md`](claude/lib/document-tone.md) | PR 본문·RFC·카드 같은 문서의 문장 끝 규칙 |
 | [`lib/comment-tone.md`](claude/lib/comment-tone.md) | 내 계정으로 다는 리뷰 코멘트·리뷰 본문·답글의 말투 (직접 쓴 GitHub 코멘트에서 뽑은 문장 끝·묻는 법·nit·LGTM·감사 표현) |
