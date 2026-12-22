@@ -12,7 +12,7 @@
 ## 관용구
 - 키마다 값을 모으는 dict는 `defaultdict`로 만들고, 한 키에 기본값을 한 번 넣을 때는 `setdefault`를 쓴다.
 - 포함 검사나 집합 연산에 쓰는 모음은 `list` 대신 `set`으로 둔다.
-- 팩토리 메서드 이름은 `from_*`으로 짓는다.
+- 다른 타입의 값을 변환해 객체를 만드는 팩토리 메서드 이름은 `from_*`으로 짓는다.
 - 0·빈 문자열이 올바른 값인 변수는 `if value:`나 `value or 기본값` 대신 `is None`으로 비교한다.
 - 인스턴스 변수 이름은 대문자 상수 꼴(`self.TOKEN_MANAGER`) 대신 소문자로 쓴다.
 - 다른 클래스의 `_` 속성은 밖에서 읽는 대신 공개 메서드나 생성자 주입으로 받는다.
@@ -32,7 +32,7 @@
 - 다른 시스템이 발급한 id를 이미 담고 있는 컬럼은 범위가 작은 정수 필드(`PositiveSmallIntegerField` 최대 65535, `PositiveIntegerField`) 대신 `BigIntegerField`로 둔다.
 - `.iterator()`는 무거운 엔티티를 대량 스캔하며 스트림으로 소비할 때만 쓴다. 결과를 바로 `list()`로 만들거나 청크로 바운드된 가벼운 projection(`values_list`)에 붙은 `.iterator()`는 지운다.
 - 예외를 응답으로 바꾸는 데코레이터는 변수에 담아 아래로 흘리는 대신 각 except 블록에서 바로 `return Response(...)`한다.
-- `bulk_create(update_conflicts=True)`로 행을 갱신하면 `auto_now` 필드(`updated_at`)에 값을 직접 넣고 `update_fields`에 넣으며, 그걸 확인하는 테스트를 둔다.
+- 테이블 DDL의 `updated_at`에 `ON UPDATE`가 없을 때 `bulk_create(update_conflicts=True)`로 행을 갱신하면 `auto_now` 필드(`updated_at`)에 값을 직접 넣고 `update_fields`에 넣으며, 그걸 확인하는 테스트를 둔다.
 - 모델은 `abstract = True`가 아닌 구체 모델 대신 추상 모델을 상속한다.
 
 ## 스타일 / 복잡도

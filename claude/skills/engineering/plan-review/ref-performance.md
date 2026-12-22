@@ -1,7 +1,7 @@
 계획이 Python 코드를 바꾸면 `~/.claude/skills/plan-review/ref-performance-python.md`도 Read해 이 기준에 더한다.
 
 ## 쿼리·외부 호출
-- 루프 안에서 항목마다 DB를 읽거나 쓰는 곳(N+1 포함)에 측정된 병목이 있을 때 루프 밖 한 번의 조회나 일괄 쓰기로 바꾼다.
+- 루프 안의 DB 조회와 쓰기는 `~/.claude/lib/review/code.md`를 Read하고 성능 절의 반복 조회와 쓰기 항목으로 판정한다.
 - N+1을 막을 때 JPA는 관계를 `JOIN FETCH`나 `@EntityGraph`로 함께 읽는다.
 - 항목마다 외부 시스템을 부르면 그 시스템의 일괄 API를 쓰고, 일괄 API가 없고 호출끼리 서로 기다릴 필요가 없으면 동시에 보낸다.
 - Kotlin에서 서로 기다릴 필요 없는 호출은 `coroutineScope` 안에서 `async`로 띄우고 `awaitAll()`로 모은다.

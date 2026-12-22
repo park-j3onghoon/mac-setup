@@ -66,12 +66,10 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 5. 검증
 
-1. 아래 셋이 모두 PASS다. 실패하면 고치고 다시 돌린다.
+1. 아래 명령이 exit 0이다. 실패하면 고치고 다시 돌린다.
 
    ```bash
-   bash ~/git/mac-setup/scripts/check-layers.sh
-   bash ~/git/mac-setup/scripts/verify.sh
-   bash ~/git/mac-setup/scripts/check-pair.sh
+   python3 ~/git/mac-setup/scripts/check.py
    ```
 
 2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.

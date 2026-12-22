@@ -16,7 +16,7 @@ For Python code, also Read `~/.claude/lib/coding/domain-python.md`.
 
 ## State
 
-- Store state explicitly: persist a state field instead of computing status from other fields.
+- Store state explicitly: with three or more states, persist a state field instead of computing status from other fields; with two, follow Make illegal states unrepresentable in `~/.claude/lib/coding/types.md`.
 - Transition diagram first: fix the transition diagram and terminal conditions before designing state, and ask for the diagram before reviewing a state design.
 - State machine shape: check state transitions in entity methods through one transition map and a shared `_transition_to` guard that raises a domain exception on an invalid transition. Put intent and per-state logic in named `mark_*` methods and guard only transitions the system can reach.
 
