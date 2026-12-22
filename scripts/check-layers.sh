@@ -44,8 +44,22 @@ STEP = r"`?\s*(?:스킬|명령)?\s*[을를]?\s*(?:Read|읽[고어]|따른다|(?:
 RUN_ENTRY = re.compile(ENTRY.pattern + STEP)
 RUN_COMMAND = re.compile(r"(?<![\w/])`?/(%s)" % names + STEP)
 
+PINNED_FILE = REPO/"scripts/check-layers-pinned.txt"
+pinned = {}
+if PINNED_FILE.is_file():
+    for no, entry in enumerate(PINNED_FILE.read_text(encoding="utf-8").splitlines(), 1):
+        source, target = entry.split()
+        pinned[REPO/source, target] = no
+
 violations = []
 call_sites = {}
+found_pins = set()
+
+def report_reference(kind, path, no, line, target):
+    if (path, target) in pinned:
+        found_pins.add((path, target))
+    else:
+        violations.append((kind, path, no, line.strip()))
 
 def scan(path, is_skill, self_name=None):
     text = path.read_text(encoding="utf-8")
@@ -54,8 +68,9 @@ def scan(path, is_skill, self_name=None):
             for target in RUN_ENTRY.findall(line) + RUN_COMMAND.findall(line):
                 call_sites[self_name, target] = path, no
             continue
-        if path.name != "README.md" and ENTRY.search(line):
-            violations.append(("하위 모듈이 스킬 진입 파일을 가리킴", path, no, line.strip()))
+        if path.name != "README.md":
+            for entry in ENTRY.finditer(line):
+                report_reference("하위 모듈이 스킬 진입 파일을 가리킴", path, no, line, entry.group(0))
         if CALL.search(line):
             violations.append(("하위 모듈이 스킬을 호출/언급", path, no, line.strip()))
     if not is_skill:
@@ -105,10 +120,13 @@ for root in SKILL_ROOTS + LIB_ROOTS:
         for no, ln in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
             for m in MODULE_PTR.finditer(ln):
                 if m.group(2) != "SKILL.md" and m.group(1) != owner:
-                    violations.append(("다른 스킬 디렉토리의 모듈을 가리킴(lib/로 옮길 대상)", f, no, ln.strip()))
+                    report_reference("다른 스킬 디렉토리의 모듈을 가리킴(lib/로 옮길 대상)", f, no, ln, m.group(0))
             for m in TOP_PTR.finditer(ln):
                 if m.group(1) != "CLAUDE.md":
                     notices.setdefault(m.group(1), []).append(f"{f}:{no}")
+
+for source, target in pinned.keys() - found_pins:
+    violations.append(("고정한 참조가 없어짐(이 줄을 지운다)", PINNED_FILE, pinned[source, target], f"{source.relative_to(REPO)} {target}"))
 
 for kind, path, no, line in violations:
     print(f"LAYER: {kind} — {path}:{no}")
@@ -120,5 +138,5 @@ for name, refs in sorted(notices.items()):
 
 if violations:
     print(f"FAIL: 층위 위반 {len(violations)} 건"); sys.exit(1)
-print(f"OK: 스킬 {len(skills)}개, 층위 위반 없음")
+print(f"OK: 스킬 {len(skills)}개, 새 층위 위반 없음, 고정한 참조 {len(pinned)}개")
 PY

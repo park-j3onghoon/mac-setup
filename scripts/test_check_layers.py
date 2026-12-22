@@ -45,6 +45,33 @@ class CheckLayersTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("review/result.md:1", result.stdout)
 
+    def pin(self, reference):
+        self.checker.with_name("check-layers-pinned.txt").write_text(reference + "\n")
+
+    def test_pinned_reference_passes_only_in_its_own_file(self):
+        library = self.checker.parents[1] / "claude/lib"
+        library.mkdir()
+        (self.skills / "review/result.md").write_text("결과를 적는다.\n")
+        for target in ("~/.claude/skills/review/result.md", "~/.claude/skills/review/SKILL.md"):
+            with self.subTest(target=target):
+                (library / "old.md").write_text(f"`{target}`를 Read한다.\n")
+                self.pin(f"claude/lib/old.md {target}")
+                result = self.check()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+                (library / "new.md").write_text(f"`{target}`를 Read한다.\n")
+                result = self.check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("claude/lib/new.md:1", result.stdout)
+                self.assertNotIn("claude/lib/old.md", result.stdout)
+                (library / "new.md").unlink()
+
+    def test_pin_left_after_its_reference_is_gone_fails(self):
+        self.pin("claude/lib/old.md ~/.claude/skills/review/result.md")
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check-layers-pinned.txt:1", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

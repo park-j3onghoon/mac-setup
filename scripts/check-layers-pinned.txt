@@ -1,0 +1,4 @@
+claude/lib/side-project.md ~/.claude/skills/app-develop/gates.md
+claude/lib/side-project.md ~/.claude/skills/card-priority/SKILL.md
+claude/skills/engineering/bug-verify/SKILL.md ~/.claude/skills/app-develop/gates.md
+claude/skills/engineering/plan-decisions/SKILL.md ~/.claude/skills/app-develop/gates.md
