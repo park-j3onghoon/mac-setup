@@ -2,7 +2,7 @@ For Python code, also Read `~/.claude/lib/coding/db-python.md`.
 
 ## Columns
 
-- Schema changes: when the repository uses migrations, include a Django model's schema change or a change to the allowed values of a DB enum with its migration in the same PR. Apply the schema first and keep it compatible with the preceding application version.
+- Schema changes: when the repository uses migrations, include a change to the allowed values of a DB enum with its migration in the same PR. Apply the schema first and keep it compatible with the preceding application version.
 - `user_id` is int.
 - Leave integer columns on the implicit default 0.
 - Time columns are `timestamp`.
