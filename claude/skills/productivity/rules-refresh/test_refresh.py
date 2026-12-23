@@ -711,19 +711,23 @@ behavior = root / ('resume.py' if resumed else 'behavior.py')
 if behavior.exists():
     exec(behavior.read_text())
 '''
-FAKE_CODEX = '''import fs from 'node:fs';
-const root = {root};
-fs.writeFileSync(`${{root}}/codex-call.json`, JSON.stringify(
-  {{args: process.argv.slice(2), path: process.env.PATH, codexHome: process.env.CODEX_HOME ?? null}}));
-if (fs.existsSync(`${{root}}/codex-hang`)) {{
-  setTimeout(() => {{}}, 30000);
-}} else {{
-  process.stdout.write('- 다른 AI 발견 하나\\n');
-  process.stderr.write('진행 기록\\n');
-  process.exitCode = fs.existsSync(`${{root}}/codex-exit`) ? Number(fs.readFileSync(`${{root}}/codex-exit`, 'utf8')) : 0;
-}}
+FAKE_CODEX = '''#!{python}
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+root = Path({root!r})
+(root / 'codex-call.json').write_text(json.dumps(
+    {{'args': args, 'path': os.environ['PATH'], 'codexHome': os.environ.get('CODEX_HOME')}}))
+print('진행 기록', flush=True)
+print('오류 출력', file=sys.stderr, flush=True)
+if (root / 'codex-hang').exists():
+    time.sleep(30)
+if not (root / 'codex-silent').exists():
+    Path(args[args.index('--output-last-message') + 1]).write_text('- 다른 AI 발견 하나\\n')
+sys.exit(int((root / 'codex-exit').read_text()) if (root / 'codex-exit').exists() else 0)
 '''
-CODEX_PLUGIN = '.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/codex-companion.mjs'
+CODEX = '.local/bin/codex'
 CHECK_PY = '''import os, subprocess, sys
 from pathlib import Path
 
@@ -835,7 +839,7 @@ class WeeklyRunTest(unittest.TestCase):
         self.write('plans/ai-rules-refresh/notes/state.json', json.dumps(
             {'last_success': {'at': '2026-12-01T08:00:00+09:00', 'commit': 'c0ffee'}, 'pr_eval': {'month': '2026-11'}}))
         self.write('claude', FAKE_CLAUDE.format(python=sys.executable, root=str(self.root))).chmod(0o755)
-        self.write(CODEX_PLUGIN, FAKE_CODEX.format(root=json.dumps(str(self.root))))
+        self.write(CODEX, FAKE_CODEX.format(python=sys.executable, root=str(self.root))).chmod(0o755)
         for signum in (refresh.signal.SIGTERM, refresh.signal.SIGHUP):
             self.addCleanup(refresh.signal.signal, signum, refresh.signal.getsignal(signum))
 
@@ -905,16 +909,19 @@ class WeeklyRunTest(unittest.TestCase):
         report = next((self.notes / 'reports').iterdir())
         codex = self.command('codex-call.json')
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
-        self.assertEqual(codex['args'], ['task', '--fresh', '--cwd', str(run_dir / 'tree'), '--prompt-file',
-                                         str(run_dir / 'codex-prompt.md')])
+        codex_prompt = (run_dir / 'codex-prompt.md').read_text()
+        self.assertEqual(codex['args'], [
+            'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
+            '-c', 'model_reasoning_effort="high"', '--cd', str(run_dir / 'tree'), '--color', 'never',
+            '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
         self.assertIsNone(codex['codexHome'])
         self.assertIn('+- 고친 일반 문장이다.', (run_dir / 'review.diff').read_text())
-        codex_prompt = (run_dir / 'codex-prompt.md').read_text()
         for expected in (run_dir / 'review.diff', run_dir / 'criteria' / refresh.CRITERIA[1].name, report,
                          '`~/.codex*/auth.json`', '`.env`'):
             self.assertIn(str(expected), codex_prompt)
         self.assertEqual((run_dir / 'codex-result.md').read_text(), '- 다른 AI 발견 하나\n')
+        self.assertEqual((run_dir / 'codex-log.txt').read_text().split('\n')[:2], ['진행 기록', '오류 출력'])
         first, resumed = self.command('claude-args.json'), self.command('claude-resume-args.json')
         self.assertEqual(resumed[resumed.index('--resume') + 1], 'session-1')
         resumed_prompt = resumed[resumed.index('-p') + 1]
@@ -927,17 +934,22 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertIn(f"- 다른 AI 검증: 끝남 · 결과 {run_dir / 'codex-result.md'}", self.report())
 
     def test_a_failed_codex_review_asks_the_resumed_run_for_its_own_adversarial_check(self):
+        no_change = contextlib.nullcontext()
         cases = {
-            '종료 코드 2': lambda: self.write('codex-exit', '2'),
-            '1초 안에 끝나지 않아 멈춤': lambda: self.write('codex-hang', ''),
-            'codex-companion.mjs를 찾지 못함': lambda: shutil.rmtree(self.root / '.claude/plugins'),
+            '종료 코드 2': (lambda: self.write('codex-exit', '2'), no_change),
+            '1초 안에 끝나지 않아 멈춤': (lambda: self.write('codex-hang', ''), no_change),
+            '종료 코드 0이지만 결과 파일이 없거나 비어 있음': (lambda: self.write('codex-silent', ''), no_change),
+            # Homebrew가 headless PATH의 /opt/homebrew/bin에 실제 codex를 둘 수 있어 가짜를 지우지 않고 찾기를 막는다.
+            'codex 명령을 찾지 못함': (lambda: None, mock.patch.object(refresh, 'find_codex', return_value=None)),
         }
-        for failure, prepare in cases.items():
-            with self.subTest(failure), mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1):
+        for failure, (prepare, lookup) in cases.items():
+            with self.subTest(failure), mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1), lookup:
                 self.setUp()
                 prepare()
 
-                code, _ = self.run_weekly(ONE_LINE)
+                code, notify = self.run_weekly(ONE_LINE)
+
+                self.assertIsNotNone(self.command('claude-resume-args.json'), self.diagnosis(code, notify))
 
                 resumed = self.command('claude-resume-args.json')
                 resumed_prompt = resumed[resumed.index('-p') + 1]

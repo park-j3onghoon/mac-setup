@@ -121,6 +121,9 @@ RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'r
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
 CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
+# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다. 사람 없이 도는 검증은 그 설정 없이 읽기만 한다.
+CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
+                '-c', 'model_reasoning_effort="high"')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -1117,23 +1120,31 @@ def find_session_id(transcript):
 
 
 def run_cross_check(run):
-    """Return None when Codex finished, or what stopped it."""
+    """Return None when Codex left its answer, or what stopped it."""
     diff = run.run_dir / 'review.diff'
     diff.write_text(headless_git(run.tree, 'diff', '--no-ext-diff', '--no-textconv').stdout, encoding='utf-8',
                     errors='surrogateescape')
-    prompt = run.run_dir / 'codex-prompt.md'
     criteria = ', '.join(str(run.run_dir / 'criteria' / path.name) for path in CRITERIA)
-    prompt.write_text(CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=criteria),
-                      encoding='utf-8')
-    companion = find_codex_companion()
-    if companion is None:
-        return 'codex-companion.mjs를 찾지 못함'
-    with run.codex_result.open('wb') as result, run.codex_log.open('wb') as log:
-        code, _, _ = run_group(['node', companion, 'task', '--fresh', '--cwd', run.tree, '--prompt-file', prompt],
-                               CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=result, stderr=log)
+    prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=criteria)
+    (run.run_dir / 'codex-prompt.md').write_text(prompt, encoding='utf-8')
+    codex = find_codex()
+    if codex is None:
+        return 'codex 명령을 찾지 못함'
+    with run.codex_log.open('wb') as log:
+        code, _, _ = run_group([codex, *CODEX_REVIEW, '--cd', run.tree, '--color', 'never',
+                                '--output-last-message', run.codex_result, prompt],
+                               CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=log, stderr=subprocess.STDOUT)
     if code is None:
         return f'{CODEX_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤'
-    return f'종료 코드 {code}' if code else None
+    if code:
+        return f'종료 코드 {code}'
+    if not run.codex_result.is_file() or not run.codex_result.read_bytes().strip():
+        return '종료 코드 0이지만 결과 파일이 없거나 비어 있음'
+    return None
+
+
+def find_codex():
+    return shutil.which('codex', path=headless_env()['PATH'])
 
 
 def find_codex_companion():
