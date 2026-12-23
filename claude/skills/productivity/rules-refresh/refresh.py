@@ -30,6 +30,8 @@ REPO = HOME / 'git/mac-setup'
 NOTES = HOME / 'plans/ai-rules-refresh/notes'
 CLAUDE = HOME / '.local/bin/claude'
 HOMEBREW = Path('/opt/homebrew')
+# 로그인 셸(Homebrew zsh)과 그 도구가 읽는 폴더. 서비스 설정과 데이터가 있는 etc와 var는 넣지 않는다.
+HOMEBREW_TOOLS = ('bin', 'opt', 'Cellar', 'lib', 'Frameworks', 'share')
 CODEX = HOMEBREW / 'bin/codex'
 LABEL = 'local.rules-refresh'
 PLIST = HOME / f'Library/LaunchAgents/{LABEL}.plist'
@@ -1159,11 +1161,11 @@ def cross_check_failure(run):
 
 def codex_filesystem(*inputs):
     """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 지시문이 넘긴 입력과 규칙 파일 밖의 홈 폴더는 읽지 못한다."""
-    # Codex는 명령을 로그인 셸로 돌리고, Homebrew zsh는 Homebrew 폴더의 라이브러리를 읽는다.
-    paths = sorted({str(path.resolve()) for path in (HOMEBREW, *inputs, *instruction_paths())})
-    # :minimal은 macOS 기본 경로다. Homebrew의 var에는 로컬 DB와 로그가 있다.
-    access = [(':minimal', 'read'), *((path, 'none') for path in CODEX_HIDDEN), *((path, 'read') for path in paths),
-              (str(HOMEBREW.resolve() / 'var'), 'none')]
+    # Codex는 명령을 로그인 셸로 돌린다.
+    tools = [HOMEBREW / name for name in HOMEBREW_TOOLS]
+    paths = sorted({str(path.resolve()) for path in (*tools, *inputs, *instruction_paths())})
+    # :minimal은 macOS 기본 경로다.
+    access = [(':minimal', 'read'), *((path, 'none') for path in CODEX_HIDDEN), *((path, 'read') for path in paths)]
     return 'permissions.rules-refresh.filesystem={' + ','.join(
         f'{json.dumps(path)}="{mode}"' for path, mode in access) + '}'
 

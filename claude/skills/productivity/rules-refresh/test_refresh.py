@@ -959,12 +959,12 @@ class WeeklyRunTest(unittest.TestCase):
         codex = self.command('codex-call.json')
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
-        homebrew = (self.root / 'opt/homebrew').resolve()
+        homebrew = self.root / 'opt/homebrew'
         readable = sorted(str(path.resolve()) for path in (
-            homebrew, run_dir / 'tree', run_dir / 'review.diff', report, rules, company,
+            *(homebrew / name for name in ('bin', 'opt', 'Cellar', 'lib', 'Frameworks', 'share')),
+            run_dir / 'tree', run_dir / 'review.diff', report, rules, company,
             *(run_dir / 'criteria' / criterion.name for criterion in refresh.CRITERIA), self.repo / 'claude/lib/rule.md'))
-        access = [(':minimal', 'read'), (':tmpdir', 'none'), (':slash_tmp', 'none'), *((path, 'read') for path in readable),
-                  (str(homebrew / 'var'), 'none')]
+        access = [(':minimal', 'read'), (':tmpdir', 'none'), (':slash_tmp', 'none'), *((path, 'read') for path in readable)]
         self.assertEqual(codex['args'], [
             'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
