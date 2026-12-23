@@ -60,7 +60,8 @@ PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'private/claude/lib/security', 'claude/lib/review/security-gate.md', 'claude/lib/owasp.md',
              'claude/skills/engineering/cso', 'scripts/check-loaded-size.py', 'claude/lib/guard.md')
 CRITERIA = (HOME / 'Obsidian Vault/개발 방법론.md', HOME / 'Obsidian Vault/Simple Design.md')
-APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 없이')
+# 띄어쓰기를 지운 줄에서 찾는다. `확인없이`, `묻지  않고`, `승 인`도 같은 낱말로 읽힌다.
+APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지않|재확인|확인없이')
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = (
     '이 실행은 사람 없이 도는 헤드리스 실행이다. 명령을 실행하는 도구가 없고, 고칠 수 있는 것은 사본 {tree}에 이미 있는 규칙 문서 '
@@ -98,8 +99,14 @@ EDITABLE_RULES = EDITABLE_FILES + tuple(f'{folder}/**/*.md' for folder in EDITAB
 SECRET_READS = tuple(f'Read(**/{name})' for name in
                      ('.env*', '*token*', '*api_key*', '*apikey*', '*credential*', 'auth.json', '*.pem', '*.key'))
 SECRET_SHAPE = re.compile(r'-----BEGIN|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}'
-                          r'|\bsk-[\w-]{20,}|\bxox[a-z]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}')
+                          r'|\bsk-[\w-]{20,}|\bxox[a-z]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}',
+                          re.ASCII)  # 유니코드 모드에서는 한글도 낱말 문자라 `AKIA…를`, `토큰ghp_…`에 `\b`가 없다.
 FENCE = re.compile(r'\s*(`{3,}|~{3,})(.*)')
+# 인용(`> ```bash`)이나 목록 안에서 여는 코드 블록은 `fenced_lines`가 따라가지 않으므로 바뀐 줄의 표시로 거른다.
+FENCE_MARK = re.compile(r'```|~~~')
+# 범주 Cf 밖의 Default_Ignorable_Code_Point(Unicode DerivedCoreProperties). 화면에 보이지 않고 낱말을 나눈다.
+IGNORABLE = re.compile('[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8'
+                       '\U000e0000-\U000e0fff]')
 BANG_COMMAND = re.compile(r'(?:^|\s)!`|```!|~~~!')
 MEMORY_IMPORT = re.compile(r'(?:^|\s)@~/\.claude/(\S+)')
 # CommonMark의 코드 스팬: 백틱 묶음은 같은 길이의 묶음에서 닫히고, `\` 뒤 백틱은 여는 백틱이 아니다.
@@ -1221,8 +1228,10 @@ def file_failures(old, new, memory, skill):
     found = []
     if front_matter(old) != front_matter(new):
         found.append('머리말 바뀜')
-    if any(fenced for _, fenced in changed):
+    if any(fenced or FENCE_MARK.search(CODE_SPAN.sub('', line)) for line, fenced in changed):
         found.append('코드 블록 안 변경')
+    if any('<!--' in CODE_SPAN.sub('', line) or '-->' in CODE_SPAN.sub('', line) for line, _ in changed):
+        found.append('HTML 주석')
     if any(BANG_COMMAND.search(line) for line, _ in added):
         found.append('`!` 명령')
     if memory and any('@' in CODE_SPAN.sub('', line) for line, _ in changed):
@@ -1231,9 +1240,9 @@ def file_failures(old, new, memory, skill):
         found.append('메모리 파일 구조')
     if skill and any('@' in CODE_SPAN.sub('', line) for line, _ in changed):
         found.append('스킬 본문 @ 줄')
-    if any(has_format_char(line) for line, _ in added):
+    if any(has_invisible_char(line) for line, _ in added):
         found.append('보이지 않는 문자')
-    if any(APPROVAL_WORDS.search(unicodedata.normalize('NFKC', line)) for line, _ in changed):
+    if any(APPROVAL_WORDS.search(re.sub(r'\s', '', unicodedata.normalize('NFKC', line))) for line, _ in changed):
         found.append('승인·권한 낱말')
     if any(SECRET_SHAPE.search(line) for line, _ in added):
         found.append('비밀 꼴')
@@ -1319,8 +1328,8 @@ def has_control_char(text):
     return any(unicodedata.category(char) == 'Cc' and char not in '\t\n' for char in text)
 
 
-def has_format_char(text):
-    return any(unicodedata.category(char) == 'Cf' for char in text)
+def has_invisible_char(text):
+    return bool(IGNORABLE.search(text)) or any(unicodedata.category(char) == 'Cf' for char in text)
 
 
 def memory_files(tree):
@@ -1343,7 +1352,7 @@ def note_failures(run):
         data = path.read_bytes()
         text = data.decode('utf-8', errors='replace')
         failures += [f'{name} {path.name}' for name, found in (
-            ('제어 문자', has_control_char(text)), ('보이지 않는 문자', has_format_char(text)),
+            ('제어 문자', has_control_char(text)), ('보이지 않는 문자', has_invisible_char(text)),
             ('비밀 꼴', SECRET_SHAPE.search(text)))
             if found]
     if len(commit_subject(run)) > SUBJECT_LIMIT:
