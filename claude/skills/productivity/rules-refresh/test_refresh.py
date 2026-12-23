@@ -103,13 +103,28 @@ class RefreshTest(unittest.TestCase):
 
         self.assertEqual(section, ['(기록 0개, 가장 최근 없음)'])
 
-    def test_inputs_stop_naming_the_codex_history_whose_line_lacks_ts(self):
-        self.codex_history('.codex', (0, 'alice'))
-        changed = self.codex_history('.codex-alt', (0, 'alice'),
-                                     tail=json.dumps({'session_id': 's', 'text': 'bob', 'time': 60}) + '\n')
+    def test_inputs_skip_the_cut_last_line_codex_is_still_writing(self):
+        self.codex_history('.codex', (60, 'alice'), tail='{"session_id": "s", "text": "bo')
 
-        with self.assertRaisesRegex(SystemExit, f"{refresh.re.escape(str(changed))}.*'time'.*record format"):
-            self.codex_section()
+        section = self.codex_section()
+
+        self.assertEqual(section, [f'(기록 1개, 가장 최근 {codex_minute(60)})', f'{codex_minute(60)} alice'])
+
+    def test_inputs_stop_naming_the_codex_history_line_that_is_not_a_message(self):
+        later = json.dumps({'session_id': 's', 'text': 'carol', 'ts': int(CODEX_SINCE.timestamp()) + 120})
+        broken = {'no ts': json.dumps({'session_id': 's', 'text': 'bob', 'time': 60}),
+                  'no text': json.dumps({'session_id': 's', 'ts': 60, 'body': 'bob'}),
+                  'not an object': json.dumps(['bob']),
+                  'cut before the next line': '{"session_id": "s", "text": "bob", "ts": 6'}
+        for case, line in broken.items():
+            with self.subTest(case):
+                self.codex_history('.codex', (0, 'alice'))
+                changed = self.codex_history('.codex-alt', (0, 'alice'), tail=f'{line}\n{later}\n')
+
+                with self.assertRaisesRegex(
+                        SystemExit, f'line 2 in Codex history {refresh.re.escape(str(changed))}.*record format') as raised:
+                    self.codex_section()
+                self.assertNotIn('bob', str(raised.exception))
 
     def usage_repo(self):
         self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)

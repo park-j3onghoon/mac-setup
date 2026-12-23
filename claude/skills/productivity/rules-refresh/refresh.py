@@ -256,10 +256,14 @@ def periodic_inputs(since):
 
 
 def history_messages(path):
-    messages = list(record_events(path, (b'{',)))
-    for message in messages:
-        if not {'ts', 'text'} <= message.keys():
-            sys.exit(f'unexpected line in Codex history {path}: keys {sorted(message)}; '
+    *lines, _ = path.read_bytes().split(b'\n')  # Codex가 아직 쓰고 있는 마지막 줄은 개행 없이 잘려 있다
+    messages = []
+    for number, line in enumerate(lines, 1):
+        try:
+            message = json.loads(line)
+            messages.append({'ts': message['ts'], 'text': message['text']})
+        except (ValueError, KeyError, TypeError) as error:
+            sys.exit(f'unexpected line {number} in Codex history {path}: {type(error).__name__} {error}; '
                      'check whether the record format changed')
     return messages
 
