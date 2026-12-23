@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -646,6 +647,17 @@ esac
             time.sleep(0.1)
         else:
             self.fail(f'background child {child} still runs')
+
+    def test_protected_paths_and_the_proposal_only_list_of_the_skill_name_the_same_paths(self):
+        section = Path(refresh.__file__).with_name('SKILL.md').read_text().split('\n## 기준과 경로\n')[1].split('\n## ')[0]
+        proposal_line, = (line for line in section.split('\n') if line.startswith('- 고치지 않고 제안만 하는 것'))
+        mentioned = {path.rstrip('/') for path in re.findall(r'`([^`]+)`', section)}
+        listed = {path.rstrip('/') for path in re.findall(r'`([^`]+)`', proposal_line) if not path.startswith('~')}
+
+        self.assertEqual(sorted(set(refresh.PROTECTED) - mentioned), [],
+                         'refresh.py PROTECTED에 있지만 SKILL.md 기준과 경로 절에 백틱 경로로 없다: 두 곳에 같은 경로를 적는다')
+        self.assertEqual(sorted(listed - set(refresh.PROTECTED)), [],
+                         'SKILL.md의 고치지 않고 제안만 하는 것 줄에 있지만 refresh.py PROTECTED에 없다: 두 곳에 같은 경로를 적는다')
 
     def test_pr_eval_is_due_when_last_month_has_no_record(self):
         cases = (({}, refresh.datetime.date(2026, 12, 24), '2026-11'),
