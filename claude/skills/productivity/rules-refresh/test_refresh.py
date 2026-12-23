@@ -187,6 +187,16 @@ class RefreshTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, f'record format.*{refresh.re.escape(str(record))}'):
             refresh.usage_report(self.repo, self.home, self.now, 3, [])
 
+    def test_usage_names_the_record_whose_lines_lack_an_expected_key(self):
+        self.usage_repo()
+        record = self.claude_record('one.jsonl', ('Read', str(self.repo / 'claude/lib/read.md')))
+        line = {'type': 'assistant', 'timestamp': self.stamp(1),
+                'message': {'content': [{'type': 'tool_use', 'name': 'Read', 'input': {}}]}}
+        record.write_text(record.read_text() + json.dumps(line) + '\n')
+
+        with self.assertRaisesRegex(SystemExit, f'{refresh.re.escape(str(record))}.*file_path.*record format'):
+            refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
     def test_usage_stops_when_only_one_tool_records_hold_no_tool_calls(self):
         self.usage_repo()
         self.claude_record('work.jsonl', ('Read', str(self.repo / 'claude/lib/read.md')))

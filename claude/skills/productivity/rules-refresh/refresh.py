@@ -273,10 +273,14 @@ def usage_report(repo, home, now, weeks, keep):
         records = [path for root in roots for path in root.rglob('*.jsonl') if path.stat().st_mtime >= cutoff]
         calls = 0
         for path in records:
-            uses, found = read(path, since)
+            try:
+                uses, found = read(path, since)
+                targets = {skills.get(value) if kind == 'skill' else repo_item(value, repo, home) for kind, value in uses}
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                sys.exit(f'unexpected line in {name} session record {path}: {error!r}; '
+                         'check whether the record format changed')
             calls += found
-            sessions[session_of(path)].update(filter(None, (
-                skills.get(value) if kind == 'skill' else repo_item(value, repo, home) for kind, value in uses)))
+            sessions[session_of(path)].update(targets - {None})
         if records and not calls:
             newest = max(records, key=lambda path: path.stat().st_mtime)
             sys.exit(f'no tool calls found in {name} session records since {since:%Y-%m-%d}; '
