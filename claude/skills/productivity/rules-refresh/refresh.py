@@ -90,7 +90,8 @@ CROSS_CHECK_FAILED_PROMPT = (
     '다른 AI 검증이 실패했다({failure}). 출력은 {result}와 {log}에 있다. {tree}/claude/lib/cross-check.md의 결과 취급 절대로 '
     '자체 적대 점검으로 대신하고, 리포트 {report}의 `## 다른 AI 검증` 절에 실패한 명령, 오류 원문과 자체 점검 결과를 적은 뒤 '
     '{skill} 5절 5를 수행한다. 고칠 수 있는 파일은 처음 실행과 같다.')
-HEADLESS_TOOLS = 'Read,Grep,Glob,Edit,Write,Agent'
+# Agent는 뺀다. isolation 'remote'는 클라우드 세션을, 'worktree'는 live .git에 작업 트리를 만들 수 있다.
+HEADLESS_TOOLS = 'Read,Grep,Glob,Edit,Write'
 EDITABLE_FILES = ('claude/CLAUDE.md', 'README.md')
 EDITABLE_FOLDERS = ('claude/lib', 'claude/skills')
 EDITABLE_RULES = EDITABLE_FILES + tuple(f'{folder}/**/*.md' for folder in EDITABLE_FOLDERS)
@@ -1128,7 +1129,7 @@ def passed(stages):
 
 
 def headless_command(prompt, run):
-    allowed = ['Agent', f'Edit(/{run.report})']
+    allowed = [f'Edit(/{run.report})']
     if run.edits_tree:
         allowed += [f'Edit(/{run.tree}/{rule})' for rule in EDITABLE_RULES] + [f'Edit(/{run.subject_file})']
     denied = [f'Edit(/{run.tree}/{place}{tail})' for place in PROTECTED for tail in ('', '/**')] + list(SECRET_READS)

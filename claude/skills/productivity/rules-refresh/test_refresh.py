@@ -967,11 +967,11 @@ class WeeklyRunTest(unittest.TestCase):
         tree, report = run_dir / 'tree', next((self.notes / 'reports').iterdir())
         self.assertIn('--restricted', command)
         self.assertNotIn('--setting-sources', command)
-        self.assertEqual(command[command.index('--tools') + 1], 'Read,Grep,Glob,Edit,Write,Agent')
+        self.assertEqual(command[command.index('--tools') + 1], 'Read,Grep,Glob,Edit,Write')
         self.assertEqual(command[command.index('--add-dir') + 1:command.index('--allowedTools')],
                          [str(run_dir), str(self.notes / 'reports')])
         self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')], [
-            'Agent', f'Edit(/{report})', f'Edit(/{tree}/claude/CLAUDE.md)', f'Edit(/{tree}/README.md)',
+            f'Edit(/{report})', f'Edit(/{tree}/claude/CLAUDE.md)', f'Edit(/{tree}/README.md)',
             f'Edit(/{tree}/claude/lib/**/*.md)', f'Edit(/{tree}/claude/skills/**/*.md)',
             f'Edit(/{run_dir}/commit-message.txt)'])
         denied = command[command.index('--disallowedTools') + 1:command.index('--output-format')]
@@ -992,7 +992,7 @@ class WeeklyRunTest(unittest.TestCase):
         report = next((self.notes / 'reports').iterdir())
         self.assertEqual(code, 0)
         self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')],
-                         ['Agent', f'Edit(/{report})'])
+                         [f'Edit(/{report})'])
         self.assertIn('리포트만 남기는 실행', command[command.index('-p') + 1])
         self.assertEqual(self.state()['last_run']['result'], 'report-only')
         self.assertNotIn('last_success', self.state())
@@ -1184,7 +1184,7 @@ class WeeklyRunTest(unittest.TestCase):
         command = json.loads((self.root / 'claude-args.json').read_text())
         self.assertEqual(code, 0)
         self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')],
-                         ['Agent', f'Edit(/{next((self.notes / "reports").iterdir())})'])
+                         [f'Edit(/{next((self.notes / "reports").iterdir())})'])
         self.assertIn('unexpected line 1 in Codex history', (self.run_dir() / 'inputs.txt').read_text())
         self.assertEqual(self.state()['last_run']['result'], 'report-only')
         self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
