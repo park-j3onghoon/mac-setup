@@ -743,7 +743,9 @@ print('진행 기록', flush=True)
 print('오류 출력', file=sys.stderr, flush=True)
 if (root / 'codex-hang').exists():
     time.sleep(30)
-if not (root / 'codex-silent').exists():
+if (root / 'codex-blank').exists():
+    Path(args[args.index('--output-last-message') + 1]).write_text('\\n \\n')
+elif not (root / 'codex-silent').exists():
     Path(args[args.index('--output-last-message') + 1]).write_text('- 다른 AI 발견 하나\\n')
 sys.exit(int((root / 'codex-exit').read_text()) if (root / 'codex-exit').exists() else 0)
 '''
@@ -928,10 +930,10 @@ class WeeklyRunTest(unittest.TestCase):
                 if line.startswith('worktree ')]
 
     def diagnosis(self, code, notify):
-        """실패 메시지에 넣을 실행 결과: 종료 코드, 알림 문구, 리포트와 Codex 오류 출력."""
+        """실패 메시지에 넣을 실행 결과: 종료 코드, 알림 문구, 리포트와 Codex 출력."""
         reports = ''.join(path.read_text() for path in sorted((self.notes / 'reports').glob('*.md')))
         logs = ''.join(path.read_text(errors='replace') for path in sorted(self.notes.glob('runs/*/codex-log.txt')))
-        return f'종료 코드 {code}\n알림 {notify.call_args}\n{reports}\nCodex 오류 출력:\n{logs}'
+        return f'종료 코드 {code}\n알림 {notify.call_args}\n{reports}\nCodex 출력:\n{logs}'
 
     def command(self, name):
         path = self.root / name
@@ -972,17 +974,21 @@ class WeeklyRunTest(unittest.TestCase):
 
     def test_a_failed_codex_review_asks_the_resumed_run_for_its_own_adversarial_check(self):
         no_change = contextlib.nullcontext()
+        no_answer = '종료 코드 0이지만 결과 파일이 없거나 비어 있음'
         cases = {
-            '종료 코드 2': (lambda: self.write('codex-exit', '2'), no_change),
-            '1초 안에 끝나지 않아 멈춤': (lambda: self.write('codex-hang', ''), no_change),
-            '종료 코드 0이지만 결과 파일이 없거나 비어 있음': (lambda: self.write('codex-silent', ''), no_change),
+            'exit code': ('종료 코드 2', 'codex-exit', '2', no_change),
+            'time limit': ('1초 안에 끝나지 않아 멈춤', 'codex-hang', '', mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1)),
+            'no answer file': (no_answer, 'codex-silent', '', no_change),
+            'blank answer file': (no_answer, 'codex-blank', '', no_change),
             # Homebrew가 headless PATH의 /opt/homebrew/bin에 실제 codex를 둘 수 있어 가짜를 지우지 않고 찾기를 막는다.
-            'codex 명령을 찾지 못함': (lambda: None, mock.patch.object(refresh, 'find_codex', return_value=None)),
+            'no codex command':
+                ('codex 명령을 찾지 못함', None, None, mock.patch.object(refresh, 'find_codex', return_value=None)),
         }
-        for failure, (prepare, lookup) in cases.items():
-            with self.subTest(failure), mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1), lookup:
+        for name, (failure, marker, content, patch) in cases.items():
+            with self.subTest(name), patch:
                 self.setUp()
-                prepare()
+                if marker:
+                    self.write(marker, content)
 
                 code, notify = self.run_weekly(ONE_LINE)
 
