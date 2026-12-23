@@ -521,6 +521,23 @@ esac
         self.assertIn('Read(~/git/mac-setup/private/claude/lib/**)', allowed)
         self.assertIn('Read(~/.claude/projects/*/memory/**)', allowed)
 
+    def test_periodic_run_may_not_edit_the_loaded_size_cap_and_reports_a_change_to_it(self):
+        cap = self.write('repo/scripts/check-loaded-size.py', 'CAP = 13700\n')
+        self.write('state.json', '{}')
+
+        def raise_cap(*args):
+            cap.write_text('CAP = 20000\n')
+            return 0
+
+        with mock.patch.multiple(refresh, NOTES=self.root, REPO=self.root / 'repo', CRITERIA=()), \
+                mock.patch.object(refresh, 'git', return_value='abc\n'), \
+                mock.patch.object(refresh, 'run_headless', side_effect=raise_cap) as headless, \
+                mock.patch.object(refresh, 'notify') as notify:
+            refresh.run_periodic()
+
+        self.assertIn('Edit(~/git/mac-setup/scripts/check-loaded-size.py)', headless.call_args.args[3])
+        self.assertIn('보호 파일 변경 감지', notify.call_args.args[1])
+
     def test_periodic_run_that_crashes_still_notifies_and_leaves_an_exit_code(self):
         denied = PermissionError(1, 'Operation not permitted', '개발 방법론.md')
         with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \

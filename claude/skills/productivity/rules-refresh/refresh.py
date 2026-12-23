@@ -50,7 +50,7 @@ SKILL_DIR = 'claude/skills/productivity/rules-refresh'
 PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'claude/hooks', 'private/claude/hooks', 'codex/hooks', 'codex/hooks.json', 'codex/config.toml',
              'private/claude/lib/security', 'claude/lib/review/security-gate.md', 'claude/lib/owasp.md',
-             'claude/skills/engineering/cso')
+             'claude/skills/engineering/cso', 'scripts/check-loaded-size.py')
 CRITERIA = (HOME / 'Downloads/Obsidian Vault/개발 방법론.md', HOME / 'Downloads/Obsidian Vault/Simple Design.md')
 APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 없이')
 RUN_TRAILER = 'Rules-Refresh:'
