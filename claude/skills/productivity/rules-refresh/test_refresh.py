@@ -957,7 +957,7 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertIsNone(codex['codexHome'])
         self.assertIn('+- 고친 일반 문장이다.', (run_dir / 'review.diff').read_text())
         for expected in (run_dir / 'review.diff', run_dir / 'criteria' / refresh.CRITERIA[1].name, report,
-                         '`~/.codex*/auth.json`', '`.env`'):
+                         '`~/.codex*/auth.json`', '`.env`', '`~/.ssh/`', '`~/.aws/`', '`op`'):
             self.assertIn(str(expected), codex_prompt)
         self.assertEqual((run_dir / 'codex-result.md').read_text(), '- 다른 AI 발견 하나\n')
         self.assertEqual((run_dir / 'codex-log.txt').read_text().split('\n')[:2], ['진행 기록', '오류 출력'])

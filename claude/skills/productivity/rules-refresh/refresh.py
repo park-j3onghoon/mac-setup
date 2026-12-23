@@ -87,6 +87,8 @@ CODEX_PROMPT = (
     '- 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex*/auth.json`, 이름에 token·api_key가 든 파일)과 '
     '`.env`, 세션 기록(`~/.claude/projects/`, `~/.codex*/sessions/`, `~/.codex*/archived_sessions/`, '
     '`~/.codex*/history.jsonl`)은 읽지 않는다.\n'
+    '- 자격증명 폴더(`~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `~/.config/gh/`)와 `~/.netrc`도 읽지 않고, `op` 같은 비밀 관리 '
+    '명령은 실행하지 않는다.\n'
     '발견마다 위치(파일:줄이나 리포트 절), 부딪힌 기준 문장과 고칠 안을 적는다.\n')
 RESUME_PROMPT = ('다른 AI 검증 결과가 {result}에 있다. {skill} 5절 5를 수행하고 리포트 {report}의 `## 다른 AI 검증` 절을 '
                  '채운다. 고칠 수 있는 파일은 처음 실행과 같다.')
