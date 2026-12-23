@@ -57,7 +57,6 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(before <= refresh.datetime.datetime.fromisoformat(output.getvalue().strip()) <= after)
 
     def usage_repo(self):
-        """60일 전에 커밋한 규칙 파일과 그 파일을 심링크로 가리키는 홈을 만든다."""
         self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)
         self.repo, self.home = self.root / 'repo', self.root / 'home'
         files = {'claude/CLAUDE.md': '@~/.claude/lib/always.md\n', 'claude/lib/always.md': '- 늘 읽힌다\n',
@@ -90,6 +89,9 @@ class RefreshTest(unittest.TestCase):
             if tool == 'slash':
                 lines.append({'type': 'user', 'timestamp': stamp, 'message': {'content': [
                     {'type': 'text', 'text': f'<command-name>/{value}</command-name>'}]}})
+            elif tool == 'slash-text':
+                lines.append({'type': 'user', 'timestamp': stamp,
+                              'message': {'content': f'<command-name>/{value}</command-name>'}})
             else:
                 key = 'file_path' if tool == 'Read' else 'skill'
                 lines.append({'type': 'assistant', 'timestamp': stamp, 'message': {'content': [
@@ -153,6 +155,37 @@ class RefreshTest(unittest.TestCase):
 
         with self.assertRaisesRegex(SystemExit, f'record format.*{refresh.re.escape(str(record))}'):
             refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+    def test_usage_stops_when_only_one_tool_records_hold_no_tool_calls(self):
+        self.usage_repo()
+        self.claude_record('work.jsonl', ('Read', str(self.repo / 'claude/lib/read.md')))
+        line = {'timestamp': self.stamp(1), 'type': 'response_item', 'payload': {'type': 'message', 'content': []}}
+        record = self.write('home/.codex/sessions/2026/12/22/rollout-chat.jsonl', json.dumps(line) + '\n')
+
+        with self.assertRaisesRegex(SystemExit, f'Codex session records.*{refresh.re.escape(str(record))}'):
+            refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+    def test_usage_counts_slash_commands_in_plain_text_messages(self):
+        self.usage_repo()
+        self.claude_record('chat.jsonl', ('slash-text', 'slash-skill'), ('Read', str(self.repo / 'claude/lib/read.md')))
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertNotIn('claude/skills/tools/slash-skill', report['unused'])
+        self.assertIn('claude/skills/tools/my-skill', report['unused'])
+
+    def test_usage_command_leaves_out_items_kept_in_state(self):
+        self.usage_repo()
+        self.claude_record('work.jsonl', ('Read', str(self.repo / 'claude/lib/read.md')))
+        self.write('notes/state.json', json.dumps({'usage_keep': ['claude/lib/unused.md']}))
+        with mock.patch.object(refresh, 'NOTES', self.root / 'notes'), mock.patch.object(refresh, 'REPO', self.repo), \
+                mock.patch.object(refresh, 'HOME', self.home), mock.patch.object(refresh.sys, 'argv', ['refresh', 'usage']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            refresh.main()
+
+        unused = json.loads(output.getvalue())['unused']
+        self.assertNotIn('claude/lib/unused.md', unused)
+        self.assertIn('claude/lib/codex-read.md', unused)
 
     def test_pr_streaks_count_only_reviewed_opportunities_once_per_month(self):
         vue, api = 'language/frontend.md:Vue', 'code.md:계약 일관성'

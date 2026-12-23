@@ -134,7 +134,7 @@ def main():
         print(periodic_inputs(args.since or weekly_since()))
     elif args.command == 'usage':
         now = datetime.datetime.now(datetime.timezone.utc)
-        report = usage_report(REPO, HOME, now, args.weeks, read_state().get('usage_keep', []))
+        report = usage_report(REPO, HOME, now, args.weeks, set(read_state().get('usage_keep', [])))
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == 'diff':
         notes_path(args.out).write_text(run_diff(NOTES / 'backups' / args.day, args.paths))
@@ -271,11 +271,8 @@ def usage_report(repo, home, now, weeks, keep):
         for path in records:
             uses, found = read(path, since)
             calls += found
-            targets = sessions[session_of(path)]
-            for kind, value in uses:
-                target = skills.get(value) if kind == 'skill' else repo_item(value, repo, home)
-                if target:
-                    targets.add(target)
+            sessions[session_of(path)].update(filter(None, (
+                skills.get(value) if kind == 'skill' else repo_item(value, repo, home) for kind, value in uses)))
         if records and not calls:
             newest = max(records, key=lambda path: path.stat().st_mtime)
             sys.exit(f'no tool calls found in {name} session records since {since:%Y-%m-%d}; '
@@ -335,13 +332,10 @@ def read_claude_record(path, since):
             texts = [content] if isinstance(content, str) else [b['text'] for b in content if b.get('type') == 'text']
             uses += [('skill', name) for text in texts for name in SLASH_COMMAND.findall(text)]
             continue
-        for block in content:
-            if block.get('type') == 'tool_use':
-                calls += 1
-                if block['name'] == 'Read':
-                    uses.append(('path', block['input']['file_path']))
-                elif block['name'] == 'Skill':
-                    uses.append(('skill', block['input']['skill']))
+        blocks = [block for block in content if block.get('type') == 'tool_use']
+        calls += len(blocks)
+        uses += [('path', block['input']['file_path']) for block in blocks if block['name'] == 'Read']
+        uses += [('skill', block['input']['skill']) for block in blocks if block['name'] == 'Skill']
     return uses, calls
 
 
@@ -359,11 +353,12 @@ def read_codex_record(path, since):
 def record_events(path, markers):
     with path.open('rb') as lines:
         for line in lines:
-            if any(marker in line for marker in markers):
-                try:
-                    yield json.loads(line)
-                except ValueError:  # Claude Code와 Codex가 아직 쓰고 있는 기록은 마지막 줄이 잘려 있다
-                    continue
+            if not any(marker in line for marker in markers):
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:  # Claude Code와 Codex가 아직 쓰고 있는 기록은 마지막 줄이 잘려 있다
+                continue
 
 
 def parse_time(timestamp):
