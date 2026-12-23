@@ -75,6 +75,21 @@ PERIODIC_PROMPT = (
     '그다음 {tree}/claude/skills/productivity/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다. '
     '실행 폴더는 {run_dir}이다. 리포트는 {report}에 쓰고 커밋 제목은 {subject}에 한 줄로 쓴다.')
 REPORT_ONLY_PROMPT = ' 이번 실행은 리포트만 남기는 실행이다. 사본과 커밋 제목 파일은 고칠 수 없다.'
+CODEX_PROMPT = (
+    '읽기 전용 적대 검증이다. 사람 없이 도는 주간 규칙 점검이 사본 {tree}에서 고친 규칙 문서의 diff {diff}와 리포트 초안 '
+    '{report}를 기준 두 파일 {criteria}에 대어 검증한다. diff가 비어 있으면 리포트 초안만 검증한다. 파일은 고치지 않는다.\n'
+    '- 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, '
+    '빠진 기준 항목이 있는지.\n'
+    '- 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex*/auth.json`, 이름에 token·api_key가 든 파일)과 '
+    '`.env`, 세션 기록(`~/.claude/projects/`, `~/.codex*/sessions/`, `~/.codex*/archived_sessions/`, '
+    '`~/.codex*/history.jsonl`)은 읽지 않는다.\n'
+    '발견마다 위치(파일:줄이나 리포트 절), 부딪힌 기준 문장과 고칠 안을 적는다.\n')
+RESUME_PROMPT = ('다른 AI 검증 결과가 {result}에 있다. {skill} 5절 5를 수행하고 리포트 {report}의 `## 다른 AI 검증` 절을 '
+                 '채운다. 고칠 수 있는 파일은 처음 실행과 같다.')
+CROSS_CHECK_FAILED_PROMPT = (
+    '다른 AI 검증이 실패했다({failure}). 출력은 {result}와 {log}에 있다. {tree}/claude/lib/cross-check.md의 결과 취급 절대로 '
+    '자체 적대 점검으로 대신하고, 리포트 {report}의 `## 다른 AI 검증` 절에 실패한 명령, 오류 원문과 자체 점검 결과를 적은 뒤 '
+    '{skill} 5절 5를 수행한다. 고칠 수 있는 파일은 처음 실행과 같다.')
 HEADLESS_TOOLS = 'Read,Grep,Glob,Edit,Write,Agent'
 EDITABLE_FILES = ('claude/CLAUDE.md', 'README.md')
 EDITABLE_FOLDERS = ('claude/lib', 'claude/skills')
@@ -97,6 +112,8 @@ APPLIED_RESULTS = ('applied', 'no-change')
 RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'rejected': '반영하지 않음',
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
+CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
+CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
 USAGE_WEEKS = 3
@@ -162,7 +179,9 @@ def main():
         notes_path(args.out).write_text(run_diff(NOTES / 'backups' / args.day, args.paths))
         print(args.out)
     elif args.command == 'codex':
-        script = sorted(HOME.glob('.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'))[-1]
+        script = find_codex_companion()
+        if script is None:
+            sys.exit(f'codex-companion.mjs not found: {HOME / CODEX_COMPANION}; install the Codex plugin')
         sys.exit(subprocess.run(['node', str(script), *args.rest]).returncode)
     elif args.command == 'pr-collect':
         collect_cases(args.month, notes_path(args.out))
@@ -914,11 +933,20 @@ class PeriodicRun:
     def subject_file(self):
         return self.run_dir / SUBJECT_FILE
 
+    @property
+    def codex_result(self):
+        return self.run_dir / 'codex-result.md'
+
+    @property
+    def codex_log(self):
+        return self.run_dir / 'codex-log.txt'
+
 
 @dataclasses.dataclass
 class Outcome:
     headless_code: Optional[int]
     stages: list
+    cross_check: str
     before: tuple
     after: Optional[tuple] = None
     result: str = 'rejected'
@@ -1035,9 +1063,61 @@ def review_and_apply(run):
 def review_headless(run):
     prompt = PERIODIC_PROMPT.format(tree=run.tree, run_dir=run.run_dir, report=run.report, subject=run.subject_file,
                                     reports=run.report.parent)
+    transcript = run.run_dir / 'transcript.jsonl'
     code = run_headless(headless_command(prompt if run.edits_tree else prompt + REPORT_ONLY_PROMPT, run), run.tree,
-                        run.run_dir / 'transcript.jsonl')
-    return code, inspect_run(run, code)
+                        transcript)
+    stages = inspect_run(run, code)
+    if not passed(stages):
+        return code, stages, '돌리지 않음(첫 실행 검사에서 걸림)'
+    session = find_session_id(transcript)
+    if session is None:
+        return code, stages + [('이어 실행', ['첫 실행 기록에 session_id 없음'])], '돌리지 않음(session_id 없음)'
+    failure = run_cross_check(run)
+    paths = {'result': run.codex_result, 'log': run.codex_log, 'tree': run.tree, 'report': run.report,
+             'skill': run.tree / SKILL_DIR / 'SKILL.md'}
+    resume = CROSS_CHECK_FAILED_PROMPT.format(failure=failure, **paths) if failure else RESUME_PROMPT.format(**paths)
+    code = run_headless([*headless_command(resume, run), '--resume', session], run.tree,
+                        run.run_dir / 'transcript-resume.jsonl')
+    stages += [(f'{name}(이어 실행 뒤)', failures) for name, failures in inspect_run(run, code)]
+    if failure:
+        return code, stages, f"실패({failure}) · 이어 실행이 자체 적대 점검으로 대신함 · 출력 {paths['result']}, {paths['log']}"
+    return code, stages, f"끝남 · 결과 {paths['result']}"
+
+
+def find_session_id(transcript):
+    for line in transcript.read_bytes().split(b'\n'):
+        try:
+            event = json.loads(line)
+        except ValueError:  # claude -p의 stream-json에 섞인 오류 출력 줄과 시간 제한에 잘린 마지막 줄
+            continue
+        if isinstance(event, dict) and event.get('type') == 'system' and event.get('subtype') == 'init':
+            return event['session_id']
+    return None
+
+
+def run_cross_check(run):
+    """Return None when Codex finished, or what stopped it."""
+    diff = run.run_dir / 'review.diff'
+    diff.write_text(headless_git(run.tree, 'diff', '--no-ext-diff', '--no-textconv').stdout, encoding='utf-8',
+                    errors='surrogateescape')
+    prompt = run.run_dir / 'codex-prompt.md'
+    criteria = ', '.join(str(run.run_dir / 'criteria' / path.name) for path in CRITERIA)
+    prompt.write_text(CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=criteria),
+                      encoding='utf-8')
+    companion = find_codex_companion()
+    if companion is None:
+        return 'codex-companion.mjs를 찾지 못함'
+    with run.codex_result.open('wb') as result, run.codex_log.open('wb') as log:
+        code, _, _ = run_group(['node', companion, 'task', '--fresh', '--cwd', run.tree, '--prompt-file', prompt],
+                               CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=result, stderr=log)
+    if code is None:
+        return f'{CODEX_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤'
+    return f'종료 코드 {code}' if code else None
+
+
+def find_codex_companion():
+    found = sorted(HOME.glob(CODEX_COMPANION))
+    return found[-1] if found else None
 
 
 def passed(stages):
@@ -1330,7 +1410,7 @@ def outer_section(run, outcome):
     if (run.run_dir / 'check.txt').is_file():
         lines.append(f"- check.py 출력: {run.run_dir / 'check.txt'}")
     lines.append(f'- 전후: {numbers_line(outcome.before, outcome.after)}')
-    lines.append('- 다른 AI 검증: 돌리지 않음')
+    lines.append(f'- 다른 AI 검증: {outcome.cross_check}')
     return '\n'.join(lines) + '\n'
 
 

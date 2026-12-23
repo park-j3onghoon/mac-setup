@@ -661,7 +661,10 @@ from pathlib import Path
 
 args = sys.argv[1:]
 root = Path({root!r})
-(root / 'claude-args.json').write_text(json.dumps(args))
+resumed = '--resume' in args
+(root / ('claude-resume-args.json' if resumed else 'claude-args.json')).write_text(json.dumps(args))
+if not (root / 'no-session').exists():
+    print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'session-1'}}), flush=True)
 allowed = args[args.index('--allowedTools') + 1:args.index('--disallowedTools')]
 edits = [rule[len('Edit(/'):-1] for rule in allowed if rule.startswith('Edit(')]
 tree, live = Path.cwd(), root / 'git/mac-setup'
@@ -688,8 +691,23 @@ def commit_live(path, text, message):
     subprocess.run(['git', '-C', str(live), 'commit', '-qm', message], check=True)
 
 
-exec((root / 'behavior.py').read_text())
+behavior = root / ('resume.py' if resumed else 'behavior.py')
+if behavior.exists():
+    exec(behavior.read_text())
 '''
+FAKE_CODEX = '''import fs from 'node:fs';
+const root = {root};
+fs.writeFileSync(`${{root}}/codex-call.json`, JSON.stringify(
+  {{args: process.argv.slice(2), path: process.env.PATH, codexHome: process.env.CODEX_HOME ?? null}}));
+if (fs.existsSync(`${{root}}/codex-hang`)) {{
+  setTimeout(() => {{}}, 30000);
+}} else {{
+  process.stdout.write('- 다른 AI 발견 하나\\n');
+  process.stderr.write('진행 기록\\n');
+  process.exitCode = fs.existsSync(`${{root}}/codex-exit`) ? Number(fs.readFileSync(`${{root}}/codex-exit`, 'utf8')) : 0;
+}}
+'''
+CODEX_PLUGIN = '.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/codex-companion.mjs'
 CHECK_PY = '''import os, subprocess, sys
 from pathlib import Path
 
@@ -736,6 +754,7 @@ class WeeklyRunTest(unittest.TestCase):
         self.write('plans/ai-rules-refresh/notes/state.json', json.dumps(
             {'last_success': {'at': '2026-12-01T08:00:00+09:00', 'commit': 'c0ffee'}, 'pr_eval': {'month': '2026-11'}}))
         self.write('claude', FAKE_CLAUDE.format(python=sys.executable, root=str(self.root))).chmod(0o755)
+        self.write(CODEX_PLUGIN, FAKE_CODEX.format(root=json.dumps(str(self.root))))
         for signum in (refresh.signal.SIGTERM, refresh.signal.SIGHUP):
             self.addCleanup(refresh.signal.signal, signum, refresh.signal.getsignal(signum))
 
@@ -785,6 +804,77 @@ class WeeklyRunTest(unittest.TestCase):
     def worktrees(self):
         return [line[len('worktree '):] for line in self.live('worktree', 'list', '--porcelain').split('\n')
                 if line.startswith('worktree ')]
+
+    def command(self, name):
+        path = self.root / name
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_a_first_run_that_passes_is_reviewed_by_codex_and_resumed_with_the_same_permissions(self):
+        self.write('resume.py', "edit('claude/lib/rule.md', '- 마지막 문장.', '- 다른 AI 발견을 반영한 문장.')\n")
+
+        code, _ = self.run_weekly(ONE_LINE)
+
+        run_dir = self.run_dir()
+        report = next((self.notes / 'reports').iterdir())
+        codex = self.command('codex-call.json')
+        self.assertEqual(codex['args'], ['task', '--fresh', '--cwd', str(run_dir / 'tree'), '--prompt-file',
+                                         str(run_dir / 'codex-prompt.md')])
+        self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
+        self.assertIsNone(codex['codexHome'])
+        self.assertIn('+- 고친 일반 문장이다.', (run_dir / 'review.diff').read_text())
+        codex_prompt = (run_dir / 'codex-prompt.md').read_text()
+        for expected in (run_dir / 'review.diff', run_dir / 'criteria' / refresh.CRITERIA[1].name, report,
+                         '`~/.codex*/auth.json`', '`.env`'):
+            self.assertIn(str(expected), codex_prompt)
+        self.assertEqual((run_dir / 'codex-result.md').read_text(), '- 다른 AI 발견 하나\n')
+        first, resumed = self.command('claude-args.json'), self.command('claude-resume-args.json')
+        self.assertEqual(resumed[resumed.index('--resume') + 1], 'session-1')
+        resumed_prompt = resumed[resumed.index('-p') + 1]
+        self.assertEqual([part for part in resumed if part not in (resumed_prompt, '--resume', 'session-1')],
+                         [part for part in first if part != first[first.index('-p') + 1]])
+        self.assertIn(str(run_dir / 'codex-result.md'), resumed_prompt)
+        self.assertNotIn('자체 적대 점검', resumed_prompt)
+        self.assertEqual((code, self.state()['last_run']['result']), (0, 'applied'))
+        self.assertIn('- 다른 AI 발견을 반영한 문장.', (self.repo / 'claude/lib/rule.md').read_text())
+        self.assertIn(f"- 다른 AI 검증: 끝남 · 결과 {run_dir / 'codex-result.md'}", self.report())
+
+    def test_a_failed_codex_review_asks_the_resumed_run_for_its_own_adversarial_check(self):
+        cases = {
+            '종료 코드 2': lambda: self.write('codex-exit', '2'),
+            '1초 안에 끝나지 않아 멈춤': lambda: self.write('codex-hang', ''),
+            'codex-companion.mjs를 찾지 못함': lambda: shutil.rmtree(self.root / '.claude/plugins'),
+        }
+        for failure, prepare in cases.items():
+            with self.subTest(failure), mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1):
+                self.setUp()
+                prepare()
+
+                code, _ = self.run_weekly(ONE_LINE)
+
+                resumed = self.command('claude-resume-args.json')
+                resumed_prompt = resumed[resumed.index('-p') + 1]
+                for expected in (failure, '자체 적대 점검', f"{self.run_dir()}/tree/claude/lib/cross-check.md"):
+                    self.assertIn(expected, resumed_prompt)
+                self.assertEqual((code, self.state()['last_run']['result']), (0, 'applied'))
+                self.assertIn(f'- 다른 AI 검증: 실패({failure})', self.report())
+
+    def test_a_first_run_without_a_session_id_is_neither_reviewed_nor_applied(self):
+        self.write('no-session', '')
+
+        code, _ = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(code, 3)
+        self.assert_rejected('첫 실행 기록에 session_id 없음')
+        self.assertIsNone(self.command('codex-call.json'))
+        self.assertIsNone(self.command('claude-resume-args.json'))
+
+    def test_changes_the_resumed_run_makes_are_checked_again(self):
+        self.write('resume.py', "edit('scripts/x.py', 'print(1)', 'print(2)')\n")
+
+        code, _ = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(code, 3)
+        self.assert_rejected('경로(이어 실행 뒤): 걸림: 허용 밖 scripts/x.py')
 
     def test_a_rule_line_edited_in_the_copy_lands_on_live_main_and_moves_the_checkpoint(self):
         code, notify = self.run_weekly(ONE_LINE + "subject.write_text('[문서] 규칙 문장을 고친다\\n')\n")
@@ -935,6 +1025,8 @@ class WeeklyRunTest(unittest.TestCase):
 
                 self.assertEqual(code, 1 if expected == '종료 코드 1' else 3)
                 self.assert_rejected(expected)
+                self.assertIsNone(self.command('codex-call.json'))
+                self.assertIsNone(self.command('claude-resume-args.json'))
 
     def test_a_copy_whose_checks_fail_is_not_applied(self):
         self.write('fail-check', '')
