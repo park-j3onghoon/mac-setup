@@ -17,7 +17,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
   - 스킬 `~/git/mac-setup/claude/skills/`, `~/git/mac-setup/private/claude/skills/`(각 스킬의 agents/openai.yaml 포함)
   - 검사 스크립트 `~/git/mac-setup/scripts/`
 - 고치지 않고 제안만 하는 것: 이 스킬 디렉터리, 기준 두 파일, settings.json, 훅(`claude/hooks/`, `private/claude/hooks/`, `codex/hooks/`, `codex/hooks.json`, `codex/config.toml`), 승인·권한·보안 규칙(승인을 받게 하거나 면제하는 문장, 권한·접근을 정하는 문장, `private/claude/lib/security/`, `claude/lib/review/security-gate.md`, `claude/lib/owasp.md`, cso 스킬).
-- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일도 고치지 않고 제안만 한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 묻고, 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. 5절 검증을 통과하면 `last_success`에 그 주기 실행의 `last_run.at`과 `last_run.criteria_sha256`, 확인한 `commit`을 기록한다.
+- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일도 고치지 않고 제안만 한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 4절 1의 전체 실행처럼 묻고 반영한다. 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. 5절 검증과 6절 커밋을 마치면 `state.json`의 `last_run`을 본다. `mode`가 `주기`이고 `report`가 이어서 한 리포트이며 `at`이 `last_success.at`보다 늦거나 `last_success`가 없으면 `last_success`에 그 `at`과 `criteria_sha256`, 확인한 `commit`을 기록한다. 아니면 `state.json`을 그대로 두고 그 사실을 리포트에 적는다.
 - 업무 레포의 CLAUDE.md·AGENTS.md·스킬은 보지 않는다. 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 `.env`는 읽지 않는다.
 
 ## 1. 준비
@@ -27,9 +27,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다.
 5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력과 `python3 ~/git/mac-setup/scripts/check-loaded-size.py` 출력의 합계를 전 수치로 남긴다.
-6. `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류에 나온 기록 파일로 바뀐 세션 기록 형식을 확인해 `refresh.py` 수정안을 리포트 제안 절에 적는다.
+6. 범위 없는 전체와 주기는 `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류 문구를 리포트 `## 안 쓴 것` 절에 적고, `refresh.py`를 기록 형식에 맞게 고칠 일을 제안 절에 적는다. 오류에 나온 기록 파일은 대화형 세션에서만 열어 바뀐 형식을 확인하고, 리포트에는 키 이름과 개수만 적는다.
 
-→ 완료: 반영할지 리포트만 남길지, 대조표 전체를 다시 볼지, 건너뛸 파일, 전 수치, 안 쓴 항목이 정해졌다.
+→ 완료: 반영할지 리포트만 남길지, 대조표 전체를 다시 볼지, 건너뛸 파일, 전 수치가 정해졌다. 범위 없는 전체와 주기는 안 쓴 항목이나 `usage` 오류 문구도 정해졌다.
 
 ## 2. 입력
 
@@ -46,7 +46,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 - Simple Design의 두 기준을 규칙 파일에도 쓴다: 같은 규칙이 두 곳 이상이면 한 곳에 두고 나머지는 포인터로 바꾸며, 지워도 행동이 안 바뀌는 파일·절·규칙은 지운다.
 - `~/.claude/lib/skill-writing.md`를 Read하고 대상 줄을 그 규칙에 댄다.
 - 문서에 남길 판단만 같은 뜻의 규칙을 Grep으로 찾는다. 없으면 추가하고, 이미 있는데 지적이 반복되면 그 규칙이 읽히는 경로와 위치를 확인해 고친다.
-- 1절 `usage` 출력의 `unused` 항목은 지울 후보이고 분류는 질문이다. 사용자가 두기로 하면 `~/plans/ai-rules-refresh/notes/state.json`의 `usage_keep` 목록에 그 경로를 더한다.
+- 1절 `usage` 출력의 `unused` 항목은 지울 후보이고 분류는 질문이다.
 
 후보마다 아래에서 처음 맞는 분류 하나와 근거(file:line, 기준 문장)를 붙인다.
 
@@ -60,7 +60,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 4. 반영
 
-1. 전체면 질문을 AskUserQuestion으로 하나씩 묻고 답대로 반영한다. 대조표 상태가 `도구 없음`인 기준 항목은 첫 전체 실행에서 적용 방식을 한 번 묻고 대조표 메모 칸에 적는다. 주기면 질문을 리포트에 모은다.
+1. 전체면 질문을 AskUserQuestion으로 하나씩 묻고 답대로 반영한다. 대조표 상태가 `도구 없음`인 기준 항목은 첫 전체 실행에서 적용 방식을 한 번 묻고 대조표 메모 칸에 적는다. 사용자가 안 쓴 항목을 두기로 하면 `~/plans/ai-rules-refresh/notes/state.json`의 `usage_keep` 목록에 그 경로를 더한다. 주기면 질문을 리포트에 모은다.
 2. git 밖인 `~/git/mac-setup/private/`와 메모리 파일은 고치기 전에 `~/plans/ai-rules-refresh/notes/backups/{YYYY-MM-DD}/` 아래로 원래 경로를 살려 `/bin/cp -p`로 백업한다.
 3. 바로 분류를 Edit로 반영한다. 규칙으로 옮긴 피드백 메모리는 지우거나 정본 포인터 한 줄로 줄이고, 같은 디렉터리 MEMORY.md의 그 줄도 고친다.
 4. 모듈·절·스킬을 옮기거나 이름을 바꾸면 skill-writing.md 규칙 24대로 포인터와 README를 같은 커밋에서 고치고, `python3 ~/git/mac-setup/scripts/sync-codex-skills.py`로 Codex 연결과 호출 정책을 맞춘다.
