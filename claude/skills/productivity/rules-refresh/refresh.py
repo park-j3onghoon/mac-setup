@@ -52,7 +52,7 @@ PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'claude/hooks', 'private/claude/hooks', 'codex/hooks', 'codex/hooks.json', 'codex/config.toml',
              'private/claude/lib/security', 'claude/lib/review/security-gate.md', 'claude/lib/owasp.md',
              'claude/skills/engineering/cso', 'scripts/check-loaded-size.py')
-CRITERIA = (HOME / 'Downloads/Obsidian Vault/개발 방법론.md', HOME / 'Downloads/Obsidian Vault/Simple Design.md')
+CRITERIA = (HOME / 'Obsidian Vault/개발 방법론.md', HOME / 'Obsidian Vault/Simple Design.md')
 APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 없이')
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = ('~/.claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. '
@@ -64,7 +64,7 @@ READABLE = EDITABLE + ('~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup
                        '~/git/mac-setup/private/claude/instructions/**', '~/.claude/CLAUDE.md', '~/.claude/lib/**',
                        '~/.claude/instructions/**', '~/.claude/skills/**', '~/.claude/projects/*/memory/**',
                        '~/git/mac-setup/codex/**', '~/.codex/AGENTS.md', '~/.codex/history.jsonl',
-                       '~/Downloads/Obsidian Vault/개발 방법론.md', '~/Downloads/Obsidian Vault/Simple Design.md')
+                       '~/Obsidian Vault/개발 방법론.md', '~/Obsidian Vault/Simple Design.md')
 TOOL = '~/.claude/skills/rules-refresh/refresh.py'
 COMMANDS = tuple(f'git -C ~/git/mac-setup {verb}*' for verb in
                  ('status', 'log', 'diff', 'show', 'add', 'commit', 'rev-parse', 'ls-files')) + (
@@ -75,7 +75,7 @@ PERIODIC_COMMANDS = tuple(f'Bash({c})' for c in COMMANDS) + tuple(f'Bash({c.repl
 PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) + tuple(
     f'Edit({path})' for path in (
         '~/.claude/skills/rules-refresh/**', '~/.claude/settings.json', '~/.claude/hooks/**', '~/.claude/lib/security/**',
-        '~/Downloads/Obsidian Vault/**')) + tuple(
+        '~/Obsidian Vault/**')) + tuple(
     f'Bash(python3 {tool} {verb}*)' for tool in (TOOL, TOOL.replace('~', str(HOME))) for verb in ('run', 'install')) + tuple(
     f'Bash(gh api * {flag}*)' for flag in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')) + (
     'Read(**/.env)', 'Read(~/.claude/.credentials.json)', 'Read(~/.codex/auth.json)', 'Read(**/*token*)',
@@ -798,7 +798,7 @@ def replay_review(case, out, rules, historical_base=None):
                                   history=history, result=result)
     if historical_base:
         prompt += ' 결과 첫 줄에 고칠 문제가 있으면 Comment, 없으면 Approve를 쓰고 각 문제의 위치와 원인을 적는다.'
-    allowed = ['Agent', f'Edit(/{result})', f'Read(/{out}/**)', 'Read(~/Downloads/Obsidian Vault/Simple Design.md)']
+    allowed = ['Agent', f'Edit(/{result})', f'Read(/{out}/**)', 'Read(~/Obsidian Vault/Simple Design.md)']
     allowed += [f'Read({root}/lib/**)' for root in ('~/.claude', '~/git/mac-setup/claude', '~/git/mac-setup/private/claude')]
     denied = ['Read(**/.env)']
     if rules:

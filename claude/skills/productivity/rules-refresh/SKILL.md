@@ -8,7 +8,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 ## 기준과 경로
 
-- 기준은 `~/Downloads/Obsidian Vault/개발 방법론.md`와 `~/Downloads/Obsidian Vault/Simple Design.md` 두 파일이다. 수정과 제안은 모두 이 두 파일 안에서 한다. 코드 레벨은 회사 컨벤션이 방법론보다 먼저이고, 시스템·데이터 레벨은 사용자에게 묻는다.
+- 기준은 `~/Obsidian Vault/개발 방법론.md`와 `~/Obsidian Vault/Simple Design.md` 두 파일이다. 수정과 제안은 모두 이 두 파일 안에서 한다. 코드 레벨은 회사 컨벤션이 방법론보다 먼저이고, 시스템·데이터 레벨은 사용자에게 묻는다.
 - 기록 폴더 `~/plans/ai-rules-refresh/notes/`에 대조표 `mapping.md`, 상태 `state.json`, 리포트 `reports/`, 백업 `backups/`, PR 대조 `pr/`를 둔다.
 - 대상의 원본 경로:
   - 진입 파일 `~/git/mac-setup/claude/CLAUDE.md`(`~/git/mac-setup/codex/AGENTS.md`는 이 파일의 심링크)
