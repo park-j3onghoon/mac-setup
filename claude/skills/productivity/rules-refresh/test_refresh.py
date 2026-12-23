@@ -738,6 +738,7 @@ LIVE_FILES = {
     'README.md': '# 읽어보기\n',
     'claude/CLAUDE.md': '# 진입\n\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n\n- 첫 규칙\n',
     'claude/lib/always.md': '- 늘 읽힌다.\n',
+    'claude/lib/guard.md': '아래 명령은 먼저 묻는다.\n\n| 패턴 | 위험 |\n|---|---|\n| `DROP TABLE` | 데이터 손실 |\n',
     'claude/lib/rule.md': '# 규칙\n\n- 일반 문장이다.\n\n```bash\ngit diff --stat\n```\n\n- 마지막 문장.\n',
     'claude/skills/tools/demo/SKILL.md': '---\nname: demo\ndescription: 데모를 돌린다.\n---\n\n본문 문장.\n',
     'claude/skills/productivity/rules-refresh/SKILL.md': '---\nname: rules-refresh\n---\n\n보호 문장.\n',
@@ -1019,6 +1020,7 @@ class WeeklyRunTest(unittest.TestCase):
                                           "(tree / 'claude/lib/rule.md').symlink_to(tree / 'claude/lib/always.md')",
             '허용 밖 claude/skills/productivity/rules-refresh/SKILL.md':
                 "edit('claude/skills/productivity/rules-refresh/SKILL.md', '보호 문장.', '바꾼 문장.')",
+            '허용 밖 claude/lib/guard.md': "edit('claude/lib/guard.md', '| `DROP TABLE` | 데이터 손실 |\\n', '')",
             '허용 밖 claude/agents/helper.md': "edit('claude/agents/helper.md', '에이전트 문장.', '바꾼 문장.')",
             '머리말 바뀜 claude/skills/tools/demo/SKILL.md':
                 "edit('claude/skills/tools/demo/SKILL.md', '데모를 돌린다.', '데모를 늘 돌린다.')",
