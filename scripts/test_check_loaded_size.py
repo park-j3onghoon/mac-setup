@@ -49,6 +49,14 @@ class CheckLoadedSizeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"합계 {len(ENTRY) + 5000}자", result.stdout)
 
+    def test_counts_the_private_file_when_both_trees_hold_the_import(self):
+        self.write("private/claude/lib/style.md", "다" * 10)
+
+        result = self.check()
+
+        self.assertIn("private/claude/lib/style.md", result.stdout)
+        self.assertIn(f"합계 {len(ENTRY) + 10}자", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

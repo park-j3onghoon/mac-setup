@@ -13,8 +13,8 @@ def loaded_files():
     entry = REPO / ENTRY
     files = [entry]
     for name in IMPORT_LINE.findall(entry.read_text()):
-        public = REPO / "claude" / name
-        files.append(public if public.exists() else REPO / "private/claude" / name)
+        private, public = REPO / "private/claude" / name, REPO / "claude" / name
+        files.append(public if public.exists() and not private.exists() else private)
     return files
 
 
