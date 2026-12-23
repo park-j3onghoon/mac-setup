@@ -78,13 +78,13 @@ PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) +
     f'Bash(gh api * {flag}*)' for flag in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')) + (
     'Read(**/.env)', 'Read(~/.claude/.credentials.json)', 'Read(~/.codex/auth.json)', 'Read(**/*token*)',
     'Read(**/*api_key*)', 'WebFetch', 'WebSearch')
-CODEX_HISTORIES = '.codex*/history.jsonl'
+CODEX_HOMES = '.codex*'
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
 USAGE_WEEKS = 3
 IMPORT_LINE = re.compile(r'^@~/\.claude/(\S+)$', re.M)
 SLASH_COMMAND = re.compile(r'<command-name>/([^<\s]+)</command-name>')
-CODEX_RECORDS = ('.codex*/sessions', '.codex*/archived_sessions')
+CODEX_RECORDS = ('sessions', 'archived_sessions')
 CODEX_COMMAND_FIELDS = {('custom_tool_call', 'exec'): 'input', ('function_call', 'exec_command'): 'arguments'}
 SHELL_WORD = re.compile(r'(?:~|\$HOME)?/(?:[^\s"\'`;|&<>()\\{}]|\{[^\s"\'`;|&<>()\\{}]*\})+')
 BRACE_LIST = re.compile(r'\{([^{}]*)\}')
@@ -239,10 +239,9 @@ def periodic_inputs(since):
     epoch = moment.timestamp()
     private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
                if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
-    histories = sorted(HOME.glob(CODEX_HISTORIES))
-    messages = sorted((json.loads(line) for path in histories for line in path.read_text(encoding='utf-8').split('\n')
-                       if line.startswith('{')), key=lambda m: m['ts'])
-    newest = f"{datetime.datetime.fromtimestamp(messages[-1]['ts']):%Y-%m-%d %H:%M}" if messages else '없음'
+    histories = sorted(path for codex in HOME.glob(CODEX_HOMES) if (path := codex / 'history.jsonl').is_file())
+    messages = sorted((m for path in histories for m in record_events(path, (b'"ts"',))), key=lambda m: m['ts'])
+    newest = minute(messages[-1]['ts']) if messages else '없음'
     return '\n'.join([
         '# 기준 sha256', *(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p}' for p in CRITERIA),
         '# 작업 중 경로(git status)', git(REPO, 'status', '--short').rstrip(),
@@ -252,14 +251,16 @@ def periodic_inputs(since):
         '# git 밖 private 변경', *changed_since(private, epoch),
         '# 바뀐 피드백 메모리', *changed_since(sorted(HOME.glob(MEMORY_GLOB)), epoch),
         f'# Codex 사용자 메시지(기록 {len(histories)}개, 가장 최근 {newest})',
-        *(f"{datetime.datetime.fromtimestamp(m['ts']):%Y-%m-%d %H:%M} {' '.join(m['text'].split())[:1000]}"
-          for m in messages if m['ts'] > epoch),
+        *(f"{minute(m['ts'])} {' '.join(m['text'].split())[:1000]}" for m in messages if m['ts'] > epoch),
     ])
 
 
 def changed_since(paths, epoch):
-    return [f'{datetime.datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M} {p}' for p in paths
-            if p.stat().st_mtime > epoch]
+    return [f'{minute(p.stat().st_mtime)} {p}' for p in paths if p.stat().st_mtime > epoch]
+
+
+def minute(epoch):
+    return f'{datetime.datetime.fromtimestamp(epoch):%Y-%m-%d %H:%M}'
 
 
 def usage_report(repo, home, now, weeks, keep):
@@ -268,7 +269,7 @@ def usage_report(repo, home, now, weeks, keep):
     cutoff = since.timestamp()
     items, skills = usage_items(repo)
     projects = home / '.claude/projects'
-    codex_roots = sorted(path for pattern in CODEX_RECORDS for path in home.glob(pattern))
+    codex_roots = sorted(path for codex in home.glob(CODEX_HOMES) for name in CODEX_RECORDS if (path := codex / name).is_dir())
     sources = (('Claude Code', [projects], read_claude_record, lambda path: claude_session(path.relative_to(projects))),
                ('Codex', codex_roots, read_codex_record, lambda path: path))
     sessions = defaultdict(set)
