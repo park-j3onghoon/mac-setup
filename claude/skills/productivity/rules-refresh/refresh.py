@@ -55,7 +55,8 @@ CRITERIA = (HOME / 'Downloads/Obsidian Vault/개발 방법론.md', HOME / 'Downl
 APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 없이')
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = ('~/.claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. '
-                   '그다음 ~/.claude/skills/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다.')
+                   '그다음 ~/.claude/skills/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다. '
+                   '이 실행은 사람 없이 도는 헤드리스 실행이다.')
 EDITABLE = ('~/git/mac-setup/claude/**', '~/git/mac-setup/scripts/**', '~/git/mac-setup/README.md',
             '~/plans/ai-rules-refresh/notes/**')
 READABLE = EDITABLE + ('~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup/private/claude/skills/**',
