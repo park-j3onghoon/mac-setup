@@ -126,9 +126,10 @@ RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'r
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
 CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
-# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다.
+# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다. 설정을 빼면 훅 기능과 훅을 신뢰한 기록도 빠져
+# 비밀 파일 읽기를 막는 훅(Codex 홈의 hooks.json)이 돌지 않으므로, 훅을 켜고 이번 호출의 신뢰 확인을 건너뛴다.
 CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
-                '-c', 'model_reasoning_effort="high"')
+                '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'model_reasoning_effort="high"')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
