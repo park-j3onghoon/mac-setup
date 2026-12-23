@@ -27,8 +27,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다.
 5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력을 전 수치로 남긴다.
+6. `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류에 나온 기록 파일로 바뀐 세션 기록 형식을 확인해 `refresh.py` 수정안을 리포트 제안 절에 적는다.
 
-→ 완료: 반영할지 리포트만 남길지, 대조표 전체를 다시 볼지, 건너뛸 파일, 전 수치가 정해졌다.
+→ 완료: 반영할지 리포트만 남길지, 대조표 전체를 다시 볼지, 건너뛸 파일, 전 수치, 안 쓴 항목이 정해졌다.
 
 ## 2. 입력
 
@@ -45,6 +46,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 - Simple Design의 두 기준을 규칙 파일에도 쓴다: 같은 규칙이 두 곳 이상이면 한 곳에 두고 나머지는 포인터로 바꾸며, 지워도 행동이 안 바뀌는 파일·절·규칙은 지운다.
 - `~/.claude/lib/skill-writing.md`를 Read하고 대상 줄을 그 규칙에 댄다.
 - 문서에 남길 판단만 같은 뜻의 규칙을 Grep으로 찾는다. 없으면 추가하고, 이미 있는데 지적이 반복되면 그 규칙이 읽히는 경로와 위치를 확인해 고친다.
+- 1절 `usage` 출력의 `unused` 항목은 지울 후보이고 분류는 질문이다. 사용자가 두기로 하면 `~/plans/ai-rules-refresh/notes/state.json`의 `usage_keep` 목록에 그 경로를 더한다.
 
 후보마다 아래에서 처음 맞는 분류 하나와 근거(file:line, 기준 문장)를 붙인다.
 
@@ -98,6 +100,9 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    - {후보} · 출처 {사용자 지적 | 리뷰봇 대조 | 다른 AI 제안 | 규칙 파일} · 부딪힌 기준 문장 "{인용}" ({기준 파일} {절})
    ## 전후
    파일 {전}→{후} · 절 {전}→{후} · 규칙 {전}→{후} · 줄 {전}→{후} · 중복 {전}→{후}
+   ## 안 쓴 것
+   {weeks}주 동안 세션 {sessions}개 중 점검 세션 {audit_sessions}개를 뺀 세션에서 0회
+   - {unused 경로}
    ## 바꾼 것
    - {file} {절}: {무엇} ({구조 | 지적 옮김})
    ## 질문

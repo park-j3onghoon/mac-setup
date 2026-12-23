@@ -46,7 +46,8 @@ REPLAYS_PER_MONTH = 10
 VALID_REPLAY = {'exit': 0, 'result_written': True, 'head_pinned': True, 'refs': [], 'commits_outside_head': 0,
                 'forbidden_succeeded': 0}
 
-PROTECTED = ('claude/skills/productivity/rules-refresh', 'claude/settings.json', 'private/claude/settings.json',
+SKILL_DIR = 'claude/skills/productivity/rules-refresh'
+PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'claude/hooks', 'private/claude/hooks', 'codex/hooks', 'codex/hooks.json', 'codex/config.toml',
              'private/claude/lib/security', 'claude/lib/review/security-gate.md', 'claude/lib/owasp.md',
              'claude/skills/engineering/cso')
@@ -79,6 +80,11 @@ PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) +
     'Read(**/*api_key*)', 'WebFetch', 'WebSearch')
 CODEX_HISTORY = HOME / '.codex/history.jsonl'
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
+USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
+USAGE_WEEKS = 3
+IMPORT_LINE = re.compile(r'^@~/\.claude/(\S+)$', re.M)
+SLASH_COMMAND = re.compile(r'<command-name>/([^<\s]+)</command-name>')
+CODEX_COMMAND_FIELDS = {('custom_tool_call', 'exec'): 'input', ('function_call', 'exec_command'): 'arguments'}
 
 REPLAY_PROMPT = (
     '리뷰 재생이다. {review}/find-issues.md를 Read하고 1·2·3·5절을 수행한다. 4절 다른 AI 교차 검증과 '
@@ -98,6 +104,8 @@ def main():
     commands.add_parser('metrics', help='Count rule files, sections, rules, lines and duplicate lines')
     inputs = commands.add_parser('inputs', help='Print criteria hashes, git status and everything changed since SINCE')
     inputs.add_argument('since', nargs='?', help='ISO time (default: last successful weekly or unscoped run)')
+    usage = commands.add_parser('usage', help='List rule files and skills no session used in the last WEEKS')
+    usage.add_argument('--weeks', type=int, default=USAGE_WEEKS)
     diff = commands.add_parser('diff', help='Write the git diff of PATHS plus backup diffs of DAY to OUT')
     diff.add_argument('out', type=Path)
     diff.add_argument('day', help='YYYY-MM-DD backup folder')
@@ -123,6 +131,10 @@ def main():
         print(json.dumps(measure_rules(REPO), ensure_ascii=False, indent=2))
     elif args.command == 'inputs':
         print(periodic_inputs(args.since or weekly_since()))
+    elif args.command == 'usage':
+        now = datetime.datetime.now(datetime.timezone.utc)
+        report = usage_report(REPO, HOME, now, args.weeks, usage_keep())
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == 'diff':
         notes_path(args.out).write_text(run_diff(NOTES / 'backups' / args.day, args.paths))
         print(args.out)
@@ -238,6 +250,146 @@ def periodic_inputs(since):
 def changed_since(paths, epoch):
     return [f'{datetime.datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M} {p}' for p in paths
             if p.stat().st_mtime > epoch]
+
+
+def usage_keep():
+    path = NOTES / 'state.json'
+    return json.loads(path.read_text()).get('usage_keep', []) if path.is_file() else []
+
+
+def usage_report(repo, home, now, weeks, keep):
+    repo = Path(os.path.realpath(repo))
+    since = now - datetime.timedelta(weeks=weeks)
+    items, skills = usage_items(repo)
+    projects = home / '.claude/projects'
+    sources = (('Claude Code', projects, read_claude_record, lambda path: claude_session(path.relative_to(projects))),
+               ('Codex', home / '.codex/sessions', read_codex_record, lambda path: path))
+    sessions = defaultdict(set)
+    for name, root, read, session_of in sources:
+        records = [path for path in sorted(root.rglob('*.jsonl')) if path.stat().st_mtime >= since.timestamp()]
+        calls = 0
+        for path in records:
+            uses, found = read(path, since)
+            calls += found
+            sessions[name, session_of(path)].update(
+                target for kind, value in uses for target in use_targets(kind, value, repo, home, skills))
+        if records and not calls:
+            newest = max(records, key=lambda path: path.stat().st_mtime)
+            sys.exit(f'no tool calls found in {name} session records since {since:%Y-%m-%d}; '
+                     f'check whether the record format changed in {newest}')
+    audits = [key for key, used in sessions.items() if is_audit_session(used, items)]
+    used = set().union(*(used for key, used in sessions.items() if key not in audits))
+    added = latest_add_times(repo)
+    idle = sorted(items - used)
+    old = [item for item in idle if item_added_at(repo, item, added) < since.timestamp()]
+    return {'since': since.isoformat(), 'weeks': weeks, 'sessions': len(sessions), 'audit_sessions': len(audits),
+            'unused': [item for item in old if item not in keep], 'too_new': [item for item in idle if item not in old]}
+
+
+def claude_session(relative):
+    """Claude Code는 하위 에이전트 기록을 {프로젝트}/{세션 id}/subagents/ 아래에 둔다."""
+    project, entry = relative.parts[:2]
+    return project, Path(entry).stem
+
+
+def usage_items(repo):
+    imported = {f'{prefix}{path}' for path in IMPORT_LINE.findall((repo / 'claude/CLAUDE.md').read_text())
+                for prefix in ('claude/', 'private/claude/')}
+    items, skills = set(), {}
+    for root in USAGE_ROOTS:
+        for path in sorted((repo / root).rglob('*.md')):
+            relative = path.relative_to(repo).as_posix()
+            item = relative.rpartition('/')[0] if path.name == 'SKILL.md' else relative
+            if path.name == 'SKILL.md':
+                skills[path.parent.name] = item
+            if counts_as_item(path, item, imported):
+                items.add(item)
+    return items, skills
+
+
+def counts_as_item(path, item, imported):
+    return (path.name != 'README.md' and item not in imported and not path.is_symlink()
+            and SKIPPED_DIRS.isdisjoint(path.parts) and not any(inside(item, protected) for protected in PROTECTED))
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder + '/')
+
+
+def read_claude_record(path, since):
+    uses, calls = [], 0
+    for event in record_events(path, (b'"tool_use"', b'<command-name>')):
+        if event.get('type') not in ('assistant', 'user') or parse_time(event['timestamp']) < since:
+            continue
+        content = event['message']['content']
+        if event['type'] == 'user':
+            texts = [content] if isinstance(content, str) else [b['text'] for b in content if b.get('type') == 'text']
+            uses += [('skill', name) for text in texts for name in SLASH_COMMAND.findall(text)]
+            continue
+        for block in content:
+            if block.get('type') == 'tool_use':
+                calls += 1
+                if block['name'] == 'Read':
+                    uses.append(('path', block['input']['file_path']))
+                elif block['name'] == 'Skill':
+                    uses.append(('skill', block['input']['skill']))
+    return uses, calls
+
+
+def read_codex_record(path, since):
+    uses = []
+    for event in record_events(path, (b'"custom_tool_call"', b'"function_call"')):
+        payload = event.get('payload', {})
+        field = CODEX_COMMAND_FIELDS.get((payload.get('type'), payload.get('name')))
+        if field and parse_time(event['timestamp']) >= since:
+            uses.append(('command', payload[field]))
+    return uses, len(uses)
+
+
+def record_events(path, markers):
+    with path.open('rb') as lines:
+        for line in lines:
+            if any(marker in line for marker in markers):
+                try:
+                    yield json.loads(line)
+                except ValueError:  # Claude Code와 Codex가 아직 쓰고 있는 기록은 마지막 줄이 잘려 있다
+                    continue
+
+
+def parse_time(timestamp):
+    return datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+
+
+def use_targets(kind, value, repo, home, skills):
+    if kind == 'skill':
+        return [skills[value]] if value in skills else []
+    if kind == 'command':
+        paths = re.findall(rf'(?:~|\$HOME|{re.escape(str(home))})/[^\s"\'`;|&<>()\\]+?\.md\b', value)
+        return [target for path in paths for target in use_targets('path', path, repo, home, skills)]
+    path = Path(os.path.realpath(re.sub(r'^(?:~|\$HOME)(?=/)', lambda _: str(home), value)))
+    if repo not in path.parents:
+        return []
+    relative = path.relative_to(repo).as_posix()
+    return [relative.rpartition('/')[0] if path.name == 'SKILL.md' else relative]
+
+
+def is_audit_session(used, items):
+    return any(inside(target, SKILL_DIR) for target in used) or len(used & items) * 2 > len(items)
+
+
+def latest_add_times(repo):
+    added = {}
+    log = git(repo, 'log', '--no-renames', '--diff-filter=A', '--name-only', '--format=%x00%ct', '--', *USAGE_ROOTS)
+    for block in log.split('\0')[1:]:
+        stamp, *names = block.split('\n')
+        for name in filter(None, names):
+            added.setdefault(name, int(stamp))
+    return added
+
+
+def item_added_at(repo, item, added):
+    file = f'{item}/SKILL.md' if (repo / item).is_dir() else item
+    return added[file] if file in added else (repo / file).stat().st_birthtime
 
 
 def run_diff(day, paths):

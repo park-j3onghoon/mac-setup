@@ -56,6 +56,101 @@ class RefreshTest(unittest.TestCase):
         after = refresh.datetime.datetime.now().astimezone() - refresh.datetime.timedelta(days=7)
         self.assertTrue(before <= refresh.datetime.datetime.fromisoformat(output.getvalue().strip()) <= after)
 
+    def usage_repo(self):
+        """60일 전에 커밋한 규칙 파일과 그 파일을 심링크로 가리키는 홈을 만든다."""
+        self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)
+        self.repo, self.home = self.root / 'repo', self.root / 'home'
+        files = {'claude/CLAUDE.md': '@~/.claude/lib/always.md\n', 'claude/lib/always.md': '- 늘 읽힌다\n',
+                 'claude/lib/README.md': '# 목록\n', 'claude/lib/read.md': '- a\n', 'claude/lib/codex-read.md': '- b\n',
+                 'claude/lib/unused.md': '- c\n', 'claude/skills/tools/my-skill/SKILL.md': '---\nname: my-skill\n---\n',
+                 'claude/skills/tools/slash-skill/SKILL.md': '---\nname: slash-skill\n---\n',
+                 'claude/skills/productivity/rules-refresh/SKILL.md': '---\nname: rules-refresh\n---\n',
+                 'claude/skills/productivity/rules-refresh/pr-eval.md': '- d\n'}
+        for relative, text in files.items():
+            self.write(f'repo/{relative}', text)
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        self.commit('claude', days_ago=60)
+        (self.home / '.claude/skills').mkdir(parents=True)
+        (self.home / '.claude/lib').symlink_to(self.repo / 'claude/lib')
+        (self.home / '.claude/skills/my-skill').symlink_to(self.repo / 'claude/skills/tools/my-skill')
+
+    def commit(self, path, days_ago):
+        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat()
+        refresh.git(self.repo, 'add', path)
+        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', path],
+                       check=True, env={**refresh.os.environ, 'GIT_AUTHOR_DATE': stamp, 'GIT_COMMITTER_DATE': stamp})
+
+    def claude_record(self, name, *calls, days_ago=1):
+        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat().replace('+00:00', 'Z')
+        lines = []
+        for tool, value in calls:
+            if tool == 'slash':
+                lines.append({'type': 'user', 'timestamp': stamp, 'message': {'content': [
+                    {'type': 'text', 'text': f'<command-name>/{value}</command-name>'}]}})
+            else:
+                key = 'file_path' if tool == 'Read' else 'skill'
+                lines.append({'type': 'assistant', 'timestamp': stamp, 'message': {'content': [
+                    {'type': 'text', 'text': 'x'}, {'type': 'tool_use', 'name': tool, 'input': {key: value}}]}})
+        return self.write(f'home/.claude/projects/-repo/{name}', ''.join(json.dumps(line) + '\n' for line in lines))
+
+    def codex_record(self, name, command, days_ago=1):
+        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat().replace('+00:00', 'Z')
+        line = {'timestamp': stamp, 'type': 'response_item', 'payload': {
+            'type': 'custom_tool_call', 'name': 'exec', 'input': f'tools.exec_command({{cmd:"{command}"}})'}}
+        return self.write(f'home/.codex/sessions/2026/12/22/{name}.jsonl', json.dumps(line) + '\n')
+
+    def test_usage_counts_reads_skills_slash_commands_and_codex_commands_through_links(self):
+        self.usage_repo()
+        self.claude_record('one.jsonl', ('Read', f'{self.home}/.claude/lib/read.md'), ('Skill', 'my-skill'))
+        self.claude_record('two.jsonl', ('slash', 'slash-skill'))
+        self.claude_record('one/subagents/agent-a.jsonl', ('Read', str(self.repo / 'claude/lib/always.md')))
+        self.claude_record('old.jsonl', ('Read', str(self.repo / 'claude/lib/unused.md')), days_ago=30)
+        self.codex_record('rollout-one', 'cat ~/.claude/lib/codex-read.md | head')
+        self.codex_record('rollout-old', 'cat ~/.claude/lib/unused.md', days_ago=30)
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertEqual((report['sessions'], report['audit_sessions']), (5, 0))
+        self.assertEqual(report['unused'], ['claude/lib/unused.md'])
+        self.assertEqual(report['too_new'], [])
+
+    def test_usage_skips_rules_refresh_sessions_and_sessions_that_read_more_than_half(self):
+        self.usage_repo()
+        self.claude_record('audit.jsonl', ('Read', f'{self.home}/.claude/lib/read.md'), ('Skill', 'rules-refresh'))
+        self.claude_record('module.jsonl', ('Read', str(self.repo / 'claude/skills/productivity/rules-refresh/pr-eval.md')),
+                           ('Read', str(self.repo / 'claude/lib/unused.md')))
+        self.claude_record('sweep.jsonl', ('Read', str(self.repo / 'claude/lib/codex-read.md')),
+                           ('Read', str(self.repo / 'claude/lib/read.md')), ('Skill', 'my-skill'))
+        self.claude_record('work.jsonl', ('slash', 'slash-skill'))
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertEqual((report['sessions'], report['audit_sessions']), (4, 3))
+        self.assertEqual(report['unused'], ['claude/lib/codex-read.md', 'claude/lib/read.md', 'claude/lib/unused.md',
+                                            'claude/skills/tools/my-skill'])
+
+    def test_usage_leaves_out_items_newer_than_the_window_and_items_the_user_keeps(self):
+        self.usage_repo()
+        self.write('repo/claude/lib/new.md', '- e\n')
+        self.commit('claude/lib/new.md', days_ago=5)
+        self.write('repo/private/claude/lib/fresh.md', '- f\n')
+        self.claude_record('work.jsonl', ('Read', str(self.repo / 'claude/lib/read.md')))
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, ['claude/lib/unused.md'])
+
+        self.assertEqual(report['unused'], ['claude/lib/codex-read.md', 'claude/skills/tools/my-skill',
+                                            'claude/skills/tools/slash-skill'])
+        self.assertEqual(report['too_new'], ['claude/lib/new.md', 'private/claude/lib/fresh.md'])
+
+    def test_usage_stops_when_records_hold_no_tool_calls(self):
+        self.usage_repo()
+        record = self.claude_record('chat.jsonl')
+        record.write_text(json.dumps({'type': 'assistant', 'timestamp': self.now.isoformat(),
+                                      'message': {'content': [{'type': 'text', 'text': 'x'}]}}) + '\n')
+
+        with self.assertRaisesRegex(SystemExit, f'record format.*{refresh.re.escape(str(record))}'):
+            refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
     def test_pr_streaks_count_only_reviewed_opportunities_once_per_month(self):
         vue, api = 'language/frontend.md:Vue', 'code.md:계약 일관성'
 
