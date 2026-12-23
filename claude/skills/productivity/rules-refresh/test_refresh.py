@@ -77,6 +77,26 @@ class RefreshTest(unittest.TestCase):
         section = output.split('\n# Codex 사용자 메시지')[1].split('\n')
         self.assertEqual(section, [f'(기록 2개, 가장 최근 {at(120)})', f'{at(60)} bob new', f'{at(120)} alice later'])
 
+    def test_inputs_header_shows_when_a_codex_history_stopped_before_the_window(self):
+        since = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
+        start = int(since.timestamp())
+        self.write('.codex/history.jsonl', ''.join(json.dumps({'session_id': 's', 'text': text, 'ts': start + offset}) + '\n'
+                                                   for offset, text in ((-7200, 'alice'), (-60, 'bob'))))
+        last = f'{refresh.datetime.datetime.fromtimestamp(start - 60):%Y-%m-%d %H:%M}'
+
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
+                mock.patch.object(refresh, 'git', return_value=''):
+            output = refresh.periodic_inputs(since.isoformat())
+
+        self.assertEqual(output.split('\n# Codex 사용자 메시지')[1].split('\n'), [f'(기록 1개, 가장 최근 {last})'])
+
+    def test_inputs_header_says_none_without_codex_homes(self):
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
+                mock.patch.object(refresh, 'git', return_value=''):
+            output = refresh.periodic_inputs('2026-12-20T00:00:00+00:00')
+
+        self.assertEqual(output.split('\n# Codex 사용자 메시지')[1].split('\n'), ['(기록 0개, 가장 최근 없음)'])
+
     def test_inputs_stop_naming_the_codex_history_whose_line_lacks_ts(self):
         line = {'session_id': 's', 'text': 'alice', 'ts': 1766188800}
         self.write('.codex/history.jsonl', json.dumps(line) + '\n')
