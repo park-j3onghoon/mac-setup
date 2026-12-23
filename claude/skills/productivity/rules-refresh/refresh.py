@@ -29,7 +29,8 @@ HOME = Path.home()
 REPO = HOME / 'git/mac-setup'
 NOTES = HOME / 'plans/ai-rules-refresh/notes'
 CLAUDE = HOME / '.local/bin/claude'
-CODEX = Path('/opt/homebrew/bin/codex')
+HOMEBREW = Path('/opt/homebrew')
+CODEX = HOMEBREW / 'bin/codex'
 LABEL = 'local.rules-refresh'
 PLIST = HOME / f'Library/LaunchAgents/{LABEL}.plist'
 
@@ -1157,7 +1158,7 @@ def cross_check_failure(run):
 def codex_filesystem(run):
     """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 그 밖의 홈 폴더는 읽지 못한다."""
     # Codex는 명령을 로그인 셸로 돌리고, Homebrew zsh는 Homebrew 폴더의 라이브러리를 읽는다.
-    folders = (CODEX.parent.parent, run.tree, run.run_dir, run.report.parent)
+    folders = (HOMEBREW, run.tree, run.run_dir, run.report.parent)
     paths = sorted({str(path.resolve()) for path in (*folders, *instruction_paths())})
     return 'permissions.rules-refresh.filesystem={' + ','.join(
         f'{json.dumps(path)}="read"' for path in (*CODEX_READABLE, *paths)) + '}'

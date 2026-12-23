@@ -749,7 +749,8 @@ elif not (root / 'codex-silent').exists():
     Path(args[args.index('--output-last-message') + 1]).write_text('- 다른 AI 발견 하나\\n')
 sys.exit(int((root / 'codex-exit').read_text()) if (root / 'codex-exit').exists() else 0)
 '''
-CODEX = 'opt/homebrew/bin/codex'
+HOMEBREW = 'opt/homebrew'
+CODEX = f'{HOMEBREW}/bin/codex'
 LAUNCHER = '.local/bin/codex'
 CHECK_PY = '''import os, subprocess, sys
 from pathlib import Path
@@ -901,7 +902,7 @@ class WeeklyRunTest(unittest.TestCase):
     def run_weekly(self, behavior, inputs=None):
         self.write('behavior.py', behavior)
         with mock.patch.multiple(refresh, HOME=self.root, REPO=self.repo, NOTES=self.notes, CLAUDE=self.root / 'claude',
-                                 CODEX=self.root / CODEX), \
+                                 HOMEBREW=self.root / HOMEBREW, CODEX=self.root / CODEX), \
                 mock.patch.object(refresh, 'write_inputs', inputs or self.fake_inputs), \
                 mock.patch.object(refresh, 'notify') as notify, contextlib.redirect_stderr(io.StringIO()):
             code = refresh.run_periodic()
