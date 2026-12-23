@@ -98,11 +98,11 @@ class RefreshTest(unittest.TestCase):
                     {'type': 'text', 'text': 'x'}, {'type': 'tool_use', 'name': tool, 'input': {key: value}}]}})
         return self.write(f'home/.claude/projects/-repo/{name}', ''.join(json.dumps(line) + '\n' for line in lines))
 
-    def codex_record(self, name, command, days_ago=1):
+    def codex_record(self, name, command, days_ago=1, folder='.codex/sessions'):
         stamp = self.stamp(days_ago).replace('+00:00', 'Z')
         line = {'timestamp': stamp, 'type': 'response_item', 'payload': {
             'type': 'custom_tool_call', 'name': 'exec', 'input': f'tools.exec_command({{cmd:"{command}"}})'}}
-        return self.write(f'home/.codex/sessions/2026/12/22/{name}.jsonl', json.dumps(line) + '\n')
+        return self.write(f'home/{folder}/2026/12/22/{name}.jsonl', json.dumps(line) + '\n')
 
     def test_usage_counts_reads_skills_slash_commands_and_codex_commands_through_links(self):
         self.usage_repo()
@@ -133,6 +133,37 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((report['sessions'], report['audit_sessions']), (4, 3))
         self.assertEqual(report['unused'], ['claude/lib/codex-read.md', 'claude/lib/read.md', 'claude/lib/unused.md',
                                             'claude/skills/tools/my-skill'])
+
+    def test_usage_reads_records_of_every_codex_home(self):
+        self.usage_repo()
+        self.codex_record('rollout-auto', 'cat ~/.claude/lib/codex-read.md', folder='.codex-auto/sessions')
+        self.codex_record('rollout-work', 'cat ~/.claude/lib/read.md', folder='.codex-work/archived_sessions')
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertEqual(report['sessions'], 2)
+        self.assertEqual(report['unused'], ['claude/lib/unused.md', 'claude/skills/tools/my-skill',
+                                            'claude/skills/tools/slash-skill'])
+
+    def test_usage_expands_brace_lists_in_codex_commands(self):
+        self.usage_repo()
+        self.codex_record('rollout-brace', 'sed -n 1,5p ~/.claude/lib/{read,missing}.md '
+                                           '~/.claude/skills/my-skill/{SKILL.md,notes.md}')
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertEqual(report['unused'], ['claude/lib/codex-read.md', 'claude/lib/unused.md',
+                                            'claude/skills/tools/slash-skill'])
+
+    def test_usage_counts_sessions_that_read_only_rules_refresh_code(self):
+        self.usage_repo()
+        self.claude_record('code.jsonl', ('Read', str(self.repo / 'claude/skills/productivity/rules-refresh/refresh.py')),
+                           ('Read', str(self.repo / 'claude/lib/read.md')))
+
+        report = refresh.usage_report(self.repo, self.home, self.now, 3, [])
+
+        self.assertEqual(report['audit_sessions'], 0)
+        self.assertNotIn('claude/lib/read.md', report['unused'])
 
     def test_usage_leaves_out_items_newer_than_the_window_and_items_the_user_keeps(self):
         self.usage_repo()

@@ -84,7 +84,10 @@ USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/cla
 USAGE_WEEKS = 3
 IMPORT_LINE = re.compile(r'^@~/\.claude/(\S+)$', re.M)
 SLASH_COMMAND = re.compile(r'<command-name>/([^<\s]+)</command-name>')
+CODEX_RECORDS = ('.codex*/sessions', '.codex*/archived_sessions')
 CODEX_COMMAND_FIELDS = {('custom_tool_call', 'exec'): 'input', ('function_call', 'exec_command'): 'arguments'}
+SHELL_WORD = re.compile(r'(?:~|\$HOME)?/(?:[^\s"\'`;|&<>()\\{}]|\{[^\s"\'`;|&<>()\\{}]*\})+')
+BRACE_LIST = re.compile(r'\{([^{}]*)\}')
 MD_PATH = re.compile(r'(?:~|\$HOME)?/[^\s"\'`;|&<>()\\]+?\.md\b')
 
 REPLAY_PROMPT = (
@@ -262,11 +265,12 @@ def usage_report(repo, home, now, weeks, keep):
     cutoff = since.timestamp()
     items, skills = usage_items(repo)
     projects = home / '.claude/projects'
-    sources = (('Claude Code', projects, read_claude_record, lambda path: claude_session(path.relative_to(projects))),
-               ('Codex', home / '.codex/sessions', read_codex_record, lambda path: path))
+    codex_roots = sorted(path for pattern in CODEX_RECORDS for path in home.glob(pattern))
+    sources = (('Claude Code', [projects], read_claude_record, lambda path: claude_session(path.relative_to(projects))),
+               ('Codex', codex_roots, read_codex_record, lambda path: path))
     sessions = defaultdict(set)
-    for name, root, read, session_of in sources:
-        records = [path for path in root.rglob('*.jsonl') if path.stat().st_mtime >= cutoff]
+    for name, roots, read, session_of in sources:
+        records = [path for root in roots for path in root.rglob('*.jsonl') if path.stat().st_mtime >= cutoff]
         calls = 0
         for path in records:
             uses, found = read(path, since)
@@ -346,8 +350,21 @@ def read_codex_record(path, since):
         field = CODEX_COMMAND_FIELDS.get((payload.get('type'), payload.get('name')))
         if field and parse_time(event['timestamp']) >= since:
             calls += 1
-            uses += [('path', found) for found in MD_PATH.findall(payload[field])]
+            uses += [('path', found) for found in md_paths(payload[field])]
     return uses, calls
+
+
+def md_paths(command):
+    return [found for word in SHELL_WORD.findall(command) for path in expand_braces(word)
+            for found in MD_PATH.findall(path)]
+
+
+def expand_braces(word):
+    found = BRACE_LIST.search(word)
+    if not found:
+        return [word]
+    return [path for choice in found[1].split(',')
+            for path in expand_braces(word[:found.start()] + choice + word[found.end():])]
 
 
 def record_events(path, markers):
@@ -367,7 +384,7 @@ def parse_time(timestamp):
 
 def repo_item(value, repo, home):
     path = Path(os.path.realpath(re.sub(r'^(?:~|\$HOME)(?=/)', lambda _: str(home), value)))
-    return rule_item(path.relative_to(repo).as_posix()) if repo in path.parents else None
+    return rule_item(path.relative_to(repo).as_posix()) if repo in path.parents and path.suffix == '.md' else None
 
 
 def is_audit_session(targets, items):
