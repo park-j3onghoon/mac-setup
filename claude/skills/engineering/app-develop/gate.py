@@ -34,7 +34,8 @@ CLOSE_BY_TESTS = {"대상 커밋": "이 마감을 확인한 커밋의 전체 해
                   "실기기 회귀 확인": "수정 판을 실기기에서 돌려 다른 동작이 나빠지지 않았음을 본 절차와 결과"}
 PLACEHOLDER_WORDS = r"n/a|미정|미확인|추후|보류|해당 없음|없음"
 VERDICT_LINES = ("남긴 대가", "대상 커밋")
-DECISION_ITEMS = ("검증 방법", "완료 범위", "실기기 확인", "다른 작업")
+STRUCTURE = "구조 결정"
+DECISION_ITEMS = ("검증 방법", "완료 범위", "실기기 확인", STRUCTURE, "다른 작업")
 DECISION_FORM = "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'"
 DECISION_LINE = re.compile(r"^- ([^:\n]*[^:\s])[ \t]*:[ \t]*(\S[^\n]*?)\. +\S", re.M)
 # 512MiB 파일을 읽으면 7초가 걸려 훅 시간 제한 5초를 넘는다.
@@ -403,13 +404,74 @@ def active_files(task: dict) -> set[str]:
     return names.difference(changed.split("\0"))
 
 
-def design(plan: Path, kind: str) -> str:
+def structure(plan: Path) -> str:
+    """계획의 구조 결정 값."""
+    value = section(plan, "설계 점검", (STRUCTURE,))[STRUCTURE]
+    decided = re.fullmatch(r"(?:영향 없음|승인)\. +(\S.*)", value)
+    if not decided or placeholder(decided[1]):
+        raise ValueError(f"설계 점검의 '{STRUCTURE}'은 '영향 없음. <근거>'나 '승인. <정한 것과 사용자 답의 출처>'로 적으세요. "
+                         "상태를 갖는 곳, 저장하는 값과 뜻, 모듈 경계와 port, 새 의존성, 외부 연동과 권한 가운데 바뀌는 것이 "
+                         "있으면 사용자에게 먼저 물으세요.")
+    return value
+
+
+def design(plan: Path, kind: str, structured: bool) -> str:
+    """설계 점검의 지문. structured는 등록 기록에 구조 결정이 있는지다."""
     if kind == "문서":
         return ""
-    details = section(plan, "설계 점검", DESIGN)
+    details = section(plan, "설계 점검", DESIGN + ((STRUCTURE,) if structured else ()))
     if len(set(details.values())) != len(details):
         raise ValueError("전체 탐색, 시스템 설계, 데이터 수명에 각 근거를 남기세요.")
     return digest(json.dumps(details))
+
+
+def signals(rev: str) -> dict[str, tuple[re.Pattern, re.Pattern]]:
+    """rev의 PROJECT-CONFIG.md가 정한 구조 신호의 이름별 경로 정규식과 줄 정규식. rev가 빈 값이면 스테이징한 파일을 읽는다."""
+    where = rev + ":PROJECT-CONFIG.md"
+    rules = {}
+    for name, value in entries(revision_text(where) or "", "구조 신호", where).items():
+        path, _, line = (part.strip() for part in value.partition(" :: "))
+        try:
+            if not path or not line:
+                raise ValueError("' :: ' 앞뒤를 채우세요.")
+            rules[name] = re.compile(path), re.compile(line)
+        except (ValueError, re.error) as error:
+            raise ValueError(f"{where}의 '## 구조 신호'에서 '{name}' 값을 '<경로 정규식> :: <줄 정규식>'으로 고치세요. "
+                             f"{error}") from error
+    return rules
+
+
+def signalled(rules: dict[str, tuple[re.Pattern, re.Pattern]], *revisions: str) -> str:
+    """git diff revisions에서 새로 생긴 이름을 신호마다 모은 글. 같은 변경에서 지운 이름은 옮긴 것으로 보고 뺀다."""
+    options = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
+    names = raw_git(*options, "--name-only", "-z", *revisions).split("\0")
+    patch = raw_git(*options, "-U0", *revisions)
+    added, removed = ({name: set() for name in rules} for _ in range(2))
+    # 변경 줄은 +, -, @, \로 시작하므로 줄 머리의 'diff --git'은 늘 다음 파일의 시작이다.
+    for path, body in zip(names, re.split(r"^diff --git ", patch, flags=re.M)[1:]):
+        lines = body.partition("\n@@")[2].split("\n")
+        for name, (where, what) in rules.items():
+            for line in lines if where.fullmatch(path) else ():
+                match = what.search(line[1:]) if line[:1] in ("+", "-") else None
+                if match:
+                    label = next(filter(None, match.groups()), match[0].strip())
+                    (added if line[0] == "+" else removed)[name].add(label)
+    found = {name: sorted(added[name] - removed[name]) for name in rules}
+    shown = "; ".join(f"{name} {', '.join(labels)}" for name, labels in found.items() if labels)
+    return shown.encode(errors="replace").decode()
+
+
+def list_signals(since: str) -> None:
+    """since 뒤의 커밋 가운데 구조 신호가 있는 것과 그 커밋을 만든 계획의 구조 결정을 옛것부터 보인다."""
+    rules = signals("HEAD")
+    if not rules:
+        raise ValueError("HEAD의 PROJECT-CONFIG.md에 '## 구조 신호' 절이 없습니다.")
+    for commit, parents, tree, title, _ in reversed(history(git("rev-parse", "--verify", since + "^{commit}"))):
+        found = signalled(rules, parents[0], commit) if len(parents) == 1 else ""
+        if found:
+            proof = STATE / "proofs" / f"{parents[0]}-{tree}.json"
+            decided = json.loads(proof.read_text()).get(STRUCTURE) if proof.is_file() else None
+            print(f"{commit[:12]} {title}\n  구조 신호: {found}\n  계획의 {STRUCTURE}: {decided or '기록 없음'}")
 
 
 def raw_git(*args: str) -> str:
@@ -519,6 +581,11 @@ def inspect(plan: Path) -> None:
     if parent != head() or heading != inspection(task, parent, staged):
         raise ValueError("점검 중 변경이 생겼습니다. 다시 확인하세요.")
     kind = task["kind"]
+    if STRUCTURE in task:
+        found = signalled(signals("HEAD"), "--cached", parent, "--", *sorted(paths))
+        if found:
+            print(f"\n구조 신호: {found}\n계획의 {STRUCTURE}: {task[STRUCTURE]}\n"
+                  "사용자가 정하지 않은 구조 변경이면 커밋하지 말고 먼저 물으세요. 아니면 그대로 커밋하세요.")
     print(f"\n## {heading}\n- 커밋 제목: [{kind}] <한 목적만 기술>\n- {EVIDENCE[kind]}: <실제 차이와 검증 근거>")
 
 
@@ -680,7 +747,10 @@ def register(plan: Path, files: list[str]) -> None:
             record.update(kind=kind)
             record.update(new_rules(plan, kind, criteria["실기기 확인"], previous or committed, config))
         if "kind" in record and whole_project(config):
-            record["design"] = design(plan, kind)
+            earlier = previous or (committed if config else {})
+            if kind not in ("문서", "도구") and (not earlier or STRUCTURE in earlier):
+                record[STRUCTURE] = structure(plan)
+            record["design"] = design(plan, kind, STRUCTURE in record)
         save(state / "tasks" / (key + ".json"), record)
     print(f"작업 기준 등록 완료. {plan} ({len(names)}개 경로)")
     if "core" in record:
@@ -700,7 +770,7 @@ def require_task(names: set[str]) -> dict:
             if not config or config.get("separate_changes"):
                 if "kind" not in task or whole_project(config) != ("design" in task):
                     raise ValueError("프로젝트에 맞는 확인 항목을 보완하고 다시 등록하세요. " + HELP)
-                if "design" in task and design(Path(task["plan"]), task["kind"]) != task["design"]:
+                if "design" in task and design(Path(task["plan"]), task["kind"], STRUCTURE in task) != task["design"]:
                     raise ValueError("설계 점검을 보완하고 다시 등록하세요. " + HELP)
                 if "situations" in task and answers(Path(task["plan"]), task["situations"]) != task["situations"]:
                     raise ValueError("등록 후 상황 점검이 바뀌었습니다. 다시 등록하세요. " + HELP)
@@ -733,6 +803,7 @@ def check_commit() -> None:
         check_snapshot(paths, kind, parent)
     if "PROJECT-CONFIG.md" in paths and settings().get("separate_changes"):
         committed_config("")
+        signals("")
     check_snapshot(paths, kind)
     if parent != git("rev-parse", "HEAD") or tree != git("write-tree") or task != require_task(paths):
         raise ValueError("검사 중 커밋 대상이 바뀌었습니다. 다시 검사하세요.")
@@ -903,7 +974,7 @@ def finish(plan: Path, head: str) -> tuple[bool, dict[str, str] | None]:
         raise ValueError("이 커밋에서 검증한 작업과 기준을 확인하세요.")
     required = REVIEW
     if "kind" in task:
-        if design(plan, task["kind"]) != task["design"]:
+        if design(plan, task["kind"], STRUCTURE in task) != task["design"]:
             raise ValueError("커밋에서 확인한 시스템 설계와 데이터 수명을 대조하세요.")
         check_record(task)
         if "situations" in task:
@@ -1383,6 +1454,7 @@ def main() -> None:
     verify.add_argument("message", type=Path)
     for name in ("finish", "release", "inspect", "commit"):
         actions.add_parser(name).add_argument("plan", type=Path)
+    actions.add_parser("signals").add_argument("since")
     start = actions.add_parser("start")
     start.add_argument("plan", type=Path)
     start.add_argument("files", nargs="+")
@@ -1418,6 +1490,8 @@ def main() -> None:
                                 for name, question in {**SITUATIONS, **config["situations"]}.items()), sep="\n", flush=True)
         # 표준 출력은 계획에 그대로 붙여 넣으므로 핵심 기능은 표준 오류로 알린다.
         print("마감 때 판정할 핵심 기능:", ", ".join(config["core"]) or "없음", file=sys.stderr)
+    elif args.action == "signals":
+        list_signals(args.since)
     elif args.action == "release":
         settings()
         state = task_state()

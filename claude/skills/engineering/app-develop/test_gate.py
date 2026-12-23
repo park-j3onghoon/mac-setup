@@ -36,10 +36,12 @@ if not sys.argv[1:] or Path("order").read_text() == "broken":
     raise SystemExit(23)
 """
 CONFIG = "# 예시\n\n## 핵심 기능\n\n- 주문 표시: 주문 금액이 그대로 보인다.\n"
+SIGNALS = "# 예시\n\n## 구조 신호\n\n- 상태: src/.*\\.py :: ^state (\\w+)\n- 입구: src/.* :: port \\w+\n"
 NOTICE = "\n## 계획 때 답할 상황\n\n- 알림 순서: 알림이 여러 개 올 때 보이는 순서\n"
 TWO_CORE = CONFIG + "- 결제 표시: 결제 금액이 그대로 보인다.\n"
 REGRESSION = "def rejects_other_account(): pass\n"
 FAIL_LOG = "python3 -m unittest order_test\nFAIL: rejects_other_account\nexit 1\n"
+UNCHANGED = "- 구조 결정: 영향 없음. 계정 확인은 그대로 주문 조회가 맡는다.\n"
 DECIDED = "정함. 주문을 열면 금액이 보인다(요청 원문). 확인 시험 order_test::shows_order"
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 # af7722c에서 켠 저장소의 문서 계획과 기능 계획을 등록할 때 잰 git branch --show-current 호출 수다.
@@ -128,7 +130,7 @@ class GateTest(unittest.TestCase):
         self.plan.write_text(BRIEF.replace("작업 종류: 기능", "작업 종류: " + kind).replace("로컬 커밋", "push") +
                              "\n## 설계 점검\n- 전체 탐색: 주문 조회와 결제 화면을 찾았다.\n"
                              "- 시스템 설계: 주문 화면이 조회 실패를 표시한다.\n"
-                             "- 데이터 수명: 계정별 주문을 읽고 저장하지 않는다.\n")
+                             "- 데이터 수명: 계정별 주문을 읽고 저장하지 않는다.\n" + UNCHANGED)
         self.review = self.root / "review-log.md"
         if kind == "버그":
             (self.root / "bug-verify.md").write_text("수정 전 조회 실패 때 주문이 사라진다.")
@@ -761,7 +763,7 @@ with Path({str(tracker)!r}).open("a") as log:
         (self.repo / "PROJECT-CONFIG.md").write_text("# 개인 프로젝트\n")
         self.assertIn("설계 점검", self.cli("start", self.plan, "order.py", ok=False))
         self.plan.write_text(self.plan.read_text() + "\n## 설계 점검\n- 전체 탐색: 주문 목록과 상세 화면 확인\n"
-                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n")
+                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n" + UNCHANGED)
         self.cli("start", self.plan, "order.py")
         self.source.write_text("order")
         self.git("add", "order.py")
@@ -1227,7 +1229,7 @@ with Path({str(tracker)!r}).open("a") as log:
         self.git("add", "PROJECT-CONFIG.md")
         self.git("commit", "-qm", "setup")
         self.plan.write_text(self.plan.read_text() + "\n## 설계 점검\n- 전체 탐색: 주문 목록과 상세 화면 확인\n"
-                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n")
+                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n" + UNCHANGED)
         registers_as_before("plain-plan", "order.py")
 
     def test_duplicate_core_feature_names_are_rejected_with_the_config_file(self):
@@ -3019,3 +3021,102 @@ with Path({str(tracker)!r}).open("a") as log:
         counts = [self.git_calls("start", plan, path, only="branch --show-current")
                   for plan, path in ((self.kind_plan("문서", "notes"), "notes"), (feature, "feature"))]
         self.assertEqual(counts, [BRANCH_READS, BRANCH_READS])
+
+    def test_a_new_plan_answers_the_structure_line_with_a_reason_or_an_approval(self):
+        self.separate()
+        base = self.plan.read_text()
+        for line in ("", "- 구조 결정: 영향 없음\n", "- 구조 결정: 영향 없음 계정 확인은 그대로다.\n", "- 구조 결정: 영향 없음. 미정\n", "- 구조 결정: 승인.\n",
+                     "- 구조 결정: 주문 화면이 상태를 갖는다.\n"):
+            with self.subTest(line=line):
+                self.plan.write_text(base.replace(UNCHANGED, line))
+                self.assertIn("구조 결정", self.cli("start", self.plan, "order", ok=False))
+        self.plan.write_text(base.replace(UNCHANGED, "- 구조 결정: 승인. 마지막 주문은 조회가 갖는다(10:20 답).\n"))
+        self.cli("start", self.plan, "order")
+
+    def test_only_new_code_plans_need_the_structure_line(self):
+        self.separate()
+        without = self.plan.read_text().replace(UNCHANGED, "")
+        for kind, path in (("도구", "tool"), ("문서", "notes")):
+            with self.subTest(kind=kind):
+                plan = self.kind_plan(kind, kind)
+                plan.write_text(plan.read_text().replace(UNCHANGED, ""))
+                self.cli("start", plan, path)
+        old = self.kind_plan("기능", "old")
+        self.cli("start", old, "order")
+        record = self.repo / ".git/app-develop/tasks" / (hashlib.sha256(str(old).encode()).hexdigest() + ".json")
+        saved = self.record(old)
+        gate = load_gate()
+        old.write_text(without)
+        del saved["구조 결정"]
+        saved["design"] = gate.design(old, "기능", False)
+        record.write_text(json.dumps(saved))
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.assertEqual(self.event("PreToolUse", **edit), {})
+        self.commit_task(old, "first")
+        self.cli("release", old)
+        self.cli("start", old, "order")
+        self.assertNotIn("구조 결정", self.record(old))
+
+    def test_a_changed_structure_line_blocks_edits_until_registered_again(self):
+        self.separate()
+        self.cli("start", self.plan, "order")
+        self.plan.write_text(self.plan.read_text().replace(UNCHANGED, "- 구조 결정: 승인. 조회가 주문을 갖는다(10:20 답).\n"))
+        edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
+        self.assertEqual(self.event("PreToolUse", **edit)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.cli("start", self.plan, "order")
+        self.assertEqual(self.event("PreToolUse", **edit), {})
+
+    def test_inspection_reports_new_structure_names_without_blocking_the_commit(self):
+        self.separate()
+        self.commit_config(SIGNALS)
+        first = self.git("rev-parse", "HEAD")
+        self.assertNotIn("구조 신호", self.signal_commit({"order": "state old\n", "notes": "state memo\n"}))
+        moved = self.signal_commit({"order": "x\n", "src/a.py": "state old\nstate last\nport load\n",
+                                    "src/b.py": "state memo\n-- state fake\ndiff --git a/src/c.py b/src/c.py\nstate tail\n",
+                                    "src/c.pyc": "state skipped\n", "src/port name.py": "x\n"})
+        self.assertIn("구조 신호: 상태 last, memo, old, tail; 입구 port load\n계획의 구조 결정: 영향 없음.", moved)
+        self.assertNotIn("구조 신호", self.signal_commit({"src/a.py": "port load\n", "src/b.py": "state last\nstate old\n"}))
+        self.signal_commit({"src/a.py": "port load\nport save\n"})
+        listed = self.cli("signals", first).splitlines()
+        self.assertEqual([listed[1], listed[4]], ["  구조 신호: 상태 last, memo, old, tail; 입구 port load",
+                                                  "  구조 신호: 입구 port save"])
+        self.assertIn("영향 없음. 계정 확인은", listed[2])
+
+    def signal_commit(self, files):
+        """files를 커밋하고 그 커밋의 inspect 출력을 돌려준다."""
+        self.cli("start", self.plan, *files)
+        for path, content in files.items():
+            (self.repo / path).parent.mkdir(exist_ok=True)
+            (self.repo / path).write_text(content)
+        self.git("add", *files)
+        shown = self.cli("inspect", self.plan)
+        heading = next(line for line in shown.splitlines() if line.startswith("## 커밋 점검 "))
+        self.append(self.plan, f"\n{heading}\n- 커밋 제목: [기능] 주문을 바꾼다\n- 합의한 변경: 주문을 바꿨다.\n")
+        self.git("commit", "-qm", "[기능] 주문을 바꾼다")
+        return shown
+
+    def test_a_structure_signal_in_bytes_that_are_not_utf8_is_listed(self):
+        self.separate()
+        self.commit_config(SIGNALS.replace("port \\w+", "port .+"))
+        (self.repo / "src").mkdir()
+        (self.repo / "src/a.py").write_bytes(b"port \xff\n")
+        self.git("add", "src/a.py")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qm", "test setup")
+        self.assertIn("구조 신호: 입구 port ?\n  계획의 구조 결정: 기록 없음", self.cli("signals", "HEAD~1"))
+
+    def test_a_broken_structure_signal_is_rejected_with_its_name(self):
+        self.separate()
+        self.assertIn("구조 신호", self.cli("signals", "HEAD", ok=False))
+        for value in ("src/.*", "src/.*::state", "src/( :: state"):
+            with self.subTest(value=value):
+                self.assertIn("'상태' 값을 '<경로 정규식> :: <줄 정규식>'", self.commit_config(
+                    f"# 예시\n\n## 구조 신호\n\n- 상태: {value}\n", ok=False))
+
+    def test_a_structure_question_can_name_the_structure_line(self):
+        self.enable()
+        self.plan.write_text(self.plan.read_text() + self.situations() +
+                             "\n## 중간 결정\n\n- 주문 보관: 구조 결정. 계획은 조회가 상태를 갖지 않는다고 봤다.\n")
+        tip = self.commit_files(self.plan, {"order": "first", "order_test": "def shows_order(): pass\n"})
+        self.close(self.plan, tip)
+        self.core_verdict(self.plan)
+        self.assertIn("기록된 중간 결정 1건: 주문 보관", self.cli("finish", self.plan))
