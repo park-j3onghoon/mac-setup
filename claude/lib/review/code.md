@@ -83,4 +83,4 @@
 
 ## 출력 형식
 
-설명은 `~/Downloads/Obsidian Vault/Simple Design.md` 4절대로 쓴다.
+설명은 `~/Obsidian Vault/Simple Design.md` 4절대로 쓴다.

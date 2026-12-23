@@ -53,7 +53,7 @@ SWITCHER_FRESH_SECONDS = 600
 CLAUDE_HOME = HOME / '.claude'
 URL_LOG = HOME / 'pr_reviews/ai-review-urls.txt'
 DEFAULT_STATE_DIR = HOME / 'pr_reviews/review-bot'
-SIMPLE_DESIGN = HOME / 'Downloads/Obsidian Vault/Simple Design.md'
+SIMPLE_DESIGN = HOME / 'Obsidian Vault/Simple Design.md'
 CODEX_GLOB = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
 # 계정 전환기 상태 폴더. 전환기 switcher.py의 DEFAULT_STATE와 같은 자리다.
 SWITCHER_DIR = Path(__file__).resolve().parents[2] / 'private/claude/account-switcher'
