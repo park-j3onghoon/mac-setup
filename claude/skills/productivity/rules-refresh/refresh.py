@@ -29,6 +29,7 @@ HOME = Path.home()
 REPO = HOME / 'git/mac-setup'
 NOTES = HOME / 'plans/ai-rules-refresh/notes'
 CLAUDE = HOME / '.local/bin/claude'
+CODEX = Path('/opt/homebrew/bin/codex')
 LABEL = 'local.rules-refresh'
 PLIST = HOME / f'Library/LaunchAgents/{LABEL}.plist'
 
@@ -130,9 +131,6 @@ CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-comp
 # 비밀 파일 읽기를 막는 훅(Codex 홈의 hooks.json)이 돌지 않으므로, 훅을 켜고 이번 호출의 신뢰 확인을 건너뛴다.
 CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
                 '--enable', 'hooks', '--dangerously-bypass-hook-trust', '--effort', 'high')
-# `~/.local/bin/codex`는 계정을 고르는 launcher라 Codex 홈마다 로그인 파일을 읽는다. 사람 없이 도는 검증은 실제 codex를
-# 기본 Codex 홈의 로그인으로 부른다.
-CODEX_FOLDERS = ('/opt/homebrew/bin', '/usr/local/bin')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -1135,7 +1133,7 @@ def cross_check_failure(run):
     criteria = ', '.join(str(run.run_dir / 'criteria' / path.name) for path in CRITERIA)
     prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=criteria)
     (run.run_dir / 'codex-prompt.md').write_text(prompt, encoding='utf-8')
-    codex = find_codex()
+    codex = shutil.which(CODEX)
     if codex is None:
         return 'codex 명령을 찾지 못함'
     with run.codex_log.open('wb') as log:
@@ -1149,10 +1147,6 @@ def cross_check_failure(run):
     if not run.codex_result.is_file() or not run.codex_result.read_bytes().strip():
         return '종료 코드 0이지만 결과 파일이 없거나 비어 있음'
     return None
-
-
-def find_codex():
-    return shutil.which('codex', path=os.pathsep.join(CODEX_FOLDERS))
 
 
 def find_codex_companion():

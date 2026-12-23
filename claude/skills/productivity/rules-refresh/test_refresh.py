@@ -901,7 +901,7 @@ class WeeklyRunTest(unittest.TestCase):
     def run_weekly(self, behavior, inputs=None):
         self.write('behavior.py', behavior)
         with mock.patch.multiple(refresh, HOME=self.root, REPO=self.repo, NOTES=self.notes, CLAUDE=self.root / 'claude',
-                                 CODEX_FOLDERS=(str(self.root / 'bin'),)), \
+                                 CODEX=self.root / CODEX), \
                 mock.patch.object(refresh, 'write_inputs', inputs or self.fake_inputs), \
                 mock.patch.object(refresh, 'notify') as notify, contextlib.redirect_stderr(io.StringIO()):
             code = refresh.run_periodic()
