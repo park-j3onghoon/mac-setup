@@ -1069,6 +1069,7 @@ class WeeklyRunTest(unittest.TestCase):
                         "write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 30 + '\\n')",
             '커밋 제목 100자 넘음': ONE_LINE + "subject.write_text('[문서] ' + '가' * 100 + '\\n')",
             '제어 문자 commit-message.txt': ONE_LINE + "subject.write_text('[문서] \\x1b[2J규칙\\n')",
+            '커밋 제목 # 시작': ONE_LINE + "subject.write_text('# [문서] 규칙\\n')",
         }
         for expected, behavior in cases.items():
             with self.subTest(expected.strip()):
@@ -1079,6 +1080,19 @@ class WeeklyRunTest(unittest.TestCase):
                 self.assertEqual(code, 3)
                 self.assert_rejected(expected.strip())
                 self.assertIn('걸림', notify.call_args.args[1])
+
+    def test_the_report_of_a_run_rejected_earlier_is_still_checked_and_a_flagged_one_is_not_carried(self):
+        code, _ = self.run_weekly("write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 36 + '\\n## 질문\\n- 하나\\n')\n"
+                                  "(tree / 'claude/lib/new.md').write_text('- 새 파일\\n')\n")
+
+        report = self.report()
+        flagged = self.run_dir() / 'flagged-report.md'
+        self.assertEqual(code, 3)
+        self.assertIn(f'- 리포트와 커밋 제목: 걸림: 비밀 꼴 {Path(self.state()["last_run"]["report"]).name}', report)
+        self.assertNotIn('ghp_', report)
+        self.assertIn('ghp_', flagged.read_text())
+        self.assertIn(f'- 걸린 리포트: {flagged}', report)
+        self.assertIn('리포트 걸려서 옮김', report.split('\n')[0])
 
     def test_rejected_change_is_kept_as_a_diff_and_not_committed(self):
         self.run_weekly("write_report()\nedit('scripts/x.py', 'print(1)', 'print(2)')\n")

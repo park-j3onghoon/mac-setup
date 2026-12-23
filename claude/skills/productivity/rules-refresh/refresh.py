@@ -949,6 +949,10 @@ class PeriodicRun:
     def codex_log(self):
         return self.run_dir / 'codex-log.txt'
 
+    @property
+    def flagged_report(self):
+        return self.run_dir / 'flagged-report.md'
+
 
 @dataclasses.dataclass
 class Outcome:
@@ -1153,11 +1157,12 @@ def headless_command(prompt, run):
 
 def inspect_run(run, code):
     stages = [('실행', run_failures(run, code))]
-    for name, check in (('경로', path_failures), ('내용', content_failures), ('리포트와 커밋 제목', note_failures)):
+    for name, check in (('경로', path_failures), ('내용', content_failures)):
         if not passed(stages):
             break
         stages.append((name, check(run)))
-    return stages
+    # 걸린 실행의 리포트도 다음 실행과 이어서 하기가 읽으므로 앞 단계와 상관없이 본다.
+    return stages + [('리포트와 커밋 제목', note_failures(run))]
 
 
 def run_failures(run, code):
@@ -1347,7 +1352,7 @@ def memory_files(tree):
 def note_failures(run):
     failures = []
     for path in (run.report, run.subject_file):
-        if not path.exists():
+        if not is_regular(path):
             continue
         data = path.read_bytes()
         text = data.decode('utf-8', errors='replace')
@@ -1357,6 +1362,9 @@ def note_failures(run):
             if found]
     if len(commit_subject(run)) > SUBJECT_LIMIT:
         failures.append(f'커밋 제목 {SUBJECT_LIMIT}자 넘음')
+    if commit_subject(run).startswith('#'):
+        # `git commit -F`는 `#` 줄을 남기지만 company-guard commit-msg는 그 줄을 빼고 검사한다.
+        failures.append('커밋 제목 # 시작')
     return failures
 
 
@@ -1493,10 +1501,16 @@ def record_run(run, outcome, criteria):
 
 
 def finish_report(run, outcome):
+    flagged = any(failure.endswith(f' {run.report.name}') for name, failures in outcome.stages
+                  if name.startswith('리포트와 커밋 제목') for failure in failures)
+    if flagged and is_regular(run.report):
+        # 다음 주기 실행과 이어서 하기는 `last_run.report`를 읽는다. 걸린 키나 글자를 넘기지 않게 실행 폴더로 옮긴다.
+        os.replace(run.report, run.flagged_report)
     if is_regular(run.report):
         first, _, rest = run.report.read_text(encoding='utf-8', errors='replace').partition('\n')
     else:
-        first, rest = f'# 규칙 갱신 {run.started:%Y-%m-%d} 주기 · 리포트 없음', ''
+        missing = '걸려서 옮김' if is_regular(run.flagged_report) else '없음'
+        first, rest = f'# 규칙 갱신 {run.started:%Y-%m-%d} 주기 · 리포트 {missing}', ''
     first = f'{first.rstrip()} · 바깥 검사 {outer_verdict(outcome)}'
     run.report.write_text(f'{first}\n{rest.rstrip()}\n\n{outer_section(run, outcome)}', encoding='utf-8')
     return first.lstrip('# ')
@@ -1518,6 +1532,8 @@ def outer_section(run, outcome):
         lines.append(f'- 반영하지 않은 변경: {outcome.diff}')
     if outcome.branch:
         lines.append(f'- 브랜치 {outcome.branch} ({outcome.branch_reason}): {outcome.candidate}')
+    if is_regular(run.flagged_report):
+        lines.append(f'- 걸린 리포트: {run.flagged_report}(다음 실행과 이어서 하기가 읽지 않는다)')
     if (run.run_dir / 'check.txt').is_file():
         lines.append(f"- check.py 출력: {run.run_dir / 'check.txt'}")
     lines.append(f'- 전후: {numbers_line(outcome.before, outcome.after)}')
