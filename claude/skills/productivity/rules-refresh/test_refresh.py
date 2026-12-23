@@ -746,6 +746,50 @@ LIVE_FILES = {
 }
 
 
+class RuleChangeCheckTest(unittest.TestCase):
+    def failures(self, file, old, new):
+        """file은 LIVE_FILES의 경로나 파일 내용이다."""
+        text = LIVE_FILES.get(file, file)
+        self.assertIn(old, text)
+        return refresh.file_failures(text, text.replace(old, new, 1).encode(), file == 'claude/CLAUDE.md')
+
+    def test_changes_that_alter_blocks_or_imports_without_touching_them_are_caught(self):
+        cases = {
+            'carriage returns that fence a block inside one line': (
+                'claude/lib/rule.md', '- 마지막 문장.', '- 마지막 문장.\r```bash\rgit diff HEAD~5\r```', '제어 문자'),
+            'C1 control character': ('claude/lib/rule.md', '- 마지막 문장.', '- 마지막\x85문장.', '제어 문자'),
+            'line inside a shorter fence that sits in a longer one': (
+                '````md\n```bash\nls\n```\n````\n', 'ls', 'rm -rf x', '코드 블록 안 변경'),
+            'import behind backtick runs of unequal length': (
+                'claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙 ` @~/.ssh/config ``', '메모리 파일 @ 줄'),
+            'import between escaped backticks': (
+                'claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙 \\`@~/.ssh/config\\`', '메모리 파일 @ 줄'),
+            'imports wrapped in an HTML comment': (
+                'claude/CLAUDE.md', '# 진입\n\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n\n',
+                '# 진입\n<!--\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n-->\n', '메모리 파일 구조'),
+            'imports wrapped in a code span across lines': (
+                'claude/CLAUDE.md', '# 진입\n\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n\n',
+                '# 진입\n이 줄 `\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n`\n', '메모리 파일 구조'),
+            'imports after an HTML block opener': ('claude/CLAUDE.md', '# 진입\n\n', '# 진입\n\n<div>\n', '메모리 파일 구조'),
+            'imports turned into table rows': ('claude/CLAUDE.md', '# 진입\n\n', '# 진입\n|a|\n|-|\n', '메모리 파일 구조'),
+        }
+        for name, (path, old, new, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIn(expected, self.failures(path, old, new))
+
+    def test_sentences_around_blocks_and_imports_still_pass(self):
+        cases = {
+            'sentence after a code block': ('claude/lib/rule.md', '- 마지막 문장.', '- 끝 문장.'),
+            'sentence after a nested fence closes': ('````md\n```bash\nls\n```\n````\n- 끝\n', '- 끝', '- 끝 문장'),
+            'sentence away from the imports': ('claude/CLAUDE.md', '- 첫 규칙', '- 새 문장\n- 첫 규칙'),
+            'at sign inside a code span in a memory file': ('claude/CLAUDE.md', '- 첫 규칙', '- `@` 줄은 그대로 둔다'),
+            'heading above the imports': ('claude/CLAUDE.md', '# 진입', '# 진입 파일'),
+        }
+        for name, (path, old, new) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.failures(path, old, new), [])
+
+
 class WeeklyRunTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

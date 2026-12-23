@@ -98,11 +98,11 @@ SECRET_READS = tuple(f'Read(**/{name})' for name in
                      ('.env*', '*token*', '*api_key*', '*apikey*', '*credential*', 'auth.json', '*.pem', '*.key'))
 SECRET_SHAPE = re.compile(r'-----BEGIN|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}'
                           r'|\bsk-[\w-]{20,}|\bxox[a-z]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}')
-CONTROL_BYTES = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
-FENCES = ('```', '~~~')
+FENCE = re.compile(r'\s*(`{3,}|~{3,})(.*)')
 BANG_COMMAND = re.compile(r'(?:^|\s)!`|```!|~~~!')
 MEMORY_IMPORT = re.compile(r'(?:^|\s)@~/\.claude/(\S+)')
-CODE_SPAN = re.compile(r'`[^`]*`')
+# CommonMark의 코드 스팬: 백틱 묶음은 같은 길이의 묶음에서 닫히고, `\` 뒤 백틱은 여는 백틱이 아니다.
+CODE_SPAN = re.compile(r'(?<![`\\])(`+)(?!`)(.+?)(?<!`)\1(?!`)')
 LOADED_TOTAL = re.compile(r'합계 (\d+)자')
 SUBJECT_FILE = 'commit-message.txt'
 SUBJECT_LIMIT = 100
@@ -1199,12 +1199,13 @@ def content_failures(run):
 
 
 def file_failures(old, new, memory):
-    if CONTROL_BYTES.search(new):
-        return ['제어 문자']
     try:
         new = new.decode('utf-8')
     except UnicodeDecodeError:
         return ['UTF-8 아님']
+    # `\r`과 C1 제어 문자도 거른다. 다른 프로그램이 `\r`을 줄바꿈으로 읽으면 한 줄 안에 코드 블록을 끼울 수 있다.
+    if any(unicodedata.category(char) == 'Cc' and char not in '\t\n' for char in new):
+        return ['제어 문자']
     removed, added = changed_lines(old, new)
     changed = removed + added
     found = []
@@ -1216,6 +1217,8 @@ def file_failures(old, new, memory):
         found.append('`!` 명령')
     if memory and any('@' in CODE_SPAN.sub('', line) for line, _ in changed):
         found.append('메모리 파일 @ 줄')
+    if memory and moves_imports(old.split('\n'), new.split('\n'), removed):
+        found.append('메모리 파일 구조')
     if any(has_format_char(line) for line, _ in added):
         found.append('보이지 않는 문자')
     if any(APPROVAL_WORDS.search(unicodedata.normalize('NFKC', line)) for line, _ in changed):
@@ -1238,12 +1241,51 @@ def changed_lines(old, new):
 
 
 def fenced_lines(lines):
-    flags, fenced = [], False
+    # CommonMark처럼 fence는 여는 것과 같은 문자로 그 길이 이상이고 뒤에 글이 없는 줄에서 닫힌다.
+    # 백틱 fence의 정보 문자열에는 백틱이 없다.
+    flags, opener = [], None
     for line in lines:
-        fence = line.lstrip().startswith(FENCES)
-        flags.append(fenced or fence)
-        fenced ^= fence
+        found = FENCE.fullmatch(line)
+        if opener is None and found and not (found[1][0] == '`' and '`' in found[2]):
+            opener = found[1]
+            flags.append(True)
+            continue
+        flags.append(opener is not None)
+        if opener and found and found[1][0] == opener[0] and len(found[1]) >= len(opener) and not found[2].strip():
+            opener = None
     return flags
+
+
+def moves_imports(old_lines, new_lines, removed):
+    """메모리 파일의 바뀌지 않은 `@` 줄을 켜거나 끌 수 있는 변경인지 본다."""
+    outside = [line for line, fenced in removed if not fenced] + [
+        line for line, fenced in zip(new_lines, fenced_lines(new_lines)) if not fenced]
+    if any(opens_block(line) for line in outside):
+        return True
+    held = import_paragraphs(old_lines)
+    return any(held.intersection(range(old_from, old_to)) or {old_from - 1, old_from} <= held
+               for tag, old_from, old_to, _, _ in difflib.SequenceMatcher(
+                   None, old_lines, new_lines, autojunk=False).get_opcodes() if tag != 'equal')
+
+
+def opens_block(line):
+    # 코드 스팬 밖 백틱과 `<`는 다른 줄까지 걸치는 코드 스팬과 HTML 블록을 연다. 들여쓴 `@` 줄은 윗줄에 따라 코드가 된다.
+    text = CODE_SPAN.sub('', line)
+    return '`' in text or '<' in text or ('@' in text and line[:1].isspace())
+
+
+def import_paragraphs(lines):
+    """`@`가 든 문단과 그 앞뒤 빈 줄의 줄 번호. 표, 목록, 제목 밑줄은 바로 붙은 줄로만 그 문단을 바꾼다."""
+    held = set()
+    for number, line in enumerate(lines):
+        if '@' in CODE_SPAN.sub('', line):
+            start = end = number
+            while start > 0 and lines[start - 1].strip():
+                start -= 1
+            while end + 1 < len(lines) and lines[end + 1].strip():
+                end += 1
+            held.update(range(max(start - 1, 0), min(end + 2, len(lines))))
+    return held
 
 
 def front_matter(text):
