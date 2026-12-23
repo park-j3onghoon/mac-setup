@@ -2301,7 +2301,7 @@ with Path({str(tracker)!r}).open("a") as log:
     def test_question_reasons_say_how_to_ask_for_approval_and_how_to_release_a_stopped_plan(self):
         self.implementing()
         release = f"{self.repo}에서 python3 -I -B ~/.claude/skills/app-develop/gate.py release {self.plan}"
-        shared = (f"구현 중인 계획({self.plan})", "이미 끝나거나 취소된", release, "~/.claude/skills/app-develop/gates.md")
+        shared = (f"구현 중인 계획({self.plan})", "이미 끝나거나 취소된", release, "~/.claude/lib/gates.md")
         for header in ("push 승인", "폰 사용", "계속 진행", "다른 카드"):
             with self.subTest(header=header):
                 reason = self.ask(header)["hookSpecificOutput"]["permissionDecisionReason"]

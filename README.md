@@ -113,6 +113,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`lib/review/`](claude/lib/review/) | 코드 리뷰 기준(공통·언어별·도구별·관점·보안 게이트) · 리뷰 준비(PR 링크 → diff) · 문제 지점 찾기(리뷰 공통 절차) · 지적 반영(AUTO-FIX·ASK) · 주장 검증 |
 | [`lib/skill-writing.md`](claude/lib/skill-writing.md) | 스킬·모듈 작성 규칙 25개 |
 | [`lib/side-project.md`](claude/lib/side-project.md) | 개인 프로젝트 스킬이 함께 쓰는 저장소 설정 파일(`PROJECT-CONFIG.md`) 절, 커밋할 브랜치, 산출물 폴더, Trello 쓰기와 작업 카드, 상위 카드와 하위 카드 모양 |
+| [`lib/gates.md`](claude/lib/gates.md) | 개인 프로젝트의 구현 전 등록, 상황 점검, 작업 분리와 구조 결정, 마감 판정 기록의 꼴 |
 
 ## 새 맥에서 사용법
 

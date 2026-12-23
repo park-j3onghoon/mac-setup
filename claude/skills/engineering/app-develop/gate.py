@@ -1058,7 +1058,7 @@ def check_close_by_tests(plan: Path, commit: str) -> None:
                          "두세요. 출력을 tee 같은 명령에 파이프로 넘겼으면 그 명령이 아니라 시험 명령의 종료 코드를 적으세요. "
                          "시험이 실패해도 0으로 끝나는 러너(adb shell am instrument 등)는 결과 줄을 확인해 실패를 0이 아닌 "
                          "종료 코드로 바꾸는 명령까지 한 줄로 돌리고 그 코드를 적으세요. "
-                         "~/.claude/skills/app-develop/gates.md의 시험 근거 마감 문단을 보세요.")
+                         "~/.claude/lib/gates.md의 시험 근거 마감 문단을 보세요.")
     if not mentions("\n".join(lines[1:]), name):
         raise ValueError(f"실패 출력 {output}의 첫 줄(실행한 명령) 아래에 시험 이름 {name}이 없습니다. 첫 줄에는 실행한 "
                          "명령을 한 줄로, 그 아래에는 수정 전 커밋에서 그 시험을 돌린 출력을 두세요.")
@@ -1218,7 +1218,7 @@ def question_guide(plans: list[tuple[Path, Path]]) -> str:
     release = ", ".join(f"{root}에서 python3 -I -B ~/.claude/skills/app-develop/gate.py release {plan}"
                         for root, plan in plans)
     return (f"이미 끝나거나 취소된 자기 계획이면 등록을 푼다({release}). "
-            "~/.claude/skills/app-develop/gates.md의 '등록 뒤 질문' 절을 보세요.")
+            "~/.claude/lib/gates.md의 '등록 뒤 질문' 절을 보세요.")
 
 
 def text_question(cwd: Path, session: str, message, retry: bool) -> str:
