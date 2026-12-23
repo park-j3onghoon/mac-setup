@@ -17,7 +17,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
   - 스킬 `~/git/mac-setup/claude/skills/`, `~/git/mac-setup/private/claude/skills/`(각 스킬의 agents/openai.yaml 포함)
   - 검사 스크립트 `~/git/mac-setup/scripts/`
 - 고치지 않고 제안만 하는 것: 이 스킬 디렉터리, 기준 두 파일, settings.json, 훅(`claude/hooks/`, `private/claude/hooks/`, `codex/hooks/`, `codex/hooks.json`, `codex/config.toml`), 승인·권한·보안 규칙(승인을 받게 하거나 면제하는 문장, 권한·접근을 정하는 문장, `private/claude/lib/security/`, `claude/lib/review/security-gate.md`, `claude/lib/owasp.md`, cso 스킬).
-- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일도 고치지 않고 제안만 한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 묻고, 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. `state.json`은 그대로 둔다.
+- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일도 고치지 않고 제안만 한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 묻고, 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. 5절 검증을 통과하면 `last_success`에 그 주기 실행의 `last_run.at`과 `last_run.criteria_sha256`, 확인한 `commit`을 기록한다.
 - 업무 레포의 CLAUDE.md·AGENTS.md·스킬은 보지 않는다. 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 `.env`는 읽지 않는다.
 
 ## 1. 준비
