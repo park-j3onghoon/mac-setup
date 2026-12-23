@@ -240,7 +240,7 @@ def periodic_inputs(since):
     private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
                if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
     histories = sorted(path for codex in HOME.glob(CODEX_HOMES) if (path := codex / 'history.jsonl').is_file())
-    messages = sorted((m for path in histories for m in record_events(path, (b'"ts"',))), key=lambda m: m['ts'])
+    messages = sorted((m for path in histories for m in history_messages(path)), key=lambda m: m['ts'])
     newest = minute(messages[-1]['ts']) if messages else '없음'
     return '\n'.join([
         '# 기준 sha256', *(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p}' for p in CRITERIA),
@@ -253,6 +253,15 @@ def periodic_inputs(since):
         f'# Codex 사용자 메시지(기록 {len(histories)}개, 가장 최근 {newest})',
         *(f"{minute(m['ts'])} {' '.join(m['text'].split())[:1000]}" for m in messages if m['ts'] > epoch),
     ])
+
+
+def history_messages(path):
+    messages = list(record_events(path, (b'{',)))
+    for message in messages:
+        if not {'ts', 'text'} <= message.keys():
+            sys.exit(f'unexpected line in Codex history {path}: keys {sorted(message)}; '
+                     'check whether the record format changed')
+    return messages
 
 
 def changed_since(paths, epoch):

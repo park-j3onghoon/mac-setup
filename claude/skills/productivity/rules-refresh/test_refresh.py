@@ -77,6 +77,17 @@ class RefreshTest(unittest.TestCase):
         section = output.split('\n# Codex 사용자 메시지')[1].split('\n')
         self.assertEqual(section, [f'(기록 2개, 가장 최근 {at(120)})', f'{at(60)} bob new', f'{at(120)} alice later'])
 
+    def test_inputs_stop_naming_the_codex_history_whose_line_lacks_ts(self):
+        line = {'session_id': 's', 'text': 'alice', 'ts': 1766188800}
+        self.write('.codex/history.jsonl', json.dumps(line) + '\n')
+        changed = self.write('.codex-alt/history.jsonl', json.dumps(line) + '\n' + json.dumps(
+            {'session_id': 's', 'text': 'bob', 'time': 1766188860}) + '\n')
+
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
+                mock.patch.object(refresh, 'git', return_value=''), \
+                self.assertRaisesRegex(SystemExit, f"{refresh.re.escape(str(changed))}.*'time'.*record format"):
+            refresh.periodic_inputs('2026-12-20T00:00:00+00:00')
+
     def usage_repo(self):
         self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)
         self.repo, self.home = self.root / 'repo', self.root / 'home'
