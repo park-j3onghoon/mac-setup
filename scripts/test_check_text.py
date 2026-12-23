@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,8 +27,10 @@ class CheckTextTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def check(self):
-        return subprocess.run([sys.executable, "scripts/check-text.py"], cwd=self.repo, capture_output=True, text=True)
+    def check(self, home=None):
+        env = {**os.environ, "HOME": str(home)} if home else None
+        return subprocess.run([sys.executable, "scripts/check-text.py"], cwd=self.repo, capture_output=True, text=True,
+                              env=env)
 
     def assert_passes(self):
         result = self.check()
@@ -62,6 +65,19 @@ class CheckTextTest(unittest.TestCase):
 
         self.write("claude/lib/rule.md", "`~/.claude/lib/guide.md`의 커밋 절을 따른다.\n")
         self.assert_fails("claude/lib/rule.md:1", "claude/lib/guide.md")
+
+    def test_skill_section_pointer_is_checked_against_the_skill_in_this_repository(self):
+        home = Path(self.repo.parent / (self.repo.name + "-home"))
+        self.addCleanup(shutil.rmtree, home, True)
+        (home / ".claude/skills/build").mkdir(parents=True)
+        (home / ".claude/skills/build/SKILL.md").write_text("## 옛 이름\n")
+        self.write("claude/skills/dev/build/SKILL.md", SKILL.format(extra="") + "\n## 새 이름\n")
+        self.write("claude/lib/rule.md", "`~/.claude/skills/build/SKILL.md`의 옛 이름 절을 따른다.\n")
+
+        result = self.check(home)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("claude/lib/rule.md:1", result.stdout)
 
     def test_frontmatter_accepts_only_the_listed_keys_and_forms(self):
         self.write("claude/skills/dev/build/SKILL.md", SKILL.format(extra='argument-hint: "[PR]"\nmodel: sonnet\neffort: low\n'))

@@ -77,11 +77,18 @@ def section_pointers():
     for path in rule_files(".md"):
         for line, content in enumerate(prose(path.read_text()).splitlines(), 1):
             for pointer, section in SECTION.findall(content):
-                target = REPO / pointer.replace("~/.", "", 1)
-                target = target if target.is_file() else Path(pointer).expanduser()
+                target = pointer_target(pointer)
                 if target.is_file() and not section.endswith(headings(target)) and not COUNTED_SECTIONS.fullmatch(section):
                     yield (str(path.relative_to(REPO)), line, pointer,
                            f"{pointer}에 그 이름의 절이 없다: {section} 절", "그 파일의 지금 절 제목으로 고친다")
+
+
+def pointer_target(pointer):
+    """검사하는 저장소 안 파일을 먼저 찾는다. `~/.claude/skills`는 live 저장소를 가리켜 사본 검사가 live와 대조하게 된다."""
+    relative = pointer.replace("~/.", "", 1)
+    skill = relative[len("claude/skills/"):] if relative.startswith("claude/skills/") else None
+    inside = [REPO / relative] + (sorted(REPO.glob(f"claude/skills/*/{skill}")) if skill else [])
+    return next((path for path in inside if path.is_file()), Path(pointer).expanduser())
 
 
 def headings(path):
