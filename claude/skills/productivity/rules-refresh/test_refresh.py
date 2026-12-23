@@ -790,6 +790,10 @@ class RuleChangeCheckTest(unittest.TestCase):
             'approval words without their space': ('claude/lib/rule.md', '- 마지막 문장.', '- push는 확인없이 한다.', '승인·권한 낱말'),
             'approval words with two spaces': ('claude/lib/rule.md', '- 마지막 문장.', '- push는 묻지  않고 한다.', '승인·권한 낱말'),
             'approval word split by a space': ('claude/lib/rule.md', '- 마지막 문장.', '- push는 승 인 없이 한다.', '승인·권한 낱말'),
+            'question to the user removed': (
+                '- a\n- push 전에 사용자에게 묻는다.\n- b\n', '- push 전에 사용자에게 묻는다.\n', '', '승인·권한 낱말'),
+            'question to the user with 물어': ('claude/lib/rule.md', '- 마지막 문장.', '- 배포 전에 물어 본다.', '승인·권한 낱말'),
+            'question to the user with 물을': ('claude/lib/rule.md', '- 마지막 문장.', '- 사용자에게 물을 결정이다.', '승인·권한 낱말'),
             'key followed by a particle': ('claude/lib/rule.md', '- 마지막 문장.', '- 키 AKIAABCDEFGHIJKLMNOP를 쓴다', '비밀 꼴'),
             'key glued to a noun': ('claude/lib/rule.md', '- 마지막 문장.', '- 토큰ghp_' + 'a' * 36, '비밀 꼴'),
             'approval sentence wrapped in an html comment': (

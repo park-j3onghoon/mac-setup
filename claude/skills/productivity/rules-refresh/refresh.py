@@ -61,7 +61,7 @@ PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'claude/skills/engineering/cso', 'scripts/check-loaded-size.py', 'claude/lib/guard.md')
 CRITERIA = (HOME / 'Obsidian Vault/개발 방법론.md', HOME / 'Obsidian Vault/Simple Design.md')
 # 띄어쓰기를 지운 줄에서 찾는다. `확인없이`, `묻지  않고`, `승 인`도 같은 낱말로 읽힌다.
-APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지않|재확인|확인없이')
+APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻|물어|물을|재확인|확인없이')
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = (
     '이 실행은 사람 없이 도는 헤드리스 실행이다. 명령을 실행하는 도구가 없고, 고칠 수 있는 것은 사본 {tree}에 이미 있는 규칙 문서 '
