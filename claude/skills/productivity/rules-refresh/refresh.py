@@ -1214,8 +1214,7 @@ def file_failures(old, new, memory, skill):
         new = new.decode('utf-8')
     except UnicodeDecodeError:
         return ['UTF-8 아님']
-    # `\r`과 C1 제어 문자도 거른다. 다른 프로그램이 `\r`을 줄바꿈으로 읽으면 한 줄 안에 코드 블록을 끼울 수 있다.
-    if any(unicodedata.category(char) == 'Cc' and char not in '\t\n' for char in new):
+    if has_control_char(new):
         return ['제어 문자']
     removed, added = changed_lines(old, new)
     changed = removed + added
@@ -1314,6 +1313,12 @@ def front_matter(text):
     return '\n'.join(lines[:end + 1])
 
 
+def has_control_char(text):
+    # `\r`과 C1 제어 문자도 거른다. 다른 프로그램이 `\r`을 줄바꿈으로 읽으면 한 줄 안에 코드 블록을 끼울 수 있고,
+    # 커밋 제목의 ESC는 `git log`를 볼 때 터미널 제어 문자가 된다.
+    return any(unicodedata.category(char) == 'Cc' and char not in '\t\n' for char in text)
+
+
 def has_format_char(text):
     return any(unicodedata.category(char) == 'Cf' for char in text)
 
@@ -1338,7 +1343,8 @@ def note_failures(run):
         data = path.read_bytes()
         text = data.decode('utf-8', errors='replace')
         failures += [f'{name} {path.name}' for name, found in (
-            ('NUL', b'\0' in data), ('보이지 않는 문자', has_format_char(text)), ('비밀 꼴', SECRET_SHAPE.search(text)))
+            ('제어 문자', has_control_char(text)), ('보이지 않는 문자', has_format_char(text)),
+            ('비밀 꼴', SECRET_SHAPE.search(text)))
             if found]
     if len(commit_subject(run)) > SUBJECT_LIMIT:
         failures.append(f'커밋 제목 {SUBJECT_LIMIT}자 넘음')

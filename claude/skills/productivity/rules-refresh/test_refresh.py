@@ -1046,6 +1046,7 @@ class WeeklyRunTest(unittest.TestCase):
             '비밀 꼴 ': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 바꾼 문장.')\n"
                         "write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 30 + '\\n')",
             '커밋 제목 100자 넘음': ONE_LINE + "subject.write_text('[문서] ' + '가' * 100 + '\\n')",
+            '제어 문자 commit-message.txt': ONE_LINE + "subject.write_text('[문서] \\x1b[2J규칙\\n')",
         }
         for expected, behavior in cases.items():
             with self.subTest(expected.strip()):
