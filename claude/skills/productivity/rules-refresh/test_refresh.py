@@ -13,6 +13,7 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location('refresh', Path(__file__).with_name('refresh.py'))
 refresh = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(refresh)
+CODEX_SINCE = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
 
 
 def node(oid, at, *parents):
@@ -22,6 +23,10 @@ def node(oid, at, *parents):
 
 def account(login, kind='User'):
     return {'login': login, '__typename': kind}
+
+
+def codex_minute(offset):
+    return f'{refresh.datetime.datetime.fromtimestamp(CODEX_SINCE.timestamp() + offset):%Y-%m-%d %H:%M}'
 
 
 class RefreshTest(unittest.TestCase):
@@ -56,57 +61,46 @@ class RefreshTest(unittest.TestCase):
         after = refresh.datetime.datetime.now().astimezone() - refresh.datetime.timedelta(days=7)
         self.assertTrue(before <= refresh.datetime.datetime.fromisoformat(output.getvalue().strip()) <= after)
 
-    def test_inputs_list_messages_of_every_codex_home_in_time_order(self):
-        since = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
-        start = int(since.timestamp())
+    def codex_history(self, folder, *messages, tail=''):
+        start = int(CODEX_SINCE.timestamp())
+        return self.write(f'{folder}/history.jsonl', ''.join(
+            json.dumps({'session_id': 's', 'text': text, 'ts': start + offset}) + '\n' for offset, text in messages) + tail)
 
-        def history(folder, *messages):
-            self.write(f'{folder}/history.jsonl', ''.join(
-                json.dumps({'session_id': 's', 'text': text, 'ts': start + offset}) + '\n' for offset, text in messages))
-
-        def at(offset):
-            return f'{refresh.datetime.datetime.fromtimestamp(start + offset):%Y-%m-%d %H:%M}'
-
-        history('.codex', (-60, 'alice old'), (120, 'alice  later'))
-        history('.codex-alt', (60, 'bob\nnew'))
-        (self.root / '.codex-empty').mkdir()
+    def codex_section(self):
         with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
                 mock.patch.object(refresh, 'git', return_value=''):
-            output = refresh.periodic_inputs(since.isoformat())
+            output = refresh.periodic_inputs(CODEX_SINCE.isoformat())
+        return output.split('\n# Codex 사용자 메시지')[1].split('\n')
 
-        section = output.split('\n# Codex 사용자 메시지')[1].split('\n')
-        self.assertEqual(section, [f'(기록 2개, 가장 최근 {at(120)})', f'{at(60)} bob new', f'{at(120)} alice later'])
+    def test_inputs_list_messages_of_every_codex_home_in_time_order(self):
+        self.codex_history('.codex', (-60, 'alice old'), (120, 'alice  later'))
+        self.codex_history('.codex-alt', (60, 'bob\nnew'))
+        (self.root / '.codex-empty').mkdir()
+
+        section = self.codex_section()
+
+        self.assertEqual(section, [f'(기록 2개, 가장 최근 {codex_minute(120)})', f'{codex_minute(60)} bob new',
+                                   f'{codex_minute(120)} alice later'])
 
     def test_inputs_header_shows_when_a_codex_history_stopped_before_the_window(self):
-        since = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
-        start = int(since.timestamp())
-        self.write('.codex/history.jsonl', ''.join(json.dumps({'session_id': 's', 'text': text, 'ts': start + offset}) + '\n'
-                                                   for offset, text in ((-7200, 'alice'), (-60, 'bob'))))
-        last = f'{refresh.datetime.datetime.fromtimestamp(start - 60):%Y-%m-%d %H:%M}'
+        self.codex_history('.codex', (-7200, 'alice'), (-60, 'bob'))
 
-        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
-                mock.patch.object(refresh, 'git', return_value=''):
-            output = refresh.periodic_inputs(since.isoformat())
+        section = self.codex_section()
 
-        self.assertEqual(output.split('\n# Codex 사용자 메시지')[1].split('\n'), [f'(기록 1개, 가장 최근 {last})'])
+        self.assertEqual(section, [f'(기록 1개, 가장 최근 {codex_minute(-60)})'])
 
     def test_inputs_header_says_none_without_codex_homes(self):
-        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
-                mock.patch.object(refresh, 'git', return_value=''):
-            output = refresh.periodic_inputs('2026-12-20T00:00:00+00:00')
+        section = self.codex_section()
 
-        self.assertEqual(output.split('\n# Codex 사용자 메시지')[1].split('\n'), ['(기록 0개, 가장 최근 없음)'])
+        self.assertEqual(section, ['(기록 0개, 가장 최근 없음)'])
 
     def test_inputs_stop_naming_the_codex_history_whose_line_lacks_ts(self):
-        line = {'session_id': 's', 'text': 'alice', 'ts': 1766188800}
-        self.write('.codex/history.jsonl', json.dumps(line) + '\n')
-        changed = self.write('.codex-alt/history.jsonl', json.dumps(line) + '\n' + json.dumps(
-            {'session_id': 's', 'text': 'bob', 'time': 1766188860}) + '\n')
+        self.codex_history('.codex', (0, 'alice'))
+        changed = self.codex_history('.codex-alt', (0, 'alice'),
+                                     tail=json.dumps({'session_id': 's', 'text': 'bob', 'time': 60}) + '\n')
 
-        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
-                mock.patch.object(refresh, 'git', return_value=''), \
-                self.assertRaisesRegex(SystemExit, f"{refresh.re.escape(str(changed))}.*'time'.*record format"):
-            refresh.periodic_inputs('2026-12-20T00:00:00+00:00')
+        with self.assertRaisesRegex(SystemExit, f"{refresh.re.escape(str(changed))}.*'time'.*record format"):
+            self.codex_section()
 
     def usage_repo(self):
         self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)
