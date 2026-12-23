@@ -106,9 +106,7 @@ else
 fi
 
 echo "== 7. 항상 로드되는 파일 크기"
-for f in "$HOME/.claude/CLAUDE.md"; do
-  [ -e "$f" ] && note "$(wc -c <"$f" | tr -d ' ') bytes  $f"
-done
+python3 "$repo/scripts/check-loaded-size.py" || fail=1
 
 echo "== 8. Claude/Codex 공용 스킬 연결"
 python3 "$HOME/git/mac-setup/scripts/sync-codex-skills.py" --check || fail=1

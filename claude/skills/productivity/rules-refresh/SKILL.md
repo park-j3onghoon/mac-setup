@@ -26,7 +26,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 2. `전체 {스킬 이름 | 경로}`는 범위 점검이다. 리포트와 검증 diff의 파일명에는 `{YYYY-MM-DD-HHMMSS}-범위`를 쓴다. 다른 실행은 `{YYYY-MM-DD}-{전체 | 주기}`를 쓴다.
 3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다.
-5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력을 전 수치로 남긴다.
+5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력과 `python3 ~/git/mac-setup/scripts/check-loaded-size.py` 출력의 합계를 전 수치로 남긴다.
 6. `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류에 나온 기록 파일로 바뀐 세션 기록 형식을 확인해 `refresh.py` 수정안을 리포트 제안 절에 적는다.
 
 → 완료: 반영할지 리포트만 남길지, 대조표 전체를 다시 볼지, 건너뛸 파일, 전 수치, 안 쓴 항목이 정해졌다.
@@ -76,7 +76,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    ```
 
 2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.
-3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`로 파일·절·규칙·줄·중복의 전후 수치를 남긴다. 늘어난 항목은 필요한 이유와 합치거나 지울 후보를 검토한다. 필요한 규칙만 남고 검증을 통과하면 수치가 같아도 마친다.
+3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`로 파일·절·규칙·줄·중복의 전후 수치를, `python3 ~/git/mac-setup/scripts/check-loaded-size.py`로 항상 읽히는 파일 합계의 전후 수치를 남긴다. 늘어난 항목은 필요한 이유와 합치거나 지울 후보를 검토한다. 필요한 규칙만 남고 검증을 통과하면 수치가 같아도 마친다.
 4. 다른 AI 적대 검증: `python3 ~/.claude/skills/rules-refresh/refresh.py diff ~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.diff {YYYY-MM-DD} {이번에 고친 mac-setup 경로}`로 diff 파일을 쓴다. 반영한 변경이 없으면 diff 명령을 생략하고 리포트 초안을 검증한다. `~/.claude/lib/cross-check.md`를 Read하고 지금 에이전트에 맞는 절대로 부르되, Claude에서는 `node "$CODEX_SCRIPT"` 자리에 `python3 ~/.claude/skills/rules-refresh/refresh.py codex`를 쓰고 `status --wait`는 `run_in_background` 없이 Bash timeout 600000으로 돌린다. 작업 지시에 기준 두 파일 경로와 아래 두 줄을 넣는다.
    - 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, 빠진 기준 항목이 있는지.
    - 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 레포의 `.env`는 읽지 않는다.
@@ -99,7 +99,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    ## 기준과 부딪힌 것
    - {후보} · 출처 {사용자 지적 | 리뷰봇 대조 | 다른 AI 제안 | 규칙 파일} · 부딪힌 기준 문장 "{인용}" ({기준 파일} {절})
    ## 전후
-   파일 {전}→{후} · 절 {전}→{후} · 규칙 {전}→{후} · 줄 {전}→{후} · 중복 {전}→{후}
+   파일 {전}→{후} · 절 {전}→{후} · 규칙 {전}→{후} · 줄 {전}→{후} · 중복 {전}→{후} · 항상 읽히는 파일 {전}→{후}자
    ## 안 쓴 것
    {weeks}주 동안 세션 {sessions}개 중 점검 세션 {audit_sessions}개를 뺀 세션에서 0회
    - {unused 경로}

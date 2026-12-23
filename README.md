@@ -16,7 +16,7 @@ mac-setup/
 │   ├── skills/           # engineering/ · productivity/ 버킷 (스킬 목록은 아래 표)
 │   ├── lib/              # 스킬이 포인터로 읽는 하위 공용 모듈 (코드 규칙, API 설계, 리뷰 기준·절차, 다른 AI 교차 검증)
 │   └── account-switcher/ # 사용률에 따라 Claude Code 로그인 계정을 자동 전환 (설정은 claude/account-switcher/README.md)
-├── scripts/              # 설정 검사와 시험을 한 번에 실행 (check) · 설정 검사 (check-layers · verify · check-text · check-pair) · 스킬 연결 (sync-codex-skills)
+├── scripts/              # 설정 검사와 시험을 한 번에 실행 (check) · 설정 검사 (check-layers · verify · check-text · check-pair · check-loaded-size) · 스킬 연결 (sync-codex-skills)
 ├── private/              # 회사 전용 설정 (gitignore, 클론에 포함되지 않음)
 ├── codex/                # ~/.codex/ 로 symlink 대상
 │   ├── AGENTS.md
