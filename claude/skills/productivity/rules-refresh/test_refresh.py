@@ -948,6 +948,7 @@ class WeeklyRunTest(unittest.TestCase):
         rules = self.root / '.claude/lib'
         rules.mkdir(parents=True)
         (rules / 'rule.md').symlink_to(self.repo / 'claude/lib/rule.md')
+        (rules / 'tool').symlink_to(self.write('tool/.env', 'KEY=1\n').parent)
 
         code, notify = self.run_weekly(ONE_LINE)
 
