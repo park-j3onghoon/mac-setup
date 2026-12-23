@@ -629,6 +629,20 @@ esac
                                                     'private/claude/lib/x/rule.md', 'private/claude/skills/s/SKILL.md']))
         self.assertEqual((run_dir / 'private/claude/lib/x/rule.md').read_text(), 'lib/x/rule.md\n')
 
+    def test_inputs_name_the_report_to_carry_over_and_not_the_last_run_that_left_none(self):
+        run_dir = self.root / 'run'
+        run_dir.mkdir()
+        state = {'last_run': {'report': '~/plans/ai-rules-refresh/notes/reports/2026-12-21-주기.md', 'result': 'rejected'},
+                 'last_report_run': {'report': '~/plans/ai-rules-refresh/notes/reports/2026-12-14-주기.md',
+                                     'result': 'applied'}}
+
+        with self.home_for_inputs():
+            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24), state)
+
+        self.assertEqual((run_dir / 'inputs.txt').read_text().split('\n')[3:5], [
+            f"# state.json last_report_run.report {self.root / 'plans/ai-rules-refresh/notes/reports/2026-12-14-주기.md'}",
+            '# state.json last_report_run.result applied'])
+
     def test_command_stopped_at_the_time_limit_takes_its_background_children_with_it(self):
         pid_file = self.root / 'child.pid'
         script = self.write('slow.sh', f'sleep 30 > /dev/null 2>&1 &\necho $! > {pid_file}\necho started\nwait\n')
@@ -1110,6 +1124,26 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertIn('ghp_', flagged.read_text())
         self.assertIn(f'- 걸린 리포트: {flagged}', report)
         self.assertIn('리포트 걸려서 옮김', report.split('\n')[0])
+
+    def test_only_a_report_the_run_wrote_and_that_passed_its_check_is_carried_to_the_next_run(self):
+        earlier = {'at': '2026-12-21T08:47:00+09:00', 'report': str(self.notes / 'reports/2026-12-21-084700-주기.md'),
+                   'result': 'rejected'}
+        cases = {
+            'report that passed': ONE_LINE,
+            'flagged report': "write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 36 + '\\n## 질문\\n- 하나\\n')\n",
+            'no report': "edit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')\n",
+        }
+        for name, behavior in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                state = json.loads((self.notes / 'state.json').read_text())
+                self.write('plans/ai-rules-refresh/notes/state.json', json.dumps({**state, 'last_report_run': earlier}))
+
+                self.run_weekly(behavior)
+
+                last_run = self.state()['last_run']
+                carried = {key: last_run[key] for key in ('at', 'report', 'result')}
+                self.assertEqual(self.state()['last_report_run'], carried if name == 'report that passed' else earlier)
 
     def test_rejected_change_is_kept_as_a_diff_and_not_committed(self):
         self.run_weekly("write_report()\nedit('scripts/x.py', 'print(1)', 'print(2)')\n")

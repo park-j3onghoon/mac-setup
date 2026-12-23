@@ -1182,9 +1182,18 @@ def run_failures(run, code):
         failures.append(f'{HEADLESS_TIMEOUT_HOURS}시간 안에 끝나지 않아 claude를 멈춤')
     elif code:
         failures.append(f'종료 코드 {code}')
-    if not is_regular(run.report) or run.report.stat().st_mtime < run.started.timestamp():
+    if not is_report_written(run):
         failures.append('리포트 없음')
     return failures
+
+
+def is_report_written(run):
+    return is_regular(run.report) and run.report.stat().st_mtime >= run.started.timestamp()
+
+
+def is_report_flagged(run, outcome):
+    return any(failure.endswith(f' {run.report.name}') for name, failures in outcome.stages
+               if name.startswith('리포트와 커밋 제목') for failure in failures)
 
 
 def path_failures(run):
@@ -1506,16 +1515,15 @@ def record_run(run, outcome, criteria):
                          'result': outcome.result, 'candidate': outcome.candidate, 'branch': outcome.branch}
     if outcome.result in APPLIED_RESULTS:
         state['last_success'] = {'at': at, 'commit': outcome.live_commit or run.start, 'criteria_sha256': criteria}
+    if is_report_written(run) and not is_report_flagged(run, outcome):
+        state['last_report_run'] = {'at': at, 'report': str(run.report), 'result': outcome.result}
     written = NOTES / 'state.json.tmp'
     written.write_text(json.dumps(state, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     os.replace(written, NOTES / 'state.json')
 
 
 def finish_report(run, outcome):
-    flagged = any(failure.endswith(f' {run.report.name}') for name, failures in outcome.stages
-                  if name.startswith('리포트와 커밋 제목') for failure in failures)
-    if flagged and is_regular(run.report):
-        # 다음 주기 실행과 이어서 하기는 `last_run.report`를 읽는다. 걸린 키나 글자를 넘기지 않게 실행 폴더로 옮긴다.
+    if is_report_flagged(run, outcome) and is_regular(run.report):
         os.replace(run.report, run.flagged_report)
     if is_regular(run.report):
         first, _, rest = run.report.read_text(encoding='utf-8', errors='replace').partition('\n')
@@ -1566,16 +1574,18 @@ def loaded_total(output):
 
 
 def write_inputs(run_dir, started, state):
-    success, last_run = state.get('last_success', {}), state.get('last_run', {})
-    previous = report_path(last_run['report']) if 'report' in last_run else '없음'
+    success = state.get('last_success', {})
+    carried_key = 'last_report_run' if 'last_report_run' in state else 'last_run'
+    carried = state.get(carried_key, {})
+    previous = report_path(carried['report']) if 'report' in carried else '없음'
     since = weekly_since(state)
     tool = Path(__file__).resolve()
     commands = {'inputs.txt': (tool, 'inputs', since), 'usage.txt': (tool, 'usage')}
     headers = {'inputs.txt': f"# state.json last_success.at {success.get('at', '없음')}\n"
                              f"# state.json last_success.criteria_sha256 {success.get('criteria_sha256', '없음')}\n"
                              f"# PR 대조 차례: {find_due_pr_eval_month(state, started) or '없음'}\n"
-                             f"# state.json last_run.report {previous}\n"
-                             f"# state.json last_run.result {last_run.get('result', '없음')}\n"}
+                             f"# state.json {carried_key}.report {previous}\n"
+                             f"# state.json {carried_key}.result {carried.get('result', '없음')}\n"}
     for name, args in commands.items():
         (run_dir / name).write_bytes(headers.get(name, '').encode() + capture_command(sys.executable, *args))
     # 링크는 복사하지 않는다. `changed_paths`의 `stat`이 끊긴 링크에서 멈추므로 먼저 거른다.
