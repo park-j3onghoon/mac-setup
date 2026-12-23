@@ -958,14 +958,14 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
         readable = [':minimal', ':tmpdir', ':slash_tmp', *sorted(str(path.resolve()) for path in (
-            self.root / 'opt/homebrew', run_dir / 'tree', run_dir, self.notes / 'reports', rules,
-            self.repo / 'claude/lib/rule.md'))]
+            self.root / 'opt/homebrew', run_dir / 'tree', run_dir / 'review.diff', report, rules,
+            *(run_dir / 'criteria' / criterion.name for criterion in refresh.CRITERIA), self.repo / 'claude/lib/rule.md'))]
         self.assertEqual(codex['args'], [
             'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
             '-c', 'default_permissions="rules-refresh"', '-c', 'permissions.rules-refresh.network.enabled=false',
             '--web-search', 'disabled', '--effort', 'high',
-            '-c', 'permissions.rules-refresh.filesystem={' + ','.join(f'"{path}"="read"' for path in readable) + '}',
+            '-c', 'permissions.rules-refresh.filesystem={' + ','.join(f'{json.dumps(path)}="read"' for path in readable) + '}',
             '--cd', str(run_dir / 'tree'), '--color', 'never',
             '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))

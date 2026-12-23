@@ -1136,14 +1136,14 @@ def cross_check_failure(run):
     diff = run.run_dir / 'review.diff'
     diff.write_text(headless_git(run.tree, 'diff', '--no-ext-diff', '--no-textconv').stdout, encoding='utf-8',
                     errors='surrogateescape')
-    criteria = ', '.join(str(run.run_dir / 'criteria' / path.name) for path in CRITERIA)
-    prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=criteria)
+    criteria = [run.run_dir / 'criteria' / path.name for path in CRITERIA]
+    prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=', '.join(map(str, criteria)))
     (run.run_dir / 'codex-prompt.md').write_text(prompt, encoding='utf-8')
     codex = shutil.which(CODEX)
     if codex is None:
         return 'codex 명령을 찾지 못함'
-    command = [codex, *CODEX_REVIEW, '-c', codex_filesystem(run), '--cd', run.tree, '--color', 'never',
-               '--output-last-message', run.codex_result, prompt]
+    command = [codex, *CODEX_REVIEW, '-c', codex_filesystem(run.tree, diff, run.report, *criteria), '--cd', run.tree,
+               '--color', 'never', '--output-last-message', run.codex_result, prompt]
     with run.codex_log.open('wb') as log:
         code, _, _ = run_group(command, CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=log, stderr=subprocess.STDOUT)
     if code is None:
@@ -1155,11 +1155,10 @@ def cross_check_failure(run):
     return None
 
 
-def codex_filesystem(run):
-    """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 그 밖의 홈 폴더는 읽지 못한다."""
+def codex_filesystem(*inputs):
+    """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 지시문이 넘긴 입력과 규칙 파일 밖의 홈 폴더는 읽지 못한다."""
     # Codex는 명령을 로그인 셸로 돌리고, Homebrew zsh는 Homebrew 폴더의 라이브러리를 읽는다.
-    folders = (HOMEBREW, run.tree, run.run_dir, run.report.parent)
-    paths = sorted({str(path.resolve()) for path in (*folders, *instruction_paths())})
+    paths = sorted({str(path.resolve()) for path in (HOMEBREW, *inputs, *instruction_paths())})
     return 'permissions.rules-refresh.filesystem={' + ','.join(
         f'{json.dumps(path)}="read"' for path in (*CODEX_READABLE, *paths)) + '}'
 
