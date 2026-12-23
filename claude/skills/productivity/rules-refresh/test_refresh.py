@@ -949,6 +949,8 @@ class WeeklyRunTest(unittest.TestCase):
         rules.mkdir(parents=True)
         (rules / 'rule.md').symlink_to(self.repo / 'claude/lib/rule.md')
         (rules / 'tool').symlink_to(self.write('tool/.env', 'KEY=1\n').parent)
+        company = self.root / '.claude/instructions'
+        company.symlink_to(self.repo / 'private/claude/instructions')
 
         code, notify = self.run_weekly(ONE_LINE)
 
@@ -959,7 +961,7 @@ class WeeklyRunTest(unittest.TestCase):
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
         homebrew = (self.root / 'opt/homebrew').resolve()
         readable = sorted(str(path.resolve()) for path in (
-            homebrew, run_dir / 'tree', run_dir / 'review.diff', report, rules,
+            homebrew, run_dir / 'tree', run_dir / 'review.diff', report, rules, company,
             *(run_dir / 'criteria' / criterion.name for criterion in refresh.CRITERIA), self.repo / 'claude/lib/rule.md'))
         access = [(':minimal', 'read'), (':tmpdir', 'none'), (':slash_tmp', 'none'), *((path, 'read') for path in readable),
                   (str(homebrew / 'var'), 'none')]
@@ -979,6 +981,7 @@ class WeeklyRunTest(unittest.TestCase):
         for expected in (run_dir / 'review.diff', run_dir / 'criteria' / refresh.CRITERIA[1].name, report,
                          '`~/.codex*/auth.json`', '`.env`', '`~/.ssh/`', '`~/.aws/`', '`op`'):
             self.assertIn(str(expected), codex_prompt)
+        self.assertIn(f'git 명령은 실패한다. `{company}`는 `{company.resolve()}`에서 읽는다.\n', codex_prompt)
         self.assertEqual((run_dir / 'codex-result.md').read_text(), '- 다른 AI 발견 하나\n')
         self.assertEqual((run_dir / 'codex-log.txt').read_text().split('\n')[:2], ['진행 기록', '오류 출력'])
         first, resumed = self.command('claude-args.json'), self.command('claude-resume-args.json')

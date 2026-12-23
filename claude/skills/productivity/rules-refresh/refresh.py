@@ -86,6 +86,7 @@ CODEX_PROMPT = (
     '{report}를 기준 두 파일 {criteria}에 대어 검증한다. diff가 비어 있으면 리포트 초안만 검증한다. 파일은 고치지 않는다.\n'
     '- 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, '
     '빠진 기준 항목이 있는지.\n'
+    '- 이 실행의 셸 명령은 위 파일과 규칙 파일만 읽고 git 명령은 실패한다.{links}\n'
     '- 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex*/auth.json`, 이름에 token·api_key가 든 파일)과 '
     '`.env`, 세션 기록(`~/.claude/projects/`, `~/.codex*/sessions/`, `~/.codex*/archived_sessions/`, '
     '`~/.codex*/history.jsonl`)은 읽지 않는다.\n'
@@ -1137,7 +1138,8 @@ def cross_check_failure(run):
     diff.write_text(headless_git(run.tree, 'diff', '--no-ext-diff', '--no-textconv').stdout, encoding='utf-8',
                     errors='surrogateescape')
     criteria = [run.run_dir / 'criteria' / path.name for path in CRITERIA]
-    prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=', '.join(map(str, criteria)))
+    prompt = CODEX_PROMPT.format(tree=run.tree, diff=diff, report=run.report, criteria=', '.join(map(str, criteria)),
+                                 links=link_notes())
     (run.run_dir / 'codex-prompt.md').write_text(prompt, encoding='utf-8')
     codex = shutil.which(CODEX)
     if codex is None:
@@ -1164,6 +1166,12 @@ def codex_filesystem(*inputs):
               (str(HOMEBREW.resolve() / 'var'), 'none')]
     return 'permissions.rules-refresh.filesystem={' + ','.join(
         f'{json.dumps(path)}="{mode}"' for path, mode in access) + '}'
+
+
+def link_notes():
+    """홈 `.claude` 바로 아래의 링크는 그 폴더가 읽기 목록에 없어 Codex 셸이 따라가지 못한다. 가리키는 곳을 지시문에 적는다."""
+    return ''.join(f' `{path}`는 `{path.resolve()}`에서 읽는다.' for path in instruction_paths()
+                   if path.parent == HOME / '.claude' and path.is_symlink())
 
 
 def instruction_paths():
