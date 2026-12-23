@@ -1114,6 +1114,29 @@ class WeeklyRunTest(unittest.TestCase):
                          ['other session', 'start'])
         self.assertEqual(self.state()['last_success']['commit'], head)
 
+    def test_a_change_that_main_moved_or_reshaped_meanwhile_is_checked_again_before_landing(self):
+        cases = {
+            '검사한 규칙 문서 변경 아님 M 100644 100644 claude/lib/review/security-gate.md': (
+                ONE_LINE, "(live / 'claude/lib/review').mkdir()\n"
+                          "subprocess.run(['git', '-C', str(live), 'mv', 'claude/lib/rule.md', "
+                          "'claude/lib/review/security-gate.md'], check=True)\n"
+                          "subprocess.run(['git', '-C', str(live), 'commit', '-qm', 'other session'], check=True)\n"),
+            '코드 블록 안 변경 claude/lib/rule.md': (
+                "write_report()\nedit('claude/lib/rule.md', '- 마지막 문장.', '- 끝 문장.')\n",
+                "commit_live('claude/lib/rule.md', (live / 'claude/lib/rule.md').read_text()"
+                ".replace('```bash', '````bash'), 'other session')\n"),
+        }
+        for expected, (edit, live_change) in cases.items():
+            with self.subTest(expected):
+                self.setUp()
+
+                code, _ = self.run_weekly(edit + live_change)
+
+                self.assertEqual(self.live('log', '--format=%s', 'main').split('\n'), ['other session', 'start'])
+                self.assertEqual((code, self.state()['last_run']['result']), (3, 'rejected'))
+                self.assertIn(f'- 반영할 커밋: 걸림: {expected}\n', self.report().split('## 바깥 검사')[1])
+                self.assertFalse((self.root / 'check-runs.txt').exists())
+
     def test_two_sessions_that_fit_the_cap_alone_but_not_together_are_not_combined(self):
         grow = "edit('claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙 ' + 'ㄴ' * 7000)\n"
         other = "commit_live('claude/lib/always.md', '- 늘 읽힌다.' + 'ㄷ' * 7000 + '\\n', 'other session')\n"

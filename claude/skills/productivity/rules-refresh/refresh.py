@@ -1047,6 +1047,9 @@ def review_and_apply(run):
             headless_git(run.tree, 'cherry-pick', '--abort', check=False)
             return keep_branch(run, outcome, outcome.candidate, 'main 위 cherry-pick 충돌')
     final = headless_git(run.tree, 'rev-parse', 'HEAD').stdout.strip()
+    outcome.stages.append(('반영할 커밋', landed_failures(run, main, final, paths)))
+    if not passed(outcome.stages):
+        return reject(run, outcome, main, final)
     failures, outcome.after = check_final_tree(run)
     outcome.stages.append(('합친 트리', failures))
     if failures:
@@ -1343,6 +1346,23 @@ def commit_tree(run, paths):
             return [f'company-guard {hook[0]}']
     committed = headless_git(run.tree, 'commit', '--quiet', '-F', str(message), check=False)
     return [f'git commit 종료 코드 {committed.returncode}'] if committed.returncode else []
+
+
+def landed_failures(run, base, final, inspected):
+    # 사본 검사는 시작 커밋 기준이다. 그사이 main이 고친 파일을 옮기거나 문맥을 바꿨을 수 있어 live에 들어갈 차이를 다시 본다.
+    entries = headless_git(run.tree, 'diff', '--raw', '-z', '--no-renames', '--no-abbrev', base, final).stdout.split('\0')
+    memory = memory_files(run.tree)
+    failures = []
+    for meta, path in zip(entries[0::2], entries[1::2]):
+        old_mode, new_mode, _, _, status = meta.lstrip(':').split()
+        if (status, old_mode, new_mode) != ('M', '100644', '100644') or path not in inspected or not is_editable(path):
+            failures.append(f'검사한 규칙 문서 변경 아님 {status} {old_mode} {new_mode} {path}')
+            continue
+        old = headless_git(run.tree, 'show', f'{base}:{path}').stdout
+        new = subprocess.run(['git', '-C', str(run.tree), 'cat-file', 'blob', f'{final}:{path}'], env=headless_env(),
+                             capture_output=True, check=True).stdout
+        failures += [f'{name} {path}' for name in file_failures(old, new, path in memory)]
+    return failures
 
 
 def check_final_tree(run):
