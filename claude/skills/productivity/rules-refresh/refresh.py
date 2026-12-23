@@ -124,7 +124,7 @@ RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'r
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
 CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
-# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다. 사람 없이 도는 검증은 그 설정 없이 읽기만 한다.
+# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다.
 CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
                 '-c', 'model_reasoning_effort="high"')
 CODEX_TIMEOUT_SECONDS = 45 * 60
@@ -1099,7 +1099,7 @@ def review_headless(run):
     session = find_session_id(transcript)
     if session is None:
         return code, stages + [('이어 실행', ['첫 실행 기록에 session_id 없음'])], '돌리지 않음(session_id 없음)'
-    failure = run_cross_check(run)
+    failure = cross_check_failure(run)
     paths = {'result': run.codex_result, 'log': run.codex_log, 'tree': run.tree, 'report': run.report,
              'skill': run.tree / SKILL_DIR / 'SKILL.md'}
     resume = CROSS_CHECK_FAILED_PROMPT.format(failure=failure, **paths) if failure else RESUME_PROMPT.format(**paths)
@@ -1122,8 +1122,7 @@ def find_session_id(transcript):
     return None
 
 
-def run_cross_check(run):
-    """Return None when Codex left its answer, or what stopped it."""
+def cross_check_failure(run):
     diff = run.run_dir / 'review.diff'
     diff.write_text(headless_git(run.tree, 'diff', '--no-ext-diff', '--no-textconv').stdout, encoding='utf-8',
                     errors='surrogateescape')
@@ -1651,7 +1650,8 @@ def run_group(command, timeout, **options):
         kill_group(run.pid)
         return (None, *run.communicate())
     finally:
-        # Also what the command left running in the background. The id stays the group's while any of it runs.
+        # 명령이 같은 그룹에 남긴 자식도 끝낸다. 그룹 id는 리더가 끝나도 남은 자식이 있는 동안 쓸 수 있다.
+        # 새 세션이나 그룹으로 옮긴 자식은 끝나지 않는다.
         kill_group(run.pid)
         run.wait()
 
