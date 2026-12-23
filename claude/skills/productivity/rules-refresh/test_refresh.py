@@ -56,6 +56,27 @@ class RefreshTest(unittest.TestCase):
         after = refresh.datetime.datetime.now().astimezone() - refresh.datetime.timedelta(days=7)
         self.assertTrue(before <= refresh.datetime.datetime.fromisoformat(output.getvalue().strip()) <= after)
 
+    def test_inputs_list_messages_of_every_codex_home_in_time_order(self):
+        since = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
+        start = int(since.timestamp())
+
+        def history(folder, *messages):
+            self.write(f'{folder}/history.jsonl', ''.join(
+                json.dumps({'session_id': 's', 'text': text, 'ts': start + offset}) + '\n' for offset, text in messages))
+
+        def at(offset):
+            return f'{refresh.datetime.datetime.fromtimestamp(start + offset):%Y-%m-%d %H:%M}'
+
+        history('.codex', (-60, 'alice old'), (120, 'alice  later'))
+        history('.codex-alt', (60, 'bob\nnew'))
+        (self.root / '.codex-empty').mkdir()
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.root / 'repo', CRITERIA=()), \
+                mock.patch.object(refresh, 'git', return_value=''):
+            output = refresh.periodic_inputs(since.isoformat())
+
+        section = output.split('\n# Codex 사용자 메시지')[1].split('\n')
+        self.assertEqual(section, [f'(기록 2개, 가장 최근 {at(120)})', f'{at(60)} bob new', f'{at(120)} alice later'])
+
     def usage_repo(self):
         self.now = refresh.datetime.datetime.now(refresh.datetime.timezone.utc)
         self.repo, self.home = self.root / 'repo', self.root / 'home'

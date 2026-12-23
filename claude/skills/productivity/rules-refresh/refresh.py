@@ -78,7 +78,7 @@ PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) +
     f'Bash(gh api * {flag}*)' for flag in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')) + (
     'Read(**/.env)', 'Read(~/.claude/.credentials.json)', 'Read(~/.codex/auth.json)', 'Read(**/*token*)',
     'Read(**/*api_key*)', 'WebFetch', 'WebSearch')
-CODEX_HISTORY = HOME / '.codex/history.jsonl'
+CODEX_HISTORIES = '.codex*/history.jsonl'
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
 USAGE_WEEKS = 3
@@ -239,7 +239,10 @@ def periodic_inputs(since):
     epoch = moment.timestamp()
     private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
                if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
-    messages = [json.loads(line) for line in CODEX_HISTORY.read_text(encoding='utf-8').split('\n') if line.startswith('{')]
+    histories = sorted(HOME.glob(CODEX_HISTORIES))
+    messages = sorted((json.loads(line) for path in histories for line in path.read_text(encoding='utf-8').split('\n')
+                       if line.startswith('{')), key=lambda m: m['ts'])
+    newest = f"{datetime.datetime.fromtimestamp(messages[-1]['ts']):%Y-%m-%d %H:%M}" if messages else '없음'
     return '\n'.join([
         '# 기준 sha256', *(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p}' for p in CRITERIA),
         '# 작업 중 경로(git status)', git(REPO, 'status', '--short').rstrip(),
@@ -248,7 +251,7 @@ def periodic_inputs(since):
             'claude', 'codex/AGENTS.md', 'scripts').rstrip(),
         '# git 밖 private 변경', *changed_since(private, epoch),
         '# 바뀐 피드백 메모리', *changed_since(sorted(HOME.glob(MEMORY_GLOB)), epoch),
-        '# Codex 사용자 메시지',
+        f'# Codex 사용자 메시지(기록 {len(histories)}개, 가장 최근 {newest})',
         *(f"{datetime.datetime.fromtimestamp(m['ts']):%Y-%m-%d %H:%M} {' '.join(m['text'].split())[:1000]}"
           for m in messages if m['ts'] > epoch),
     ])
