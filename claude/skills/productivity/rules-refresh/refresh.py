@@ -55,19 +55,18 @@ APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 �
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = ('~/.claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. '
                    '그다음 ~/.claude/skills/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다.')
-EDITABLE = ('~/git/mac-setup/claude/**', '~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup/private/claude/skills/**',
-            '~/git/mac-setup/private/claude/instructions/**', '~/git/mac-setup/scripts/**', '~/git/mac-setup/README.md',
-            '~/.claude/CLAUDE.md', '~/.claude/lib/**', '~/.claude/instructions/**', '~/.claude/skills/**',
-            '~/.claude/projects/*/memory/**', '~/plans/ai-rules-refresh/notes/**')
-READABLE = EDITABLE + ('~/git/mac-setup/codex/**', '~/.codex/AGENTS.md', '~/.codex/history.jsonl',
+EDITABLE = ('~/git/mac-setup/claude/**', '~/git/mac-setup/scripts/**', '~/git/mac-setup/README.md',
+            '~/plans/ai-rules-refresh/notes/**')
+READABLE = EDITABLE + ('~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup/private/claude/skills/**',
+                       '~/git/mac-setup/private/claude/instructions/**', '~/.claude/CLAUDE.md', '~/.claude/lib/**',
+                       '~/.claude/instructions/**', '~/.claude/skills/**', '~/.claude/projects/*/memory/**',
+                       '~/git/mac-setup/codex/**', '~/.codex/AGENTS.md', '~/.codex/history.jsonl',
                        '~/Downloads/Obsidian Vault/개발 방법론.md', '~/Downloads/Obsidian Vault/Simple Design.md')
 TOOL = '~/.claude/skills/rules-refresh/refresh.py'
 COMMANDS = tuple(f'git -C ~/git/mac-setup {verb}*' for verb in
                  ('status', 'log', 'diff', 'show', 'add', 'commit', 'rev-parse', 'ls-files')) + (
     'bash ~/git/mac-setup/scripts/*', 'python3 ~/git/mac-setup/scripts/*', f'python3 {TOOL} *',
     'mkdir -p ~/plans/ai-rules-refresh/notes/*', 'date*', 'wc *', 'cd *', 'gh api repos/*/commits/*',
-    '/bin/cp -p ~/git/mac-setup/private/* ~/plans/ai-rules-refresh/notes/backups/*',
-    '/bin/cp -p ~/.claude/projects/* ~/plans/ai-rules-refresh/notes/backups/*',
 )
 PERIODIC_COMMANDS = tuple(f'Bash({c})' for c in COMMANDS) + tuple(f'Bash({c.replace("~", str(HOME))})' for c in COMMANDS)
 PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) + tuple(

@@ -336,6 +336,19 @@ esac
             with mock.patch.object(refresh, 'HEADLESS_TIMEOUT_HOURS', 0.0003):
                 self.assertIsNone(refresh.run_headless('slow', 'Read', ['Agent'], ['WebFetch'], self.root, transcript))
 
+    def test_periodic_run_edits_only_tracked_rules_and_still_reads_the_rest(self):
+        with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
+                mock.patch.object(refresh, 'run_headless', return_value=0) as headless, mock.patch.object(refresh, 'notify'):
+            refresh.run_periodic()
+
+        allowed = headless.call_args.args[2]
+        outside_git = ('mac-setup/private/', '/.claude/')
+        self.assertIn('Edit(~/git/mac-setup/claude/**)', allowed)
+        self.assertEqual([rule for rule in allowed if rule.startswith(('Edit', 'Bash(/bin/cp'))
+                          and any(place in rule for place in outside_git)], [])
+        self.assertIn('Read(~/git/mac-setup/private/claude/lib/**)', allowed)
+        self.assertIn('Read(~/.claude/projects/*/memory/**)', allowed)
+
     def test_periodic_run_that_crashes_still_notifies_and_leaves_an_exit_code(self):
         denied = PermissionError(1, 'Operation not permitted', '개발 방법론.md')
         with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
