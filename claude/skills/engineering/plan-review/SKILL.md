@@ -1,6 +1,6 @@
 ---
 name: plan-review
-description: 구현 전 계획의 범위, 실패 가능성과 검증 방법을 리뷰한다. 영향이 크거나 불확실하면 관련 분야 리뷰어와 다른 AI로 교차 검증한다.
+description: 구현 전 계획의 범위, 실패 가능성과 검증 방법을 리뷰한다. 영향이 크거나 불확실하면 관련 분야 리뷰어와 다른 AI로 교차 검증한다. 구현한 코드와 PR의 리뷰에는 쓰지 않는다.
 argument-hint: "[계획 파일 경로]"
 model: claude-opus-5-5
 effort: xhigh

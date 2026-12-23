@@ -52,7 +52,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/bug-verify`](claude/skills/engineering/bug-verify/SKILL.md) | 개인 프로젝트의 버그 수정을 확인할 때 수정 전 커밋에서 같은 조건으로 버그를 재현하고 수정 커밋에서 같은 절차로 고쳐졌는지 확인한 뒤 두 버전, 절차, 결과와 판정을 Trello 작업 카드에 기록한다. 원인을 찾는 조사에는 쓰지 않는다. |
 | [`/cso`](claude/skills/engineering/cso/SKILL.md) | 레포 전체 보안 감사를 해 달라고 할 때, Read-only로 시크릿·공급망·CI/CD·OWASP·STRIDE를 훑어 exploitable한 발견과 없앨 수 있는 의존성·외부 서비스를 보고서로 낸다. 브랜치 변경분만 보는 보안 점검에는 쓰지 않는다. |
 | [`/diagnose`](claude/skills/engineering/diagnose/SKILL.md) | 이상 현상·오류·불일치에 대해 "분석해줘", "확인해줘"처럼 문제 여부와 대응 판단을 요청받았을 때, 근거를 조사해 상황·원인·문제 판단·영향·복구·근본 해결·검증을 정리한다. 단순 현황 조회, 일반 데이터 분석, 수정 실행만 요청한 경우에는 쓰지 않는다. |
-| [`/front`](claude/skills/engineering/front/SKILL.md) | 개발 작업을 결정부터 PR의 AI 리뷰 대응, 운영 배포와 모니터링까지 맡기거나 그 과정을 이어 달라고 할 때 쓴다. 진행 중인 작업은 앞 단계의 결과를 확인해 처음 빠진 단계부터 이어간다. |
+| [`/front`](claude/skills/engineering/front/SKILL.md) | 개발 작업을 결정부터 PR의 AI 리뷰 대응, 운영 배포와 모니터링까지 맡기거나 그 과정을 이어 달라고 할 때 쓴다. 진행 중인 작업은 앞 단계의 결과를 확인해 처음 빠진 단계부터 이어간다. 개인 사이드 프로젝트와 한 단계만 맡기는 요청에는 쓰지 않는다. |
 | [`/grill`](claude/skills/engineering/grill/SKILL.md) | 계획·초안·주제의 결정을 확인해 달라고 할 때 결정을 끝까지 캐묻는다. 사실은 내가 찾고, 갈림길은 한 턴에 하나씩 묻고, 합의된 결정을 decisions.md로 남긴다. 답이 하나로 정해지는 사실 질문에는 쓰지 않는다. |
 | [`guard`](claude/skills/engineering/guard/SKILL.md) | 코드·설정을 고치는 작업을 시작할 때 이번 세션에 안전 모드를 건다. 위험 명령을 경고하고, 고칠 디렉토리 밖을 편집할 때 확인한다. 읽기만 하는 조사·답변에는 쓰지 않는다. |
 | [`/implement`](claude/skills/engineering/implement/SKILL.md) | 확정된 계획이나 범위를 구현하고 검증한 뒤 커밋한다. 독립적인 수정은 이번 변경을 직접 확인하고, 여러 단계로 이어지는 작업은 브랜치 전체를 정리한다. 원인을 모르는 버그 수정에는 쓰지 않는다. |
@@ -60,10 +60,10 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/investigate`](claude/skills/engineering/investigate/SKILL.md) | 버그·에러·장애의 원인을 모를 때 근본 원인까지 추적해 고치고 DEBUG REPORT로 마감한다. 원인과 고칠 곳이 이미 정해진 수정에는 쓰지 않는다. |
 | [`/perf-compare`](claude/skills/engineering/perf-compare/SKILL.md) | 개인 프로젝트의 성능 개선을 확인할 때 이전 버전과 개선 버전을 같은 조건에서 10회씩 재서 worst, best, avg를 비교하고, 나빠진 값 없이 avg나 worst가 흔들림 폭보다 크게 좋아졌는지 판정해 Trello 작업 카드에 기록한다. 성능 문제의 원인 조사에는 쓰지 않는다. |
 | [`/phone-test`](claude/skills/engineering/phone-test/SKILL.md) | 사용자가 개인 프로젝트의 앱을 안드로이드폰에서 테스트해 달라고 할 때 비교할 빌드를 이름 붙은 사본으로 쓰는 앱 옆에 깔고, 빌드마다 같은 검사를 돌려 결과를 나란히 작업 카드에 기록한 뒤 테스트 전에 켜져 있던 앱으로 되돌린다. 이전 버전 대비 성능 판정과 버그 재현 판정에는 쓰지 않는다. |
-| [`/plan-decisions`](claude/skills/engineering/plan-decisions/SKILL.md) | 구현 계획을 세우거나 고칠 때 제품 동작, 시스템, 데이터, 출시 기준에서 사용자가 정할 선택을 찾는다. 이미 합의한 내용은 재사용하고 새 결정만 묻는다. |
-| [`/plan-review`](claude/skills/engineering/plan-review/SKILL.md) | 구현 전 계획의 범위, 실패 가능성과 검증 방법을 리뷰한다. 영향이 크거나 불확실하면 관련 분야 리뷰어와 다른 AI로 교차 검증한다. |
+| [`/plan-decisions`](claude/skills/engineering/plan-decisions/SKILL.md) | 구현 계획을 세우거나 고칠 때 제품 동작, 시스템, 데이터, 출시 기준에서 사용자가 정할 선택을 찾는다. 이미 합의한 내용은 재사용하고 새 결정만 묻는다. 계획 전체의 결함을 찾는 리뷰에는 쓰지 않는다. |
+| [`/plan-review`](claude/skills/engineering/plan-review/SKILL.md) | 구현 전 계획의 범위, 실패 가능성과 검증 방법을 리뷰한다. 영향이 크거나 불확실하면 관련 분야 리뷰어와 다른 AI로 교차 검증한다. 구현한 코드와 PR의 리뷰에는 쓰지 않는다. |
 | [`/policy-record`](claude/skills/engineering/policy-record/SKILL.md) | 개인 프로젝트에서 개발 정책이나 도메인 정책을 정하거나 바꿨을 때 기록한다. 개발 정책은 저장소 정책 파일에만 적고 Trello에는 그 파일 링크 카드만 둔다. 도메인 정책은 Trello 정책 리스트의 상위 카드에 정해진 정책 문장을, 정책마다 하위 카드에 정한 상황, 시각, 근거와 바뀐 이력을 올린다. 정책을 정하는 질문에는 쓰지 않는다. |
-| [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다. |
+| [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다. PR 없이 push만 하는 요청과 다른 사람의 PR 리뷰에는 쓰지 않는다. |
 | [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
 | [`/card-priority`](claude/skills/engineering/card-priority/SKILL.md) | 개인 프로젝트 Trello 할 일 리스트에 카드를 만들거나 할 일로 되돌렸을 때 그 카드를 우선순위 자리에 끼워 넣고, 요청하면 리스트 전체를 다시 줄 세운다. 카드 글 작성과 진행 기록에는 쓰지 않는다. |
 | [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
@@ -78,7 +78,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 
 | 스킬 | 하는 일 |
 |---|---|
-| [`/explain-issue`](claude/skills/productivity/explain-issue/SKILL.md) | 문제의 경위를 설명할 때 현재 상황, 처음 문제가 생긴 이유, 실제로 취한 조치, 조치 뒤에 생기거나 남은 문제를 정리한다. |
+| [`/explain-issue`](claude/skills/productivity/explain-issue/SKILL.md) | 문제의 경위를 설명할 때 현재 상황, 처음 문제가 생긴 이유, 실제로 취한 조치, 조치 뒤에 생기거나 남은 문제를 정리한다. 원인을 새로 조사하거나 고치는 요청에는 쓰지 않는다. |
 | [`/explain-html`](claude/skills/productivity/explain-html/SKILL.md) | 개념·설계·코드 흐름을 그림이 든 HTML 해설서로 설명해 달라고 할 때, 주제를 조사해 인라인 SVG 도식이 들어간 단일 파일 HTML 해설서를 만들고 ~/plans에 저장한 뒤 브라우저로 연다. 채팅 답으로 충분한 설명에는 쓰지 않는다. |
 | [`/mastery-tutor`](claude/skills/productivity/mastery-tutor/SKILL.md) | 슬랙 스레드나 개념을 배울 목적에 맞춰 나머지를 여는 핵심을 최대 3개로 좁히고, 아직 확인되지 않은 실제 판단만 한 번에 하나씩 묻는다. 틀린 답은 그 답을 만든 가정을 짚어 다시 생각하게 하고, 문제를 마칠 때마다 전문가의 판단 과정을 보인 모범 풀이와 진척을 보인다. 학습 정리·오답·진행 상황을 Codex와 Claude 공용 로컬 기록에 저장해 이전 학습을 재사용하고 중단 뒤 이어서 할 수 있다. "완전히 이해할 때까지 질문해", "퀴즈로 공부하자", "전에 하던 학습 이어서"에 쓴다. 단순 요약이나 일회성 개념 설명에는 쓰지 않는다. |
 | [`/refresh-session`](claude/skills/productivity/refresh-session/SKILL.md) | 사용자가 새 세션에서 이어 가자고 할 때, 다음 작업을 새 프로세스의 빈 컨텍스트에서 잇는다. Claude Code·Codex 둘 다 지금 세션을 끄고 같은 cmux 탭에서 다시 띄우거나(Claude Code는 설치된 최신 버전으로) 새 탭 명령을 만든다. 지금 세션에서 이어 하는 작업에는 쓰지 않는다. |

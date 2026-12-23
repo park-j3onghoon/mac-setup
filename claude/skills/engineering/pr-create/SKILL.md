@@ -1,6 +1,6 @@
 ---
 name: pr-create
-description: 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다.
+description: 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다. PR 없이 push만 하는 요청과 다른 사람의 PR 리뷰에는 쓰지 않는다.
 model: sonnet
 effort: medium
 ---
