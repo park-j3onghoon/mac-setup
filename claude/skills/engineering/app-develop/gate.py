@@ -443,7 +443,8 @@ def signals(rev: str) -> dict[str, tuple[re.Pattern, re.Pattern]]:
 
 def signalled(rules: dict[str, tuple[re.Pattern, re.Pattern]], *revisions: str) -> str:
     """git diff revisions에서 새로 생긴 이름을 신호마다 모은 글. 같은 변경에서 지운 이름은 옮긴 것으로 보고 뺀다."""
-    options = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
+    # 파일이 symlink로 바뀌면 이름 하나에 diff가 둘 나온다. 더하고 지우고 고친 파일만 읽어 이름과 diff의 순서를 맞춘다.
+    options = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short", "--diff-filter=ADM")
     names = raw_git(*options, "--name-only", "-z", *revisions).split("\0")
     patch = raw_git(*options, "-U0", *revisions)
     added, removed = ({name: set() for name in rules} for _ in range(2))
@@ -582,10 +583,15 @@ def inspect(plan: Path) -> None:
         raise ValueError("점검 중 변경이 생겼습니다. 다시 확인하세요.")
     kind = task["kind"]
     if STRUCTURE in task:
-        found = signalled(signals("HEAD"), "--cached", parent, "--", *sorted(paths))
+        try:
+            found = signalled(signals("HEAD"), "--cached", parent, "--", *sorted(paths))
+        except ValueError as error:
+            found = ""
+            print(f"\n구조 신호를 읽지 못했습니다. 커밋은 막지 않습니다. {error}")
         if found:
             print(f"\n구조 신호: {found}\n계획의 {STRUCTURE}: {task[STRUCTURE]}\n"
-                  "사용자가 정하지 않은 구조 변경이면 커밋하지 말고 먼저 물으세요. 아니면 그대로 커밋하세요.")
+                  "사용자가 정하지 않은 구조 변경이면 커밋하지 말고 먼저 물으세요. 이름만 걸리고 구조가 그대로면 그 까닭을 "
+                  "커밋 점검의 근거에 적고 커밋하세요.")
     print(f"\n## {heading}\n- 커밋 제목: [{kind}] <한 목적만 기술>\n- {EVIDENCE[kind]}: <실제 차이와 검증 근거>")
 
 
@@ -748,7 +754,7 @@ def register(plan: Path, files: list[str]) -> None:
             record.update(new_rules(plan, kind, criteria["실기기 확인"], previous or committed, config))
         if "kind" in record and whole_project(config):
             earlier = previous or (committed if config else {})
-            if kind not in ("문서", "도구") and (not earlier or STRUCTURE in earlier):
+            if kind != "문서" and (not earlier or STRUCTURE in earlier):
                 record[STRUCTURE] = structure(plan)
             record["design"] = design(plan, kind, STRUCTURE in record)
         save(state / "tasks" / (key + ".json"), record)
@@ -1202,7 +1208,7 @@ def question_check(plans: list[tuple[Path, Path]], headers: list[str]) -> str:
     return (f"구현 중인 계획({', '.join(str(plan) for _, plan in plans)})의 결정을 묻기 전에 그 계획의 '## 중간 결정'에 "
             f"{DECISION_FORM} 줄을 적으세요. 빠진 이름: {', '.join(missing) or '(빈 이름)'}. 계획 항목은 상황 이름, "
             f"{', '.join(DECISION_ITEMS)} 가운데 하나입니다.{rename} 계획, 정책과 마감 규칙으로 정할 수 있는 결정이면 "
-            "묻지 않고 정해서 진행한다. 결정이 아닌 승인과 확인 요청(밖으로 나가는 행동의 승인, 기기를 써도 되는지)이면 "
+            f"묻지 않고 정해서 진행한다. {STRUCTURE} 다섯 가지가 바뀌면 늘 묻는다. 결정이 아닌 승인과 확인 요청(밖으로 나가는 행동의 승인, 기기를 써도 되는지)이면 "
             "중간 결정에 적지 말고 질문 창과 '결정 질문' 표식 없이 글로 묻고, 승인을 받기 전에는 그 행동을 하지 않는다. "
             + question_guide(plans))
 

@@ -763,7 +763,9 @@ with Path({str(tracker)!r}).open("a") as log:
         (self.repo / "PROJECT-CONFIG.md").write_text("# 개인 프로젝트\n")
         self.assertIn("설계 점검", self.cli("start", self.plan, "order.py", ok=False))
         self.plan.write_text(self.plan.read_text() + "\n## 설계 점검\n- 전체 탐색: 주문 목록과 상세 화면 확인\n"
-                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n" + UNCHANGED)
+                             "- 시스템 설계: 조회는 주문 화면에서 한다.\n- 데이터 수명: 계정별 주문만 읽는다.\n")
+        self.assertIn("구조 결정", self.cli("start", self.plan, "order.py", ok=False))
+        self.plan.write_text(self.plan.read_text() + UNCHANGED)
         self.cli("start", self.plan, "order.py")
         self.source.write_text("order")
         self.git("add", "order.py")
@@ -3036,11 +3038,12 @@ with Path({str(tracker)!r}).open("a") as log:
     def test_only_new_code_plans_need_the_structure_line(self):
         self.separate()
         without = self.plan.read_text().replace(UNCHANGED, "")
-        for kind, path in (("도구", "tool"), ("문서", "notes")):
+        for kind, needed in (("도구", True), ("문서", False)):
             with self.subTest(kind=kind):
                 plan = self.kind_plan(kind, kind)
                 plan.write_text(plan.read_text().replace(UNCHANGED, ""))
-                self.cli("start", plan, path)
+                self.assertEqual("구조 결정" in self.cli("start", plan, kind, ok=not needed), needed)
+        self.commit_config(SIGNALS)
         old = self.kind_plan("기능", "old")
         self.cli("start", old, "order")
         record = self.repo / ".git/app-develop/tasks" / (hashlib.sha256(str(old).encode()).hexdigest() + ".json")
@@ -3052,7 +3055,13 @@ with Path({str(tracker)!r}).open("a") as log:
         record.write_text(json.dumps(saved))
         edit = dict(tool_name="Edit", tool_input={"file_path": str(self.source)})
         self.assertEqual(self.event("PreToolUse", **edit), {})
-        self.commit_task(old, "first")
+        self.commit_task(old, "state first")
+        (self.repo / "src").mkdir()
+        self.cli("start", old, "src/a.py")
+        (self.repo / "src/a.py").write_text("state first\n")
+        self.git("add", "src/a.py")
+        self.assertNotIn("구조 신호", self.cli("inspect", old))
+        self.git("rm", "-qf", "src/a.py")
         self.cli("release", old)
         self.cli("start", old, "order")
         self.assertNotIn("구조 결정", self.record(old))
@@ -3081,6 +3090,24 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertEqual([listed[1], listed[4]], ["  구조 신호: 상태 last, memo, old, tail; 입구 port load",
                                                   "  구조 신호: 입구 port save"])
         self.assertIn("영향 없음. 계정 확인은", listed[2])
+
+    def test_a_file_that_became_a_link_does_not_shift_the_signals_of_later_files(self):
+        self.separate()
+        self.commit_config(SIGNALS)
+        self.signal_commit({"src/a.py": "state old\n", "src/b.py": "x\n"})
+        self.cli("start", self.plan, "src/a.py", "src/b.py")
+        (self.repo / "src/a.py").unlink()
+        (self.repo / "src/a.py").symlink_to("b.py")
+        (self.repo / "src/b.py").write_text("state last\n")
+        self.git("add", "src/a.py", "src/b.py")
+        self.assertIn("구조 신호: 상태 last\n", self.cli("inspect", self.plan))
+
+    def test_unreadable_signals_warn_without_blocking_the_commit(self):
+        self.separate()
+        (self.repo / "PROJECT-CONFIG.md").write_text("# 예시\n\n## 구조 신호\n\n- 상태와 port를 본다\n")
+        self.git("add", "PROJECT-CONFIG.md")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qm", "test setup")
+        self.assertIn("구조 신호를 읽지 못했습니다", self.signal_commit({"order": "first\n"}))
 
     def signal_commit(self, files):
         """files를 커밋하고 그 커밋의 inspect 출력을 돌려준다."""
