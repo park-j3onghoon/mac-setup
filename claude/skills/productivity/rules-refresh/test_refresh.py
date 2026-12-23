@@ -870,6 +870,12 @@ class WeeklyRunTest(unittest.TestCase):
         return [line[len('worktree '):] for line in self.live('worktree', 'list', '--porcelain').split('\n')
                 if line.startswith('worktree ')]
 
+    def diagnosis(self, code, notify):
+        """실패 메시지에 넣을 실행 결과: 종료 코드, 알림 문구, 리포트와 Codex 오류 출력."""
+        reports = ''.join(path.read_text() for path in sorted((self.notes / 'reports').glob('*.md')))
+        logs = ''.join(path.read_text(errors='replace') for path in sorted(self.notes.glob('runs/*/codex-log.txt')))
+        return f'종료 코드 {code}\n알림 {notify.call_args}\n{reports}\nCodex 오류 출력:\n{logs}'
+
     def command(self, name):
         path = self.root / name
         return json.loads(path.read_text()) if path.exists() else None
@@ -877,11 +883,12 @@ class WeeklyRunTest(unittest.TestCase):
     def test_a_first_run_that_passes_is_reviewed_by_codex_and_resumed_with_the_same_permissions(self):
         self.write('resume.py', "edit('claude/lib/rule.md', '- 마지막 문장.', '- 다른 AI 발견을 반영한 문장.')\n")
 
-        code, _ = self.run_weekly(ONE_LINE)
+        code, notify = self.run_weekly(ONE_LINE)
 
         run_dir = self.run_dir()
         report = next((self.notes / 'reports').iterdir())
         codex = self.command('codex-call.json')
+        self.assertIsNotNone(codex, self.diagnosis(code, notify))
         self.assertEqual(codex['args'], ['task', '--fresh', '--cwd', str(run_dir / 'tree'), '--prompt-file',
                                          str(run_dir / 'codex-prompt.md')])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
