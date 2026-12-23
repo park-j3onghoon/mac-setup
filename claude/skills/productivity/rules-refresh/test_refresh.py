@@ -1173,6 +1173,38 @@ class WeeklyRunTest(unittest.TestCase):
                 if reason != 'cherry-pick 충돌':
                     self.assertEqual(self.live('rev-parse', 'main'), main)
 
+    def test_a_branch_switch_right_before_landing_does_not_count_as_landing_on_main(self):
+        checked = refresh.find_live_blocker
+
+        def switch_after_check(main, paths):
+            found = checked(main, paths)
+            self.live('checkout', '-q', '-b', 'other')
+            return found
+
+        with mock.patch.object(refresh, 'find_live_blocker', switch_after_check):
+            code, _ = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(self.live('rev-parse', 'main'), self.start)
+        self.assertEqual((code, self.state()['last_run']['result']), (0, 'branch'))
+        self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
+        self.assertIn('live merge 뒤 main이 이번 커밋이 아님', self.report().split('## 바깥 검사')[1])
+
+    def test_a_signal_during_the_live_merge_waits_until_git_finishes(self):
+        real_git = refresh.headless_git
+
+        def signal_before_merge(path, *args, **options):
+            if path == self.repo and args[:1] == ('merge',):
+                refresh.os.kill(refresh.os.getpid(), refresh.signal.SIGTERM)
+            return real_git(path, *args, **options)
+
+        with mock.patch.object(refresh, 'headless_git', signal_before_merge):
+            code, _ = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(code, 128 + refresh.signal.SIGTERM)
+        self.assertEqual(self.live('log', '-1', '--format=%P', 'main'), self.start)
+        self.assertFalse((self.repo / '.git/index.lock').exists())
+        self.assertEqual(self.live('status', '--porcelain'), '')
+
     def test_a_run_whose_inputs_failed_writes_only_its_report(self):
         self.write('.codex/history.jsonl', 'broken\n')
         for criterion in refresh.CRITERIA:

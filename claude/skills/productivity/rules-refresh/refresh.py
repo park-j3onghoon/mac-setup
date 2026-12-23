@@ -1056,8 +1056,14 @@ def review_and_apply(run):
     if failures:
         return reject(run, outcome, main, final)
     blocker = find_live_blocker(main, paths)
-    if not blocker and headless_git(REPO, 'merge', '--ff-only', '--quiet', final, check=False).returncode:
-        blocker = 'live merge --ff-only 실패'
+    if not blocker:
+        with signals_held():
+            merged = headless_git(REPO, 'merge', '--ff-only', '--quiet', final, check=False).returncode == 0
+        if not merged:
+            blocker = 'live merge --ff-only 실패'
+        elif live_main() != ('refs/heads/main', final):
+            # 막는 조건을 본 뒤 다른 세션이 같은 커밋의 다른 브랜치로 바꾸면 merge가 그 브랜치를 움직인다.
+            blocker = 'live merge 뒤 main이 이번 커밋이 아님'
     if blocker:
         return keep_branch(run, outcome, final, blocker)
     outcome.result, outcome.live_commit = 'applied', final
@@ -1402,20 +1408,39 @@ def measure_linked(tree):
 
 
 def find_live_blocker(main, paths):
-    if headless_git(REPO, 'symbolic-ref', '--quiet', 'HEAD', check=False).stdout.strip() != 'refs/heads/main':
+    head, tip = live_main()
+    if head != 'refs/heads/main':
         return 'live HEAD가 main이 아님'
-    if headless_git(REPO, 'rev-parse', 'refs/heads/main').stdout.strip() != main:
+    if tip != main:
         return 'live main이 그사이 움직임'
     if headless_git(REPO, 'diff', '--cached', '--quiet', check=False).returncode:
         return 'live 인덱스에 스테이징이 있음'
-    if headless_git(REPO, '--literal-pathspecs', 'status', '--porcelain', '--', *paths).stdout:
+    if headless_git(REPO, '--no-optional-locks', '--literal-pathspecs', 'status', '--porcelain', '--', *paths).stdout:
         return 'live의 같은 파일에 커밋 안 된 변경'
     return None
 
 
+def live_main():
+    return (headless_git(REPO, 'symbolic-ref', '--quiet', 'HEAD', check=False).stdout.strip(),
+            headless_git(REPO, 'rev-parse', 'refs/heads/main').stdout.strip())
+
+
+@contextmanager
+def signals_held():
+    # live 저장소에 쓰는 git 도중 신호 처리기의 SystemExit가 나면 subprocess가 git을 SIGKILL해 `.git/index.lock`이 남는다.
+    # git이 끝날 때까지 신호를 미룬다. 막아 둔 신호는 자식 git도 물려받는다.
+    held = {signal.SIGTERM, signal.SIGHUP}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def keep_branch(run, outcome, commit, reason):
     outcome.branch = f'rules-refresh/{run.started:%Y%m%d-%H%M%S}'
-    headless_git(REPO, 'branch', outcome.branch, commit)
+    with signals_held():
+        headless_git(REPO, 'branch', outcome.branch, commit)
     outcome.result, outcome.candidate, outcome.branch_reason = 'branch', commit, reason
     return outcome
 
