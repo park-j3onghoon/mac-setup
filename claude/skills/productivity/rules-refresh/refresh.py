@@ -135,8 +135,8 @@ CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
                 '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
                 '-c', 'default_permissions="rules-refresh"', '-c', 'permissions.rules-refresh.network.enabled=false',
                 '--web-search', 'disabled', '--effort', 'high')
-# :minimal은 macOS 기본 경로다. 임시 폴더는 적지 않으면 쓸 수 있어 읽기로 적는다.
-CODEX_READABLE = (':minimal', ':tmpdir', ':slash_tmp')
+# 임시 폴더는 적지 않으면 쓸 수 있고 다른 세션의 작업 파일이 있어 막는다.
+CODEX_HIDDEN = (':tmpdir', ':slash_tmp')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -1159,8 +1159,11 @@ def codex_filesystem(*inputs):
     """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 지시문이 넘긴 입력과 규칙 파일 밖의 홈 폴더는 읽지 못한다."""
     # Codex는 명령을 로그인 셸로 돌리고, Homebrew zsh는 Homebrew 폴더의 라이브러리를 읽는다.
     paths = sorted({str(path.resolve()) for path in (HOMEBREW, *inputs, *instruction_paths())})
+    # :minimal은 macOS 기본 경로다. Homebrew의 var에는 로컬 DB와 로그가 있다.
+    access = [(':minimal', 'read'), *((path, 'none') for path in CODEX_HIDDEN), *((path, 'read') for path in paths),
+              (str(HOMEBREW.resolve() / 'var'), 'none')]
     return 'permissions.rules-refresh.filesystem={' + ','.join(
-        f'{json.dumps(path)}="read"' for path in (*CODEX_READABLE, *paths)) + '}'
+        f'{json.dumps(path)}="{mode}"' for path, mode in access) + '}'
 
 
 def instruction_paths():

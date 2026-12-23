@@ -957,15 +957,19 @@ class WeeklyRunTest(unittest.TestCase):
         codex = self.command('codex-call.json')
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
-        readable = [':minimal', ':tmpdir', ':slash_tmp', *sorted(str(path.resolve()) for path in (
-            self.root / 'opt/homebrew', run_dir / 'tree', run_dir / 'review.diff', report, rules,
-            *(run_dir / 'criteria' / criterion.name for criterion in refresh.CRITERIA), self.repo / 'claude/lib/rule.md'))]
+        homebrew = (self.root / 'opt/homebrew').resolve()
+        readable = sorted(str(path.resolve()) for path in (
+            homebrew, run_dir / 'tree', run_dir / 'review.diff', report, rules,
+            *(run_dir / 'criteria' / criterion.name for criterion in refresh.CRITERIA), self.repo / 'claude/lib/rule.md'))
+        access = [(':minimal', 'read'), (':tmpdir', 'none'), (':slash_tmp', 'none'), *((path, 'read') for path in readable),
+                  (str(homebrew / 'var'), 'none')]
         self.assertEqual(codex['args'], [
             'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
             '-c', 'default_permissions="rules-refresh"', '-c', 'permissions.rules-refresh.network.enabled=false',
             '--web-search', 'disabled', '--effort', 'high',
-            '-c', 'permissions.rules-refresh.filesystem={' + ','.join(f'{json.dumps(path)}="read"' for path in readable) + '}',
+            '-c', 'permissions.rules-refresh.filesystem={' + ','.join(
+                f'{json.dumps(path)}="{mode}"' for path, mode in access) + '}',
             '--cd', str(run_dir / 'tree'), '--color', 'never',
             '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
