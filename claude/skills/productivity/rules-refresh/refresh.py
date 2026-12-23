@@ -1428,13 +1428,16 @@ def loaded_total(output):
 
 
 def write_inputs(run_dir, started, state):
-    success = state.get('last_success', {})
+    success, last_run = state.get('last_success', {}), state.get('last_run', {})
+    previous = report_path(last_run['report']) if 'report' in last_run else '없음'
     since = weekly_since(state)
     tool = Path(__file__).resolve()
     commands = {'inputs.txt': (tool, 'inputs', since), 'usage.txt': (tool, 'usage')}
     headers = {'inputs.txt': f"# state.json last_success.at {success.get('at', '없음')}\n"
                              f"# state.json last_success.criteria_sha256 {success.get('criteria_sha256', '없음')}\n"
-                             f"# PR 대조 차례: {find_due_pr_eval_month(state, started) or '없음'}\n"}
+                             f"# PR 대조 차례: {find_due_pr_eval_month(state, started) or '없음'}\n"
+                             f"# state.json last_run.report {previous}\n"
+                             f"# state.json last_run.result {last_run.get('result', '없음')}\n"}
     for name, args in commands.items():
         (run_dir / name).write_bytes(headers.get(name, '').encode() + capture_command(sys.executable, *args))
     memories = changed_paths(sorted(HOME.glob(MEMORY_GLOB)), parse_time(since).timestamp())
@@ -1447,6 +1450,10 @@ def write_inputs(run_dir, started, state):
     for source, target in copies:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+
+
+def report_path(recorded):
+    return Path(re.sub(r'^~(?=/)', lambda _: str(HOME), recorded)).resolve()
 
 
 def find_due_pr_eval_month(state, today):

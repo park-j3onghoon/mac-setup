@@ -588,6 +588,7 @@ esac
         notes = Path('plans/ai-rules-refresh/notes')
         self.write(notes / 'state.json', json.dumps({
             'last_success': {'at': '2026-12-01T08:00:00+09:00', 'criteria_sha256': 'c0ffee'},
+            'last_run': {'report': '~/plans/ai-rules-refresh/notes/reports/2026-12-21-주기.md', 'result': 'rejected'},
             'pr_eval': {'month': '2000-01'}}))
         self.write(notes / 'mapping.md', '| 기준 | 위치 |\n')
         repo = Path('git/mac-setup')
@@ -612,9 +613,11 @@ esac
             refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24), refresh.read_state())
 
         inputs = (run_dir / 'inputs.txt').read_text()
-        self.assertEqual(inputs.split('\n')[:4], [
+        self.assertEqual(inputs.split('\n')[:6], [
             '# state.json last_success.at 2026-12-01T08:00:00+09:00', '# state.json last_success.criteria_sha256 c0ffee',
-            '# PR 대조 차례: 2026-11', '# 종료 코드 1'])
+            '# PR 대조 차례: 2026-11',
+            f"# state.json last_run.report {self.root / 'plans/ai-rules-refresh/notes/reports/2026-12-21-주기.md'}",
+            '# state.json last_run.result rejected', '# 종료 코드 1'])
         self.assertIn('unexpected line 1 in Codex history', inputs)
         self.assertFalse(refresh.inputs_succeeded(run_dir))
         self.assertTrue((run_dir / 'usage.txt').read_text().startswith('# 종료 코드 '))

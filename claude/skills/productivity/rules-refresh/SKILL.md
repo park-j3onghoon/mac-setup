@@ -24,7 +24,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 1. 실행 시작 시각을 시간대와 함께 기록하고 `~/plans/ai-rules-refresh/notes/state.json`이 있으면 Read한다. 헤드리스 주기는 이 절의 state.json 값과 명령 출력 대신 프롬프트의 실행 폴더에 `refresh.py run`이 남긴 파일을 읽는다. 각 출력 파일의 `# 종료 코드` 줄이 그 명령의 종료 코드다.
 2. `전체 {스킬 이름 | 경로}`는 범위 점검이다. 리포트와 검증 diff의 파일명에는 `{YYYY-MM-DD-HHMMSS}-범위`를 쓴다. 다른 실행은 `{YYYY-MM-DD}-{전체 | 주기}`를 쓴다.
-3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다. 종료 코드가 1이면 오류 문구와 `refresh.py`를 기록 형식에 맞게 고칠 일을 리포트 제안 절에 적고, 주기는 리포트만 남기는 실행으로 한다. 헤드리스 주기는 실행 폴더의 `inputs.txt`를 읽는다. 첫머리에 `last_success.at`, `last_success.criteria_sha256`과 PR 대조 차례가 있다.
+3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다. 종료 코드가 1이면 오류 문구와 `refresh.py`를 기록 형식에 맞게 고칠 일을 리포트 제안 절에 적고, 주기는 리포트만 남기는 실행으로 한다. 헤드리스 주기는 실행 폴더의 `inputs.txt`를 읽는다. 첫머리에 `last_success.at`, `last_success.criteria_sha256`, PR 대조 차례, 앞 리포트 `last_run.report`와 `last_run.result`가 있다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다. 헤드리스 주기에서는 `refresh.py run`이 이때 리포트만 고칠 수 있게 띄운다.
 5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력과 `python3 ~/git/mac-setup/scripts/check-loaded-size.py` 출력의 합계를 전 수치로 남긴다. 헤드리스 주기는 실행 폴더의 `metrics.txt`와 `loaded-size.txt`를 읽는다.
 6. 범위 없는 전체와 주기는 `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류 문구를 리포트 `## 안 쓴 것` 절에 적고, `refresh.py`를 기록 형식에 맞게 고칠 일을 제안 절에 적는다. 오류에 나온 기록 파일은 대화형 세션에서만 열어 바뀐 형식을 확인하고, 리포트에는 키 이름과 개수만 적는다. 헤드리스 주기는 실행 폴더의 `usage.txt`를 읽는다.
@@ -119,12 +119,14 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    - {발견} → {반영 | 두 판단}
    ```
 
+   주기는 앞 리포트(`state.json`의 `last_run.report`)의 `## 질문`과 `## 제안` 항목 가운데 `## 질문의 답과 처리`, `## 제안의 답과 처리` 절에 처리 결과가 없는 항목을 이번 리포트의 같은 절로 옮기고 항목 끝에 `· {앞 리포트 파일 이름}에서 옮김`을 붙인다. `last_run.result`가 `rejected`나 `branch`이고 앞 리포트에 처리 결과 절이 없으면 그 리포트의 `## 바꾼 것` 항목도 제안으로 옮긴다. `## 바깥 검사` 절은 처리 결과로 보지 않는다. 옮긴 항목과 새로 낸 항목이 겹치면 하나만 두고, 첫 줄의 질문과 제안 수에는 옮긴 항목도 센다.
+
 2. 범위 점검은 리포트를 쓰면 끝난다. 공용 `state.json`은 그대로 둔다. 범위 없는 전체와 주기는 `last_run`(`at`, `mode`, `criteria_sha256`, `report`)을 기록한다. 반영하는 실행이 검증과 커밋 절을 마치면 `last_success`에 입력을 수집하기 전의 실행 시작 시각(`at`), 확인한 `commit`, 1절의 `criteria_sha256`을 기록한다. 헤드리스 주기는 `state.json`을 쓰지 않는다. `refresh.py run`이 바깥 검사 결과로 `last_run`(`result` 포함)과 `last_success`를 쓴다.
 
 → 완료: 범위 점검은 별도 리포트가 있고, 범위 없는 전체와 주기는 `last_run.report`가 이번 리포트를 가리킨다.
 
 ## PR 대조
 
-헤드리스 주기는 PR 대조를 하지 않는다. `inputs.txt` 첫머리의 PR 대조 차례가 지난달이면 리포트 `## 제안` 절에 "PR 대조 {지난달} 차례: 대화형에서 `rules-refresh PR`" 한 항목을 낸다. 앞 리포트에서 넘긴 같은 항목이 있으면 새로 내지 않는다.
+헤드리스 주기는 PR 대조를 하지 않는다. `inputs.txt` 첫머리의 PR 대조 차례가 지난달이면 리포트 `## 제안` 절에 "PR 대조 {지난달} 차례: 대화형에서 `rules-refresh PR`" 한 항목을 낸다.
 
 인자가 PR이거나, 대화형 주기인데 state.json의 `pr_eval.month`가 지난달보다 앞서거나 없으면 `~/.claude/skills/rules-refresh/pr-eval.md`를 Read하고 수행한다. 리뷰 기준 추가를 제안하기 전에는 `~/.claude/lib/work-style.md`의 코드 작업 절을 Read하고 API나 자동 검사로 막을 수 있는지 본다. PR 대조는 규칙 파일을 고치지 않으므로 리포트만 남기는 실행에서도 한다. 주기 실행이면 그 리포트 경로를 7절 리포트의 질문 절 끝에 적는다.
