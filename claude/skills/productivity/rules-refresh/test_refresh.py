@@ -578,8 +578,79 @@ esac
             with mock.patch.object(refresh, 'HEADLESS_TIMEOUT_HOURS', 0.0003):
                 self.assertIsNone(refresh.run_headless('slow', 'Read', ['Agent'], ['WebFetch'], self.root, transcript))
 
+    def home_for_inputs(self, loaded_size_script):
+        for criterion in refresh.CRITERIA:
+            self.write(criterion.relative_to(refresh.HOME), f'{criterion.stem} 기준\n')
+        notes = Path('plans/ai-rules-refresh/notes')
+        self.write(notes / 'state.json', json.dumps({
+            'last_success': {'at': '2026-12-01T08:00:00+09:00', 'criteria_sha256': 'c0ffee'},
+            'pr_eval': {'month': '2000-01'}}))
+        self.write(notes / 'mapping.md', '| 기준 | 위치 |\n')
+        repo = Path('git/mac-setup')
+        self.write(repo / 'scripts/check-loaded-size.py', loaded_size_script)
+        for name in ('lib/x/rule.md', 'lib/x/.env', 'lib/y_token.md', 'skills/s/SKILL.md', 'instructions/i.md'):
+            self.write(repo / 'private/claude' / name, f'{name}\n')
+        self.write('.claude/projects/repo/memory/feedback_new.md', 'new\n')
+        old = self.write('.claude/projects/repo/memory/feedback_old.md', 'old\n')
+        moment = refresh.parse_time('2026-11-01T00:00:00+09:00').timestamp()
+        refresh.os.utime(old, (moment, moment))
+        return mock.patch.multiple(refresh, HOME=self.root, NOTES=self.root / notes, REPO=self.root / repo,
+                                   CRITERIA=tuple(self.root / c.relative_to(refresh.HOME) for c in refresh.CRITERIA))
+
+    def test_periodic_run_leaves_command_outputs_and_copies_in_the_run_folder_and_goes_on_when_inputs_fails(self):
+        self.write('.codex/history.jsonl', 'broken\n')
+        prompts = []
+
+        def headless(prompt, *args):
+            prompts.append(prompt)
+            return 0
+
+        with self.home_for_inputs('print("합계 42자")\n'), mock.patch.object(refresh, 'git', return_value='abc\n'), \
+                mock.patch.object(refresh, 'run_headless', side_effect=headless), \
+                mock.patch.object(refresh, 'notify') as notify:
+            refresh.run_periodic()
+
+        run_dir, = (self.root / 'plans/ai-rules-refresh/notes/runs').iterdir()
+        self.assertIn(str(run_dir), prompts[0])
+        inputs = (run_dir / 'inputs.txt').read_text()
+        self.assertRegex(inputs, r'^# state\.json last_success\.at 2026-12-01T08:00:00\+09:00\n'
+                                 r'# state\.json last_success\.criteria_sha256 c0ffee\n# PR 대조 차례: \d{4}-\d{2}\n'
+                                 r'# 종료 코드 1\n')
+        self.assertIn('unexpected line 1 in Codex history', inputs)
+        self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n{'))
+        self.assertTrue((run_dir / 'usage.txt').read_text().startswith('# 종료 코드 1\n'))
+        self.assertEqual((run_dir / 'loaded-size.txt').read_text(), '# 종료 코드 0\n합계 42자\n')
+        copied = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob('*') if p.is_file() and p.suffix == '.md')
+        criteria = sorted(f'criteria/{c.name}' for c in refresh.CRITERIA)
+        self.assertEqual(copied, sorted(criteria + ['mapping.md', 'memory/repo/feedback_new.md', 'private/claude/instructions/i.md',
+                                                    'private/claude/lib/x/rule.md', 'private/claude/skills/s/SKILL.md']))
+        self.assertFalse((run_dir / 'private/claude/lib/x/.env').exists())
+        self.assertEqual((run_dir / 'private/claude/lib/x/rule.md').read_text(), 'lib/x/rule.md\n')
+        self.assertEqual((run_dir / 'exit-code').read_text(), '3\n')
+        self.assertTrue(notify.called)
+
+    def test_inputs_record_a_command_stopped_at_the_time_limit_and_write_the_other_outputs(self):
+        run_dir = self.root / 'run'
+        run_dir.mkdir()
+        with self.home_for_inputs('import time\ntime.sleep(30)\n'), mock.patch.object(refresh, 'INPUT_TIMEOUT_SECONDS', 2):
+            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24))
+
+        self.assertEqual((run_dir / 'loaded-size.txt').read_text(), '# 종료 코드 없음(2초 안에 끝나지 않아 멈춤)\n')
+        self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n'))
+        self.assertIn('# PR 대조 차례: 2026-11\n', (run_dir / 'inputs.txt').read_text())
+
+    def test_pr_eval_is_due_when_last_month_has_no_record(self):
+        cases = (({}, refresh.datetime.date(2026, 12, 24), '2026-11'),
+                 ({'pr_eval': {'month': '2026-10'}}, refresh.datetime.date(2026, 12, 1), '2026-11'),
+                 ({'pr_eval': {'month': '2026-11'}}, refresh.datetime.date(2026, 12, 31), None),
+                 ({'pr_eval': {'month': '2026-11'}}, refresh.datetime.date(2027, 1, 5), '2026-12'))
+        for state, today, due in cases:
+            with self.subTest(state=state, today=today):
+                self.assertEqual(refresh.find_due_pr_eval_month(state, today), due)
+
     def test_periodic_run_edits_only_tracked_rules_and_still_reads_the_rest(self):
         with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
+                mock.patch.object(refresh, 'write_inputs'), \
                 mock.patch.object(refresh, 'run_headless', return_value=0) as headless, mock.patch.object(refresh, 'notify'):
             refresh.run_periodic()
 
@@ -600,7 +671,7 @@ esac
             return 0
 
         with mock.patch.multiple(refresh, NOTES=self.root, REPO=self.root / 'repo', CRITERIA=()), \
-                mock.patch.object(refresh, 'git', return_value='abc\n'), \
+                mock.patch.object(refresh, 'git', return_value='abc\n'), mock.patch.object(refresh, 'write_inputs'), \
                 mock.patch.object(refresh, 'run_headless', side_effect=raise_cap) as headless, \
                 mock.patch.object(refresh, 'notify') as notify:
             refresh.run_periodic()
@@ -611,7 +682,7 @@ esac
     def test_periodic_run_that_crashes_still_notifies_and_leaves_an_exit_code(self):
         denied = PermissionError(1, 'Operation not permitted', '개발 방법론.md')
         with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
-                mock.patch.object(refresh, 'protected_digest', side_effect=denied), \
+                mock.patch.object(refresh, 'protected_digest', side_effect=denied), mock.patch.object(refresh, 'write_inputs'), \
                 mock.patch.object(refresh, 'notify') as notify, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(refresh.run_periodic(), 1)
         title, message = notify.call_args.args

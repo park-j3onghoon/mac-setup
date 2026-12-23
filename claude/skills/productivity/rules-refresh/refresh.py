@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import traceback
@@ -56,7 +57,7 @@ APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 �
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = ('~/.claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. '
                    '그다음 ~/.claude/skills/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다. '
-                   '이 실행은 사람 없이 도는 헤드리스 실행이다.')
+                   '이 실행은 사람 없이 도는 헤드리스 실행이다. 실행 폴더는 {run_dir}이다.')
 EDITABLE = ('~/git/mac-setup/claude/**', '~/git/mac-setup/scripts/**', '~/git/mac-setup/README.md',
             '~/plans/ai-rules-refresh/notes/**')
 READABLE = EDITABLE + ('~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup/private/claude/skills/**',
@@ -83,6 +84,7 @@ CODEX_HOMES = '.codex*'
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
 USAGE_WEEKS = 3
+INPUT_TIMEOUT_SECONDS = 600
 IMPORT_LINE = re.compile(r'^@~/\.claude/(\S+)$', re.M)
 SLASH_COMMAND = re.compile(r'<command-name>/([^<\s]+)</command-name>')
 CODEX_RECORDS = ('sessions', 'archived_sessions')
@@ -238,8 +240,6 @@ def weekly_since():
 def periodic_inputs(since):
     moment = parse_time(since).astimezone()
     epoch = moment.timestamp()
-    private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
-               if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
     histories = sorted(path for codex in HOME.glob(CODEX_HOMES) if (path := codex / 'history.jsonl').is_file())
     messages = sorted((m for path in histories for m in history_messages(path)), key=lambda m: m['ts'])
     newest = minute(messages[-1]['ts']) if messages else '없음'
@@ -249,11 +249,16 @@ def periodic_inputs(since):
         '# 다른 세션이 고친 규칙(git log)',
         git(REPO, 'log', f'--since={moment.isoformat()}', '--date=iso', '--format=%h %ad %s', '--name-only', '--',
             'claude', 'codex/AGENTS.md', 'scripts').rstrip(),
-        '# git 밖 private 변경', *changed_since(private, epoch),
+        '# git 밖 private 변경', *changed_since(private_rule_files(), epoch),
         '# 바뀐 피드백 메모리', *changed_since(sorted(HOME.glob(MEMORY_GLOB)), epoch),
         f'# Codex 사용자 메시지(기록 {len(histories)}개, 가장 최근 {newest})',
         *(f"{minute(m['ts'])} {' '.join(m['text'].split())[:1000]}" for m in messages if m['ts'] > epoch),
     ])
+
+
+def private_rule_files():
+    return [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
+            if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
 
 
 def history_messages(path):
@@ -270,7 +275,11 @@ def history_messages(path):
 
 
 def changed_since(paths, epoch):
-    return [f'{minute(p.stat().st_mtime)} {p}' for p in paths if p.stat().st_mtime > epoch]
+    return [f'{minute(p.stat().st_mtime)} {p}' for p in changed_paths(paths, epoch)]
+
+
+def changed_paths(paths, epoch):
+    return [p for p in paths if p.stat().st_mtime > epoch]
 
 
 def minute(epoch):
@@ -890,7 +899,8 @@ def run_periodic():
 
 def periodic_result(started, run_dir):
     head, protected = git(REPO, 'rev-parse', 'HEAD').strip(), protected_digest()
-    code = run_headless(PERIODIC_PROMPT, 'Read,Grep,Glob,Edit,Write,Bash,Agent',
+    write_inputs(run_dir, started)
+    code = run_headless(PERIODIC_PROMPT.format(run_dir=run_dir), 'Read,Grep,Glob,Edit,Write,Bash,Agent',
                         ['Agent', *(f'Read({p})' for p in READABLE), *(f'Edit({p})' for p in EDITABLE), *PERIODIC_COMMANDS],
                         PERIODIC_DENIED, REPO, run_dir / 'transcript.jsonl')
     problems = run_problems(head, protected, started.timestamp())
@@ -901,6 +911,44 @@ def periodic_result(started, run_dir):
         problems.append('리포트 없음')
     message = ' · '.join(problems) or report.read_text(encoding='utf-8').split('\n', 1)[0].lstrip('# ')
     return code or (3 if problems else 0), message
+
+
+def write_inputs(run_dir, started):
+    state = read_state()
+    success = state.get('last_success', {})
+    since = weekly_since()
+    tool = Path(__file__).resolve()
+    commands = {'inputs.txt': (tool, 'inputs', since), 'metrics.txt': (tool, 'metrics'), 'usage.txt': (tool, 'usage'),
+                'loaded-size.txt': (REPO / 'scripts/check-loaded-size.py',)}
+    headers = {'inputs.txt': f"# state.json last_success.at {success.get('at', '없음')}\n"
+                             f"# state.json last_success.criteria_sha256 {success.get('criteria_sha256', '없음')}\n"
+                             f"# PR 대조 차례: {find_due_pr_eval_month(state, started) or '없음'}\n"}
+    for name, args in commands.items():
+        (run_dir / name).write_bytes(headers.get(name, '').encode() + capture_command(sys.executable, *args))
+    memories = changed_paths(sorted(HOME.glob(MEMORY_GLOB)), parse_time(since).timestamp())
+    copies = [(path, run_dir / 'criteria' / path.name) for path in CRITERIA]
+    copies += [(path, run_dir / 'memory' / path.parent.parent.name / path.name) for path in memories if not is_secret(path)]
+    copies += [(path, run_dir / path.relative_to(REPO)) for path in private_rule_files() if path.suffix == '.md']
+    copies.append((NOTES / 'mapping.md', run_dir / 'mapping.md'))
+    for source, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+
+def find_due_pr_eval_month(state, today):
+    last_month = f'{today.replace(day=1) - datetime.timedelta(days=1):%Y-%m}'
+    return last_month if state.get('pr_eval', {}).get('month', '') < last_month else None
+
+
+def capture_command(*command):
+    try:
+        result = subprocess.run([str(part) for part in command], env=headless_env(), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=INPUT_TIMEOUT_SECONDS)
+        status, output, errors = str(result.returncode), result.stdout, result.stderr
+    except subprocess.TimeoutExpired as expired:
+        status = f'없음({INPUT_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤)'
+        output, errors = expired.stdout or b'', expired.stderr or b''
+    return f'# 종료 코드 {status}\n'.encode() + output + ('# 오류 출력\n'.encode() + errors if errors else b'')
 
 
 def run_headless(prompt, tools, allowed, denied, cwd, transcript):
