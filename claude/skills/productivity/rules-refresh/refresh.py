@@ -1567,10 +1567,12 @@ def write_inputs(run_dir, started, state):
                              f"# state.json last_run.result {last_run.get('result', '없음')}\n"}
     for name, args in commands.items():
         (run_dir / name).write_bytes(headers.get(name, '').encode() + capture_command(sys.executable, *args))
-    memories = changed_paths(sorted(HOME.glob(MEMORY_GLOB)), parse_time(since).timestamp())
+    # 링크는 복사하지 않는다. `changed_paths`의 `stat`이 끊긴 링크에서 멈추므로 먼저 거른다.
+    memories = changed_paths([path for path in sorted(HOME.glob(MEMORY_GLOB)) if not path.is_symlink()],
+                             parse_time(since).timestamp())
     copies = [(path, run_dir / 'criteria' / path.name) for path in CRITERIA]
     copies += [(path, run_dir / 'memory' / path.parent.parent.name / path.name) for path in memories
-               if not is_secret(path) and not path.is_symlink()]
+               if not is_secret(path)]
     copies += [(path, run_dir / path.relative_to(REPO)) for path in private_rule_files()
                if path.suffix == '.md' and not path.is_symlink()]
     copies.append((NOTES / 'mapping.md', run_dir / 'mapping.md'))

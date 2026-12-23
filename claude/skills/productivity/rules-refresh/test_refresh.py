@@ -599,6 +599,7 @@ esac
         (self.root / repo / 'private/claude/lib/link.md').symlink_to(self.root / 'outside/secret.md')
         self.write('.claude/projects/repo/memory/feedback_new.md', 'new\n')
         (self.root / '.claude/projects/repo/memory/feedback_link.md').symlink_to(self.root / 'outside/secret.md')
+        (self.root / '.claude/projects/repo/memory/feedback_gone.md').symlink_to(self.root / 'outside/gone.md')
         old = self.write('.claude/projects/repo/memory/feedback_old.md', 'old\n')
         moment = refresh.parse_time('2026-11-01T00:00:00+09:00').timestamp()
         refresh.os.utime(old, (moment, moment))
