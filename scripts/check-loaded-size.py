@@ -28,7 +28,7 @@ def main():
     if total <= CAP:
         return 0
     print(f"항상 읽히는 파일이 {total}자로 상한 {CAP}자를 {total - CAP}자 넘는다. 새 규칙은 그 일을 맡는 스킬이나 "
-          f"claude/lib 파일에 두고 claude/CLAUDE.md가 가져오는 파일에는 모든 답에 쓰이는 규칙만 둔다. "
+          f"claude/lib 파일(회사 내용은 private/claude/lib)에 두고 claude/CLAUDE.md가 가져오는 파일에는 모든 답에 쓰이는 규칙만 둔다. "
           f"상한은 사용자가 정한 값이므로 올리려면 사용자에게 묻는다.")
     return 1
 

@@ -42,6 +42,7 @@ class CheckLoadedSizeTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"{CAP + 1}자로 상한 {CAP}자를 1자 넘는다", result.stdout)
+        self.assertIn("회사 내용은 private/claude/lib", result.stdout)
 
     def test_counts_an_import_missing_from_the_checkout_as_zero(self):
         result = self.check()
