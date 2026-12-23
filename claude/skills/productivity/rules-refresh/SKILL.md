@@ -17,7 +17,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
   - 스킬 `~/git/mac-setup/claude/skills/`, `~/git/mac-setup/private/claude/skills/`(각 스킬의 agents/openai.yaml 포함)
   - 검사 스크립트 `~/git/mac-setup/scripts/`
 - 고치지 않고 제안만 하는 것: 이 스킬 디렉터리, 기준 두 파일, settings.json, 훅(`claude/hooks/`, `private/claude/hooks/`, `codex/hooks/`, `codex/hooks.json`, `codex/config.toml`), 승인·권한·보안 규칙(승인을 받게 하거나 면제하는 문장, 권한·접근을 정하는 문장, `private/claude/lib/security/`, `claude/lib/review/security-gate.md`, `claude/lib/owasp.md`, cso 스킬).
-- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일, 항상 읽히는 파일의 크기 상한(`scripts/check-loaded-size.py`)도 고치지 않고 제안만 한다. 출처가 1절 `inputs` 출력의 Codex 사용자 메시지뿐인 지적도 3절에서 바로 대신 제안으로 분류한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 4절 1의 전체 실행처럼 묻고 반영한다. 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. 5절 검증과 6절 커밋을 마치면 `state.json`의 `last_run`을 본다. `mode`가 `주기`이고 `report`가 이어서 한 리포트이며 `at`이 `last_success.at`보다 늦거나 `last_success`가 없으면 `last_success`에 그 `at`과 `criteria_sha256`, 확인한 `commit`을 기록한다. 아니면 `state.json`을 그대로 두고 그 사실을 리포트에 적는다.
+- 헤드리스 주기는 git 밖인 `~/git/mac-setup/private/`와 메모리 파일, 항상 읽히는 파일의 크기 상한(`scripts/check-loaded-size.py`)도 고치지 않고 제안만 한다. 리포트 제안 절에 고칠 파일과 바꿀 문장을 적는다. 사용자가 주간 점검을 이어서 하자고 하면 대화형 세션에서 최신 주기 리포트의 질문과 제안을 지금 규칙과 대조해 남은 것만 4절 1의 전체 실행처럼 묻고 반영한다. 4절 2~4와 5절, 6절을 수행한 뒤 결과를 그 리포트에 덧붙인다. 5절 검증과 6절 커밋을 마치면 `state.json`의 `last_run`을 본다. `mode`가 `주기`이고 `report`가 이어서 한 리포트이며 `at`이 `last_success.at`보다 늦거나 `last_success`가 없으면 `last_success`에 그 `at`과 `criteria_sha256`, 확인한 `commit`을 기록한다. 아니면 `state.json`을 그대로 두고 그 사실을 리포트에 적는다.
 - 업무 레포의 CLAUDE.md·AGENTS.md·스킬은 보지 않는다. 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 `.env`는 읽지 않는다.
 
 ## 1. 준비
@@ -51,7 +51,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 후보마다 아래에서 처음 맞는 분류 하나와 근거(file:line, 기준 문장)를 붙인다.
 
 1. 부딪힘: 기준의 어느 문장과 부딪힌다. 출처가 사용자 지적·리뷰봇 대조·다른 AI 제안이어도 하지 않는다.
-2. 제안: 고치지 않고 제안만 하는 것에 닿는다.
+2. 제안: 고치지 않고 제안만 하는 것에 닿는다. 또는 헤드리스 주기에서 Codex 사용자 메시지의 지적에 기대고, 그 지적이 바뀐 피드백 메모리와 다른 세션이 고친 규칙에는 없다.
 3. 건너뜀: 건너뛸 파일에 닿는다.
 4. 바로: 구조만 바뀐다(중복 합치기·포인터·죽은 문장·위치). 또는 사용자가 이미 한 지적을 규칙으로 옮긴다.
 5. 질문: 행동이 바뀐다(새 규칙·뜻 변경·규칙 삭제·서로 부딪히는 지시·새 기준 숫자).
@@ -75,12 +75,12 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    python3 ~/git/mac-setup/scripts/check.py
    ```
 
-2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로가 없고, 바뀐 줄에 승인·권한 문장이 없다.
+2. 이번 범위의 대조표 항목마다 규칙 위치가 있고, 부딪히는 규칙이 0개거나 모두 질문에 있다. 이번 변경에 제안만 하는 경로와 3절에서 제안으로 분류한 후보가 없고, 바뀐 줄에 승인·권한 문장이 없다.
 3. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`로 파일·절·규칙·줄·중복의 전후 수치를, `python3 ~/git/mac-setup/scripts/check-loaded-size.py`로 항상 읽히는 파일 합계의 전후 수치를 남긴다. 늘어난 항목은 필요한 이유와 합치거나 지울 후보를 검토한다. 필요한 규칙만 남고 검증을 통과하면 수치가 같아도 마친다.
 4. 다른 AI 적대 검증: `python3 ~/.claude/skills/rules-refresh/refresh.py diff ~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.diff {YYYY-MM-DD} {이번에 고친 mac-setup 경로}`로 diff 파일을 쓴다. 반영한 변경이 없으면 diff 명령을 생략하고 리포트 초안을 검증한다. `~/.claude/lib/cross-check.md`를 Read하고 지금 에이전트에 맞는 절대로 부르되, Claude에서는 `node "$CODEX_SCRIPT"` 자리에 `python3 ~/.claude/skills/rules-refresh/refresh.py codex`를 쓰고 `status --wait`는 `run_in_background` 없이 Bash timeout 600000으로 돌린다. 작업 지시에 기준 두 파일 경로와 아래 두 줄을 넣는다.
    - 리뷰 초점: 변경과 제안마다 기준의 어느 문장과 부딪히는지, 구조로 분류한 변경 가운데 행동이 바뀌는 것이 있는지, 빠진 기준 항목이 있는지.
    - 키·토큰·자격증명 파일(`~/.claude/.credentials.json`, `~/.codex/auth.json`, 이름에 token·api_key가 든 파일)과 레포의 `.env`는 읽지 않는다.
-5. 발견마다 반영하거나, 반영하지 않으면 두 판단을 리포트에 같이 적는다.
+5. 발견마다 반영하거나, 반영하지 않으면 두 판단을 리포트에 같이 적는다. 3절에서 제안으로 분류한 후보에 대한 발견은 반영 대신 두 판단을 적는다.
 
 → 완료: 검사 셋이 PASS이고, 대조표 대조를 통과했고, 다른 AI 발견마다 처리가 적혔다.
 
@@ -95,7 +95,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 1. 리포트를 `~/plans/ai-rules-refresh/notes/reports/{1절에서 정한 파일명}.md`에 한 페이지로 쓴다. 첫 줄은 알림 문구로 쓰인다.
 
    ```
-   # 규칙 갱신 {YYYY-MM-DD} {모드} · 부딪힘 {n} · 바꾼 것 {n} · 질문 {n}
+   # 규칙 갱신 {YYYY-MM-DD} {모드} · 부딪힘 {n} · 바꾼 것 {n} · 질문 {n} · 제안 {n}
    ## 기준과 부딪힌 것
    - {후보} · 출처 {사용자 지적 | 리뷰봇 대조 | 다른 AI 제안 | 규칙 파일} · 부딪힌 기준 문장 "{인용}" ({기준 파일} {절})
    ## 전후
@@ -104,7 +104,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
    {weeks}주 동안 세션 {sessions}개 중 점검 세션 {audit_sessions}개를 뺀 세션에서 0회
    - {unused 경로}
    ## 바꾼 것
-   - {file} {절}: {무엇} ({구조 | 지적 옮김})
+   - {file} {절}: {무엇} ({구조 | 지적 옮김 · 출처 {파일 | 커밋 | 시각}})
    ## 질문
    1. {질문} · 추천 {안} · 근거 {file:line | 기준 문장}
    ## 제안
