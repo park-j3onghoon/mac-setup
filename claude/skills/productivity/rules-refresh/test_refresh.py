@@ -125,6 +125,38 @@ class RefreshTest(unittest.TestCase):
         rewritten = refresh.build_case('acme/shop', pr, 'me', {}, set(), None, [], {})
         self.assertEqual((rewritten['first_external_commit'], rewritten['unresolved_merges']), ('f0rce', ['m3']))
 
+    def test_collect_keeps_the_other_prs_and_the_reason_when_one_pr_fails(self):
+        pr = {'number': 2, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
+              'headRefName': 'me/fix', 'headRefOid': 'a1', 'author': {'login': 'me'},
+              'commits': {'nodes': [node('a1', '2026-10-01T00:00:00Z', 'z0')]}, 'reviews': {'nodes': []},
+              'comments': {'nodes': []}, 'timelineItems': {'nodes': []},
+              'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}
+        found = [{'repository': {'nameWithOwner': 'acme/shop'}, 'number': number} for number in (1, 2)]
+        self.write('pr.json', json.dumps({'data': {'repository': {'pullRequest': pr}}}))
+        self.write('found.json', json.dumps(found))
+        self.write('bin/gh', f"""#!/bin/sh
+case "$*" in
+  "api user"*) echo me ;;
+  "search prs"*) cat {self.root}/found.json ;;
+  *number=1) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+  *) cat {self.root}/pr.json ;;
+esac
+""").chmod(0o755)
+        out = self.root / 'notes/pr/2026-10'
+
+        with mock.patch.multiple(refresh, HOME=self.root, NOTES=self.root / 'notes', REVIEW_BOTS=self.root / 'none',
+                                 AI_REVIEW_URLS=self.root / 'none'), \
+                mock.patch.dict(refresh.os.environ, {'PATH': f'{self.root}/bin:/usr/bin:/bin'}), \
+                mock.patch.object(refresh.sys, 'argv', ['refresh', 'pr-collect', '2026-10', str(out)]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors, \
+                self.assertRaises(SystemExit) as stopped:
+            refresh.main()
+
+        self.assertIn('acme/shop#1', stopped.exception.code)
+        self.assertIn('HTTP 502: Bad Gateway', errors.getvalue())
+        self.assertEqual([row['pr'] for row in json.loads((out / 'prs.json').read_text())], ['acme/shop#2'])
+        self.assertEqual(json.loads((out / 'failed.json').read_text()), {'acme/shop#1': 'HTTP 502: Bad Gateway'})
+
     def test_merge_keeps_only_hand_resolved_lines(self):
         combined = '\n'.join(['diff --cc a.py', 'index 1,2..3', '--- a/a.py', '+++ b/a.py', '@@@ -1,2 -1,2 +1,2 @@@',
                                '  same', '+ from base', ' +from branch', '++hand fix', '--hand removal',

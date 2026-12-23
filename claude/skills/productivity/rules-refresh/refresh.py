@@ -274,27 +274,37 @@ def collect_cases(month, out):
     markers = read_bot_markers(REVIEW_BOTS)
     ai_reviews = set(AI_REVIEW_URLS.read_text().split()) if AI_REVIEW_URLS.exists() else set()
     (out / 'cases').mkdir(parents=True, exist_ok=True)
-    index = []
+    index, failures = [], {}
     for name, pr_number in sorted(prs):
-        pr = fetch_pr(name, pr_number)
-        if not pr['mergedAt'] or not pr['mergedAt'].startswith(month):
-            continue
-        resolved = merge_resolutions(name, pr)
-        case = build_case(name, pr, me, markers, ai_reviews, html_reviews.get((name, pr_number)), logs.get(pr['headRefName'], []), resolved)
-        patch_oids = sorted({oid for oids in case['post_commits'].values() for oid in oids})
-        case['patches'] = {oid: truncated('(병합 충돌 해결)', resolved[oid]) if oid in resolved else commit_patch(name, oid)
-                           for oid in patch_oids}
-        path = out / 'cases' / f"{name.replace('/', '__')}__{pr_number}.json"
-        path.write_text(json.dumps(case, ensure_ascii=False, indent=1))
-        index.append({'pr': f'{name}#{pr_number}', 'case': str(path),
-                      'groups': sorted({review['group'] for review in case['reviews']}),
-                      'post_commits': len(patch_oids), 'first_external_commit': case['first_external_commit']})
+        try:
+            pr = fetch_pr(name, pr_number)
+            if not pr['mergedAt'] or not pr['mergedAt'].startswith(month):
+                continue
+            resolved = merge_resolutions(name, pr)
+            case = build_case(name, pr, me, markers, ai_reviews, html_reviews.get((name, pr_number)), logs.get(pr['headRefName'], []), resolved)
+            patch_oids = sorted({oid for oids in case['post_commits'].values() for oid in oids})
+            case['patches'] = {oid: truncated('(병합 충돌 해결)', resolved[oid]) if oid in resolved else commit_patch(name, oid)
+                               for oid in patch_oids}
+            path = out / 'cases' / f"{name.replace('/', '__')}__{pr_number}.json"
+            path.write_text(json.dumps(case, ensure_ascii=False, indent=1))
+            index.append({'pr': f'{name}#{pr_number}', 'case': str(path),
+                          'groups': sorted({review['group'] for review in case['reviews']}),
+                          'post_commits': len(patch_oids), 'first_external_commit': case['first_external_commit']})
+        except subprocess.CalledProcessError as error:
+            failures[f'{name}#{pr_number}'] = error.stderr.strip()
     (out / 'prs.json').write_text(json.dumps(index, ensure_ascii=False, indent=1))
+    (out / 'failed.json').write_text(json.dumps(failures, ensure_ascii=False, indent=1))
     print(f'{len(index)} PRs merged in {month} -> {out}/prs.json')
+    if failures:
+        sys.exit(f"{len(failures)} PRs failed -> {out}/failed.json: {', '.join(failures)}")
 
 
 def gh(args):
-    return subprocess.run(['gh', *args], check=True, capture_output=True, text=True).stdout
+    result = subprocess.run(['gh', *args], capture_output=True, text=True)
+    if result.returncode:
+        sys.stderr.write(result.stderr)
+    result.check_returncode()
+    return result.stdout
 
 
 def read_review_html(root, owners):
