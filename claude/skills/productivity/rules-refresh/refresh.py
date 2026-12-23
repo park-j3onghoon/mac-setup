@@ -130,6 +130,9 @@ CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-comp
 # 비밀 파일 읽기를 막는 훅(Codex 홈의 hooks.json)이 돌지 않으므로, 훅을 켜고 이번 호출의 신뢰 확인을 건너뛴다.
 CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
                 '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'model_reasoning_effort="high"')
+# `~/.local/bin/codex`는 계정을 고르는 launcher라 Codex 홈마다 로그인 파일을 읽는다. 사람 없이 도는 검증은 실제 codex를
+# 기본 Codex 홈의 로그인으로 부른다.
+CODEX_FOLDERS = ('/opt/homebrew/bin', '/usr/local/bin')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -1149,7 +1152,7 @@ def cross_check_failure(run):
 
 
 def find_codex():
-    return shutil.which('codex', path=headless_env()['PATH'])
+    return shutil.which('codex', path=os.pathsep.join(CODEX_FOLDERS))
 
 
 def find_codex_companion():

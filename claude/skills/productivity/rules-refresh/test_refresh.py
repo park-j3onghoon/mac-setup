@@ -749,7 +749,8 @@ elif not (root / 'codex-silent').exists():
     Path(args[args.index('--output-last-message') + 1]).write_text('- 다른 AI 발견 하나\\n')
 sys.exit(int((root / 'codex-exit').read_text()) if (root / 'codex-exit').exists() else 0)
 '''
-CODEX = '.local/bin/codex'
+CODEX = 'bin/codex'
+LAUNCHER = '.local/bin/codex'
 CHECK_PY = '''import os, subprocess, sys
 from pathlib import Path
 
@@ -899,7 +900,8 @@ class WeeklyRunTest(unittest.TestCase):
 
     def run_weekly(self, behavior, inputs=None):
         self.write('behavior.py', behavior)
-        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.repo, NOTES=self.notes, CLAUDE=self.root / 'claude'), \
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.repo, NOTES=self.notes, CLAUDE=self.root / 'claude',
+                                 CODEX_FOLDERS=(str(self.root / 'bin'),)), \
                 mock.patch.object(refresh, 'write_inputs', inputs or self.fake_inputs), \
                 mock.patch.object(refresh, 'notify') as notify, contextlib.redirect_stderr(io.StringIO()):
             code = refresh.run_periodic()
@@ -941,6 +943,7 @@ class WeeklyRunTest(unittest.TestCase):
 
     def test_a_first_run_that_passes_is_reviewed_by_codex_and_resumed_with_the_same_permissions(self):
         self.write('resume.py', "edit('claude/lib/rule.md', '- 마지막 문장.', '- 다른 AI 발견을 반영한 문장.')\n")
+        self.write(LAUNCHER, f'#!/bin/sh\ntouch {self.root}/launcher-called\nexit 1\n').chmod(0o755)
 
         code, notify = self.run_weekly(ONE_LINE)
 
@@ -956,6 +959,7 @@ class WeeklyRunTest(unittest.TestCase):
             '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
         self.assertIsNone(codex['codexHome'])
+        self.assertFalse((self.root / 'launcher-called').exists())
         self.assertIn('+- 고친 일반 문장이다.', (run_dir / 'review.diff').read_text())
         for expected in (run_dir / 'review.diff', run_dir / 'criteria' / refresh.CRITERIA[1].name, report,
                          '`~/.codex*/auth.json`', '`.env`', '`~/.ssh/`', '`~/.aws/`', '`op`'):
@@ -981,15 +985,15 @@ class WeeklyRunTest(unittest.TestCase):
             'time limit': ('1초 안에 끝나지 않아 멈춤', 'codex-hang', '', mock.patch.object(refresh, 'CODEX_TIMEOUT_SECONDS', 1)),
             'no answer file': (no_answer, 'codex-silent', '', no_change),
             'blank answer file': (no_answer, 'codex-blank', '', no_change),
-            # Homebrew가 headless PATH의 /opt/homebrew/bin에 실제 codex를 둘 수 있어 가짜를 지우지 않고 찾기를 막는다.
-            'no codex command':
-                ('codex 명령을 찾지 못함', None, None, mock.patch.object(refresh, 'find_codex', return_value=None)),
+            'no codex command': ('codex 명령을 찾지 못함', None, None, no_change),
         }
         for name, (failure, marker, content, patch) in cases.items():
             with self.subTest(name), patch:
                 self.setUp()
                 if marker:
                     self.write(marker, content)
+                else:
+                    (self.root / CODEX).unlink()
 
                 code, notify = self.run_weekly(ONE_LINE)
 
