@@ -82,6 +82,15 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(section, [f'(기록 2개, 가장 최근 {codex_minute(120)})', f'{codex_minute(60)} bob new',
                                    f'{codex_minute(120)} alice later'])
 
+    def test_inputs_skip_a_codex_home_whose_history_is_a_broken_link(self):
+        self.codex_history('.codex', (60, 'alice'))
+        (self.root / '.codex-old').mkdir()
+        (self.root / '.codex-old/history.jsonl').symlink_to(self.root / 'gone.jsonl')
+
+        section = self.codex_section()
+
+        self.assertEqual(section, [f'(기록 1개, 가장 최근 {codex_minute(60)})', f'{codex_minute(60)} alice'])
+
     def test_inputs_header_shows_when_a_codex_history_stopped_before_the_window(self):
         self.codex_history('.codex', (-7200, 'alice'), (-60, 'bob'))
 

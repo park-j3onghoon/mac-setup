@@ -239,7 +239,7 @@ def periodic_inputs(since):
     epoch = moment.timestamp()
     private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
                if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
-    histories = sorted(HOME.glob(f'{CODEX_HOMES}/history.jsonl'))
+    histories = sorted(path for codex in HOME.glob(CODEX_HOMES) if (path := codex / 'history.jsonl').is_file())
     messages = sorted((m for path in histories for m in history_messages(path)), key=lambda m: m['ts'])
     newest = minute(messages[-1]['ts']) if messages else '없음'
     return '\n'.join([
@@ -278,7 +278,7 @@ def usage_report(repo, home, now, weeks, keep):
     cutoff = since.timestamp()
     items, skills = usage_items(repo)
     projects = home / '.claude/projects'
-    codex_roots = sorted(path for name in CODEX_RECORDS for path in home.glob(f'{CODEX_HOMES}/{name}'))
+    codex_roots = sorted(path for codex in home.glob(CODEX_HOMES) for name in CODEX_RECORDS if (path := codex / name).is_dir())
     sources = (('Claude Code', [projects], read_claude_record, lambda path: claude_session(path.relative_to(projects))),
                ('Codex', codex_roots, read_codex_record, lambda path: path))
     sessions = defaultdict(set)
