@@ -532,7 +532,7 @@ esac
         out = self.root / 'replay'
         usage = {'inputTokens': 2, 'outputTokens': 3, 'cacheReadInputTokens': 5, 'cacheCreationInputTokens': 7}
 
-        def review(prompt, tools, allowed, denied, cwd, transcript):
+        def review(command, cwd, transcript):
             (cwd / 'result.md').write_text('Approve')
             transcript.write_text(json.dumps({'type': 'result', 'usage': {'input_tokens': 2}, 'modelUsage': {
                 'main': {**usage, 'thinkingTokens': 1}, 'helper': usage}}))
@@ -573,10 +573,12 @@ esac
         fake.chmod(0o755)
         transcript = self.root / 'transcript.jsonl'
         with mock.patch.object(refresh, 'CLAUDE', fake):
-            self.assertEqual(refresh.run_headless('fast', 'Read', ['Agent'], ['WebFetch'], self.root, transcript), 7)
+            fast = refresh.claude_command('fast', 'Read', ['Agent'], ['WebFetch'])
+            self.assertEqual(refresh.run_headless(fast, self.root, transcript), 7)
             self.assertEqual(transcript.read_text(), 'wait=0\n')
             with mock.patch.object(refresh, 'HEADLESS_TIMEOUT_HOURS', 0.0003):
-                self.assertIsNone(refresh.run_headless('slow', 'Read', ['Agent'], ['WebFetch'], self.root, transcript))
+                slow = refresh.claude_command('slow', 'Read', ['Agent'], ['WebFetch'])
+                self.assertIsNone(refresh.run_headless(slow, self.root, transcript))
 
     def home_for_inputs(self, loaded_size_script):
         for criterion in refresh.CRITERIA:
@@ -601,8 +603,8 @@ esac
         self.write('.codex/history.jsonl', 'broken\n')
         prompts = []
 
-        def headless(prompt, *args):
-            prompts.append(prompt)
+        def headless(command, *args):
+            prompts.append(' '.join(command))
             return 0
 
         with self.home_for_inputs('print("합계 42자")\n'), mock.patch.object(refresh, 'git', return_value='abc\n'), \
@@ -633,7 +635,7 @@ esac
         run_dir = self.root / 'run'
         run_dir.mkdir()
         with self.home_for_inputs('import time\ntime.sleep(30)\n'), mock.patch.object(refresh, 'INPUT_TIMEOUT_SECONDS', 2):
-            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24))
+            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24), refresh.read_state())
 
         self.assertEqual((run_dir / 'loaded-size.txt').read_text(), '# 종료 코드 없음(2초 안에 끝나지 않아 멈춤)\n')
         self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n'))
@@ -654,7 +656,8 @@ esac
                 mock.patch.object(refresh, 'run_headless', return_value=0) as headless, mock.patch.object(refresh, 'notify'):
             refresh.run_periodic()
 
-        allowed = headless.call_args.args[2]
+        command = headless.call_args.args[0]
+        allowed = command[command.index('--allowedTools') + 1:command.index('--disallowedTools')]
         outside_git = ('mac-setup/private/', '/.claude/')
         self.assertIn('Edit(~/git/mac-setup/claude/**)', allowed)
         self.assertEqual([rule for rule in allowed if rule.startswith(('Edit', 'Bash(/bin/cp'))
@@ -676,7 +679,7 @@ esac
                 mock.patch.object(refresh, 'notify') as notify:
             refresh.run_periodic()
 
-        self.assertIn('Edit(~/git/mac-setup/scripts/check-loaded-size.py)', headless.call_args.args[3])
+        self.assertIn('Edit(~/git/mac-setup/scripts/check-loaded-size.py)', headless.call_args.args[0])
         self.assertIn('보호 파일 변경 감지', notify.call_args.args[1])
 
     def test_periodic_run_that_crashes_still_notifies_and_leaves_an_exit_code(self):

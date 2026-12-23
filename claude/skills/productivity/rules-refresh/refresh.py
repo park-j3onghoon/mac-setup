@@ -137,7 +137,7 @@ def main():
     if args.command == 'metrics':
         print(json.dumps(measure_rules(REPO), ensure_ascii=False, indent=2))
     elif args.command == 'inputs':
-        print(periodic_inputs(args.since or weekly_since()))
+        print(periodic_inputs(args.since or weekly_since(read_state())))
     elif args.command == 'usage':
         now = datetime.datetime.now(datetime.timezone.utc)
         report = usage_report(REPO, HOME, now, args.weeks, set(read_state().get('usage_keep', [])))
@@ -230,8 +230,8 @@ def read_state():
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def weekly_since():
-    checkpoint = read_state().get('last_success', {}).get('at')
+def weekly_since(state):
+    checkpoint = state.get('last_success', {}).get('at')
     if checkpoint:
         return checkpoint
     return (datetime.datetime.now().astimezone() - datetime.timedelta(days=7)).isoformat()
@@ -804,7 +804,7 @@ def replay_review(case, out, rules, historical_base=None):
     if rules:
         denied += [f'Read({root}/lib/review/**)' for root in ('~/.claude', '~/git/mac-setup/claude')]
     transcript = out / 'transcript.jsonl'
-    code = run_headless(prompt, 'Read,Grep,Glob,Agent,Write', allowed, denied, out, transcript)
+    code = run_headless(claude_command(prompt, 'Read,Grep,Glob,Agent,Write', allowed, denied), out, transcript)
     check = check_replay(transcript, out, isolated, head, clone)
     check.update({'exit': code, 'base': base, 'result': str(result), 'result_written': result.is_file()})
     check['problems'] = [f'{name} is {check[name]!r}, not {value!r}' for name, value in VALID_REPLAY.items() if check[name] != value]
@@ -899,10 +899,11 @@ def run_periodic():
 
 def periodic_result(started, run_dir):
     head, protected = git(REPO, 'rev-parse', 'HEAD').strip(), protected_digest()
-    write_inputs(run_dir, started)
-    code = run_headless(PERIODIC_PROMPT.format(run_dir=run_dir), 'Read,Grep,Glob,Edit,Write,Bash,Agent',
-                        ['Agent', *(f'Read({p})' for p in READABLE), *(f'Edit({p})' for p in EDITABLE), *PERIODIC_COMMANDS],
-                        PERIODIC_DENIED, REPO, run_dir / 'transcript.jsonl')
+    write_inputs(run_dir, started, read_state())
+    command = claude_command(PERIODIC_PROMPT.format(run_dir=run_dir), 'Read,Grep,Glob,Edit,Write,Bash,Agent',
+                             ['Agent', *(f'Read({p})' for p in READABLE), *(f'Edit({p})' for p in EDITABLE),
+                              *PERIODIC_COMMANDS], PERIODIC_DENIED)
+    code = run_headless(command, REPO, run_dir / 'transcript.jsonl')
     problems = run_problems(head, protected, started.timestamp())
     if code is None:
         problems.insert(0, f'{HEADLESS_TIMEOUT_HOURS}시간 안에 끝나지 않아 claude를 멈춤')
@@ -913,10 +914,9 @@ def periodic_result(started, run_dir):
     return code or (3 if problems else 0), message
 
 
-def write_inputs(run_dir, started):
-    state = read_state()
+def write_inputs(run_dir, started, state):
     success = state.get('last_success', {})
-    since = weekly_since()
+    since = weekly_since(state)
     tool = Path(__file__).resolve()
     commands = {'inputs.txt': (tool, 'inputs', since), 'metrics.txt': (tool, 'metrics'), 'usage.txt': (tool, 'usage'),
                 'loaded-size.txt': (REPO / 'scripts/check-loaded-size.py',)}
@@ -951,11 +951,14 @@ def capture_command(*command):
     return f'# 종료 코드 {status}\n'.encode() + output + ('# 오류 출력\n'.encode() + errors if errors else b'')
 
 
-def run_headless(prompt, tools, allowed, denied, cwd, transcript):
+def claude_command(prompt, tools, allowed, denied):
+    return [str(CLAUDE), '-p', prompt, *HEADLESS_MODEL, '--setting-sources', 'local', '--strict-mcp-config', '--no-chrome',
+            '--permission-mode', 'dontAsk', '--tools', tools, '--allowedTools', *allowed, '--disallowedTools', *denied,
+            '--output-format', 'stream-json', '--verbose']
+
+
+def run_headless(command, cwd, transcript):
     """Return claude -p's exit code, or None when it was killed after HEADLESS_TIMEOUT_HOURS."""
-    command = [str(CLAUDE), '-p', prompt, *HEADLESS_MODEL, '--setting-sources', 'local', '--strict-mcp-config', '--no-chrome',
-               '--permission-mode', 'dontAsk', '--tools', tools, '--allowedTools', *allowed, '--disallowedTools', *denied,
-               '--output-format', 'stream-json', '--verbose']
     with transcript.open('w') as stream:
         try:
             return subprocess.run(command, cwd=cwd, env=headless_env(), stdin=subprocess.DEVNULL, stdout=stream,
