@@ -127,10 +127,15 @@ RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'r
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
 CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
-# Codex CLI는 사용자 설정의 MCP 서버, 플러그인과 훅을 싣는다. 설정을 빼면 훅 기능과 훅을 신뢰한 기록도 빠져
-# 비밀 파일 읽기를 막는 훅(Codex 홈의 hooks.json)이 돌지 않으므로, 훅을 켜고 이번 호출의 신뢰 확인을 건너뛴다.
-CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
-                '--enable', 'hooks', '--dangerously-bypass-hook-trust', '--effort', 'high')
+# 사람 없이 도는 Codex 검증은 사용자 설정(MCP 서버, 플러그인) 없이 돈다. 셸 명령은 codex_filesystem이 고른 곳만 읽고
+# 쓰기, 네트워크와 웹 검색은 막힌다. 설정을 빼면 훅 기능과 훅을 신뢰한 기록도 빠지므로 Claude와 공유하는 차단 규칙
+# 훅(Codex 홈의 hooks.json)은 따로 켜고 이번 호출의 신뢰 확인을 건너뛴다.
+CODEX_REVIEW = ('exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
+                '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
+                '-c', 'default_permissions="rules-refresh"', '-c', 'permissions.rules-refresh.network.enabled=false',
+                '--web-search', 'disabled', '--effort', 'high')
+# :minimal은 macOS 기본 경로다. 임시 폴더는 적지 않으면 쓸 수 있어 읽기로 적는다.
+CODEX_READABLE = (':minimal', ':tmpdir', ':slash_tmp')
 CODEX_TIMEOUT_SECONDS = 45 * 60
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -1136,10 +1141,10 @@ def cross_check_failure(run):
     codex = shutil.which(CODEX)
     if codex is None:
         return 'codex 명령을 찾지 못함'
+    command = [codex, *CODEX_REVIEW, '-c', codex_filesystem(run), '--cd', run.tree, '--color', 'never',
+               '--output-last-message', run.codex_result, prompt]
     with run.codex_log.open('wb') as log:
-        code, _, _ = run_group([codex, *CODEX_REVIEW, '--cd', run.tree, '--color', 'never',
-                                '--output-last-message', run.codex_result, prompt],
-                               CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=log, stderr=subprocess.STDOUT)
+        code, _, _ = run_group(command, CODEX_TIMEOUT_SECONDS, cwd=run.tree, stdout=log, stderr=subprocess.STDOUT)
     if code is None:
         return f'{CODEX_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤'
     if code:
@@ -1147,6 +1152,23 @@ def cross_check_failure(run):
     if not run.codex_result.is_file() or not run.codex_result.read_bytes().strip():
         return '종료 코드 0이지만 결과 파일이 없거나 비어 있음'
     return None
+
+
+def codex_filesystem(run):
+    """Codex 셸 명령이 읽을 수 있는 곳을 권한 프로필 설정으로 낸다. 그 밖의 홈 폴더는 읽지 못한다."""
+    # Codex는 명령을 로그인 셸로 돌리고, Homebrew zsh는 Homebrew 폴더의 라이브러리를 읽는다.
+    folders = (CODEX.parent.parent, run.tree, run.run_dir, run.report.parent)
+    paths = sorted({str(path.resolve()) for path in (*folders, *instruction_paths())})
+    return 'permissions.rules-refresh.filesystem={' + ','.join(
+        f'{json.dumps(path)}="read"' for path in (*CODEX_READABLE, *paths)) + '}'
+
+
+def instruction_paths():
+    """Codex 전역 지시(Codex 홈의 AGENTS.md)가 작업 전에 읽으라는 규칙 파일. 대부분 링크이고 읽기 권한은 링크가 가리키는 곳에 준다."""
+    home = HOME / '.claude'
+    folders = [home / 'lib', home / 'skills']
+    children = [child for folder in folders if folder.is_dir() for child in folder.iterdir()]
+    return [path for path in (home / 'CLAUDE.md', home / 'instructions', *folders, *children) if path.exists()]
 
 
 def find_codex_companion():

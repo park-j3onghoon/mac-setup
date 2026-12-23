@@ -944,6 +944,9 @@ class WeeklyRunTest(unittest.TestCase):
     def test_a_first_run_that_passes_is_reviewed_by_codex_and_resumed_with_the_same_permissions(self):
         self.write('resume.py', "edit('claude/lib/rule.md', '- 마지막 문장.', '- 다른 AI 발견을 반영한 문장.')\n")
         self.write(LAUNCHER, f'#!/bin/sh\ntouch {self.root}/launcher-called\nexit 1\n').chmod(0o755)
+        rules = self.root / '.claude/lib'
+        rules.mkdir(parents=True)
+        (rules / 'rule.md').symlink_to(self.repo / 'claude/lib/rule.md')
 
         code, notify = self.run_weekly(ONE_LINE)
 
@@ -952,10 +955,15 @@ class WeeklyRunTest(unittest.TestCase):
         codex = self.command('codex-call.json')
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
+        readable = [':minimal', ':tmpdir', ':slash_tmp', *sorted(str(path.resolve()) for path in (
+            self.root, run_dir / 'tree', run_dir, self.notes / 'reports', rules, self.repo / 'claude/lib/rule.md'))]
         self.assertEqual(codex['args'], [
-            'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
-            '--enable', 'hooks', '--dangerously-bypass-hook-trust',
-            '--effort', 'high', '--cd', str(run_dir / 'tree'), '--color', 'never',
+            'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
+            '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
+            '-c', 'default_permissions="rules-refresh"', '-c', 'permissions.rules-refresh.network.enabled=false',
+            '--web-search', 'disabled', '--effort', 'high',
+            '-c', 'permissions.rules-refresh.filesystem={' + ','.join(f'"{path}"="read"' for path in readable) + '}',
+            '--cd', str(run_dir / 'tree'), '--color', 'never',
             '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
         self.assertIsNone(codex['codexHome'])
