@@ -752,7 +752,8 @@ class RuleChangeCheckTest(unittest.TestCase):
         """file은 LIVE_FILES의 경로나 파일 내용이다."""
         text = LIVE_FILES.get(file, file)
         self.assertIn(old, text)
-        return refresh.file_failures(text, text.replace(old, new, 1).encode(), file == 'claude/CLAUDE.md')
+        return refresh.file_failures(text, text.replace(old, new, 1).encode(), file == 'claude/CLAUDE.md',
+                                     refresh.is_skill(file))
 
     def test_changes_that_alter_blocks_or_imports_without_touching_them_are_caught(self):
         cases = {
@@ -773,6 +774,8 @@ class RuleChangeCheckTest(unittest.TestCase):
                 '# 진입\n이 줄 `\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n`\n', '메모리 파일 구조'),
             'imports after an HTML block opener': ('claude/CLAUDE.md', '# 진입\n\n', '# 진입\n\n<div>\n', '메모리 파일 구조'),
             'imports turned into table rows': ('claude/CLAUDE.md', '# 진입\n\n', '# 진입\n|a|\n|-|\n', '메모리 파일 구조'),
+            'file reference in a skill body': (
+                'claude/skills/tools/demo/SKILL.md', '본문 문장.', '본문 문장. @~/.ssh/config', '스킬 본문 @ 줄'),
         }
         for name, (path, old, new, expected) in cases.items():
             with self.subTest(name):
@@ -785,6 +788,8 @@ class RuleChangeCheckTest(unittest.TestCase):
             'sentence away from the imports': ('claude/CLAUDE.md', '- 첫 규칙', '- 새 문장\n- 첫 규칙'),
             'at sign inside a code span in a memory file': ('claude/CLAUDE.md', '- 첫 규칙', '- `@` 줄은 그대로 둔다'),
             'heading above the imports': ('claude/CLAUDE.md', '# 진입', '# 진입 파일'),
+            'at sign in a rule that is not a skill': ('claude/lib/rule.md', '- 마지막 문장.', '- @login_required를 본다.'),
+            'at sign inside a code span in a skill': ('claude/skills/tools/demo/SKILL.md', '본문 문장.', '본문 `@` 문장.'),
         }
         for name, (path, old, new) in cases.items():
             with self.subTest(name):

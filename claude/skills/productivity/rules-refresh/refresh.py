@@ -1204,11 +1204,12 @@ def content_failures(run):
     failures = []
     for _, path in tree_changes(run.tree):
         old = headless_git(run.tree, 'show', f'{run.start}:{path}').stdout
-        failures += [f'{name} {path}' for name in file_failures(old, (run.tree / path).read_bytes(), path in memory)]
+        failures += [f'{name} {path}' for name in file_failures(old, (run.tree / path).read_bytes(), path in memory,
+                                                                 is_skill(path))]
     return failures
 
 
-def file_failures(old, new, memory):
+def file_failures(old, new, memory, skill):
     try:
         new = new.decode('utf-8')
     except UnicodeDecodeError:
@@ -1229,6 +1230,8 @@ def file_failures(old, new, memory):
         found.append('메모리 파일 @ 줄')
     if memory and moves_imports(old.split('\n'), new.split('\n'), removed):
         found.append('메모리 파일 구조')
+    if skill and any('@' in CODE_SPAN.sub('', line) for line, _ in changed):
+        found.append('스킬 본문 @ 줄')
     if any(has_format_char(line) for line, _ in added):
         found.append('보이지 않는 문자')
     if any(APPROVAL_WORDS.search(unicodedata.normalize('NFKC', line)) for line, _ in changed):
@@ -1236,6 +1239,11 @@ def file_failures(old, new, memory):
     if any(SECRET_SHAPE.search(line) for line, _ in added):
         found.append('비밀 꼴')
     return found
+
+
+def is_skill(path):
+    # 스킬을 부르면 본문의 `!` 명령이 돌고 `@` 파일 참조도 펼쳐질 수 있다.
+    return Path(path).name.casefold() == 'skill.md'
 
 
 def changed_lines(old, new):
@@ -1368,7 +1376,7 @@ def landed_failures(run, base, final, inspected):
         old = headless_git(run.tree, 'show', f'{base}:{path}').stdout
         new = subprocess.run(['git', '-C', str(run.tree), 'cat-file', 'blob', f'{final}:{path}'], env=headless_env(),
                              capture_output=True, check=True).stdout
-        failures += [f'{name} {path}' for name in file_failures(old, new, path in memory)]
+        failures += [f'{name} {path}' for name in file_failures(old, new, path in memory, is_skill(path))]
     return failures
 
 
