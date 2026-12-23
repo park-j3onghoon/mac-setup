@@ -24,8 +24,9 @@ class CheckLoadedSizeTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def check(self, private_chars):
-        self.write("private/claude/instructions/work.md", "나" * private_chars)
+    def check(self, private_chars=None):
+        if private_chars is not None:
+            self.write("private/claude/instructions/work.md", "나" * private_chars)
         return subprocess.run([sys.executable, "scripts/check-loaded-size.py"], cwd=self.repo, capture_output=True,
                               text=True)
 
@@ -43,8 +44,7 @@ class CheckLoadedSizeTest(unittest.TestCase):
         self.assertIn(f"{CAP + 1}자로 상한 {CAP}자를 1자 넘는다", result.stdout)
 
     def test_counts_an_import_missing_from_the_checkout_as_zero(self):
-        result = subprocess.run([sys.executable, "scripts/check-loaded-size.py"], cwd=self.repo, capture_output=True,
-                                text=True)
+        result = self.check()
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"합계 {len(ENTRY) + 5000}자", result.stdout)

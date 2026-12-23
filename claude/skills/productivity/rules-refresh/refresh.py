@@ -85,6 +85,7 @@ USAGE_WEEKS = 3
 IMPORT_LINE = re.compile(r'^@~/\.claude/(\S+)$', re.M)
 SLASH_COMMAND = re.compile(r'<command-name>/([^<\s]+)</command-name>')
 CODEX_COMMAND_FIELDS = {('custom_tool_call', 'exec'): 'input', ('function_call', 'exec_command'): 'arguments'}
+MD_PATH = re.compile(r'(?:~|\$HOME)?/[^\s"\'`;|&<>()\\]+?\.md\b')
 
 REPLAY_PROMPT = (
     '리뷰 재생이다. {review}/find-issues.md를 Read하고 1·2·3·5절을 수행한다. 4절 다른 AI 교차 검증과 '
@@ -133,7 +134,7 @@ def main():
         print(periodic_inputs(args.since or weekly_since()))
     elif args.command == 'usage':
         now = datetime.datetime.now(datetime.timezone.utc)
-        report = usage_report(REPO, HOME, now, args.weeks, usage_keep())
+        report = usage_report(REPO, HOME, now, args.weeks, read_state().get('usage_keep', []))
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == 'diff':
         notes_path(args.out).write_text(run_diff(NOTES / 'backups' / args.day, args.paths))
@@ -218,17 +219,20 @@ def rule_lines(text):
             yield 'rule', line
 
 
-def weekly_since():
+def read_state():
     path = NOTES / 'state.json'
-    if path.is_file():
-        checkpoint = json.loads(path.read_text()).get('last_success', {}).get('at')
-        if checkpoint:
-            return checkpoint
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def weekly_since():
+    checkpoint = read_state().get('last_success', {}).get('at')
+    if checkpoint:
+        return checkpoint
     return (datetime.datetime.now().astimezone() - datetime.timedelta(days=7)).isoformat()
 
 
 def periodic_inputs(since):
-    moment = datetime.datetime.fromisoformat(since.replace('Z', '+00:00')).astimezone()
+    moment = parse_time(since).astimezone()
     epoch = moment.timestamp()
     private = [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
                if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
@@ -252,38 +256,43 @@ def changed_since(paths, epoch):
             if p.stat().st_mtime > epoch]
 
 
-def usage_keep():
-    path = NOTES / 'state.json'
-    return json.loads(path.read_text()).get('usage_keep', []) if path.is_file() else []
-
-
 def usage_report(repo, home, now, weeks, keep):
     repo = Path(os.path.realpath(repo))
     since = now - datetime.timedelta(weeks=weeks)
+    cutoff = since.timestamp()
     items, skills = usage_items(repo)
     projects = home / '.claude/projects'
     sources = (('Claude Code', projects, read_claude_record, lambda path: claude_session(path.relative_to(projects))),
                ('Codex', home / '.codex/sessions', read_codex_record, lambda path: path))
     sessions = defaultdict(set)
     for name, root, read, session_of in sources:
-        records = [path for path in sorted(root.rglob('*.jsonl')) if path.stat().st_mtime >= since.timestamp()]
+        records = [path for path in root.rglob('*.jsonl') if path.stat().st_mtime >= cutoff]
         calls = 0
         for path in records:
             uses, found = read(path, since)
             calls += found
-            sessions[name, session_of(path)].update(
-                target for kind, value in uses for target in use_targets(kind, value, repo, home, skills))
+            targets = sessions[session_of(path)]
+            for kind, value in uses:
+                target = skills.get(value) if kind == 'skill' else repo_item(value, repo, home)
+                if target:
+                    targets.add(target)
         if records and not calls:
             newest = max(records, key=lambda path: path.stat().st_mtime)
             sys.exit(f'no tool calls found in {name} session records since {since:%Y-%m-%d}; '
                      f'check whether the record format changed in {newest}')
-    audits = [key for key, used in sessions.items() if is_audit_session(used, items)]
-    used = set().union(*(used for key, used in sessions.items() if key not in audits))
+    audit_sessions, used = 0, set()
+    for targets in sessions.values():
+        if is_audit_session(targets, items):
+            audit_sessions += 1
+        else:
+            used |= targets
     added = latest_add_times(repo)
-    idle = sorted(items - used)
-    old = [item for item in idle if item_added_at(repo, item, added) < since.timestamp()]
-    return {'since': since.isoformat(), 'weeks': weeks, 'sessions': len(sessions), 'audit_sessions': len(audits),
-            'unused': [item for item in old if item not in keep], 'too_new': [item for item in idle if item not in old]}
+    old, too_new = [], []
+    for item in sorted(items.keys() - used):
+        added_at = added[item] if item in added else items[item].stat().st_birthtime
+        (old if added_at < cutoff else too_new).append(item)
+    return {'since': since.isoformat(), 'weeks': weeks, 'sessions': len(sessions), 'audit_sessions': audit_sessions,
+            'unused': [item for item in old if item not in keep], 'too_new': too_new}
 
 
 def claude_session(relative):
@@ -295,21 +304,21 @@ def claude_session(relative):
 def usage_items(repo):
     imported = {f'{prefix}{path}' for path in IMPORT_LINE.findall((repo / 'claude/CLAUDE.md').read_text())
                 for prefix in ('claude/', 'private/claude/')}
-    items, skills = set(), {}
-    for root in USAGE_ROOTS:
-        for path in sorted((repo / root).rglob('*.md')):
-            relative = path.relative_to(repo).as_posix()
-            item = relative.rpartition('/')[0] if path.name == 'SKILL.md' else relative
-            if path.name == 'SKILL.md':
-                skills[path.parent.name] = item
-            if counts_as_item(path, item, imported):
-                items.add(item)
+    items, skills = {}, {}
+    for path in target_files(repo):
+        relative = path.relative_to(repo).as_posix()
+        if path.suffix != '.md' or not any(inside(relative, root) for root in USAGE_ROOTS):
+            continue
+        item = rule_item(relative)
+        if path.name == 'SKILL.md':
+            skills[path.parent.name] = item
+        if path.name != 'README.md' and item not in imported and not any(inside(item, p) for p in PROTECTED):
+            items[item] = path
     return items, skills
 
 
-def counts_as_item(path, item, imported):
-    return (path.name != 'README.md' and item not in imported and not path.is_symlink()
-            and SKIPPED_DIRS.isdisjoint(path.parts) and not any(inside(item, protected) for protected in PROTECTED))
+def rule_item(relative):
+    return relative.rpartition('/')[0] if relative.endswith('/SKILL.md') else relative
 
 
 def inside(path, folder):
@@ -337,13 +346,14 @@ def read_claude_record(path, since):
 
 
 def read_codex_record(path, since):
-    uses = []
+    uses, calls = [], 0
     for event in record_events(path, (b'"custom_tool_call"', b'"function_call"')):
         payload = event.get('payload', {})
         field = CODEX_COMMAND_FIELDS.get((payload.get('type'), payload.get('name')))
         if field and parse_time(event['timestamp']) >= since:
-            uses.append(('command', payload[field]))
-    return uses, len(uses)
+            calls += 1
+            uses += [('path', found) for found in MD_PATH.findall(payload[field])]
+    return uses, calls
 
 
 def record_events(path, markers):
@@ -360,21 +370,13 @@ def parse_time(timestamp):
     return datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
 
 
-def use_targets(kind, value, repo, home, skills):
-    if kind == 'skill':
-        return [skills[value]] if value in skills else []
-    if kind == 'command':
-        paths = re.findall(rf'(?:~|\$HOME|{re.escape(str(home))})/[^\s"\'`;|&<>()\\]+?\.md\b', value)
-        return [target for path in paths for target in use_targets('path', path, repo, home, skills)]
+def repo_item(value, repo, home):
     path = Path(os.path.realpath(re.sub(r'^(?:~|\$HOME)(?=/)', lambda _: str(home), value)))
-    if repo not in path.parents:
-        return []
-    relative = path.relative_to(repo).as_posix()
-    return [relative.rpartition('/')[0] if path.name == 'SKILL.md' else relative]
+    return rule_item(path.relative_to(repo).as_posix()) if repo in path.parents else None
 
 
-def is_audit_session(used, items):
-    return any(inside(target, SKILL_DIR) for target in used) or len(used & items) * 2 > len(items)
+def is_audit_session(targets, items):
+    return any(inside(target, SKILL_DIR) for target in targets) or len(targets & items.keys()) * 2 > len(items)
 
 
 def latest_add_times(repo):
@@ -383,13 +385,8 @@ def latest_add_times(repo):
     for block in log.split('\0')[1:]:
         stamp, *names = block.split('\n')
         for name in filter(None, names):
-            added.setdefault(name, int(stamp))
+            added.setdefault(rule_item(name), int(stamp))
     return added
-
-
-def item_added_at(repo, item, added):
-    file = f'{item}/SKILL.md' if (repo / item).is_dir() else item
-    return added[file] if file in added else (repo / file).stat().st_birthtime
 
 
 def run_diff(day, paths):
@@ -493,8 +490,7 @@ def clone_owner(repo_name):
 
 
 def to_utc(timestamp):
-    moment = datetime.datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-    return moment.astimezone(datetime.timezone.utc).isoformat()
+    return parse_time(timestamp).astimezone(datetime.timezone.utc).isoformat()
 
 
 def strip_tags(fragment):

@@ -74,14 +74,17 @@ class RefreshTest(unittest.TestCase):
         (self.home / '.claude/lib').symlink_to(self.repo / 'claude/lib')
         (self.home / '.claude/skills/my-skill').symlink_to(self.repo / 'claude/skills/tools/my-skill')
 
+    def stamp(self, days_ago):
+        return (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat()
+
     def commit(self, path, days_ago):
-        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat()
+        stamp = self.stamp(days_ago)
         refresh.git(self.repo, 'add', path)
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', path],
                        check=True, env={**refresh.os.environ, 'GIT_AUTHOR_DATE': stamp, 'GIT_COMMITTER_DATE': stamp})
 
     def claude_record(self, name, *calls, days_ago=1):
-        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat().replace('+00:00', 'Z')
+        stamp = self.stamp(days_ago).replace('+00:00', 'Z')
         lines = []
         for tool, value in calls:
             if tool == 'slash':
@@ -94,7 +97,7 @@ class RefreshTest(unittest.TestCase):
         return self.write(f'home/.claude/projects/-repo/{name}', ''.join(json.dumps(line) + '\n' for line in lines))
 
     def codex_record(self, name, command, days_ago=1):
-        stamp = (self.now - refresh.datetime.timedelta(days=days_ago)).isoformat().replace('+00:00', 'Z')
+        stamp = self.stamp(days_ago).replace('+00:00', 'Z')
         line = {'timestamp': stamp, 'type': 'response_item', 'payload': {
             'type': 'custom_tool_call', 'name': 'exec', 'input': f'tools.exec_command({{cmd:"{command}"}})'}}
         return self.write(f'home/.codex/sessions/2026/12/22/{name}.jsonl', json.dumps(line) + '\n')

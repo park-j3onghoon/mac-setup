@@ -9,18 +9,18 @@ IMPORT_LINE = re.compile(r"^@~/\.claude/(\S+)$", re.M)
 CAP = 13700
 
 
-def loaded_files(repo):
-    entry = repo / ENTRY
+def loaded_files():
+    entry = REPO / ENTRY
     files = [entry]
     for name in IMPORT_LINE.findall(entry.read_text()):
-        public = repo / "claude" / name
-        files.append(public if public.exists() else repo / "private/claude" / name)
+        public = REPO / "claude" / name
+        files.append(public if public.exists() else REPO / "private/claude" / name)
     return files
 
 
 def main():
     total = 0
-    for path in loaded_files(REPO):
+    for path in loaded_files():
         size = len(path.read_text()) if path.is_file() else 0
         total += size
         print(f"  {size}자  {path.relative_to(REPO)}")
