@@ -121,7 +121,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
    주기는 앞 리포트(`state.json`의 `last_report_run.report`, 없으면 `last_run.report`)의 `## 질문`과 `## 제안` 항목 가운데 `## 질문의 답과 처리`, `## 제안의 답과 처리` 절에 처리 결과가 없는 항목을 이번 리포트의 같은 절로 옮기고 항목 끝에 `· {앞 리포트 파일 이름}에서 옮김`을 붙인다. 앞 리포트를 쓴 실행의 `result`(`last_report_run.result`, 없으면 `last_run.result`)가 `rejected`나 `branch`이고 앞 리포트에 처리 결과 절이 없으면 그 리포트의 `## 바꾼 것` 항목도 제안으로 옮긴다. `## 바깥 검사` 절은 처리 결과로 보지 않는다. 옮긴 항목과 새로 낸 항목이 겹치면 하나만 두고, 첫 줄의 질문과 제안 수에는 옮긴 항목도 센다.
 
-2. 범위 점검은 리포트를 쓰면 끝난다. 공용 `state.json`은 그대로 둔다. 범위 없는 전체와 주기는 `last_run`(`at`, `mode`, `criteria_sha256`, `report`)을 기록하고 `last_report_run`을 같은 `at`과 `report`만 담은 값으로 바꾼다. 반영하는 실행이 검증과 커밋 절을 마치면 `last_success`에 입력을 수집하기 전의 실행 시작 시각(`at`), 확인한 `commit`, 1절의 `criteria_sha256`을 기록한다. 헤드리스 주기는 `state.json`을 쓰지 않는다. `refresh.py run`이 바깥 검사 결과로 `last_run`(`result` 포함)과 `last_success`를 쓰고, 헤드리스가 쓴 리포트가 리포트 검사를 통과한 실행만 `last_report_run`(`at`, `report`, `result`)을 이번 실행으로 바꾼다.
+2. 범위 점검은 리포트를 쓰면 끝난다. 공용 `state.json`은 그대로 둔다. 범위 없는 전체와 주기는 `last_run`(`at`, `mode`, `criteria_sha256`, `report`)을 기록하고 `last_report_run`을 같은 `at`과 `report`만 담은 값으로 바꾼다. 반영하는 실행이 검증과 커밋 절을 마치면 `last_success`에 입력을 수집하기 전의 실행 시작 시각(`at`), 확인한 `commit`, 1절의 `criteria_sha256`을 기록한다. 헤드리스 주기는 `state.json`을 쓰지 않는다. `refresh.py run`이 바깥 검사 결과로 `last_run`(`result` 포함)과 `last_success`를 쓰고, 마지막으로 돈 헤드리스가 종료 코드 0으로 끝나고 그 리포트가 리포트 검사를 통과한 실행만 `last_report_run`(`at`, `report`, `result`)을 이번 실행으로 바꾼다.
 
 → 완료: 범위 점검은 별도 리포트가 있고, 범위 없는 전체와 대화형 주기는 `last_run.report`와 `last_report_run.report`가 이번 리포트를 가리킨다. 헤드리스 주기는 프롬프트가 정한 경로에 리포트를 썼다.
 

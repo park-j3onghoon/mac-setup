@@ -1517,7 +1517,7 @@ def record_run(run, outcome, criteria):
                          'result': outcome.result, 'candidate': outcome.candidate, 'branch': outcome.branch}
     if outcome.result in APPLIED_RESULTS:
         state['last_success'] = {'at': at, 'commit': outcome.live_commit or run.start, 'criteria_sha256': criteria}
-    if is_report_written(run) and not is_report_flagged(run, outcome):
+    if outcome.headless_code == 0 and is_report_written(run) and not is_report_flagged(run, outcome):
         state['last_report_run'] = {'at': at, 'report': str(run.report), 'result': outcome.result}
     written = NOTES / 'state.json.tmp'
     written.write_text(json.dumps(state, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

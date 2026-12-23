@@ -1129,11 +1129,14 @@ class WeeklyRunTest(unittest.TestCase):
         earlier = {'at': '2026-12-21T08:47:00+09:00', 'report': str(self.notes / 'reports/2026-12-21-084700-주기.md'),
                    'result': 'rejected'}
         cases = {
-            'report that passed': ONE_LINE,
-            'flagged report': "write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 36 + '\\n## 질문\\n- 하나\\n')\n",
-            'no report': "edit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')\n",
+            'report that passed': (ONE_LINE, True),
+            'report that passed in a run rejected for another change':
+                ("write_report()\nedit('scripts/x.py', 'print(1)', 'print(2)')\n", True),
+            'flagged report': ("write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 36 + '\\n## 질문\\n- 하나\\n')\n", False),
+            'no report': ("edit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')\n", False),
+            'report of a run that stopped before it finished': ("write_report()\nsys.exit(1)\n", False),
         }
-        for name, behavior in cases.items():
+        for name, (behavior, carried) in cases.items():
             with self.subTest(name):
                 self.setUp()
                 state = json.loads((self.notes / 'state.json').read_text())
@@ -1142,8 +1145,8 @@ class WeeklyRunTest(unittest.TestCase):
                 self.run_weekly(behavior)
 
                 last_run = self.state()['last_run']
-                carried = {key: last_run[key] for key in ('at', 'report', 'result')}
-                self.assertEqual(self.state()['last_report_run'], carried if name == 'report that passed' else earlier)
+                this_run = {key: last_run[key] for key in ('at', 'report', 'result')}
+                self.assertEqual(self.state()['last_report_run'], this_run if carried else earlier)
 
     def test_a_run_that_leaves_no_report_on_a_state_without_the_carried_report_keeps_the_last_run_report(self):
         earlier = {'at': '2026-12-21T08:47:00+09:00', 'report': str(self.notes / 'reports/2026-12-21-주기.md')}
