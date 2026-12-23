@@ -749,7 +749,7 @@ elif not (root / 'codex-silent').exists():
     Path(args[args.index('--output-last-message') + 1]).write_text('- 다른 AI 발견 하나\\n')
 sys.exit(int((root / 'codex-exit').read_text()) if (root / 'codex-exit').exists() else 0)
 '''
-CODEX = 'bin/codex'
+CODEX = 'opt/homebrew/bin/codex'
 LAUNCHER = '.local/bin/codex'
 CHECK_PY = '''import os, subprocess, sys
 from pathlib import Path
@@ -956,7 +956,8 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertIsNotNone(codex, self.diagnosis(code, notify))
         codex_prompt = (run_dir / 'codex-prompt.md').read_text()
         readable = [':minimal', ':tmpdir', ':slash_tmp', *sorted(str(path.resolve()) for path in (
-            self.root, run_dir / 'tree', run_dir, self.notes / 'reports', rules, self.repo / 'claude/lib/rule.md'))]
+            self.root / 'opt/homebrew', run_dir / 'tree', run_dir, self.notes / 'reports', rules,
+            self.repo / 'claude/lib/rule.md'))]
         self.assertEqual(codex['args'], [
             'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--enable', 'hooks', '--dangerously-bypass-hook-trust', '-c', 'approval_policy="never"',
