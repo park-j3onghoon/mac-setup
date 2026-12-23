@@ -955,7 +955,7 @@ class WeeklyRunTest(unittest.TestCase):
         self.assertEqual(codex['args'], [
             'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--sandbox', 'read-only',
             '--enable', 'hooks', '--dangerously-bypass-hook-trust',
-            '-c', 'model_reasoning_effort="high"', '--cd', str(run_dir / 'tree'), '--color', 'never',
+            '--effort', 'high', '--cd', str(run_dir / 'tree'), '--color', 'never',
             '--output-last-message', str(run_dir / 'codex-result.md'), codex_prompt])
         self.assertIn('/opt/homebrew/bin', codex['path'].split(':'))
         self.assertIsNone(codex['codexHome'])
