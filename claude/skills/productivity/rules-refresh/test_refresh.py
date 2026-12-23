@@ -1145,6 +1145,16 @@ class WeeklyRunTest(unittest.TestCase):
                 carried = {key: last_run[key] for key in ('at', 'report', 'result')}
                 self.assertEqual(self.state()['last_report_run'], carried if name == 'report that passed' else earlier)
 
+    def test_a_run_that_leaves_no_report_on_a_state_without_the_carried_report_keeps_the_last_run_report(self):
+        earlier = {'at': '2026-12-21T08:47:00+09:00', 'report': str(self.notes / 'reports/2026-12-21-주기.md')}
+        state = json.loads((self.notes / 'state.json').read_text())
+        self.write('plans/ai-rules-refresh/notes/state.json', json.dumps(
+            {**state, 'last_run': {**earlier, 'mode': '주기', 'criteria_sha256': {}}}))
+
+        self.run_weekly("edit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')\n")
+
+        self.assertEqual(self.state()['last_report_run'], earlier)
+
     def test_rejected_change_is_kept_as_a_diff_and_not_committed(self):
         self.run_weekly("write_report()\nedit('scripts/x.py', 'print(1)', 'print(2)')\n")
 

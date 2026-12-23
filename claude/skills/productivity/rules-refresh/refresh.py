@@ -1511,6 +1511,8 @@ def reject(run, outcome, base, commit):
 def record_run(run, outcome, criteria):
     state = read_state()
     at = run.started.isoformat()
+    state.setdefault('last_report_run', {key: value for key, value in state.get('last_run', {}).items()
+                                         if key in ('at', 'report', 'result')})
     state['last_run'] = {'at': at, 'mode': '주기', 'criteria_sha256': criteria, 'report': str(run.report),
                          'result': outcome.result, 'candidate': outcome.candidate, 'branch': outcome.branch}
     if outcome.result in APPLIED_RESULTS:
