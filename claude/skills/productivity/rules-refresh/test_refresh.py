@@ -85,6 +85,14 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(section, [f'(기록 2개, 가장 최근 {codex_minute(120)})', f'{codex_minute(60)} bob new',
                                    f'{codex_minute(120)} alice later'])
 
+    def test_inputs_mark_a_codex_message_cut_at_the_length_limit(self):
+        self.codex_history('.codex', (60, 'a' * 1000), (120, 'b' * 1001))
+
+        section = self.codex_section()
+
+        self.assertEqual(section[1:], [f'{codex_minute(60)} {"a" * 1000}',
+                                       f'{codex_minute(120)} {"b" * 1000} (잘림, 전체 1001자)'])
+
     def test_inputs_skip_a_codex_home_whose_history_is_a_broken_link(self):
         self.codex_history('.codex', (60, 'alice'))
         (self.root / '.codex-old').mkdir()

@@ -130,6 +130,7 @@ APPLIED_RESULTS = ('applied', 'no-change')
 RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'rejected': '반영하지 않음',
                 'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
+MESSAGE_LIMIT = 1000
 CODEX_COMPANION = '.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs'
 # 사람 없이 도는 Codex 검증은 사용자 설정(MCP 서버, 플러그인) 없이 돈다. 셸 명령은 codex_filesystem이 고른 곳만 읽고
 # 쓰기, 네트워크와 웹 검색은 막힌다. 설정을 빼면 훅 기능과 훅을 신뢰한 기록도 빠지므로 Claude와 공유하는 차단 규칙
@@ -314,13 +315,19 @@ def periodic_inputs(since):
         '# git 밖 private 변경', *changed_since(private_rule_files(), epoch),
         '# 바뀐 피드백 메모리', *changed_since(sorted(HOME.glob(MEMORY_GLOB)), epoch),
         f'# Codex 사용자 메시지(기록 {len(histories)}개, 가장 최근 {newest})',
-        *(f"{minute(m['ts'])} {' '.join(m['text'].split())[:1000]}" for m in messages if m['ts'] > epoch),
+        *(f"{minute(m['ts'])} {one_line(m['text'])}" for m in messages if m['ts'] > epoch),
     ])
 
 
 def private_rule_files():
     return [p for root in ('lib', 'skills', 'instructions') for p in sorted((REPO / 'private/claude' / root).rglob('*'))
             if p.is_file() and SKIPPED_DIRS.isdisjoint(p.parts) and not is_secret(p)]
+
+
+def one_line(text):
+    """입력에 넣는 Codex 사용자 메시지 한 줄. 길면 자르고 잘랐다고 적어 온전한 지시로 읽히지 않게 한다."""
+    line = ' '.join(text.split())
+    return line if len(line) <= MESSAGE_LIMIT else f'{line[:MESSAGE_LIMIT]} (잘림, 전체 {len(line)}자)'
 
 
 def history_messages(path):
