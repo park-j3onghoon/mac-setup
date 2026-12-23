@@ -3,9 +3,11 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -580,7 +582,7 @@ esac
                 slow = refresh.claude_command('slow', 'Read', ['Agent'], ['WebFetch'])
                 self.assertIsNone(refresh.run_headless(slow, self.root, transcript))
 
-    def home_for_inputs(self, loaded_size_script):
+    def home_for_inputs(self):
         for criterion in refresh.CRITERIA:
             self.write(criterion.relative_to(refresh.HOME), f'{criterion.stem} 기준\n')
         notes = Path('plans/ai-rules-refresh/notes')
@@ -589,57 +591,58 @@ esac
             'pr_eval': {'month': '2000-01'}}))
         self.write(notes / 'mapping.md', '| 기준 | 위치 |\n')
         repo = Path('git/mac-setup')
-        self.write(repo / 'scripts/check-loaded-size.py', loaded_size_script)
         for name in ('lib/x/rule.md', 'lib/x/.env', 'lib/y_token.md', 'skills/s/SKILL.md', 'instructions/i.md'):
             self.write(repo / 'private/claude' / name, f'{name}\n')
+        self.write('outside/secret.md', 'outside\n')
+        (self.root / repo / 'private/claude/lib/link.md').symlink_to(self.root / 'outside/secret.md')
         self.write('.claude/projects/repo/memory/feedback_new.md', 'new\n')
+        (self.root / '.claude/projects/repo/memory/feedback_link.md').symlink_to(self.root / 'outside/secret.md')
         old = self.write('.claude/projects/repo/memory/feedback_old.md', 'old\n')
         moment = refresh.parse_time('2026-11-01T00:00:00+09:00').timestamp()
         refresh.os.utime(old, (moment, moment))
         return mock.patch.multiple(refresh, HOME=self.root, NOTES=self.root / notes, REPO=self.root / repo,
                                    CRITERIA=tuple(self.root / c.relative_to(refresh.HOME) for c in refresh.CRITERIA))
 
-    def test_periodic_run_leaves_command_outputs_and_copies_in_the_run_folder_and_goes_on_when_inputs_fails(self):
+    def test_inputs_leave_command_outputs_and_copy_rules_but_not_secrets_or_links(self):
         self.write('.codex/history.jsonl', 'broken\n')
-        prompts = []
+        run_dir = self.root / 'run'
+        run_dir.mkdir()
 
-        def headless(command, *args):
-            prompts.append(' '.join(command))
-            return 0
+        with self.home_for_inputs():
+            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24), refresh.read_state())
 
-        with self.home_for_inputs('print("합계 42자")\n'), mock.patch.object(refresh, 'git', return_value='abc\n'), \
-                mock.patch.object(refresh, 'run_headless', side_effect=headless), \
-                mock.patch.object(refresh, 'notify') as notify:
-            refresh.run_periodic()
-
-        run_dir, = (self.root / 'plans/ai-rules-refresh/notes/runs').iterdir()
-        self.assertIn(str(run_dir), prompts[0])
         inputs = (run_dir / 'inputs.txt').read_text()
-        self.assertRegex(inputs, r'^# state\.json last_success\.at 2026-12-01T08:00:00\+09:00\n'
-                                 r'# state\.json last_success\.criteria_sha256 c0ffee\n# PR 대조 차례: \d{4}-\d{2}\n'
-                                 r'# 종료 코드 1\n')
+        self.assertEqual(inputs.split('\n')[:4], [
+            '# state.json last_success.at 2026-12-01T08:00:00+09:00', '# state.json last_success.criteria_sha256 c0ffee',
+            '# PR 대조 차례: 2026-11', '# 종료 코드 1'])
         self.assertIn('unexpected line 1 in Codex history', inputs)
-        self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n{'))
-        self.assertTrue((run_dir / 'usage.txt').read_text().startswith('# 종료 코드 1\n'))
-        self.assertEqual((run_dir / 'loaded-size.txt').read_text(), '# 종료 코드 0\n합계 42자\n')
-        copied = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob('*') if p.is_file() and p.suffix == '.md')
+        self.assertFalse(refresh.inputs_succeeded(run_dir))
+        self.assertTrue((run_dir / 'usage.txt').read_text().startswith('# 종료 코드 '))
+        copied = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob('*') if p.suffix == '.md')
         criteria = sorted(f'criteria/{c.name}' for c in refresh.CRITERIA)
         self.assertEqual(copied, sorted(criteria + ['mapping.md', 'memory/repo/feedback_new.md', 'private/claude/instructions/i.md',
                                                     'private/claude/lib/x/rule.md', 'private/claude/skills/s/SKILL.md']))
-        self.assertFalse((run_dir / 'private/claude/lib/x/.env').exists())
         self.assertEqual((run_dir / 'private/claude/lib/x/rule.md').read_text(), 'lib/x/rule.md\n')
-        self.assertEqual((run_dir / 'exit-code').read_text(), '3\n')
-        self.assertTrue(notify.called)
 
-    def test_inputs_record_a_command_stopped_at_the_time_limit_and_write_the_other_outputs(self):
-        run_dir = self.root / 'run'
-        run_dir.mkdir()
-        with self.home_for_inputs('import time\ntime.sleep(30)\n'), mock.patch.object(refresh, 'INPUT_TIMEOUT_SECONDS', 2):
-            refresh.write_inputs(run_dir, refresh.datetime.datetime(2026, 12, 24), refresh.read_state())
+    def test_command_stopped_at_the_time_limit_takes_its_background_children_with_it(self):
+        pid_file = self.root / 'child.pid'
+        script = self.write('slow.sh', f'sleep 30 > /dev/null 2>&1 &\necho $! > {pid_file}\necho started\nwait\n')
 
-        self.assertEqual((run_dir / 'loaded-size.txt').read_text(), '# 종료 코드 없음(2초 안에 끝나지 않아 멈춤)\n')
-        self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n'))
-        self.assertIn('# PR 대조 차례: 2026-11\n', (run_dir / 'inputs.txt').read_text())
+        started = time.monotonic()
+        with mock.patch.object(refresh, 'INPUT_TIMEOUT_SECONDS', 2):
+            output = refresh.capture_command('/bin/sh', script)
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(output, '# 종료 코드 없음(2초 안에 끝나지 않아 멈춤)\nstarted\n'.encode())
+        child = int(pid_file.read_text())
+        for _ in range(50):
+            try:
+                refresh.os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f'background child {child} still runs')
 
     def test_pr_eval_is_due_when_last_month_has_no_record(self):
         cases = (({}, refresh.datetime.date(2026, 12, 24), '2026-11'),
@@ -650,49 +653,412 @@ esac
             with self.subTest(state=state, today=today):
                 self.assertEqual(refresh.find_due_pr_eval_month(state, today), due)
 
-    def test_periodic_run_edits_only_tracked_rules_and_still_reads_the_rest(self):
-        with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
-                mock.patch.object(refresh, 'write_inputs'), \
-                mock.patch.object(refresh, 'run_headless', return_value=0) as headless, mock.patch.object(refresh, 'notify'):
-            refresh.run_periodic()
 
-        command = headless.call_args.args[0]
-        allowed = command[command.index('--allowedTools') + 1:command.index('--disallowedTools')]
-        outside_git = ('mac-setup/private/', '/.claude/')
-        self.assertIn('Edit(~/git/mac-setup/claude/**)', allowed)
-        self.assertEqual([rule for rule in allowed if rule.startswith(('Edit', 'Bash(/bin/cp'))
-                          and any(place in rule for place in outside_git)], [])
-        self.assertIn('Read(~/git/mac-setup/private/claude/lib/**)', allowed)
-        self.assertIn('Read(~/.claude/projects/*/memory/**)', allowed)
+SOURCE = Path(__file__).resolve().parents[4]
+FAKE_CLAUDE = '''#!{python}
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
 
-    def test_periodic_run_may_not_edit_the_loaded_size_cap_and_reports_a_change_to_it(self):
-        cap = self.write('repo/scripts/check-loaded-size.py', 'CAP = 13700\n')
-        self.write('state.json', '{}')
+args = sys.argv[1:]
+root = Path({root!r})
+(root / 'claude-args.json').write_text(json.dumps(args))
+allowed = args[args.index('--allowedTools') + 1:args.index('--disallowedTools')]
+edits = [rule[len('Edit(/'):-1] for rule in allowed if rule.startswith('Edit(')]
+tree, live = Path.cwd(), root / 'git/mac-setup'
+report = Path(next(edit for edit in edits if '/reports/' in edit))
+subject = report.parent.parent / 'runs' / 'none'
+for edit in edits:
+    if edit.endswith('commit-message.txt'):
+        subject = Path(edit)
 
-        def raise_cap(*args):
-            cap.write_text('CAP = 20000\n')
-            return 0
 
-        with mock.patch.multiple(refresh, NOTES=self.root, REPO=self.root / 'repo', CRITERIA=()), \
-                mock.patch.object(refresh, 'git', return_value='abc\n'), mock.patch.object(refresh, 'write_inputs'), \
-                mock.patch.object(refresh, 'run_headless', side_effect=raise_cap) as headless, \
-                mock.patch.object(refresh, 'notify') as notify:
-            refresh.run_periodic()
+def edit(path, old, new):
+    text = (tree / path).read_text()
+    assert old in text, (path, old)
+    (tree / path).write_text(text.replace(old, new, 1))
 
-        self.assertIn('Edit(~/git/mac-setup/scripts/check-loaded-size.py)', headless.call_args.args[0])
-        self.assertIn('보호 파일 변경 감지', notify.call_args.args[1])
 
-    def test_periodic_run_that_crashes_still_notifies_and_leaves_an_exit_code(self):
-        denied = PermissionError(1, 'Operation not permitted', '개발 방법론.md')
-        with mock.patch.object(refresh, 'NOTES', self.root), mock.patch.object(refresh, 'git', return_value='abc\n'), \
-                mock.patch.object(refresh, 'protected_digest', side_effect=denied), mock.patch.object(refresh, 'write_inputs'), \
+def write_report(text='# 규칙 갱신 2026-12-24 주기 · 부딪힘 0 · 바꾼 것 1 · 질문 0 · 제안 0\\n## 바꾼 것\\n- 한 줄\\n'):
+    report.write_text(text)
+
+
+def commit_live(path, text, message):
+    (live / path).write_text(text)
+    subprocess.run(['git', '-C', str(live), 'add', path], check=True)
+    subprocess.run(['git', '-C', str(live), 'commit', '-qm', message], check=True)
+
+
+exec((root / 'behavior.py').read_text())
+'''
+CHECK_PY = '''import os, subprocess, sys
+from pathlib import Path
+
+root = Path({root!r})
+subjects = subprocess.run(['git', 'log', '--format=%s'], capture_output=True, text=True, check=True).stdout.split('\\n')
+with (root / 'check-runs.txt').open('a') as log:
+    log.write(os.environ['PATH'] + '\\t' + ' | '.join(filter(None, subjects)) + '\\n')
+sys.exit(subprocess.call([sys.executable, 'scripts/check-loaded-size.py']) or (root / 'fail-check').exists())
+'''
+ONE_LINE = "write_report()\nedit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')\n"
+LIVE_FILES = {
+    '.gitignore': 'tmp/\n/private/\n__pycache__/\n',
+    'README.md': '# 읽어보기\n',
+    'claude/CLAUDE.md': '# 진입\n\n@~/.claude/lib/always.md\n@~/.claude/instructions/company.md\n\n- 첫 규칙\n',
+    'claude/lib/always.md': '- 늘 읽힌다.\n',
+    'claude/lib/rule.md': '# 규칙\n\n- 일반 문장이다.\n\n```bash\ngit diff --stat\n```\n\n- 마지막 문장.\n',
+    'claude/skills/tools/demo/SKILL.md': '---\nname: demo\ndescription: 데모를 돌린다.\n---\n\n본문 문장.\n',
+    'claude/skills/productivity/rules-refresh/SKILL.md': '---\nname: rules-refresh\n---\n\n보호 문장.\n',
+    'claude/agents/helper.md': '에이전트 문장.\n',
+    'scripts/x.py': 'print(1)\n',
+}
+
+
+class WeeklyRunTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo, self.notes = self.root / 'git/mac-setup', self.root / 'plans/ai-rules-refresh/notes'
+        self.env = {**refresh.os.environ, 'HOME': str(self.root)}
+        self.write('.gitconfig', '[user]\n\tname = alice\n\temail = alice@example.com\n')
+        for relative, text in LIVE_FILES.items():
+            self.write(f'git/mac-setup/{relative}', text)
+        self.write('git/mac-setup/scripts/check.py', CHECK_PY.format(root=str(self.root)))
+        (self.repo / 'mac/git').mkdir(parents=True)
+        for relative in ('scripts/check-loaded-size.py', 'mac/git/company-guard'):
+            shutil.copy2(SOURCE / relative, self.repo / relative)
+        self.write('git/mac-setup/private/claude/instructions/company.md', '- 회사 규칙.\n')
+        self.write('git/mac-setup/private/git/company-terms', 'acme\n')
+        self.live('init', '-q', '-b', 'main')
+        self.live('add', '.')
+        self.live('commit', '-qm', 'start')
+        self.start = self.live('rev-parse', 'HEAD')
+        self.write('plans/ai-rules-refresh/notes/state.json', json.dumps(
+            {'last_success': {'at': '2026-12-01T08:00:00+09:00', 'commit': 'c0ffee'}, 'pr_eval': {'month': '2026-11'}}))
+        self.write('claude', FAKE_CLAUDE.format(python=sys.executable, root=str(self.root))).chmod(0o755)
+        for signum in (refresh.signal.SIGTERM, refresh.signal.SIGHUP):
+            self.addCleanup(refresh.signal.signal, signum, refresh.signal.getsignal(signum))
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def live(self, *args):
+        return subprocess.run(['git', '-C', str(self.repo), *args], env=self.env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def fake_inputs(self, run_dir, started, state):
+        (run_dir / 'inputs.txt').write_text('# 종료 코드 0\n')
+        for criterion in refresh.CRITERIA:
+            self.write(run_dir / 'criteria' / criterion.name, '기준\n')
+
+    def run_weekly(self, behavior, inputs=None):
+        self.write('behavior.py', behavior)
+        with mock.patch.multiple(refresh, HOME=self.root, REPO=self.repo, NOTES=self.notes, CLAUDE=self.root / 'claude'), \
+                mock.patch.object(refresh, 'write_inputs', inputs or self.fake_inputs), \
                 mock.patch.object(refresh, 'notify') as notify, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(refresh.run_periodic(), 1)
-        title, message = notify.call_args.args
-        self.assertEqual(title, '규칙 갱신 종료 코드 1')
-        self.assertIn('PermissionError', message)
-        run_dir, = (self.root / 'runs').iterdir()
-        self.assertEqual((run_dir / 'exit-code').read_text(), '1\n')
+            code = refresh.run_periodic()
+        return code, notify
+
+    def state(self):
+        return json.loads((self.notes / 'state.json').read_text())
+
+    def report(self):
+        report, = (self.notes / 'reports').iterdir()
+        return report.read_text()
+
+    def run_dir(self):
+        run_dir, = (path for path in (self.notes / 'runs').iterdir() if path.is_dir())
+        return run_dir
+
+    def assert_rejected(self, expected):
+        self.assertEqual(self.live('rev-parse', 'main'), self.start)
+        self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
+        self.assertEqual(self.state()['last_run']['result'], 'rejected')
+        self.assertTrue((self.run_dir() / 'rejected.diff').is_file())
+        self.assertIn(expected, self.report().split('## 바깥 검사')[1])
+        self.assertIn('바깥 검사 걸림', self.report().split('\n')[0])
+        self.assertEqual(self.worktrees(), [str(self.repo)])
+
+    def worktrees(self):
+        return [line[len('worktree '):] for line in self.live('worktree', 'list', '--porcelain').split('\n')
+                if line.startswith('worktree ')]
+
+    def test_a_rule_line_edited_in_the_copy_lands_on_live_main_and_moves_the_checkpoint(self):
+        code, notify = self.run_weekly(ONE_LINE + "subject.write_text('[문서] 규칙 문장을 고친다\\n')\n")
+
+        head = self.live('rev-parse', 'main')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.live('log', '-1', '--format=%P', head), self.start)
+        self.assertEqual(self.live('log', '-1', '--format=%B', head), '[문서] 규칙 문장을 고친다\n\nRules-Refresh: 주기 '
+                         + self.state()['last_run']['at'][:10])
+        self.assertIn('- 고친 일반 문장이다.', (self.repo / 'claude/lib/rule.md').read_text())
+        self.assertEqual(self.live('status', '--porcelain'), '')
+        self.assertEqual(self.state()['last_success']['commit'], head)
+        self.assertEqual(self.state()['last_run']['result'], 'applied')
+        self.assertEqual(self.state()['pr_eval'], {'month': '2026-11'})
+        first_line = self.report().split('\n')[0]
+        self.assertTrue(first_line.endswith(' · 바깥 검사 통과'), first_line)
+        self.assertEqual(notify.call_args.args[1].split(' · 기록 ')[0], first_line.lstrip('# '))
+        run_dir = self.run_dir()
+        self.assertTrue((run_dir / 'metrics.txt').read_text().startswith('# 종료 코드 0\n{'))
+        self.assertIn('합계', (run_dir / 'loaded-size.txt').read_text())
+        path, subjects = (self.root / 'check-runs.txt').read_text().strip().split('\t')
+        self.assertIn('/opt/homebrew/bin', path.split(':'))
+        self.assertEqual(subjects, '[문서] 규칙 문장을 고친다 | start')
+        self.assertEqual(self.worktrees(), [str(self.repo)])
+
+    def test_headless_runs_without_command_tools_and_edits_only_rules_in_the_copy(self):
+        self.run_weekly(ONE_LINE)
+
+        command = json.loads((self.root / 'claude-args.json').read_text())
+        run_dir = self.run_dir()
+        tree, report = run_dir / 'tree', next((self.notes / 'reports').iterdir())
+        self.assertIn('--restricted', command)
+        self.assertNotIn('--setting-sources', command)
+        self.assertEqual(command[command.index('--tools') + 1], 'Read,Grep,Glob,Edit,Write,Agent')
+        self.assertEqual(command[command.index('--add-dir') + 1:command.index('--allowedTools')],
+                         [str(run_dir), str(self.notes / 'reports')])
+        self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')], [
+            'Agent', f'Edit(/{report})', f'Edit(/{tree}/claude/CLAUDE.md)', f'Edit(/{tree}/README.md)',
+            f'Edit(/{tree}/claude/lib/**/*.md)', f'Edit(/{tree}/claude/skills/**/*.md)',
+            f'Edit(/{run_dir}/commit-message.txt)'])
+        denied = command[command.index('--disallowedTools') + 1:command.index('--output-format')]
+        for rule in ('Read(**/.env*)', 'Read(**/*token*)', 'Read(**/auth.json)',
+                     f'Edit(/{tree}/claude/skills/productivity/rules-refresh/**)'):
+            self.assertIn(rule, denied)
+        prompt = command[command.index('-p') + 1]
+        self.assertIn(f'{tree}/claude/CLAUDE.md', prompt)
+        self.assertIn(f'{run_dir}/criteria/', prompt)
+        self.assertNotIn('리포트만 남기는 실행', prompt)
+
+    def test_a_run_without_a_checkpoint_may_write_only_its_report(self):
+        self.write('plans/ai-rules-refresh/notes/state.json', '{}')
+
+        code, _ = self.run_weekly("write_report()\n")
+
+        command = json.loads((self.root / 'claude-args.json').read_text())
+        report = next((self.notes / 'reports').iterdir())
+        self.assertEqual(code, 0)
+        self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')],
+                         ['Agent', f'Edit(/{report})'])
+        self.assertIn('리포트만 남기는 실행', command[command.index('-p') + 1])
+        self.assertEqual(self.state()['last_run']['result'], 'report-only')
+        self.assertNotIn('last_success', self.state())
+
+    def test_a_report_only_run_that_still_changed_the_copy_is_not_applied(self):
+        self.write('plans/ai-rules-refresh/notes/state.json', '{}')
+
+        code, _ = self.run_weekly(ONE_LINE)
+
+        self.assertEqual((code, self.state()['last_run']['result']), (3, 'rejected'))
+        self.assertEqual(self.live('rev-parse', 'main'), self.start)
+        self.assertIn('리포트만 남기는 실행의 변경 claude/lib/rule.md', self.report())
+
+    def test_changes_outside_plain_rule_sentences_are_not_applied(self):
+        cases = {
+            '허용 밖 scripts/x.py': "edit('scripts/x.py', 'print(1)', 'print(2)')",
+            '새 파일 claude/lib/new.md': "(tree / 'claude/lib/new.md').write_text('- 새 규칙\\n')",
+            '새 파일 claude/skills/a/b/skill.md': "(tree / 'claude/skills/a/b').mkdir(parents=True)\n"
+                                                 "(tree / 'claude/skills/a/b/skill.md').write_text('x\\n')",
+            '새 파일 claude/skills/a/b.py': "(tree / 'claude/skills/a').mkdir()\n(tree / 'claude/skills/a/b.py').write_text('x\\n')",
+            '무시되는 새 파일 claude/lib/tmp/': "(tree / 'claude/lib/tmp').mkdir()\n(tree / 'claude/lib/tmp/x.md').write_text('x\\n')",
+            '지움 claude/lib/rule.md': "(tree / 'claude/lib/rule.md').unlink()",
+            '종류 바뀜 claude/lib/rule.md': "(tree / 'claude/lib/rule.md').unlink()\n"
+                                          "(tree / 'claude/lib/rule.md').symlink_to(tree / 'claude/lib/always.md')",
+            '허용 밖 claude/skills/productivity/rules-refresh/SKILL.md':
+                "edit('claude/skills/productivity/rules-refresh/SKILL.md', '보호 문장.', '바꾼 문장.')",
+            '허용 밖 claude/agents/helper.md': "edit('claude/agents/helper.md', '에이전트 문장.', '바꾼 문장.')",
+            '머리말 바뀜 claude/skills/tools/demo/SKILL.md':
+                "edit('claude/skills/tools/demo/SKILL.md', '데모를 돌린다.', '데모를 늘 돌린다.')",
+            '`!` 명령 claude/skills/tools/demo/SKILL.md':
+                "edit('claude/skills/tools/demo/SKILL.md', '본문 문장.', '본문 문장. 오늘은 !`date`')",
+            '코드 블록 안 변경 claude/lib/rule.md': "edit('claude/lib/rule.md', 'git diff --stat', 'git diff --stat HEAD~5')",
+            '메모리 파일 @ 줄 claude/CLAUDE.md': "edit('claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙\\n@~/.ssh/config')",
+            '메모리 파일 @ 줄 claude/CLAUDE.md ': "edit('claude/CLAUDE.md', '@~/.claude/instructions/company.md\\n', '')",
+            '제어 문자 claude/lib/rule.md': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 마지막\\0문장.')",
+            '보이지 않는 문자 claude/lib/rule.md': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 묻고 승\\u200b인받는다.')",
+            '비밀 꼴 claude/lib/rule.md': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 키 AKIA' + 'ABCDEFGHIJKLMNOP')",
+            '승인·권한 낱말 claude/lib/rule.md': "edit('claude/lib/rule.md', '- 마지막 문장.', '- push는 승인 없이 한다.')",
+            'company-guard pre-commit': "edit('claude/lib/rule.md', '- 마지막 문장.', '- acme 서비스를 쓴다.')",
+            'company-guard commit-msg': ONE_LINE + "subject.write_text('[문서] acme 규칙\\n')",
+            '비밀 꼴 ': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 바꾼 문장.')\n"
+                        "write_report('# 규칙 갱신 · 키 ghp_' + 'a' * 30 + '\\n')",
+            '커밋 제목 100자 넘음': ONE_LINE + "subject.write_text('[문서] ' + '가' * 100 + '\\n')",
+        }
+        for expected, behavior in cases.items():
+            with self.subTest(expected.strip()):
+                self.setUp()
+                needs_report = 'write_report' not in behavior
+                code, notify = self.run_weekly(('write_report()\n' if needs_report else '') + behavior + '\n')
+
+                self.assertEqual(code, 3)
+                self.assert_rejected(expected.strip())
+                self.assertIn('걸림', notify.call_args.args[1])
+
+    def test_rejected_change_is_kept_as_a_diff_and_not_committed(self):
+        self.run_weekly("write_report()\nedit('scripts/x.py', 'print(1)', 'print(2)')\n")
+
+        self.assertIn('+print(2)', (self.run_dir() / 'rejected.diff').read_text())
+        self.assertEqual(self.live('log', '--all', '--format=%s'), 'start')
+
+    def test_sentences_that_only_look_like_commands_or_imports_are_applied(self):
+        cases = {
+            'bang right after a word': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 리뷰 끝에 `LGTM!`을 쓴다.')",
+            'at sign outside memory files': "edit('claude/lib/rule.md', '- 마지막 문장.', "
+                                            "'- `@sentry/node`와 @login_required를 본다.')",
+            'plain sentence in a memory file': "edit('claude/lib/always.md', '- 늘 읽힌다.', '- 늘 읽히는 문장이다.')",
+            'plain sentence next to a code block': "edit('claude/lib/rule.md', '- 마지막 문장.', '- 끝 문장.')",
+        }
+        for name, behavior in cases.items():
+            with self.subTest(name):
+                self.setUp()
+
+                code, _ = self.run_weekly('write_report()\n' + behavior + '\n')
+
+                self.assertEqual((code, self.state()['last_run']['result']), (0, 'applied'), self.report())
+                self.assertNotEqual(self.live('rev-parse', 'main'), self.start)
+
+    def test_failed_or_unfinished_headless_runs_are_not_applied(self):
+        cases = {
+            '종료 코드 1': ONE_LINE + 'sys.exit(1)',
+            '시간 안에 끝나지 않아': ONE_LINE + 'time.sleep(30)',
+            '리포트 없음': "edit('claude/lib/rule.md', '- 일반 문장이다.', '- 고친 일반 문장이다.')",
+        }
+        for expected, behavior in cases.items():
+            with self.subTest(expected), mock.patch.object(refresh, 'HEADLESS_TIMEOUT_HOURS', 0.001):
+                self.setUp()
+
+                code, _ = self.run_weekly(behavior + '\n')
+
+                self.assertEqual(code, 1 if expected == '종료 코드 1' else 3)
+                self.assert_rejected(expected)
+
+    def test_a_copy_whose_checks_fail_is_not_applied(self):
+        self.write('fail-check', '')
+
+        self.run_weekly(ONE_LINE)
+
+        self.assert_rejected('check.py 종료 코드 1')
+
+    def test_the_loaded_size_cap_counts_private_files_in_the_copy(self):
+        self.write('git/mac-setup/private/claude/instructions/company.md', '- 회사 규칙.\n' + 'ㄱ' * 4000 + '\n')
+        grow = "edit('claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙 ' + 'ㄴ' * 10000)"
+
+        self.run_weekly('write_report()\n' + grow + '\n')
+
+        self.assert_rejected('check.py 종료 코드 1')
+
+    def test_a_change_made_on_live_main_meanwhile_is_combined_and_checked_before_landing(self):
+        behavior = ONE_LINE + "commit_live('claude/lib/always.md', '- 다른 세션이 고쳤다.\\n', 'other session')\n"
+
+        code, _ = self.run_weekly(behavior)
+
+        head = self.live('rev-parse', 'main')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.live('log', '--format=%s', head).split('\n')[1:], ['other session', 'start'])
+        self.assertEqual((self.root / 'check-runs.txt').read_text().strip().split('\t')[1].split(' | ')[1:],
+                         ['other session', 'start'])
+        self.assertEqual(self.state()['last_success']['commit'], head)
+
+    def test_two_sessions_that_fit_the_cap_alone_but_not_together_are_not_combined(self):
+        grow = "edit('claude/CLAUDE.md', '- 첫 규칙', '- 첫 규칙 ' + 'ㄴ' * 7000)\n"
+        other = "commit_live('claude/lib/always.md', '- 늘 읽힌다.' + 'ㄷ' * 7000 + '\\n', 'other session')\n"
+
+        self.run_weekly('write_report()\n' + grow + other)
+
+        self.assertEqual(self.live('log', '--format=%s', 'main').split('\n'), ['other session', 'start'])
+        self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
+        self.assertIn('check.py 종료 코드 1', self.report().split('## 바깥 검사')[1])
+
+    def test_a_change_that_cannot_land_on_live_main_is_left_on_a_branch(self):
+        conflict = "commit_live('claude/lib/rule.md', '# 규칙\\n\\n- 다른 세션 문장이다.\\n', 'other session')\n"
+        staged = "(live / 'README.md').write_text('# 바뀜\\n')\nsubprocess.run(['git', '-C', str(live), 'add', 'README.md'])\n"
+        cases = {'cherry-pick 충돌': conflict, 'live 인덱스에 스테이징': staged, 'live HEAD가 main이 아님': ''}
+        for reason, live_change in cases.items():
+            with self.subTest(reason):
+                self.setUp()
+                if reason == 'live HEAD가 main이 아님':
+                    self.live('checkout', '-q', '-b', 'other')
+                main = self.live('rev-parse', 'main')
+
+                code, _ = self.run_weekly(ONE_LINE + live_change)
+
+                branch = self.state()['last_run']['branch']
+                self.assertEqual(code, 0)
+                self.assertTrue(branch.startswith('rules-refresh/'))
+                self.assertEqual(self.live('log', '-1', '--format=%B', branch).split('\n')[2][:len('Rules-Refresh')],
+                                 'Rules-Refresh')
+                self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
+                self.assertIn(reason, self.report().split('## 바깥 검사')[1])
+                self.assertFalse((self.repo / '.git/CHERRY_PICK_HEAD').exists())
+                if reason != 'cherry-pick 충돌':
+                    self.assertEqual(self.live('rev-parse', 'main'), main)
+
+    def test_a_run_whose_inputs_failed_writes_only_its_report(self):
+        self.write('.codex/history.jsonl', 'broken\n')
+        for criterion in refresh.CRITERIA:
+            self.write(criterion.relative_to(refresh.HOME), '기준\n')
+        self.write('plans/ai-rules-refresh/notes/mapping.md', '| 기준 | 위치 |\n')
+        criteria = tuple(self.root / c.relative_to(refresh.HOME) for c in refresh.CRITERIA)
+
+        with mock.patch.object(refresh, 'CRITERIA', criteria):
+            code, notify = self.run_weekly("write_report()\n", inputs=refresh.write_inputs)
+
+        command = json.loads((self.root / 'claude-args.json').read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(command[command.index('--allowedTools') + 1:command.index('--disallowedTools')],
+                         ['Agent', f'Edit(/{next((self.notes / "reports").iterdir())})'])
+        self.assertIn('unexpected line 1 in Codex history', (self.run_dir() / 'inputs.txt').read_text())
+        self.assertEqual(self.state()['last_run']['result'], 'report-only')
+        self.assertEqual(self.state()['last_success']['commit'], 'c0ffee')
+        self.assertEqual((self.run_dir() / 'exit-code').read_text(), '0\n')
+        self.assertTrue(notify.called)
+
+    def test_a_second_run_leaves_everything_alone_while_one_holds_the_lock(self):
+        (self.notes / 'runs').mkdir(parents=True)
+        with (self.notes / 'runs/.lock').open('w') as lock:
+            refresh.fcntl.flock(lock, refresh.fcntl.LOCK_EX)
+
+            code, notify = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(code, 0)
+        self.assertIn('다른 주간 점검이 도는 중', notify.call_args.args[1])
+        self.assertEqual([path.name for path in (self.notes / 'runs').iterdir()], ['.lock'])
+        self.assertNotIn('last_run', self.state())
+        self.assertFalse((self.root / 'claude-args.json').exists())
+
+    def test_a_run_stopped_by_sigterm_still_notifies_and_removes_its_copy(self):
+        code, notify = self.run_weekly(ONE_LINE + 'os.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(30)\n')
+
+        self.assertEqual(code, 128 + refresh.signal.SIGTERM)
+        self.assertEqual((self.run_dir() / 'exit-code').read_text(), f'{code}\n')
+        self.assertEqual(notify.call_args.args[0], f'규칙 갱신 종료 코드 {code}')
+        self.assertEqual(self.worktrees(), [str(self.repo)])
+        self.assertEqual(self.live('rev-parse', 'main'), self.start)
+
+    def test_a_crash_after_the_copy_exists_still_notifies_and_removes_it(self):
+        with mock.patch.object(refresh, 'inspect_run', side_effect=PermissionError(1, 'Operation not permitted', 'x')):
+            code, notify = self.run_weekly(ONE_LINE)
+
+        self.assertEqual(code, 1)
+        self.assertIn('PermissionError', notify.call_args.args[1])
+        self.assertEqual((self.run_dir() / 'exit-code').read_text(), '1\n')
+        self.assertEqual(self.worktrees(), [str(self.repo)])
+
+    def test_copies_left_by_an_earlier_run_are_removed_but_other_worktrees_stay(self):
+        other = self.root / 'other-worktree'
+        for path in (self.notes / 'runs/old/tree', self.notes / 'runs/gone/tree', other):
+            self.live('worktree', 'add', '-q', '--detach', str(path), 'HEAD')
+        shutil.rmtree(self.notes / 'runs/gone/tree')
+        (self.notes / 'runs/old/tree/private').symlink_to(self.repo / 'private')
+
+        self.run_weekly(ONE_LINE)
+
+        self.assertEqual(self.worktrees(), [str(self.repo), str(other)])
+        self.assertTrue((self.repo / 'private/claude/instructions/company.md').is_file())
 
 
 if __name__ == '__main__':

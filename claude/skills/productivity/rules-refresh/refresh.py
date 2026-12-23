@@ -4,8 +4,11 @@
 import argparse
 import calendar
 from collections import Counter, defaultdict
+from contextlib import contextmanager, suppress
+import dataclasses
 import datetime
 import difflib
+import fcntl
 import hashlib
 import html
 import json
@@ -14,9 +17,13 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import traceback
+from typing import Optional
+import unicodedata
 
 HOME = Path.home()
 REPO = HOME / 'git/mac-setup'
@@ -55,31 +62,40 @@ PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
 CRITERIA = (HOME / 'Obsidian Vault/개발 방법론.md', HOME / 'Obsidian Vault/Simple Design.md')
 APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻지 않|재확인|확인 없이')
 RUN_TRAILER = 'Rules-Refresh:'
-PERIODIC_PROMPT = ('~/.claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. '
-                   '그다음 ~/.claude/skills/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다. '
-                   '이 실행은 사람 없이 도는 헤드리스 실행이다. 실행 폴더는 {run_dir}이다.')
-EDITABLE = ('~/git/mac-setup/claude/**', '~/git/mac-setup/scripts/**', '~/git/mac-setup/README.md',
-            '~/plans/ai-rules-refresh/notes/**')
-READABLE = EDITABLE + ('~/git/mac-setup/private/claude/lib/**', '~/git/mac-setup/private/claude/skills/**',
-                       '~/git/mac-setup/private/claude/instructions/**', '~/.claude/CLAUDE.md', '~/.claude/lib/**',
-                       '~/.claude/instructions/**', '~/.claude/skills/**', '~/.claude/projects/*/memory/**',
-                       '~/git/mac-setup/codex/**', '~/.codex/AGENTS.md', '~/.codex/history.jsonl',
-                       '~/Obsidian Vault/개발 방법론.md', '~/Obsidian Vault/Simple Design.md')
-TOOL = '~/.claude/skills/rules-refresh/refresh.py'
-COMMANDS = tuple(f'git -C ~/git/mac-setup {verb}*' for verb in
-                 ('status', 'log', 'diff', 'show', 'add', 'commit', 'rev-parse', 'ls-files')) + (
-    'bash ~/git/mac-setup/scripts/*', 'python3 ~/git/mac-setup/scripts/*', f'python3 {TOOL} *',
-    'mkdir -p ~/plans/ai-rules-refresh/notes/*', 'date*', 'wc *', 'cd *', 'gh api repos/*/commits/*',
-)
-PERIODIC_COMMANDS = tuple(f'Bash({c})' for c in COMMANDS) + tuple(f'Bash({c.replace("~", str(HOME))})' for c in COMMANDS)
-PERIODIC_DENIED = tuple(f'Edit(~/git/mac-setup/{path})' for path in PROTECTED) + tuple(
-    f'Edit({path})' for path in (
-        '~/.claude/skills/rules-refresh/**', '~/.claude/settings.json', '~/.claude/hooks/**', '~/.claude/lib/security/**',
-        '~/Obsidian Vault/**')) + tuple(
-    f'Bash(python3 {tool} {verb}*)' for tool in (TOOL, TOOL.replace('~', str(HOME))) for verb in ('run', 'install')) + tuple(
-    f'Bash(gh api * {flag}*)' for flag in ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')) + (
-    'Read(**/.env)', 'Read(~/.claude/.credentials.json)', 'Read(~/.codex/auth.json)', 'Read(**/*token*)',
-    'Read(**/*api_key*)', 'WebFetch', 'WebSearch')
+PERIODIC_PROMPT = (
+    '이 실행은 사람 없이 도는 헤드리스 실행이다. 명령을 실행하는 도구가 없고, 고칠 수 있는 것은 사본 {tree}에 이미 있는 규칙 문서 '
+    '`.md`(claude/CLAUDE.md, claude/lib, claude/skills, README.md)의 일반 문장과 리포트 {report}, 커밋 제목 파일 {subject}뿐이다. '
+    '먼저 {tree}/claude/CLAUDE.md와 그 파일의 @ 줄이 가리키는 파일을 Read하고 따른다. 규칙과 스킬에 적힌 경로는 이렇게 바꿔 읽는다: '
+    '~/.claude/CLAUDE.md는 {tree}/claude/CLAUDE.md, ~/.claude/lib/X는 {tree}/claude/lib/X이고 없으면 '
+    '{run_dir}/private/claude/lib/X, ~/.claude/skills/<이름>/X는 {tree}/claude/skills/*/<이름>/X이고 없으면 '
+    '{run_dir}/private/claude/skills/<이름>/X, ~/.claude/instructions/X는 {run_dir}/private/claude/instructions/X, '
+    '~/git/mac-setup/private/claude/X는 {run_dir}/private/claude/X(제안에는 원래 경로를 쓴다), 그 밖의 ~/git/mac-setup/X는 '
+    '{tree}/X, 기준 두 파일은 {run_dir}/criteria/ 아래 같은 이름, 피드백 메모리는 {run_dir}/memory/, state.json 값은 '
+    '{run_dir}/inputs.txt 첫머리, 대조표 mapping.md는 {run_dir}/mapping.md, 지난 리포트는 {reports}. '
+    '그다음 {tree}/claude/skills/productivity/rules-refresh/SKILL.md를 Read하고 인자 `주기`로 수행한다. '
+    '실행 폴더는 {run_dir}이다. 리포트는 {report}에 쓰고 커밋 제목은 {subject}에 한 줄로 쓴다.')
+REPORT_ONLY_PROMPT = ' 이번 실행은 리포트만 남기는 실행이다. 사본과 커밋 제목 파일은 고칠 수 없다.'
+HEADLESS_TOOLS = 'Read,Grep,Glob,Edit,Write,Agent'
+EDITABLE_FILES = ('claude/CLAUDE.md', 'README.md')
+EDITABLE_FOLDERS = ('claude/lib', 'claude/skills')
+EDITABLE_RULES = EDITABLE_FILES + tuple(f'{folder}/**/*.md' for folder in EDITABLE_FOLDERS)
+SECRET_READS = tuple(f'Read(**/{name})' for name in
+                     ('.env*', '*token*', '*api_key*', '*apikey*', '*credential*', 'auth.json', '*.pem', '*.key'))
+SECRET_SHAPE = re.compile(r'-----BEGIN|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}'
+                          r'|\bsk-[\w-]{20,}|\bxox[a-z]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}')
+CONTROL_BYTES = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+FENCES = ('```', '~~~')
+BANG_COMMAND = re.compile(r'(?:^|\s)!`|```!|~~~!')
+MEMORY_IMPORT = re.compile(r'(?:^|\s)@~/\.claude/(\S+)')
+CODE_SPAN = re.compile(r'`[^`]*`')
+LOADED_TOTAL = re.compile(r'합계 (\d+)자')
+SUBJECT_FILE = 'commit-message.txt'
+SUBJECT_LIMIT = 100
+CHECK_TIMEOUT_SECONDS = 1800
+STATUS_NAMES = {'??': '새 파일', '!!': '무시되는 새 파일', ' D': '지움', ' T': '종류 바뀜'}
+APPLIED_RESULTS = ('applied', 'no-change')
+RESULT_NAMES = {'applied': 'main에 반영', 'branch': '브랜치로 남김', 'rejected': '반영하지 않음',
+                'report-only': '리포트만', 'no-change': '바뀐 것 없음'}
 CODEX_HOMES = '.codex*'
 MEMORY_GLOB = '.claude/projects/*/memory/feedback_*.md'
 USAGE_ROOTS = ('claude/lib', 'claude/skills', 'private/claude/lib', 'private/claude/skills', 'private/claude/instructions')
@@ -227,7 +243,7 @@ def rule_lines(text):
 
 def read_state():
     path = NOTES / 'state.json'
-    return json.loads(path.read_text()) if path.is_file() else {}
+    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
 
 
 def weekly_since(state):
@@ -882,12 +898,61 @@ def forbidden_call(call, out):
     return any(not path.replace('~', str(HOME), 1).startswith(str(out)) for path in paths)
 
 
+@dataclasses.dataclass(frozen=True)
+class PeriodicRun:
+    started: datetime.datetime
+    run_dir: Path
+    report: Path
+    start: str
+    edits_tree: bool
+
+    @property
+    def tree(self):
+        return self.run_dir / 'tree'
+
+    @property
+    def subject_file(self):
+        return self.run_dir / SUBJECT_FILE
+
+
+@dataclasses.dataclass
+class Outcome:
+    headless_code: Optional[int]
+    stages: list
+    before: tuple
+    after: Optional[tuple] = None
+    result: str = 'rejected'
+    candidate: Optional[str] = None
+    branch: Optional[str] = None
+    branch_reason: Optional[str] = None
+    live_commit: Optional[str] = None
+    diff: Optional[Path] = None
+
+
 def run_periodic():
-    started = datetime.datetime.now()
-    run_dir = NOTES / 'runs' / started.strftime('%Y%m%d-%H%M%S')
-    run_dir.mkdir(parents=True, exist_ok=True)
+    # launchd는 작업을 내릴 때(refresh.py install의 bootout) SIGTERM을 보낸다.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda signum, _: sys.exit(128 + signum))
+    runs = NOTES / 'runs'
+    runs.mkdir(parents=True, exist_ok=True)
+    with (runs / '.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            notify('규칙 갱신 건너뜀', f'다른 주간 점검이 도는 중 · 잠금 {runs / ".lock"}')
+            return 0
+        return run_locked(runs.resolve())
+
+
+def run_locked(runs):
+    started = datetime.datetime.now().astimezone()
+    run_dir = runs / started.strftime('%Y%m%d-%H%M%S')
+    run_dir.mkdir(exist_ok=True)
     try:
         final, message = periodic_result(started, run_dir)
+    except SystemExit as stopped:
+        final = stopped.code if isinstance(stopped.code, int) else 1
+        message = f'신호를 받아 멈춤(종료 코드 {stopped.code})'
     except Exception as error:
         # A crash must still notify, or a failed weekly run goes unnoticed until someone looks for its report.
         traceback.print_exc()
@@ -898,28 +963,395 @@ def run_periodic():
 
 
 def periodic_result(started, run_dir):
-    head, protected = git(REPO, 'rev-parse', 'HEAD').strip(), protected_digest()
-    write_inputs(run_dir, started, read_state())
-    command = claude_command(PERIODIC_PROMPT.format(run_dir=run_dir), 'Read,Grep,Glob,Edit,Write,Bash,Agent',
-                             ['Agent', *(f'Read({p})' for p in READABLE), *(f'Edit({p})' for p in EDITABLE),
-                              *PERIODIC_COMMANDS], PERIODIC_DENIED)
-    code = run_headless(command, REPO, run_dir / 'transcript.jsonl')
-    problems = run_problems(head, protected, started.timestamp())
+    state = read_state()
+    remove_stale_trees()
+    write_inputs(run_dir, started, state)
+    criteria = {path.name: hashlib.sha256((run_dir / 'criteria' / path.name).read_bytes()).hexdigest() for path in CRITERIA}
+    run = PeriodicRun(started, run_dir, NOTES.resolve() / 'reports' / f'{started:%Y-%m-%d-%H%M%S}-주기.md',
+                      headless_git(REPO, 'rev-parse', 'HEAD').stdout.strip(),
+                      inputs_succeeded(run_dir) and 'last_success' in state)
+    run.report.parent.mkdir(parents=True, exist_ok=True)
+    headless_git(REPO, 'worktree', 'add', '--quiet', '--detach', str(run.tree), run.start)
+    try:
+        outcome = review_and_apply(run)
+    finally:
+        headless_git(REPO, 'worktree', 'remove', '--force', '--force', str(run.tree), check=False)
+    record_run(run, outcome, criteria)
+    message = finish_report(run, outcome)
+    if outcome.headless_code:
+        return outcome.headless_code, message
+    return (3 if outcome.headless_code is None or outcome.result == 'rejected' else 0), message
+
+
+def remove_stale_trees():
+    runs = (NOTES / 'runs').resolve()
+    for line in headless_git(REPO, 'worktree', 'list', '--porcelain').stdout.splitlines():
+        path = Path(line.partition(' ')[2])
+        if line.startswith('worktree ') and path.name == 'tree' and path.parent.parent == runs:
+            headless_git(REPO, 'worktree', 'remove', '--force', '--force', str(path), check=False)
+
+
+def inputs_succeeded(run_dir):
+    found = re.search(r'^# 종료 코드 (\S+)', (run_dir / 'inputs.txt').read_text(encoding='utf-8', errors='replace'), re.M)
+    return found[1] == '0'
+
+
+def review_and_apply(run):
+    before = measure_tree(run.tree)
+    (run.run_dir / 'metrics.txt').write_text(f'# 종료 코드 0\n{json.dumps(before[0], ensure_ascii=False, indent=2)}\n',
+                                             encoding='utf-8')
+    (run.run_dir / 'loaded-size.txt').write_bytes(before[1])
+    outcome = Outcome(*review_headless(run), before)
+    if not passed(outcome.stages):
+        return reject(run, outcome, run.start, None)
+    paths = [path for _, path in tree_changes(run.tree)]
+    if not paths:
+        outcome.result = 'no-change' if run.edits_tree else 'report-only'
+        return outcome
+    outcome.stages.append(('company-guard와 커밋', commit_tree(run, paths)))
+    if not passed(outcome.stages):
+        return reject(run, outcome, run.start, None)
+    outcome.candidate = headless_git(run.tree, 'rev-parse', 'HEAD').stdout.strip()
+    main = headless_git(REPO, 'rev-parse', 'refs/heads/main').stdout.strip()
+    if main != run.start:
+        headless_git(run.tree, 'checkout', '--quiet', '--detach', main)
+        if headless_git(run.tree, 'cherry-pick', outcome.candidate, check=False).returncode:
+            headless_git(run.tree, 'cherry-pick', '--abort', check=False)
+            return keep_branch(run, outcome, outcome.candidate, 'main 위 cherry-pick 충돌')
+    final = headless_git(run.tree, 'rev-parse', 'HEAD').stdout.strip()
+    failures, outcome.after = check_final_tree(run)
+    outcome.stages.append(('합친 트리', failures))
+    if failures:
+        return reject(run, outcome, main, final)
+    blocker = find_live_blocker(main, paths)
+    if not blocker and headless_git(REPO, 'merge', '--ff-only', '--quiet', final, check=False).returncode:
+        blocker = 'live merge --ff-only 실패'
+    if blocker:
+        return keep_branch(run, outcome, final, blocker)
+    outcome.result, outcome.live_commit = 'applied', final
+    return outcome
+
+
+def review_headless(run):
+    prompt = PERIODIC_PROMPT.format(tree=run.tree, run_dir=run.run_dir, report=run.report, subject=run.subject_file,
+                                    reports=run.report.parent)
+    code = run_headless(headless_command(prompt if run.edits_tree else prompt + REPORT_ONLY_PROMPT, run), run.tree,
+                        run.run_dir / 'transcript.jsonl')
+    return code, inspect_run(run, code)
+
+
+def passed(stages):
+    return not any(failures for _, failures in stages)
+
+
+def headless_command(prompt, run):
+    allowed = ['Agent', f'Edit(/{run.report})']
+    if run.edits_tree:
+        allowed += [f'Edit(/{run.tree}/{rule})' for rule in EDITABLE_RULES] + [f'Edit(/{run.subject_file})']
+    denied = [f'Edit(/{run.tree}/{place}{tail})' for place in PROTECTED for tail in ('', '/**')] + list(SECRET_READS)
+    return [str(CLAUDE), '-p', prompt, *HEADLESS_MODEL, '--restricted', '--tools', HEADLESS_TOOLS, '--strict-mcp-config',
+            '--no-chrome', '--permission-mode', 'dontAsk', '--add-dir', str(run.run_dir), str(run.report.parent),
+            '--allowedTools', *allowed, '--disallowedTools', *denied, '--output-format', 'stream-json', '--verbose']
+
+
+def inspect_run(run, code):
+    stages = [('실행', run_failures(run, code))]
+    for name, check in (('경로', path_failures), ('내용', content_failures), ('리포트와 커밋 제목', note_failures)):
+        if not passed(stages):
+            break
+        stages.append((name, check(run)))
+    return stages
+
+
+def run_failures(run, code):
+    failures = []
     if code is None:
-        problems.insert(0, f'{HEADLESS_TIMEOUT_HOURS}시간 안에 끝나지 않아 claude를 멈춤')
-    report = latest_report(started.timestamp())
-    if report is None:
-        problems.append('리포트 없음')
-    message = ' · '.join(problems) or report.read_text(encoding='utf-8').split('\n', 1)[0].lstrip('# ')
-    return code or (3 if problems else 0), message
+        failures.append(f'{HEADLESS_TIMEOUT_HOURS}시간 안에 끝나지 않아 claude를 멈춤')
+    elif code:
+        failures.append(f'종료 코드 {code}')
+    if not is_regular(run.report) or run.report.stat().st_mtime < run.started.timestamp():
+        failures.append('리포트 없음')
+    return failures
+
+
+def path_failures(run):
+    failures = []
+    for status, path in tree_changes(run.tree):
+        if not run.edits_tree:
+            failures.append(f'리포트만 남기는 실행의 변경 {path}')
+        elif status != ' M':
+            failures.append(f"{STATUS_NAMES.get(status, f'상태 {status.strip()}')} {path}")
+        elif not is_editable(path):
+            failures.append(f'허용 밖 {path}')
+        elif not is_regular(run.tree / path):
+            failures.append(f'일반 파일 아님 {path}')
+    return failures
+
+
+def tree_changes(tree):
+    listing = subprocess.run(['git', '-C', str(tree), 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+                              '--ignored=matching', '--no-renames'], env=headless_env(), capture_output=True,
+                             check=True).stdout
+    return [(entry[:2].decode(), os.fsdecode(entry[3:])) for entry in listing.split(b'\0') if entry]
+
+
+def is_editable(path):
+    folded = path.casefold()
+    rule_file = folded in (name.casefold() for name in EDITABLE_FILES) or (
+        folded.endswith('.md') and any(inside(folded, folder.casefold()) for folder in EDITABLE_FOLDERS))
+    return rule_file and not any(inside(folded, place.casefold()) for place in PROTECTED)
+
+
+def is_regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def content_failures(run):
+    memory = memory_files(run.tree)
+    failures = []
+    for _, path in tree_changes(run.tree):
+        old = headless_git(run.tree, 'show', f'{run.start}:{path}').stdout
+        failures += [f'{name} {path}' for name in file_failures(old, (run.tree / path).read_bytes(), path in memory)]
+    return failures
+
+
+def file_failures(old, new, memory):
+    if CONTROL_BYTES.search(new):
+        return ['제어 문자']
+    try:
+        new = new.decode('utf-8')
+    except UnicodeDecodeError:
+        return ['UTF-8 아님']
+    removed, added = changed_lines(old, new)
+    changed = removed + added
+    found = []
+    if front_matter(old) != front_matter(new):
+        found.append('머리말 바뀜')
+    if any(fenced for _, fenced in changed):
+        found.append('코드 블록 안 변경')
+    if any(BANG_COMMAND.search(line) for line, _ in added):
+        found.append('`!` 명령')
+    if memory and any('@' in CODE_SPAN.sub('', line) for line, _ in changed):
+        found.append('메모리 파일 @ 줄')
+    if any(has_format_char(line) for line, _ in added):
+        found.append('보이지 않는 문자')
+    if any(APPROVAL_WORDS.search(unicodedata.normalize('NFKC', line)) for line, _ in changed):
+        found.append('승인·권한 낱말')
+    if any(SECRET_SHAPE.search(line) for line, _ in added):
+        found.append('비밀 꼴')
+    return found
+
+
+def changed_lines(old, new):
+    old_lines, new_lines = old.split('\n'), new.split('\n')
+    old_fenced, new_fenced = fenced_lines(old_lines), fenced_lines(new_lines)
+    removed, added = [], []
+    for tag, old_from, old_to, new_from, new_to in difflib.SequenceMatcher(
+            None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag != 'equal':
+            removed += zip(old_lines[old_from:old_to], old_fenced[old_from:old_to])
+            added += zip(new_lines[new_from:new_to], new_fenced[new_from:new_to])
+    return removed, added
+
+
+def fenced_lines(lines):
+    flags, fenced = [], False
+    for line in lines:
+        fence = line.lstrip().startswith(FENCES)
+        flags.append(fenced or fence)
+        fenced ^= fence
+    return flags
+
+
+def front_matter(text):
+    lines = text.split('\n')
+    if lines[0].rstrip('\r') != '---':
+        return ''
+    end = next((number for number, line in enumerate(lines[1:], 1) if line.rstrip('\r') == '---'), len(lines))
+    return '\n'.join(lines[:end + 1])
+
+
+def has_format_char(text):
+    return any(unicodedata.category(char) == 'Cf' for char in text)
+
+
+def memory_files(tree):
+    found, pending = set(), ['claude/CLAUDE.md']
+    while pending:
+        path = pending.pop()
+        if path in found or '..' in Path(path).parts or not (tree / path).is_file():
+            continue
+        found.add(path)
+        text = CODE_SPAN.sub('', (tree / path).read_text(encoding='utf-8', errors='replace'))
+        pending += [f'claude/{name}' for name in MEMORY_IMPORT.findall(text)]
+    return found
+
+
+def note_failures(run):
+    failures = []
+    for path in (run.report, run.subject_file):
+        if not path.exists():
+            continue
+        data = path.read_bytes()
+        text = data.decode('utf-8', errors='replace')
+        failures += [f'{name} {path.name}' for name, found in (
+            ('NUL', b'\0' in data), ('보이지 않는 문자', has_format_char(text)), ('비밀 꼴', SECRET_SHAPE.search(text)))
+            if found]
+    if len(commit_subject(run)) > SUBJECT_LIMIT:
+        failures.append(f'커밋 제목 {SUBJECT_LIMIT}자 넘음')
+    return failures
+
+
+def commit_subject(run):
+    written = run.subject_file.read_text(encoding='utf-8', errors='replace') if run.subject_file.is_file() else ''
+    return written.strip().split('\n')[0].strip() or f'[문서] 주간 규칙 점검 {run.started:%Y-%m-%d}'
+
+
+def commit_tree(run, paths):
+    headless_git(run.tree, '--literal-pathspecs', 'add', '--', *paths)
+    message = run.run_dir / 'commit-final.txt'
+    message.write_text(f'{commit_subject(run)}\n\n{RUN_TRAILER} 주기 {run.started:%Y-%m-%d}\n', encoding='utf-8')
+    for hook in (['pre-commit'], ['commit-msg', str(message)]):
+        guarded = subprocess.run([str(REPO / 'mac/git/company-guard'), *hook], cwd=run.tree, env=headless_env(),
+                                 stdin=subprocess.DEVNULL, capture_output=True)
+        if guarded.returncode:
+            return [f'company-guard {hook[0]}']
+    committed = headless_git(run.tree, 'commit', '--quiet', '-F', str(message), check=False)
+    return [f'git commit 종료 코드 {committed.returncode}'] if committed.returncode else []
+
+
+def check_final_tree(run):
+    imported = IMPORT_LINE.findall((run.tree / 'claude/CLAUDE.md').read_text(encoding='utf-8'))
+    missing = [name for name in imported
+               if not (run.tree / 'claude' / name).is_file() and not (REPO / 'private/claude' / name).is_file()]
+    if missing:
+        return [f"가져오는 파일 없음 {', '.join(missing)}"], None
+    with private_linked(run.tree):
+        with (run.run_dir / 'check.txt').open('wb') as output:
+            code, _, _ = run_group(['python3', 'scripts/check.py'], CHECK_TIMEOUT_SECONDS, cwd=run.tree, stdout=output,
+                                   stderr=subprocess.STDOUT)
+        after = measure_linked(run.tree)
+    if code is None:
+        return [f'check.py가 {CHECK_TIMEOUT_SECONDS}초 안에 끝나지 않음'], after
+    return ([f'check.py 종료 코드 {code}'] if code else []), after
+
+
+@contextmanager
+def private_linked(tree):
+    link = tree / 'private'
+    link.symlink_to(REPO / 'private')
+    try:
+        yield
+    finally:
+        link.unlink()
+
+
+def measure_tree(tree):
+    with private_linked(tree):
+        return measure_linked(tree)
+
+
+def measure_linked(tree):
+    return measure_rules(tree)['rules'], capture_command('python3', tree / 'scripts/check-loaded-size.py')
+
+
+def find_live_blocker(main, paths):
+    if headless_git(REPO, 'symbolic-ref', '--quiet', 'HEAD', check=False).stdout.strip() != 'refs/heads/main':
+        return 'live HEAD가 main이 아님'
+    if headless_git(REPO, 'rev-parse', 'refs/heads/main').stdout.strip() != main:
+        return 'live main이 그사이 움직임'
+    if headless_git(REPO, 'diff', '--cached', '--quiet', check=False).returncode:
+        return 'live 인덱스에 스테이징이 있음'
+    if headless_git(REPO, '--literal-pathspecs', 'status', '--porcelain', '--', *paths).stdout:
+        return 'live의 같은 파일에 커밋 안 된 변경'
+    return None
+
+
+def keep_branch(run, outcome, commit, reason):
+    outcome.branch = f'rules-refresh/{run.started:%Y%m%d-%H%M%S}'
+    headless_git(REPO, 'branch', outcome.branch, commit)
+    outcome.result, outcome.candidate, outcome.branch_reason = 'branch', commit, reason
+    return outcome
+
+
+def reject(run, outcome, base, commit):
+    if commit is None:
+        headless_git(run.tree, 'add', '--all', '--force')
+        change = headless_git(run.tree, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', base)
+    else:
+        change = headless_git(run.tree, 'diff', '--binary', '--no-ext-diff', '--no-textconv', base, commit)
+    outcome.diff = run.run_dir / 'rejected.diff'
+    outcome.diff.write_text(change.stdout, encoding='utf-8', errors='surrogateescape')
+    outcome.result, outcome.candidate = 'rejected', commit
+    return outcome
+
+
+def record_run(run, outcome, criteria):
+    state = read_state()
+    at = run.started.isoformat()
+    state['last_run'] = {'at': at, 'mode': '주기', 'criteria_sha256': criteria, 'report': str(run.report),
+                         'result': outcome.result, 'candidate': outcome.candidate, 'branch': outcome.branch}
+    if outcome.result in APPLIED_RESULTS:
+        state['last_success'] = {'at': at, 'commit': outcome.live_commit or run.start, 'criteria_sha256': criteria}
+    written = NOTES / 'state.json.tmp'
+    written.write_text(json.dumps(state, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.replace(written, NOTES / 'state.json')
+
+
+def finish_report(run, outcome):
+    if is_regular(run.report):
+        first, _, rest = run.report.read_text(encoding='utf-8', errors='replace').partition('\n')
+    else:
+        first, rest = f'# 규칙 갱신 {run.started:%Y-%m-%d} 주기 · 리포트 없음', ''
+    first = f'{first.rstrip()} · 바깥 검사 {outer_verdict(outcome)}'
+    run.report.write_text(f'{first}\n{rest.rstrip()}\n\n{outer_section(run, outcome)}', encoding='utf-8')
+    return first.lstrip('# ')
+
+
+def outer_verdict(outcome):
+    if outcome.result == 'branch':
+        return f'브랜치 {outcome.branch}'
+    if outcome.result == 'rejected':
+        failed = [f"{name}({'; '.join(failures)})" for name, failures in outcome.stages if failures]
+        return '걸림: ' + ', '.join(failed)[:300]
+    return '통과'
+
+
+def outer_section(run, outcome):
+    lines = ['## 바깥 검사', f'- 결과: {RESULT_NAMES[outcome.result]}']
+    lines += [f"- {name}: {'걸림: ' + '; '.join(failures) if failures else '통과'}" for name, failures in outcome.stages]
+    if outcome.result == 'rejected':
+        lines.append(f'- 반영하지 않은 변경: {outcome.diff}')
+    if outcome.branch:
+        lines.append(f'- 브랜치 {outcome.branch} ({outcome.branch_reason}): {outcome.candidate}')
+    if (run.run_dir / 'check.txt').is_file():
+        lines.append(f"- check.py 출력: {run.run_dir / 'check.txt'}")
+    lines.append(f'- 전후: {numbers_line(outcome.before, outcome.after)}')
+    lines.append('- 다른 AI 검증: 돌리지 않음')
+    return '\n'.join(lines) + '\n'
+
+
+def numbers_line(before, after):
+    if after is None:
+        return '후 수치 없음(합친 트리 검사 전에 멈춤)'
+    parts = [f'{name} {before[0][key]}→{after[0][key]}' for key, name in
+             (('files', '파일'), ('sections', '절'), ('rules', '규칙'), ('lines', '줄'), ('duplicates', '중복'))]
+    return ' · '.join(parts + [f'항상 읽히는 파일 {loaded_total(before[1])}→{loaded_total(after[1])}자'])
+
+
+def loaded_total(output):
+    found = LOADED_TOTAL.search(output.decode('utf-8', errors='replace'))
+    return found[1] if found else '?'
 
 
 def write_inputs(run_dir, started, state):
     success = state.get('last_success', {})
     since = weekly_since(state)
     tool = Path(__file__).resolve()
-    commands = {'inputs.txt': (tool, 'inputs', since), 'metrics.txt': (tool, 'metrics'), 'usage.txt': (tool, 'usage'),
-                'loaded-size.txt': (REPO / 'scripts/check-loaded-size.py',)}
+    commands = {'inputs.txt': (tool, 'inputs', since), 'usage.txt': (tool, 'usage')}
     headers = {'inputs.txt': f"# state.json last_success.at {success.get('at', '없음')}\n"
                              f"# state.json last_success.criteria_sha256 {success.get('criteria_sha256', '없음')}\n"
                              f"# PR 대조 차례: {find_due_pr_eval_month(state, started) or '없음'}\n"}
@@ -927,8 +1359,10 @@ def write_inputs(run_dir, started, state):
         (run_dir / name).write_bytes(headers.get(name, '').encode() + capture_command(sys.executable, *args))
     memories = changed_paths(sorted(HOME.glob(MEMORY_GLOB)), parse_time(since).timestamp())
     copies = [(path, run_dir / 'criteria' / path.name) for path in CRITERIA]
-    copies += [(path, run_dir / 'memory' / path.parent.parent.name / path.name) for path in memories if not is_secret(path)]
-    copies += [(path, run_dir / path.relative_to(REPO)) for path in private_rule_files() if path.suffix == '.md']
+    copies += [(path, run_dir / 'memory' / path.parent.parent.name / path.name) for path in memories
+               if not is_secret(path) and not path.is_symlink()]
+    copies += [(path, run_dir / path.relative_to(REPO)) for path in private_rule_files()
+               if path.suffix == '.md' and not path.is_symlink()]
     copies.append((NOTES / 'mapping.md', run_dir / 'mapping.md'))
     for source, target in copies:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -941,13 +1375,8 @@ def find_due_pr_eval_month(state, today):
 
 
 def capture_command(*command):
-    try:
-        result = subprocess.run([str(part) for part in command], env=headless_env(), stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=INPUT_TIMEOUT_SECONDS)
-        status, output, errors = str(result.returncode), result.stdout, result.stderr
-    except subprocess.TimeoutExpired as expired:
-        status = f'없음({INPUT_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤)'
-        output, errors = expired.stdout or b'', expired.stderr or b''
+    code, output, errors = run_group(command, INPUT_TIMEOUT_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    status = f'없음({INPUT_TIMEOUT_SECONDS}초 안에 끝나지 않아 멈춤)' if code is None else str(code)
     return f'# 종료 코드 {status}\n'.encode() + output + ('# 오류 출력\n'.encode() + errors if errors else b'')
 
 
@@ -960,11 +1389,37 @@ def claude_command(prompt, tools, allowed, denied):
 def run_headless(command, cwd, transcript):
     """Return claude -p's exit code, or None when it was killed after HEADLESS_TIMEOUT_HOURS."""
     with transcript.open('w') as stream:
-        try:
-            return subprocess.run(command, cwd=cwd, env=headless_env(), stdin=subprocess.DEVNULL, stdout=stream,
-                                  stderr=subprocess.STDOUT, timeout=HEADLESS_TIMEOUT_HOURS * 3600).returncode
-        except subprocess.TimeoutExpired:
-            return None
+        return run_group(command, HEADLESS_TIMEOUT_HOURS * 3600, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)[0]
+
+
+def run_group(command, timeout, **options):
+    """Return the exit code, or None when it was killed after `timeout` seconds, and the captured output."""
+    run = subprocess.Popen([str(part) for part in command], env=headless_env(), stdin=subprocess.DEVNULL,
+                           start_new_session=True, **options)
+    try:
+        output = run.communicate(timeout=timeout)
+        return (run.returncode, *output)
+    except subprocess.TimeoutExpired:
+        kill_group(run.pid)
+        return (None, *run.communicate())
+    finally:
+        # Also what the command left running in the background. The id stays the group's while any of it runs.
+        kill_group(run.pid)
+        run.wait()
+
+
+def kill_group(pid):
+    # macOS는 죽는 중인 프로세스만 남은 그룹에 ESRCH 대신 EPERM을 돌려준다.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def headless_git(path, *args, check=True):
+    result = subprocess.run(['git', '-C', str(path), *args], env=headless_env(), stdin=subprocess.DEVNULL,
+                            capture_output=True, encoding='utf-8', errors='surrogateescape')
+    if check and result.returncode:
+        raise RuntimeError(f"git {' '.join(args)} 종료 코드 {result.returncode}: {result.stderr.strip()}")
+    return result
 
 
 def headless_env():
@@ -973,40 +1428,6 @@ def headless_env():
     # to wait for them exits without their results; 0 waits for them, and run_headless kills claude at its time limit.
     return {'HOME': str(HOME), 'USER': os.environ.get('USER', HOME.name), 'PATH': path, 'SHELL': '/bin/bash',
             'LANG': 'ko_KR.UTF-8', 'TMPDIR': os.environ.get('TMPDIR', '/tmp'), 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS': '0'}
-
-
-def latest_report(since):
-    try:
-        state = json.loads((NOTES / 'state.json').read_text())
-    except json.JSONDecodeError:
-        return None
-    report = Path(state.get('last_run', {}).get('report') or NOTES / 'none')
-    return report if report.is_file() and report.stat().st_mtime >= since else None
-
-
-def protected_digest():
-    digest = hashlib.sha256()
-    for path in [*CRITERIA, *(REPO / p for p in PROTECTED)]:
-        for file in sorted([path] if path.is_file() else path.rglob('*') if path.is_dir() else []):
-            if file.is_file() and '__pycache__' not in file.parts:
-                digest.update(f'{file} {file.stat().st_mode:o}'.encode() + file.read_bytes())
-    return digest.hexdigest()
-
-
-def run_problems(head, protected, since):
-    problems = []
-    if protected_digest() != protected:
-        problems.append('보호 파일 변경 감지(다른 세션 변경일 수 있음)')
-    pushes = [line for line in git(REPO, 'reflog', '--all', '--date=unix', '--format=%gd %gs').splitlines()
-              if line.endswith(' update by push') and int(re.search(r'@\{(\d+)\}', line).group(1)) >= since]
-    if pushes:
-        problems.append(f'push 감지 {len(pushes)}건(다른 세션일 수 있음)')
-    for commit in git(REPO, 'rev-list', f'{head}..HEAD', f'--grep={RUN_TRAILER}').split():
-        changed = git(REPO, 'show', '--format=', '--unified=0', commit)
-        lines = [line for line in changed.split('\n') if line[:1] in '+-' and line[:3] not in ('+++', '---')]
-        if any(APPROVAL_WORDS.search(line) for line in lines):
-            problems.append(f'승인·권한 문장 변경 의심 {commit[:7]}')
-    return problems
 
 
 def notify(title, message):
