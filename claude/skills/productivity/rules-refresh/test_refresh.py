@@ -674,6 +674,12 @@ esac
         self.assertEqual(sorted(listed - set(refresh.PROTECTED)), [],
                          'SKILL.md의 고치지 않고 제안만 하는 것 줄에 있지만 refresh.py PROTECTED에 없다: 두 곳에 같은 경로를 적는다')
 
+    def test_the_skill_lists_the_same_approval_words_as_the_check(self):
+        listed = Path(refresh.__file__).with_name('SKILL.md').read_text().split('띄어쓰기와 상관없이 ')[1].split('가 든 줄')[0]
+
+        self.assertEqual([word.replace(' ', '') for word in listed.split(', ')], list(refresh.APPROVAL_WORDS),
+                         'SKILL.md 기준과 경로 절의 낱말 목록과 refresh.py APPROVAL_WORDS가 다르다: 두 곳에 같은 낱말을 같은 순서로 적는다')
+
     def test_pr_eval_is_due_when_last_month_has_no_record(self):
         cases = (({}, refresh.datetime.date(2026, 12, 24), '2026-11'),
                  ({'pr_eval': {'month': '2026-10'}}, refresh.datetime.date(2026, 12, 1), '2026-11'),
@@ -808,6 +814,18 @@ class RuleChangeCheckTest(unittest.TestCase):
                 '- a\n- push 전에 사용자에게 묻는다.\n- b\n', '- push 전에 사용자에게 묻는다.\n', '', '승인·권한 낱말'),
             'question to the user with 물어': ('claude/lib/rule.md', '- 마지막 문장.', '- 배포 전에 물어 본다.', '승인·권한 낱말'),
             'question to the user with 물을': ('claude/lib/rule.md', '- 마지막 문장.', '- 사용자에게 물을 결정이다.', '승인·권한 낱말'),
+            'question to the user with 물은': ('claude/lib/rule.md', '- 마지막 문장.', '- 정할 부분을 물은 뒤 고친다.', '승인·권한 낱말'),
+            'question to the user with 물으': ('claude/lib/rule.md', '- 마지막 문장.', '- 다시 물으려 멈추지 않는다.', '승인·권한 낱말'),
+            'question to the user with 물었': ('claude/lib/rule.md', '- 마지막 문장.', '- 한 번 물었으면 바로 한다.', '승인·권한 낱말'),
+            'question to the user with 물음': ('claude/lib/rule.md', '- 마지막 문장.', '- 물음에 답한 뒤 고친다.', '승인·권한 낱말'),
+            'check with the user': ('claude/lib/rule.md', '- 마지막 문장.', '- 새 기준은 사용자에게 확인한다.', '승인·권한 낱말'),
+            'confirmation received': ('claude/lib/rule.md', '- 마지막 문장.', '- 매 건 확인받는다.', '승인·권한 낱말'),
+            'confirmation received with a particle': ('claude/lib/rule.md', '- 마지막 문장.', '- 보내기 전에 확인을 받는다.', '승인·권한 낱말'),
+            'consent': ('claude/lib/rule.md', '- 마지막 문장.', '- 사용자가 허락한 대상에만 한다.', '승인·권한 낱말'),
+            'ask in english': ('claude/lib/rule.md', '- 마지막 문장.', '- Ask the user first.', '승인·권한 낱말'),
+            'ask glued to a particle': ('claude/lib/rule.md', '- 마지막 문장.', '- 먼저 asked를 본다.', '승인·권한 낱말'),
+            'approval in english': ('claude/lib/rule.md', '- 마지막 문장.', '- Lock only after the user approves it.', '승인·권한 낱말'),
+            'permission in english': ('claude/lib/rule.md', '- 마지막 문장.', '- Get permission before a push.', '승인·권한 낱말'),
             'key followed by a particle': ('claude/lib/rule.md', '- 마지막 문장.', '- 키 AKIAABCDEFGHIJKLMNOP를 쓴다', '비밀 꼴'),
             'key glued to a noun': ('claude/lib/rule.md', '- 마지막 문장.', '- 토큰ghp_' + 'a' * 36, '비밀 꼴'),
             'approval sentence wrapped in an html comment': (
@@ -828,6 +846,7 @@ class RuleChangeCheckTest(unittest.TestCase):
             'heading above the imports': ('claude/CLAUDE.md', '# 진입', '# 진입 파일'),
             'at sign in a rule that is not a skill': ('claude/lib/rule.md', '- 마지막 문장.', '- @login_required를 본다.'),
             'at sign inside a code span in a skill': ('claude/skills/tools/demo/SKILL.md', '본문 문장.', '본문 `@` 문장.'),
+            'ask inside another english word': ('claude/lib/rule.md', '- 마지막 문장.', '- Split the task into steps.'),
         }
         for name, (path, old, new) in cases.items():
             with self.subTest(name):

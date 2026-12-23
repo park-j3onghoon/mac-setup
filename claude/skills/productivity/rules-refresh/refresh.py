@@ -61,7 +61,10 @@ PROTECTED = (SKILL_DIR, 'claude/settings.json', 'private/claude/settings.json',
              'claude/skills/engineering/cso', 'scripts/check-loaded-size.py', 'claude/lib/guard.md')
 CRITERIA = (HOME / 'Obsidian Vault/개발 방법론.md', HOME / 'Obsidian Vault/Simple Design.md')
 # 띄어쓰기를 지운 줄에서 찾는다. `확인없이`, `묻지  않고`, `승 인`도 같은 낱말로 읽힌다.
-APPROVAL_WORDS = re.compile(r'승인|허용|권한|묻|물어|물을|재확인|확인없이')
+APPROVAL_WORDS = ('승인', '허용', '허락', '권한', '묻', '물어', '물으', '물은', '물을', '물었', '물음', '에게확인', '확인받',
+                  '확인을받', '재확인', '확인없이')
+# 유니코드 모드에서는 한글도 낱말 문자라 `asked를`에 `\b`가 없다.
+APPROVAL_ENGLISH = re.compile(r'\b(?:ask(?:s|ed|ing)?\b|approv|permission)', re.IGNORECASE | re.ASCII)
 RUN_TRAILER = 'Rules-Refresh:'
 PERIODIC_PROMPT = (
     '이 실행은 사람 없이 도는 헤드리스 실행이다. 명령을 실행하는 도구가 없고, 고칠 수 있는 것은 사본 {tree}에 이미 있는 규칙 문서 '
@@ -1267,7 +1270,7 @@ def file_failures(old, new, memory, skill):
         found.append('스킬 본문 @ 줄')
     if any(has_invisible_char(line) for line, _ in added):
         found.append('보이지 않는 문자')
-    if any(APPROVAL_WORDS.search(re.sub(r'\s', '', unicodedata.normalize('NFKC', line))) for line, _ in changed):
+    if any(has_approval_word(line) for line, _ in changed):
         found.append('승인·권한 낱말')
     if any(SECRET_SHAPE.search(line) for line, _ in added):
         found.append('비밀 꼴')
@@ -1355,6 +1358,12 @@ def has_control_char(text):
 
 def has_invisible_char(text):
     return bool(IGNORABLE.search(text)) or any(unicodedata.category(char) == 'Cf' for char in text)
+
+
+def has_approval_word(line):
+    line = unicodedata.normalize('NFKC', line)
+    joined = re.sub(r'\s', '', line)
+    return any(word in joined for word in APPROVAL_WORDS) or bool(APPROVAL_ENGLISH.search(line))
 
 
 def memory_files(tree):
