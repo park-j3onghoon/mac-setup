@@ -24,7 +24,7 @@ argument-hint: "[전체 [스킬 이름 | 경로] | 주기 | PR [YYYY-MM]]"
 
 1. 실행 시작 시각을 시간대와 함께 기록하고 `~/plans/ai-rules-refresh/notes/state.json`이 있으면 Read한다.
 2. `전체 {스킬 이름 | 경로}`는 범위 점검이다. 리포트와 검증 diff의 파일명에는 `{YYYY-MM-DD-HHMMSS}-범위`를 쓴다. 다른 실행은 `{YYYY-MM-DD}-{전체 | 주기}`를 쓴다.
-3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다.
+3. `python3 ~/.claude/skills/rules-refresh/refresh.py inputs`를 실행한다. 기본 조회 시작은 `last_success.at`이고 없으면 7일 전이다. 기준 sha256이 `last_success.criteria_sha256`과 다르거나 저장된 해시가 없으면 대조표 전체를 다시 본다. 범위 점검에서는 해당 범위의 행만 본다. 작업 중 경로(git status)는 건너뛸 파일이다. 종료 코드가 1이면 오류 문구와 `refresh.py`를 기록 형식에 맞게 고칠 일을 리포트 제안 절에 적고, 주기는 리포트만 남기는 실행으로 한다.
 4. 주기인데 state에 `last_success`가 없으면 리포트만 남기는 실행이다. 리포트만 남기는 실행은 4절과 6절을 건너뛴다.
 5. `python3 ~/.claude/skills/rules-refresh/refresh.py metrics`의 출력과 `python3 ~/git/mac-setup/scripts/check-loaded-size.py` 출력의 합계를 전 수치로 남긴다.
 6. 범위 없는 전체와 주기는 `python3 ~/.claude/skills/rules-refresh/refresh.py usage`를 Bash timeout 600000으로 실행하고 출력을 남긴다. 종료 코드가 1이면 오류 문구를 리포트 `## 안 쓴 것` 절에 적고, `refresh.py`를 기록 형식에 맞게 고칠 일을 제안 절에 적는다. 오류에 나온 기록 파일은 대화형 세션에서만 열어 바뀐 형식을 확인하고, 리포트에는 키 이름과 개수만 적는다.
