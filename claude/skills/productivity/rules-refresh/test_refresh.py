@@ -1173,6 +1173,11 @@ class WeeklyRunTest(unittest.TestCase):
                 "write_report()\nedit('claude/lib/rule.md', '- 마지막 문장.', '- 끝 문장.')\n",
                 "commit_live('claude/lib/rule.md', (live / 'claude/lib/rule.md').read_text()"
                 ".replace('```bash', '````bash'), 'other session')\n"),
+            '메모리 파일 @ 줄 claude/lib/rule.md': (
+                "write_report()\nedit('claude/lib/rule.md', '- 마지막 문장.', '- 마지막 문장. @~/.ssh/config')\n",
+                "commit_live('claude/CLAUDE.md', (live / 'claude/CLAUDE.md').read_text()"
+                ".replace('@~/.claude/lib/always.md\\n', '@~/.claude/lib/always.md\\n@~/.claude/lib/rule.md\\n'), "
+                "'other session')\n"),
         }
         for expected, (edit, live_change) in cases.items():
             with self.subTest(expected):
