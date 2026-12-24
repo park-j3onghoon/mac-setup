@@ -378,6 +378,16 @@ class SpentTest(Folder):
             stream.write(self.line('m3', 1000)[40:] + '\n')
         self.assertAlmostEqual(night.spent(ledger, [path]), first + self.price(1000), places=12)
 
+    def test_a_transcript_that_became_shorter_is_read_again_from_the_start(self):
+        path = self.root / 'session.jsonl'
+        path.write_text(''.join(self.line(f'm{index}', 5) + '\n' for index in range(4)))
+        ledger = {}
+        first = night.spent(ledger, [path])
+
+        path.write_text(self.line('m9', 7) + '\n')
+
+        self.assertAlmostEqual(night.spent(ledger, [path]), first + self.price(7), places=12)
+
     def test_workflow_agent_transcripts_under_subagents_are_counted(self):
         with mock.patch.object(night, 'PROJECTS', self.root), mock.patch.object(night, 'SPOBLOCK', Path('/w/repo')):
             main, *subagents = night.transcript_files('s1')

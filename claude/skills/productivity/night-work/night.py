@@ -393,13 +393,15 @@ def transcript_files(session_id):
 
 
 def spent(ledger, paths):
-    """대화 기록에서 message.id마다 가장 큰 카운터를 공식 가격으로 센 값의 합. ledger의 읽은 위치와 메시지별 값을 이어 쓴다."""
+    """대화 기록에서 message.id마다 가장 큰 카운터를 공식 가격으로 센 값의 합. ledger의 읽은 위치와 메시지별 값을 이어 쓴다.
+    읽은 위치보다 짧아진 기록은 처음부터 다시 읽는다(메시지별 가장 큰 값만 두므로 두 번 세지 않는다)."""
     offsets, seen = ledger.setdefault('offsets', {}), ledger.setdefault('seen', {})
     for path in paths:
         if not path.exists():
             continue
         with open(path, 'rb') as stream:
-            stream.seek(offsets.get(str(path), 0))
+            offset = offsets.get(str(path), 0)
+            stream.seek(offset if offset <= os.fstat(stream.fileno()).st_size else 0)
             for offsets[str(path)], entry in responses(stream):
                 if entry:
                     message = entry['message']
