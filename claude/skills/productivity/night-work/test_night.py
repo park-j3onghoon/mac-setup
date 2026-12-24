@@ -47,8 +47,6 @@ class Folder(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-
-class ControlTest(Folder):
     def run_night(self, *args, now):
         with mock.patch.object(night.sys, 'argv', ['night.py', '--root', str(self.root), *args]), \
                 mock.patch.object(night, 'now_ts', return_value=ts(now)), \
@@ -56,6 +54,8 @@ class ControlTest(Folder):
             night.main()
         return output.getvalue()
 
+
+class ControlTest(Folder):
     def test_a_spoken_budget_applies_to_one_night_and_the_next_night_uses_the_computed_value(self):
         self.run_night('budget', '30', now='2026-12-24T20:00')
         control = night.load_control(self.root)
@@ -1101,6 +1101,19 @@ class TickTest(Folder):
         self.assertEqual(state['stage'], 'skipped')
         self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
 
+    def test_turning_on_again_after_the_window_still_releases_a_pin_left_waiting(self):
+        self.setUpControl()
+        self.start_night()
+        state = night.load_state(self.root, self.night)
+        state['stage'] = 'pinning'
+        night.save_state(self.root, self.night, state)
+        self.run_night('on', now=f'{self.night}T03:40')
+
+        state = self.tick(ts(f'{self.night}T03:40:30'))
+
+        self.assertEqual(state['stage'], 'skipped')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
     def test_a_blocked_window_holds_back_the_first_permit(self):
         self.setUpControl()
         now = ts(f'{self.night}T01:00:30')
@@ -1374,6 +1387,21 @@ class TickTest(Folder):
 
         self.assertEqual(state['skip_reason'], 'no tick ran between 01:00 and 03:30')
         night.notify.assert_called_once_with('밤 작업을 건너뜀', 'no tick ran between 01:00 and 03:30')
+
+    def test_turning_on_after_the_start_window_waits_for_the_next_night_without_a_skip_notice(self):
+        self.run_night('on', now=f'{self.night}T14:00')
+        self.runtime(ts(f'{self.night}T14:00:00'))
+
+        state = self.tick(ts(f'{self.night}T14:00:30'))
+
+        self.assertEqual(state['stage'], 'waiting')
+        night.notify.assert_not_called()
+
+    def test_turning_on_inside_the_start_window_starts_that_night(self):
+        self.run_night('on', now=f'{self.night}T02:00')
+        self.runtime(ts(f'{self.night}T02:00:00'))
+
+        self.assertEqual(self.tick(ts(f'{self.night}T02:00:30'))['stage'], 'starting')
 
     def test_old_gate_lines_are_pruned(self):
         now = time.time()

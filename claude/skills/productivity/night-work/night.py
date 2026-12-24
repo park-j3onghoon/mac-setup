@@ -118,9 +118,12 @@ def main():
     restore_parser.add_argument('--folder', type=Path, required=True)
     arguments = parser.parse_args()
     root, now = arguments.root, now_ts()
-    if arguments.command in ('on', 'off'):
-        update_control(root, enabled=arguments.command == 'on')
-        print(f'밤 작업 {"켜짐" if arguments.command == "on" else "꺼짐"}', flush=True)
+    if arguments.command == 'on':
+        update_control(root, enabled=True, first_night=first_night(now))
+        print('밤 작업 켜짐', flush=True)
+    elif arguments.command == 'off':
+        update_control(root, enabled=False)
+        print('밤 작업 꺼짐', flush=True)
     elif arguments.command == 'budget':
         spoken = parse_spoken(arguments.value)
         night = spoken_night(now)
@@ -230,6 +233,13 @@ def parse_spoken(value):
 def spoken_night(now):
     moment = local(now)
     day = moment.date() if moment.time() < END_AT else moment.date() + datetime.timedelta(days=1)
+    return day.isoformat()
+
+
+def first_night(now):
+    """켠 뒤 처음 시작 창이 오는 밤. 그날 03:30이 지났으면 다음 날이다."""
+    moment = local(now)
+    day = moment.date() if moment.time() < START_UNTIL else moment.date() + datetime.timedelta(days=1)
     return day.isoformat()
 
 
@@ -1078,6 +1088,8 @@ def start(root, night, state, control, now, context):
     if not control['enabled']:
         if state['stage'] == 'pinning':
             back_to_waiting(root, state)
+        return
+    if state['stage'] == 'waiting' and night < control.get('first_night', night):
         return
     if now >= at(night, START_UNTIL):
         if state.get('pin'):
