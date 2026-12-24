@@ -1555,8 +1555,17 @@ class CodexReviewTest(unittest.TestCase):
                                '-c', 'user.email=example@example.invalid', '-c', 'commit.gpgSign=false',
                                '-C', str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
+    def test_a_pr_file_named_like_a_token_stays_in_the_review(self):
+        (self.repo / 'token.py').write_text('ttl = 60\n')
+        self.git('add', 'token.py')
+        self.git('commit', '-qm', 'token')
+        head = self.git('rev-parse', 'HEAD')
+
+        review_bot.prepare_codex_diff(self.repo, self.base, head, None, self.run_dir / 'review.diff')
+
+        self.assertIn('+ttl = 60', (self.run_dir / 'review.diff').read_text())
+
     def test_a_rule_folder_that_holds_a_secret_file_is_opened_to_neither_reviewer(self):
-        """규칙 폴더를 읽기로 열면 그 안의 파일이 모두 열린다. 비밀 파일 이름이 든 폴더는 Claude와 Codex 어느 쪽에도 열지 않는다."""
         home, rules = self.root / 'claude', self.root / 'rules'
         for folder in ('lib', 'skills'):
             (home / folder).mkdir(parents=True)
