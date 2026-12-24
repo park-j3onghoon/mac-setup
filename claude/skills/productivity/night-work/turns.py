@@ -54,9 +54,15 @@ def main():
 
 
 def take(root, kind, me):
-    if not change(root, kind, lambda data: join(data, kind, me)):
-        while not change(root, kind, lambda data: claim(data, kind, me)):
-            time.sleep(POLL_SECONDS)
+    """차례를 잡지 못하고 끝나면 줄에서 빠진다. 남으면 뒤에 선 세션이 다시 잡지 않을 이 항목을 기다린다."""
+    try:
+        if not change(root, kind, lambda data: join(data, kind, me)):
+            while not change(root, kind, lambda data: claim(data, kind, me)):
+                time.sleep(POLL_SECONDS)
+    except BaseException:
+        change(root, kind, lambda data: data.update(
+            queue=[entry for entry in data['queue'] if entry['session'] != me['session']]))
+        raise
     print(f'{kind} taken by {me["name"]}', flush=True)
 
 

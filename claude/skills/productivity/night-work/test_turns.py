@@ -80,6 +80,19 @@ class TurnsTest(unittest.TestCase):
         self.assertEqual(turns.read(self.root, 'commit')['holder']['name'], 'b')
         self.assertEqual(turns.read(self.root, 'phone')['recovery'], 'needed')
 
+    def test_a_take_that_ends_without_the_turn_leaves_the_queue(self):
+        turns.take(self.root, 'commit', session('a', 101))
+        refused = self.take_later('commit', session('b', 102))
+        time.sleep(0.1)
+        self.alive.discard(101)
+        turns.describe(self.root)
+        refused.join(5)
+        turns.release(self.root, 'commit')
+
+        self.take_later('commit', session('c', 103)).join(2)
+
+        self.assertEqual(turns.read(self.root, 'commit')['holder']['name'], 'c')
+
     def test_the_same_session_resumed_under_a_new_pid_still_goes_through_recovery(self):
         turns.take(self.root, 'commit', session('a', 101))
         self.alive.discard(101)
