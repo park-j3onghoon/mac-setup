@@ -1020,6 +1020,48 @@ class TickTest(Folder):
         self.assertIn('govern failed: OSError', log)
         self.assertIn('observe failed', log)
 
+    def test_a_count_that_fails_every_tick_still_ends_the_night_and_releases_the_pin(self):
+        self.setUpControl()
+        now = self.start_night()
+        with mock.patch.object(night, 'spent', side_effect=ValueError('torn transcript line')):
+            for minute in range(1, 45):
+                self.confirm_pin(now + minute * 60)
+                state = self.tick(now + minute * 60)
+
+        self.assertEqual(state['stage'], 'ended')
+        self.assertEqual(state['end']['reason'], 'paused for 30 minutes')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+        self.assertIn('미확인', '\n'.join(night.usage_section(state)))
+
+    def test_turning_off_ends_the_night_even_when_the_count_fails(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        night.update_control(self.root, enabled=False)
+
+        with mock.patch.object(night, 'spent', side_effect=ValueError('torn transcript line')):
+            self.tick(now)
+            state = self.tick(now + 60)
+
+        self.assertEqual(state['stage'], 'ended')
+        self.assertEqual(state['end']['reason'], 'turned off')
+
+    def test_a_night_left_running_past_its_date_is_ended_and_its_pin_released_the_next_day(self):
+        self.setUpControl()
+        self.start_night()
+
+        night.tick(self.root, ts('2027-01-01T10:00:00'))
+
+        self.assertEqual(night.load_state(self.root, self.night)['stage'], 'ended')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+        self.assertFalse((self.root / 'pin.json').exists())
+
+    def test_a_pin_still_held_for_another_night_blocks_the_start(self):
+        night.write_json(self.root / 'pin.json', {'requested_at': 1.0, 'night': '2026-12-30'})
+
+        blockers = night.start_blockers(self.root, ts(f'{self.night}T01:10:00'))
+
+        self.assertIn('the account pin of night 2026-12-30 is still held', blockers)
+
     def test_unreadable_or_unconfirmed_values_let_the_permit_lapse(self):
         self.setUpControl()
         now = self.start_night() + 60

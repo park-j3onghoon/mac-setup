@@ -703,13 +703,14 @@ def stop_sessions(state, listing, keep=()):
 
 
 def end_night(root, night, state, reason, now, wait=False):
-    """허가를 지우고 이 장치의 세션을 멈춘 뒤, 모두 멈췄을 때만 고정을 푼다. 다 멈출 때까지 tick마다 다시 부른다."""
+    """허가를 지우고 이 장치의 세션을 멈춘 뒤, 모두 멈췄을 때만 고정을 푼다. 다 멈출 때까지 tick마다 다시 부른다.
+    끝낸 때의 셈은 단계를 끝내는 중으로 바꾼 뒤에 하므로, 셈이 실패해도 다음 tick이 멈춤과 풀기를 잇는다."""
     revoke_permit(root)
     if state['stage'] != 'ending':
-        ledger = state.setdefault('spent', {})
-        state.update(stage='ending', end={'reason': reason, 'at': now, 'spent': spent(ledger, session_transcripts(state)),
-                                          'calls': len(ledger.get('seen', {}))})
+        state.update(stage='ending', end={'reason': reason, 'at': now})
         turns.close_commit(root, True)
+        ledger = state.setdefault('spent', {})
+        state['end'].update(spent=spent(ledger, session_transcripts(state)), calls=len(ledger.get('seen', {})))
     deadline = time.monotonic() + (STOP_GRACE_SECONDS * 3 if wait else 0)
     while True:
         listing = agents()
@@ -917,6 +918,22 @@ def govern(root, night, state, control, now, context):
         return
     if state['stage'] not in ACTIVE:
         return
+    if not permit_alive(root, now) and not state.get('paused_since'):
+        state['paused_since'] = now
+        state['pauses'] = state.get('pauses', 0) + 1
+    if not control['enabled']:
+        state.setdefault('off_at', now)
+    found = next(end_reasons(root, night, state, control, now), None) or measure_and_permit(
+        root, night, state, control, now, context)
+    if found:
+        reason, alert = found
+        if alert:
+            notify_once(state, 'early-end', '밤 작업을 일찍 끝냄', reason)
+        end_night(root, night, state, reason, now)
+
+
+def measure_and_permit(root, night, state, control, now, context):
+    """사용량을 세어 그 값으로만 끝낼 까닭을 보고, 없으면 허가를 낸다. 끝낼 까닭과 알릴지, 없으면 None."""
     runtime, personal, company = context['runtime'], context['accounts']['personal'], context['accounts']['company']
     spent_so_far = spent(state.setdefault('spent', {}), session_transcripts(state))
     weeks = state['weeks']
@@ -932,25 +949,17 @@ def govern(root, night, state, control, now, context):
     week.update(limit=limit, max_P=max(week.get('max_P', 0), percent), max_U=max(week.get('max_U', 0), usage))
     state['last_U'] = usage
     listing = agents()
-    reason, alert = next(end_reasons(root, night, state, control, now, company, listing, percent, usage, limit),
-                         (None, False))
-    if reason:
-        if alert:
-            notify_once(state, 'early-end', '밤 작업을 일찍 끝냄', reason)
-        end_night(root, night, state, reason, now)
-        return
+    found = next(measured_end_reasons(state, now, company, listing, percent, usage, limit), None)
+    if found:
+        return found
     if state['stage'] == 'working' and (not control['enabled'] or local(now).time() >= WRAP_AT
                                         or wrapping_up(usage, limit, now)):
         state['stage'] = 'wrapping'
         turns.close_commit(root, True)
     if not control['enabled']:
-        state.setdefault('off_at', now)
         stop_sessions(state, listing, keep=commit_holders(root, state))
     if issue_permit(root, night, state, runtime, personal, usage, limit, now):
         state['paused_since'] = None
-    elif not permit_alive(root, now) and not state.get('paused_since'):
-        state['paused_since'] = now
-        state['pauses'] = state.get('pauses', 0) + 1
     remaining = (root / 'permit').stat().st_mtime - now if (root / 'permit').exists() else 0
     if remaining < REREAD_BELOW and now - state.get('usage_requested_at', 0) >= REREAD_EVERY:
         request_usage(state, now)
@@ -960,27 +969,31 @@ def govern(root, night, state, control, now, context):
                     f'{LATE_VALUE_GAP}%p 넘게 다릅니다. 값이 늦거나, 다른 세션이 쓰거나, 환산이 낡았을 수 있습니다')
 
 
-def end_reasons(root, night, state, control, now, company, listing, percent, usage, limit):
-    """밤을 끝낼 까닭과 알릴지를 순서대로 낸다. 앞 까닭이 맞으면 뒤는 계산하지 않는다."""
-    if over_limit(usage, limit, now):
-        yield f'reached the limit line {limit:.1f}% (P {percent:.0f}, U {usage:.2f})', False
+def end_reasons(root, night, state, control, now):
+    """사용량과 세션 목록 없이 정해지는 끝낼 까닭과 알릴지를 순서대로 낸다. 셈이 실패해도 밤이 끝나도록 셈보다 먼저 본다."""
     if now >= at(night, END_AT):
         yield 'the night ended at 08:45', False
-    if not control['enabled'] and (not commit_holders(root, state) or now - state.get('off_at', now) >= OFF_GRACE):
+    if not control['enabled'] and (not commit_holders(root, state) or now - state['off_at'] >= OFF_GRACE):
         yield 'turned off', False
     if state.get('coord_done') and not running_workers(state):
         yield 'the coordinator finished', False
     if not pin_held(state):
         yield 'the account pin was released', True
+    if state.get('paused_since') and now - state['paused_since'] >= PAUSE_LIMIT:
+        yield 'paused for 30 minutes', True
+    if state.get('failed'):
+        yield state['failed'], True
+
+
+def measured_end_reasons(state, now, company, listing, percent, usage, limit):
+    """이번 tick에 센 사용량과 세션 목록으로 정해지는 끝낼 까닭과 알릴지."""
+    if over_limit(usage, limit, now):
+        yield f'reached the limit line {limit:.1f}% (P {percent:.0f}, U {usage:.2f})', False
     if company_rose(state, company):
         yield 'the company account usage rose during the night', True
     foreign = foreign_sessions(state, listing)
     if foreign:
         yield 'a session this device did not start appeared under spoblock: ' + ', '.join(foreign), True
-    if state.get('paused_since') and now - state['paused_since'] >= PAUSE_LIMIT:
-        yield 'paused for 30 minutes', True
-    if state.get('failed'):
-        yield state['failed'], True
 
 
 def issue_permit(root, night, state, runtime, personal, usage, limit, now):
@@ -1020,15 +1033,20 @@ def request_usage(state, now):
 
 
 def release_orphan_pin(root, night, state, control, now, context):
-    """감시가 풀기 전에 죽었던 밤의 고정을, 그 밤의 세션이 모두 멈췄을 때 푼다."""
+    """감시가 풀기 전에 죽었던 밤의 고정을, 그 밤의 세션이 모두 멈췄을 때 푼다. 날짜가 바뀌도록 끝나지 않은 밤은
+    govern이 더 보지 않으므로 여기서 끝낸다."""
     marker = read_json(root / 'pin.json')
     if not marker:
         return
     owner_night = marker['night']
     owner = state if owner_night == night else load_state(root, owner_night)
-    finished = owner['stage'] in FINISHED or (now >= at(owner_night, END_AT) and owner['stage'] not in (*ACTIVE, 'ending'))
-    if finished:
-        unpin(root, owner, live_sessions(owner, agents()))
+    try:
+        if owner is not state and owner['stage'] in (*ACTIVE, 'ending'):
+            end_night(root, owner_night, owner, 'the night ended at 08:45', now)
+        elif owner['stage'] in FINISHED or (now >= at(owner_night, END_AT)
+                                            and owner['stage'] not in (*ACTIVE, 'ending')):
+            unpin(root, owner, live_sessions(owner, agents()))
+    finally:
         if owner is not state:
             save_state(root, owner_night, owner)
 
@@ -1134,6 +1152,9 @@ def start_blockers(root, now):
             blockers.append(f'{kind} turn held by {data["holder"]["name"]}')
     if daemon_running():
         blockers.append('a claude daemon is running')
+    marker = read_json(root / 'pin.json')
+    if marker and marker['night'] != night_of(now):
+        blockers.append(f'the account pin of night {marker["night"]} is still held')
     return blockers
 
 
@@ -1233,7 +1254,9 @@ def usage_section(state):
     if state.get('company0'):
         lines.append(f'- 회사 계정 밤 전 {state["company0"]["percent"]:.0f}%')
     lines.append(f'- 잠시 멈춤 {state.get("pauses", 0)}번')
-    if state.get('end'):
+    if state.get('end') and 'spent' not in state['end']:
+        lines.append('- 끝낸 뒤 이 장치 세션의 모델 호출: 미확인(끝낼 때 대화 기록을 세지 못함)')
+    elif state.get('end'):
         ledger = state.setdefault('spent', {})
         after_end = (spent(ledger, session_transcripts(state)) - state['end']['spent']) / percent_price(state['end']['at'])
         calls = len(ledger.get('seen', {})) - state['end']['calls']
