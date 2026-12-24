@@ -83,8 +83,9 @@ PRICE_PER_PERCENT = 21.0
 # 연말 행사 동안 주간 한도는 절반만 줄어든다.
 PROMO = (datetime.datetime(2026, 12, 22, 4, tzinfo=KST).timestamp(),
          datetime.datetime(2027, 1, 4, 9, tzinfo=KST).timestamp())
-# 최근 2주(12-10~12-24) 가장 많이 쓴 세션 넷의 합(달러어치)과 그 구간 분.
-PEAK_PRICES = ((144.8, 10), (94.0, 6), (53.2, 3))
+# 최근 2주(12-10~12-24) 가장 많이 쓴 세션 다섯이 허가 한 번에 쓴 최대(달러어치)와 그 허가 분. 허가가 끊기기 전에 훅을
+# 통과한 응답은 끊긴 뒤에 끝나도 넣는다.
+PEAK_PRICES = ((151.0, 10), (99.1, 6), (56.9, 3))
 PERMIT_LONGEST = 600
 PERMIT_SHORTEST = 60
 ACTIVE = ('working', 'wrapping')

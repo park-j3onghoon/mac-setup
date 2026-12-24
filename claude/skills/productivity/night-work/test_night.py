@@ -254,8 +254,8 @@ class PermitTest(unittest.TestCase):
         return night.permit_expiry(now, personal, percent + 1, self.limit, end_at or now + 6 * 3600), now
 
     def test_permit_length_steps_down_as_the_estimate_nears_the_limit_in_and_after_the_promotion(self):
-        for now, steps in ((self.during, ((25, 10), (26, 6), (27, 3), (28, None))),
-                           (self.after, ((21, 10), (22, 6), (25, 3), (26, None)))):
+        for now, steps in ((self.during, ((24, 10), (25, 6), (27, 3), (28, None))),
+                           (self.after, ((21, 10), (22, 6), (24, 3), (26, None)))):
             for percent, minutes in steps:
                 expiry, _ = self.permit(percent, now=now)
                 self.assertEqual(expiry and (expiry - now) / 60, minutes, (now, percent))
@@ -264,14 +264,14 @@ class PermitTest(unittest.TestCase):
                 self.assertEqual(night.over_limit(usage, self.limit, now), minutes is None, (now, percent))
 
     def test_a_night_rests_when_its_budget_cannot_carry_a_ten_minute_permit(self):
-        self.assertTrue(night.rests(4.4, self.during))
-        self.assertFalse(night.rests(4.5, self.during))
-        self.assertTrue(night.rests(7.8, self.after))
-        self.assertFalse(night.rests(7.9, self.after))
+        self.assertTrue(night.rests(4.5, self.during))
+        self.assertFalse(night.rests(4.6, self.during))
+        self.assertTrue(night.rests(8.1, self.after))
+        self.assertFalse(night.rests(8.2, self.after))
 
     def test_a_three_minute_old_value_near_the_limit_gives_no_permit(self):
         self.assertIsNone(self.permit(27, age_minutes=3)[0])
-        expiry, now = self.permit(25, age_minutes=9)
+        expiry, now = self.permit(24, age_minutes=9)
         self.assertEqual(expiry - now, 60)
 
     def test_a_value_stamped_ahead_of_the_mac_clock_does_not_lengthen_the_permit(self):
