@@ -679,7 +679,7 @@ def foreign_sessions(state, listing):
 
 def process_tree():
     rows = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,lstart='], capture_output=True, text=True,
-                          timeout=COMMAND_TIMEOUT).stdout.splitlines()
+                          timeout=COMMAND_TIMEOUT, env=turns.ps_environment()).stdout.splitlines()
     children = {}
     for row in rows:
         fields = row.split(None, 2)

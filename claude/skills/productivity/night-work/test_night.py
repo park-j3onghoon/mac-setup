@@ -738,6 +738,15 @@ class EndTest(SessionsTest):
         self.assertEqual(night.turns.process_start(child), '')
         self.assertIsNone(outsider.poll())
 
+    def test_descendants_are_recorded_with_the_start_time_the_turns_compare(self):
+        child = self.process()
+        with mock.patch.dict(os.environ, {'LANG': 'ko_KR.UTF-8', 'LC_ALL': 'ko_KR.UTF-8'}):
+            recorded = dict(night.process_tree()[os.getpid()])
+        with mock.patch.dict(os.environ, {'LANG': '', 'LC_ALL': ''}):
+            compared = night.turns.process_start(child.pid)
+
+        self.assertEqual(recorded[child.pid], compared)
+
     def test_a_commit_turn_held_by_a_stopped_session_needs_recovery(self):
         session = self.process()
         self.mixed_listing({'w1': session})

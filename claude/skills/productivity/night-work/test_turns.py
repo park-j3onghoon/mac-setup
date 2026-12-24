@@ -129,6 +129,17 @@ class HeavyTest(unittest.TestCase):
                 holder.stderr.close()
 
 
+class ProcessStartTest(unittest.TestCase):
+    def test_the_start_time_reads_the_same_in_a_korean_terminal_and_under_launchd(self):
+        pid = turns.os.getpid()
+        with mock.patch.dict(turns.os.environ, {'LANG': 'ko_KR.UTF-8', 'LC_ALL': 'ko_KR.UTF-8'}):
+            korean = turns.process_start(pid)
+        with mock.patch.dict(turns.os.environ, {'LANG': '', 'LC_ALL': ''}):
+            plain = turns.process_start(pid)
+
+        self.assertEqual(korean, plain)
+
+
 class CurrentSessionTest(unittest.TestCase):
     def test_the_holder_is_the_session_whose_pid_is_an_ancestor(self):
         listing = [{'pid': 999, 'sessionId': 'other', 'id': 'other', 'name': 'other'},

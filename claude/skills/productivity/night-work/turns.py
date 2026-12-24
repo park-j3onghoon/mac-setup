@@ -188,8 +188,13 @@ def parent_of(pid):
 
 def process_start(pid):
     result = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
-                            timeout=COMMAND_TIMEOUT)
+                            timeout=COMMAND_TIMEOUT, env=ps_environment())
     return result.stdout.strip()
+
+
+def ps_environment():
+    """lstart는 로캘마다 꼴이 달라, launchd의 밤 세션과 한국어 터미널이 같은 값을 쓰도록 C 로캘로 읽는다."""
+    return dict(os.environ, LC_ALL='C')
 
 
 def alive(record):
