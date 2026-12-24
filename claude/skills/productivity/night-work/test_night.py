@@ -364,5 +364,70 @@ class CountTokensTest(Folder):
         self.assertEqual(night.count_tokens(ledger, [path]), first + base + 5000)
 
 
+class PinTest(Folder):
+    def setUp(self):
+        super().setUp()
+        self.switcher = Path(tempfile.mkdtemp(dir=self.root))
+        (self.switcher / 'config.json').write_text(json.dumps(CONFIG))
+        self.original = '{"preferred": "work@example.org", "requested_at": 5, "immediate": true}\n'
+        (self.switcher / 'preference.json').write_text(self.original)
+        for patch in (mock.patch.object(night, 'SWITCHER_STATE', self.switcher),
+                      mock.patch.object(night, 'launchd_loaded', return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.state = {}
+
+    def preference(self):
+        return json.loads((self.switcher / 'preference.json').read_text())
+
+    def test_pinning_writes_the_personal_account_and_unpinning_restores_the_original_bytes(self):
+        night.pin(self.root, self.state, 1000.5)
+
+        self.assertEqual(self.preference(), {'preferred': PERSONAL, 'requested_at': 1000.5, 'immediate': True})
+        self.assertTrue(night.pin_held(self.state))
+        self.assertTrue((self.root / 'pin.json').exists())
+        self.assertEqual(night.unpin(self.root, self.state, []), 'restored')
+        self.assertEqual((self.switcher / 'preference.json').read_text(), self.original)
+        self.assertFalse((self.root / 'pin.json').exists())
+
+    def test_the_pin_counts_only_after_the_switcher_confirms_the_personal_account(self):
+        night.pin(self.root, self.state, 1000.5)
+        confirmed = {'preference_at': 1000.5, 'active': PERSONAL, 'reason': 'account_pinned'}
+
+        self.assertTrue(night.pin_confirmed(confirmed, self.state))
+        for change in ({'preference_at': 999}, {'active': COMPANY}, {'reason': 'pinned_account_unverified'}):
+            self.assertFalse(night.pin_confirmed({**confirmed, **change}, self.state), change)
+
+    def test_a_preference_changed_by_the_user_stays_and_the_pin_counts_as_released(self):
+        night.pin(self.root, self.state, 1000.5)
+        users = {'preferred': COMPANY, 'requested_at': 2000, 'immediate': True}
+        (self.switcher / 'preference.json').write_text(json.dumps(users))
+
+        self.assertFalse(night.pin_held(self.state))
+        self.assertIn('changed', night.unpin(self.root, self.state, []))
+        self.assertEqual(self.preference(), users)
+
+    def test_live_night_sessions_keep_the_pin(self):
+        night.pin(self.root, self.state, 1000.5)
+
+        self.assertIsNone(night.unpin(self.root, self.state, ['night-coord']))
+        self.assertEqual(self.preference()['preferred'], PERSONAL)
+
+    def test_no_original_file_restores_the_automatic_rule(self):
+        (self.switcher / 'preference.json').unlink()
+        night.pin(self.root, self.state, 1000.5)
+
+        night.unpin(self.root, self.state, [])
+
+        self.assertEqual(self.preference(), {})
+
+    def test_no_pin_without_the_launchd_job(self):
+        with mock.patch.object(night, 'launchd_loaded', return_value=False), \
+                self.assertRaisesRegex(RuntimeError, 'not loaded'):
+            night.pin(self.root, self.state, 1000.5)
+
+        self.assertEqual((self.switcher / 'preference.json').read_text(), self.original)
+
+
 if __name__ == '__main__':
     unittest.main()

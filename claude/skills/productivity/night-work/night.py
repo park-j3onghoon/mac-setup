@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,8 @@ SWITCHER_STATE = Path(os.environ.get('ACCOUNT_SWITCHER_STATE_DIR') or REPO / 'pr
 HOME = Path.home()
 ROOT = HOME / 'plans/spoblock-night/notes'
 PROJECTS = HOME / '.claude/projects'
+LABEL = 'local.spoblock-night'
+COMMAND_TIMEOUT = 30
 
 DAY = 86400
 START = datetime.time(1)
@@ -284,6 +287,63 @@ def count_tokens(ledger, paths):
                 weighted = sum((message['usage'].get(name) or 0) * weight for name, weight in TOKEN_WEIGHTS.items())
                 seen[message['id']] = max(seen.get(message['id'], 0), weighted)
     return sum(seen.values())
+
+
+def switcher_module(name):
+    sys.path.insert(0, str(SWITCHER))
+    return __import__(name)
+
+
+def switcher_config():
+    return read_json(SWITCHER_STATE / 'config.json')
+
+
+def launchd_loaded():
+    return subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{LABEL}'], capture_output=True,
+                          timeout=COMMAND_TIMEOUT).returncode == 0
+
+
+def pin(root, state, now):
+    """전환기가 밤 동안 개인 계정만 쓰게 preference.json을 바꾸고, 원래 내용을 state에 둔다."""
+    if not launchd_loaded():
+        raise RuntimeError(f'{LABEL} is not loaded in launchd; run night.py install before pinning')
+    storage = switcher_module('storage')
+    store = storage.State(SWITCHER_STATE)
+    path = SWITCHER_STATE / 'preference.json'
+    with store.lock('preference'):
+        state['pin'] = {'original': path.read_text() if path.exists() else None, 'requested_at': now}
+        store.save('preference', {'preferred': switcher_config()['primary'], 'requested_at': now, 'immediate': True})
+    write_json(root / 'pin.json', {'requested_at': now})
+
+
+def pin_confirmed(runtime, state):
+    return (runtime.get('preference_at') == state['pin']['requested_at']
+            and runtime.get('active') == switcher_config()['primary'] and runtime.get('reason') == 'account_pinned')
+
+
+def pin_held(state):
+    preference = read_json(SWITCHER_STATE / 'preference.json')
+    return bool(state.get('pin')) and preference.get('requested_at') == state['pin']['requested_at']
+
+
+def unpin(root, state, live_sessions):
+    """이 장치가 쓴 고정이 그대로이고 이 장치의 세션이 모두 멈췄을 때만 원래 preference.json으로 되돌린다."""
+    if live_sessions or not state.get('pin') or state['pin'].get('released'):
+        return None
+    storage = switcher_module('storage')
+    store = storage.State(SWITCHER_STATE)
+    with store.lock('preference'):
+        if read_json(SWITCHER_STATE / 'preference.json').get('requested_at') != state['pin']['requested_at']:
+            released = 'changed by someone else; left as it is'
+        elif state['pin']['original'] is None:
+            store.save('preference', {})
+            released = 'restored (automatic rule)'
+        else:
+            storage.write_text(SWITCHER_STATE / 'preference.json', state['pin']['original'])
+            released = 'restored'
+    state['pin']['released'] = released
+    (root / 'pin.json').unlink(missing_ok=True)
+    return released
 
 
 if __name__ == '__main__':
