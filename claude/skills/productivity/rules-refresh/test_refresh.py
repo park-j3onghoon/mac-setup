@@ -965,6 +965,7 @@ class WeeklyRunTest(unittest.TestCase):
         (rules / 'tool').symlink_to(self.write('tool/.env', 'KEY=1\n').parent)
         (rules / 'token-notes.md').symlink_to(self.repo / 'claude/lib/rule.md')
         (rules / 'local').symlink_to(self.write('local/.env.local', 'KEY=1\n').parent)
+        (rules / 'notes.md').symlink_to(self.write('away/api_token.txt', 'KEY=1\n'))
         company = self.root / '.claude/instructions'
         company.symlink_to(self.repo / 'private/claude/instructions')
 

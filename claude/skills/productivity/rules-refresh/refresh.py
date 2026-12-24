@@ -1193,8 +1193,9 @@ def instruction_paths():
 
 
 def holds_secret(path):
-    files = (file for file in path.resolve().rglob('*') if not file.is_symlink())
-    return any(map(is_secret, (path, *files)))
+    real = path.resolve()
+    files = (file for file in real.rglob('*') if not file.is_symlink())
+    return any(map(is_secret, (real, *files)))
 
 
 def find_codex_companion():
