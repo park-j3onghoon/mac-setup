@@ -5,7 +5,7 @@ model: sonnet
 effort: medium
 ---
 
-`~/.claude/lib/skill-agents.md`를 Read하고 `skill-medium`로 수행한다. 문안과 대상이 확정되어 게시할 때부터 리뷰 요청과 기다리기까지는 `skill-low`가 맡는다. 리뷰 대응 절은 지적 확인, 코드와 테스트 수정, 검증, 답글까지 `skill-xhigh`가 맡는다. 기존 PR에서 해당 절로 바로 들어와도 같은 역할을 쓴다.
+`~/.claude/lib/skill-agents.md`를 Read하고 `skill-medium`으로 수행한다. 문안과 대상이 확정되어 게시할 때부터 리뷰 요청과 기다리기까지는 `skill-low`가 맡는다. 리뷰 대응 절은 지적 확인, 코드와 테스트 수정, 검증, 답글까지 `skill-xhigh`가 맡는다. 기존 PR에서 해당 절로 바로 들어와도 같은 역할을 쓴다.
 
 기존 PR의 리뷰 답글을 쓰거나 다듬는 요청이면 `~/.claude/lib/comment-tone.md`를 Read하고 원문과 확인한 근거에 맞춰 코멘트별 답글을 쓴다. 초안을 대화에 보여 주고 여기서 마친다.
 
