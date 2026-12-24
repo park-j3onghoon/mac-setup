@@ -1100,7 +1100,7 @@ def instruction_paths():
 
 def holds_secret(path):
     return any(fnmatch.fnmatchcase(file.name.lower(), pattern.removeprefix('**/'))
-               for file in (path, *path.rglob('*')) for pattern in RULE_SECRET_FILES)
+               for file in (path, *path.rglob('*')) if not file.is_symlink() for pattern in RULE_SECRET_FILES)
 
 
 def read_rule(path):

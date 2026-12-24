@@ -957,6 +957,7 @@ class WeeklyRunTest(unittest.TestCase):
         rules.mkdir(parents=True)
         (rules / 'rule.md').symlink_to(self.repo / 'claude/lib/rule.md')
         (rules / 'tool').symlink_to(self.write('tool/.env', 'KEY=1\n').parent)
+        (rules / 'token-notes.md').symlink_to(self.repo / 'claude/lib/rule.md')
         company = self.root / '.claude/instructions'
         company.symlink_to(self.repo / 'private/claude/instructions')
 

@@ -1565,7 +1565,11 @@ class CodexReviewTest(unittest.TestCase):
             (rules / name / file).write_text('fixture only\n')
             (rules / name / 'index.md').write_text('rule\n')
             (home / 'lib' / name).symlink_to(rules / name)
-        opened = sorted([home / 'CLAUDE.md', home / 'instructions', home / 'lib', home / 'lib/guide', home / 'skills', rules / 'guide'])
+        (home / 'lib/token-notes.md').symlink_to(rules / 'guide/index.md')
+        (home / 'skills/synced/notes').mkdir(parents=True)
+        (home / 'skills/synced/notes/api_token.txt').write_text('fixture only\n')
+        opened = sorted([home / 'CLAUDE.md', home / 'instructions', home / 'lib', home / 'lib/guide', home / 'lib/token-notes.md',
+                         rules / 'guide', rules / 'guide/index.md'])
 
         with mock.patch.object(review_bot, 'CLAUDE_HOME', home), mock.patch.object(review_bot, 'HOME', self.root):
             paths = review_bot.instruction_paths()
@@ -1575,10 +1579,10 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(paths, opened)
         filesystem = next(setting for setting in command if setting.startswith('permissions.review-bot.filesystem='))
         self.assertIn(json.dumps(str(rules / 'guide')), filesystem)
-        self.assertEqual([name for name in ('tool', 'keys') if f'/{name}"' in filesystem or f'/{name}/' in filesystem], [])
+        self.assertEqual([name for name in ('tool', 'keys', 'skills') if f'/{name}"' in filesystem or f'/{name}/' in filesystem], [])
         reads = [rule for rule in allow if rule.startswith('Read(')]
         self.assertIn('Read(~/rules/guide/**)', reads)
-        self.assertEqual([rule for rule in reads if '/tool' in rule or '/keys' in rule], [])
+        self.assertEqual([rule for rule in reads if '/tool' in rule or '/keys' in rule or '/skills' in rule], [])
 
     def advance_remote(self, rate):
         (self.repo / 'price.py').write_text(f'rate = {rate}\n')

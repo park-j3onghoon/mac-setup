@@ -1189,7 +1189,12 @@ def instruction_paths():
     folders = [home / 'lib', home / 'skills']
     children = [child for folder in folders if folder.is_dir() for child in folder.iterdir()]
     found = [path for path in (home / 'CLAUDE.md', home / 'instructions', *folders, *children) if path.exists()]
-    return [path for path in found if not any(map(is_secret, (path, *path.resolve().rglob('*'))))]
+    return [path for path in found if not holds_secret(path)]
+
+
+def holds_secret(path):
+    files = (file for file in path.resolve().rglob('*') if not file.is_symlink())
+    return any(map(is_secret, (path, *files)))
 
 
 def find_codex_companion():
