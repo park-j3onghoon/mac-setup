@@ -51,8 +51,9 @@ AI_REVIEW_URLS = HOME / 'pr_reviews/ai-review-urls.txt'
 RENAMED_REPOS = HOME / 'pr_reviews/renamed-repos.json'
 REVIEW_BOTS = HOME / '.claude/lib/review-bots/index.md'
 REVIEW_LOG_HEADER = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (\S+) (?:전체|증분) ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})')
-HTML_HEADS = (r'대상(?: 커밋)? (?:<code>)?([0-9a-f]{7,40})\b',
-              r'(?<![/\w])(?:head|HEAD) (?:<(?:span class="mono"|code)>)?([0-9a-f]{7,40})\b')
+# 「e2d8ab85다」처럼 조사가 붙은 SHA도 있어 \b로 끝을 정하지 않는다.
+COMMIT_SHA = re.compile(r'(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])')
+HTML_REVIEW_BASE = re.compile(r'리뷰 기준(?: 커밋은)?\s*(?:[0-9a-f]{7,40}\.\.)?([0-9a-f]{7,40})(?![0-9a-f])')
 HTML_ISSUE = re.compile(r'<(?:div|article)[^>]* class="issue issue--')
 REVIEW_LOG_FINDING = re.compile(
     r'^- (AUTO-FIXED|승인 후 수정|고침|반영|수정|보류|기각|남김)(?:\([^)]*\))? · (?:([^·]+?) · )?(.+)$')
@@ -594,14 +595,13 @@ def read_review_html(root, owners, renames):
         repo_name, number = path.parent.parent.name, int(re.search(r'(\d+)$', path.parent.name).group(1))
         named = re.search(r'PR 리뷰 리포트 · ([\w.-]+)/([\w.-]+)<', text)
         owner = named.group(1) if named else owners.get(repo_name) or clone_owner(repo_name)
-        head = next(filter(None, (re.search(pattern, text) for pattern in HTML_HEADS)), None)
         if not owner:
             continue
         findings = [html_finding(block.split('</section>')[0]) for block in HTML_ISSUE.split(text)[1:]]
         modified = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
         reviews[(current_repo(f'{owner}/{repo_name}', number, renames), number)] = {
-            'group': 'mine', 'source': 'review-html', 'author': 'me', 'commit': head.group(1) if head else None,
-            'at': to_utc(modified.isoformat()), 'findings': findings, 'body': ''}
+            'group': 'mine', 'source': 'review-html', 'author': 'me', 'at': to_utc(modified.isoformat()),
+            'findings': findings, 'body': '', 'text': text}
     return reviews
 
 
@@ -675,12 +675,14 @@ def fetch_pr(name, number):
     owner, repo = name.split('/')
     query = '''query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){
       pullRequest(number:$number){number title url mergedAt baseRefName headRefName headRefOid author{login}
-        commits(last:250){nodes{commit{oid committedDate messageHeadline parents(first:2){nodes{oid}}}}}
+        commits(last:250){nodes{commit{oid authoredDate committedDate messageHeadline parents(first:2){nodes{oid}}}}}
         reviews(first:100){nodes{author{login __typename} url body submittedAt commit{oid}
           comments(first:100){nodes{path line originalLine body}}}}
         comments(first:100){nodes{author{login __typename} body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}
         references:timelineItems(itemTypes:[CROSS_REFERENCED_EVENT],first:100){pageInfo{hasNextPage}
           nodes{... on CrossReferencedEvent{source{... on PullRequest{url mergedAt mergeCommit{oid}}}}}}
+        forced:timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:100){
+          nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}}}
         timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT],last:100){nodes{... on ReviewRequestedEvent{createdAt}}}}}}'''
     data = json.loads(gh(['api', 'graphql', '-f', f'query={query}', '-F', f'owner={owner}', '-F', f'repo={repo}',
                           '-F', f'number={number}']))
@@ -689,7 +691,11 @@ def fetch_pr(name, number):
 
 def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, resolved):
     author = (pr['author'] or {}).get('login', '')
-    commits = [{'oid': node['commit']['oid'], 'at': to_utc(node['commit']['committedDate']),
+    force_pushes = [{'at': to_utc(node['createdAt']), 'before': (node['beforeCommit'] or {}).get('oid'),
+                     'after': (node['afterCommit'] or {}).get('oid')} for node in pr['forced']['nodes']]
+    # rebase 뒤 force push하면 커밋 시각이 모두 그때로 바뀌고 작성 시각만 남는다.
+    made_at = 'authoredDate' if force_pushes else 'committedDate'
+    commits = [{'oid': node['commit']['oid'], 'at': to_utc(node['commit'][made_at]),
                 'headline': node['commit']['messageHeadline'],
                 'parents': [parent['oid'] for parent in node['commit']['parents']['nodes']]}
                for node in pr['commits']['nodes']]
@@ -716,7 +722,8 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
             reviews.append({'group': group, 'source': 'issue-comment', 'author': node['author']['login'],
                             'commit': commit, 'at': to_utc(at), 'findings': [], 'body': node['body'][:TEXT_LIMIT]})
     if html_review:
-        reviews.append(html_review)
+        report = {key: value for key, value in html_review.items() if key != 'text'}
+        reviews.append({**report, 'commit': commit_in_report(html_review['text'], commits, report['at'])})
     reviews.extend(dict(review) for review in log_reviews
                    if author == me and any(c['oid'].startswith(review['commit']) for c in commits))
     reviews.sort(key=lambda review: review['at'])
@@ -735,11 +742,12 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
         'followup_prs': [ref for ref in referenced_prs if ref.get('mergedAt') and ref['mergedAt'] > pr['mergedAt']],
         'references_truncated': references['pageInfo']['hasNextPage'],
         'skipped_bot_comments': skipped,
+        'force_pushes': force_pushes,
         'commits_truncated': len(commits) >= 250,
         'post_commits': post,
         'miss_commits': {i: before_next_request(chain, oids, reviews[int(i)]['at'], requests) for i, oids in post.items()},
         'unresolved_merges': sorted(c['oid'] for c in chain if len(c['parents']) > 1 and c['oid'] not in resolved),
-        'first_external_commit': (external[0]['commit'] or seen_commit(commits, chain, None, external[0]['at'])) if external else None,
+        'first_external_commit': first_viewed(commits, chain, external[0]) if external else None,
     }
 
 
@@ -777,14 +785,28 @@ def first_parent_chain(commits, head):
     return chain[::-1]
 
 
-def seen_commit(commits, chain, commit, at):
-    match = next((c['oid'] for c in commits if commit and c['oid'].startswith(commit)), None)
-    before = [c['oid'] for c in chain if c['at'] <= at]
-    return match or (before[-1] if before else None)
+def commit_in_report(text, commits, written_at):
+    """리포트의 문구는 달마다 달라, 적힌 SHA 가운데 이 PR의 커밋만 본다."""
+    def last_named(shas):
+        return next((c['oid'] for c in reversed(commits) if c['at'] <= written_at and any(map(c['oid'].startswith, shas))), None)
+    return last_named(HTML_REVIEW_BASE.findall(strip_tags(text))) or last_named(set(COMMIT_SHA.findall(text)))
+
+
+def first_viewed(commits, chain, review):
+    commit = next((c for c in commits if review['commit'] and c['oid'].startswith(review['commit'])), None)
+    made_later = commit and commit['at'] > review['at']
+    return review['commit'] if review['commit'] and not made_later else seen_commit(chain, None, review['at'])
+
+
+def seen_commit(chain, commit, at):
+    """GitHub은 리뷰 뒤에 만든 병합 커밋을 그 리뷰의 커밋으로 돌려주기도 해, 리뷰보다 나중 커밋은 빼고 고른다."""
+    made = [c['oid'] for c in chain if c['at'] <= at]
+    match = next((oid for oid in made if commit and oid.startswith(commit)), None)
+    return match or (made[-1] if made else None)
 
 
 def post_commits(chain, commit, at, resolved):
-    seen = seen_commit(chain, chain, commit, at)
+    seen = seen_commit(chain, commit, at)
     oids = [c['oid'] for c in chain]
     start = oids.index(seen) + 1 if seen else 0
     return [c['oid'] for c in chain[start:] if len(c['parents']) < 2 or resolved.get(c['oid'])]

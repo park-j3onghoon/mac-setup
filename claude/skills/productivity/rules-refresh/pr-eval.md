@@ -10,7 +10,7 @@ python3 ~/.claude/skills/rules-refresh/refresh.py pr-collect {YYYY-MM} ~/plans/a
 - 내 리뷰: 다른 사람의 PR에 내 계정으로 단 GitHub 리뷰와 PR 대화 코멘트, URL이 `~/pr_reviews/ai-review-urls.txt`에 있는 GitHub 리뷰(사례 파일의 `source`가 `ai-review`), `~/plans` 아래 review-log.md의 그 브랜치 항목, `~/pr_reviews/{repo}/{number}/review.html`. review-log 항목은 `body`에 전문이 있으니 `findings`에 빠졌거나 한 줄에 묶인 발견은 `body`에서 센다. 저장소 이름이 바뀌면 `~/pr_reviews/renamed-repos.json`에 옛 이름(`from`), 지금 이름(`to`), 옮겨진 PR 번호 범위(`first`, `last`)를 적는다. 그 GitHub 리뷰의 코멘트와 본문에서 `nit`으로 시작하는 발견은 INFO다.
 - 리뷰봇: GitHub Bot 계정의 리뷰, `~/.claude/lib/review-bots/index.md` 봇 리뷰 판별 절의 계정과 본문 표식이 맞는 리뷰·PR 대화 코멘트(PR 작성자의 계정으로 달린 것도 센다), 같은 PR에 표식이 든 글을 단 계정의 본문이 빈 리뷰. 지적 없이 끝난 결과를 PR 대화 코멘트로만 남기는 봇은 처음 그렇게 끝난 커밋과 시각의 리뷰 하나로 센다. 봇 안내 글 절의 표식이 든 코멘트는 어느 묶음에도 넣지 않는다. 표식이 없는 Bot 계정의 PR 대화 코멘트(이슈 연결·커버리지·CI 결과)는 리뷰가 아니라 사례 파일의 `skipped_bot_comments`로만 센다.
 - 사람 리뷰: PR 작성자와 내 계정을 뺀 나머지 User 계정의 리뷰·PR 대화 코멘트.
-- 리뷰가 본 커밋: GitHub 리뷰의 commit, review.html의 head, review-log 항목 범위의 끝 커밋. 코멘트처럼 커밋이 없으면 그 시각까지 head 줄기에 올라온 마지막 커밋.
+- 리뷰가 본 커밋: GitHub 리뷰의 commit, review.html에 `리뷰 기준`으로 적힌 커밋(그 표기가 없으면 리포트에 적힌 이 PR의 커밋 가운데 리포트를 쓰기 전의 마지막 것), review-log 항목 범위의 끝 커밋. 코멘트처럼 커밋이 없거나 GitHub가 리뷰보다 나중에 만든 병합 커밋을 돌려주면 리뷰 시각까지 head 줄기에 올라온 마지막 커밋.
 - 첫 외부 리뷰: 내 리뷰를 뺀 리뷰 가운데 가장 이른 것(사례 파일의 `first_external_commit`).
 - 머지 뒤 근거는 판정자가 모은다. `followup_prs`의 후속 PR에서 원래 PR을 언급한 이유와 수정 diff를 확인한다. 저장소에서 원래 PR 번호, 이슈 링크, 변경 경로로 누락된 후속 수정을 찾는다. 보안 사례는 이슈 트래커의 해결된 취약점에서 도입 PR과 수정 PR을 역추적해 이달 PR과 연결한다. 같은 기간에 취약점이 확인되지 않은 일반 PR도 대조에 넣는다. 조회 범위와 종료일, 조회 실패, `references_truncated` 등 누락 가능성을 남긴다. 자동 실행에서 이슈 트래커를 조회할 수 없으면 이미 수집한 근거로 판정하고, 근거가 없는 보안 비교는 미검증으로 표시한다.
 - 규칙을 개선할 때는 근거 PR과 검증용 PR을 PR 목록에 먼저 표시한다. 같은 결함의 도입·후속 PR은 한쪽에만 둔다. 변경안을 만드는 에이전트에는 근거 PR의 판정만 전달한다.
@@ -24,6 +24,7 @@ python3 ~/.claude/skills/rules-refresh/refresh.py pr-collect {YYYY-MM} ~/plans/a
 3절의 과거 리뷰 집계는 각 리뷰가 본 커밋 다음부터 머지까지 PR 커밋이 바꾼 곳을 센다(사례 파일의 `post_commits`와 `patches`).
 
 - 사례 파일의 `post_commits`는 PR head에서 첫 부모만 따라간 줄기의 커밋이라, 기준 브랜치(master나 stacked PR의 아래 브랜치)를 병합해 들어온 커밋은 이미 빠졌다. 그 줄기의 병합 커밋은 손으로 푼 충돌 해결(`git show --cc`)이 있을 때만 `(병합 충돌 해결)` 패치로 남는다. 로컬 클론에 없어 보지 못한 병합 커밋은 `unresolved_merges`에 있고, 판정 파일에 그 사실을 적는다. 요구사항이 바뀐 커밋은 판정에서 뺀다.
+- force push한 PR은 커밋 시각이 그때로 바뀌어 작성 시각으로 리뷰 앞뒤를 가른다. 리뷰 뒤의 force push가 커밋 내용도 바꿨는지는 작성 시각에 드러나지 않는다. 사례 파일의 `force_pushes`에 리뷰 뒤 항목이 있으면 그 저장소에서 `git fetch origin {before} {after}`로 두 커밋을 받아 `git range-diff {before}...{after}`로 견주고, 바뀐 곳이 있으면 리뷰 뒤 바뀐 곳에 넣는다.
 - 요구사항이 바뀐 커밋은 커밋 메시지나 PR 대화에 요구·범위가 바뀌었다는 근거가 있는 커밋이다. 뺄 때 그 근거를 적는다.
 - 바뀐 곳 하나는 남긴 커밋의 hunk 하나다. 같은 커밋·같은 파일에서 3줄 안으로 붙은 hunk는 하나로 센다. 뒤 커밋이 같은 줄을 원래대로 되돌린 hunk 짝은 머지된 결과에 없으니 둘 다 뺀다. 패치가 `truncated`면 `gh api repos/{owner}/{repo}/commits/{oid}`로 전체를 읽고 센다. 사례 파일이 `commits_truncated`면 그 사실을 판정 파일에 적는다.
 

@@ -19,8 +19,8 @@ SPEC.loader.exec_module(refresh)
 CODEX_SINCE = refresh.datetime.datetime(2026, 12, 20, tzinfo=refresh.datetime.timezone.utc)
 
 
-def node(oid, at, *parents):
-    return {'commit': {'oid': oid, 'committedDate': at, 'messageHeadline': oid,
+def node(oid, at, *parents, authored=None):
+    return {'commit': {'oid': oid, 'committedDate': at, 'authoredDate': authored or at, 'messageHeadline': oid,
                        'parents': {'nodes': [{'oid': parent} for parent in parents]}}}
 
 
@@ -359,7 +359,7 @@ class RefreshTest(unittest.TestCase):
             'comments': {'nodes': [{'author': account('linear', 'Bot'), 'body': 'linked', 'createdAt': '2026-10-01T01:00:00Z'},
                                    {'author': account('helper'), 'body': '## Team Bot\n- 이름', 'createdAt': '2026-10-01T02:00:00Z'},
                                    {'author': account('me'), 'body': '답글', 'createdAt': '2026-10-03T00:00:00Z'}]},
-            'timelineItems': {'nodes': [{'createdAt': '2026-10-04T12:00:00Z'}]},
+            'timelineItems': {'nodes': [{'createdAt': '2026-10-04T12:00:00Z'}]}, 'forced': {'nodes': []},
             'references': {'nodes': [{'source': reference} for reference in (
                 {}, {'mergedAt': None}, {'mergedAt': '2026-10-08T00:00:00Z'},
                 {'mergedAt': '2026-10-11T00:00:00Z', 'url': 'fix', 'mergeCommit': {'oid': 'fix1'}},
@@ -390,7 +390,7 @@ class RefreshTest(unittest.TestCase):
         pr = {'number': 2, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
               'headRefName': 'me/fix', 'headRefOid': 'a1', 'author': {'login': 'me'},
               'commits': {'nodes': [node('a1', '2026-10-01T00:00:00Z', 'z0')]}, 'reviews': {'nodes': []},
-              'comments': {'nodes': []}, 'timelineItems': {'nodes': []},
+              'comments': {'nodes': []}, 'timelineItems': {'nodes': []}, 'forced': {'nodes': []},
               'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}
         found = [{'repository': {'nameWithOwner': 'acme/shop'}, 'number': number} for number in (1, 2)]
         self.write('pr.json', json.dumps({'data': {'repository': {'pullRequest': pr}}}))
@@ -455,11 +455,12 @@ esac
         self.assertIsNone(refresh.classify(account('me'), '답글', 'me', 'me', markers))
         self.assertEqual(refresh.classify(account('helper-account'), 'Bot Review result', 'helper-account', 'me', markers), 'bot')
 
-    def pr_with(self, reviews=(), comments=(), author='writer'):
+    def pr_with(self, reviews=(), comments=(), commits=None, forced=(), requests=()):
+        commits = commits or [node('a1', '2026-10-01T00:00:00Z', 'z0'), node('b2', '2026-10-03T00:00:00Z', 'a1')]
         return {'number': 9, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
-                'headRefName': 'writer/fix', 'headRefOid': 'b2', 'author': {'login': author},
-                'commits': {'nodes': [node('a1', '2026-10-01T00:00:00Z', 'z0'), node('b2', '2026-10-03T00:00:00Z', 'a1')]},
-                'reviews': {'nodes': list(reviews)}, 'comments': {'nodes': list(comments)}, 'timelineItems': {'nodes': []},
+                'headRefName': 'writer/fix', 'headRefOid': commits[-1]['commit']['oid'], 'author': {'login': 'writer'},
+                'commits': {'nodes': commits}, 'reviews': {'nodes': list(reviews)}, 'comments': {'nodes': list(comments)},
+                'timelineItems': {'nodes': [{'createdAt': at} for at in requests]}, 'forced': {'nodes': list(forced)},
                 'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}
 
     def test_reviews_without_a_body_follow_the_marked_review_of_the_same_account(self):
@@ -501,6 +502,50 @@ esac
         self.assertEqual([(r['commit'], r['at']) for r in never_edited['reviews']],
                          [('b' * 40, refresh.to_utc('2026-10-01T01:00:00Z'))])
 
+    def test_a_merge_commit_made_after_the_review_is_not_what_the_review_saw(self):
+        commits = [node('a1', '2026-10-01T00:00:00Z', 'z0'), node('b2', '2026-10-03T00:00:00Z', 'a1'),
+                   node('m3', '2026-10-04T00:00:00Z', 'b2', 'x9')]
+        review = {'author': account('alice'), 'url': 'u#r', 'body': 'LGTM', 'submittedAt': '2026-10-02T00:00:00Z',
+                  'commit': {'oid': 'm3'}, 'comments': {'nodes': []}}
+
+        case = refresh.build_case('acme/shop', self.pr_with([review], commits=commits), 'me', {}, set(), None, [], {'m3': ''})
+
+        self.assertEqual((case['post_commits'], case['first_external_commit']), ({'0': ['b2']}, 'a1'))
+
+    def test_commits_rewritten_by_a_force_push_keep_their_place_before_or_after_the_review(self):
+        pushed = '2026-10-05T00:00:00Z'
+        commits = [node('n1', pushed, 'z0', authored='2026-10-01T00:00:00Z'), node('n2', pushed, 'n1', authored='2026-10-03T00:00:00Z'),
+                   node('n3', pushed, 'n2', authored='2026-10-04T12:00:00Z')]
+        review = {'author': account('alice'), 'url': 'u#r', 'body': 'LGTM', 'submittedAt': '2026-10-02T00:00:00Z',
+                  'commit': {'oid': 'old1'}, 'comments': {'nodes': []}}
+        forced = [{'createdAt': pushed, 'beforeCommit': {'oid': 'old3'}, 'afterCommit': None}]
+        pr = self.pr_with([review], commits=commits, forced=forced, requests=['2026-10-04T00:00:00Z'])
+
+        case = refresh.build_case('acme/shop', pr, 'me', {}, set(), None, [], {})
+
+        self.assertEqual((case['post_commits'], case['miss_commits']), ({'0': ['n2', 'n3']}, {'0': ['n2']}))
+        self.assertEqual(case['first_external_commit'], 'old1')
+        self.assertEqual(case['force_pushes'], [{'at': refresh.to_utc(pushed), 'before': 'old3', 'after': None}])
+
+    def test_a_report_saw_the_commit_it_names_as_its_base_or_the_last_one_of_this_pr_it_mentions(self):
+        first, second, third = 'a1' * 20, 'b2' * 20, 'c3' * 20
+        commits = [node(first, '2026-10-01T00:00:00Z', 'z0'), node(second, '2026-10-03T00:00:00Z', first),
+                   node(third, '2026-10-08T00:00:00Z', second)]
+        reports = {f'리뷰 기준 <span class="mono">0a15c30c..{first[:8]}</span> · 현재 head <code>{second[:8]}</code>': first,
+                   f'리뷰 기준 커밋은 <code>{first[:8]}</code>다. 지금 head {second[:8]}': first,
+                   f'다른 저장소 head 92ca03692f · 이 PR은 {second[:7]}까지': second,
+                   f'<a href="https://github.com/acme/shop/blob/{second}/a.py#L1">a.py:1</a> {first[:8]}': second,
+                   f'대상 {second[:8]} · 리포트를 쓴 뒤의 커밋 {third[:8]}': second,
+                   '대상 커밋을 적지 않은 리포트 92ca03692f': None}
+        for text, seen in reports.items():
+            html_review = {'group': 'mine', 'source': 'review-html', 'author': 'me', 'at': refresh.to_utc('2026-10-05T00:00:00Z'),
+                           'findings': [], 'body': '', 'text': text}
+            with self.subTest(text):
+                case = refresh.build_case('acme/shop', self.pr_with(commits=commits), 'me', {}, set(), html_review, [], {})
+                self.assertEqual(case['reviews'], [{'group': 'mine', 'source': 'review-html', 'author': 'me', 'commit': seen,
+                                                    'at': html_review['at'], 'findings': [], 'body': ''}])
+                self.assertEqual(case['post_commits']['0'], [third] if seen != first else [second, third])
+
     def test_start_notices_of_bots_are_not_comments_to_judge(self):
         start, review = ({'author': account('alice'), 'body': body} for body in ('auto-review-start: 1', 'Bot Review result'))
         gone = {'author': None, 'body': 'auto-review-start: 2'}
@@ -520,7 +565,8 @@ esac
                                   review('peer', 'u#peer', '2026-10-04T00:00:00Z', 'b2')]},
             'comments': {'nodes': [{'author': account('me'), 'body': '확인했습니다', 'createdAt': '2026-10-05T00:00:00Z',
                                     'userContentEdits': None}]},
-            'timelineItems': {'nodes': []}, 'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}},
+            'timelineItems': {'nodes': []}, 'forced': {'nodes': []},
+            'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}},
         }
         case = refresh.build_case('acme/shop', pr, 'me', {}, {'ai'}, None, [], {})
         self.assertEqual([(r['group'], r['source']) for r in case['reviews']],
@@ -548,8 +594,6 @@ esac
                    '<div class="desc" style="margin:0">굵은 글씨 없는 설명</div></div>'
                    '<div class="issue issue--info"><span class="loc mono">app/b.py:2</span><div class="desc"><b>이름이 다르다</b></div></div>'
                    '</section><p><b>다른 절의 굵은 글씨</b></p>')
-        self.write('pr_reviews/shop/9/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
-                   '<footer>대상 커밋 <code>fe62d8e4</code></footer>')
         self.write('pr_reviews/shop/12/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
                    '<article class="issue issue--info" id="F1"><div class="loc mono"><a href="x">app/c.py:4</a></div>'
                    '<div class="desc">설명 하나</div></article><article id="F2" class="issue issue--crit"><div class="desc">둘</div></article>')
@@ -559,14 +603,9 @@ esac
         self.assertEqual(html_reviews[('acme/shop-old', 12)]['findings'],
                          [{'severity': 'INFO', 'path': 'app/c.py:4', 'text': '설명 하나'}, {'severity': 'CRIT', 'path': '', 'text': '둘'}])
         review = html_reviews[('acme/shop', 7)]
-        self.assertEqual((review['commit'], review['findings']),
-                         ('abcdef12', [{'severity': 'CRITICAL', 'path': 'app/pay.py:9', 'text': '환불 합계가 paid를 넘는다.'}]))
-        self.assertEqual((html_reviews[('acme/shop', 8)]['commit'], [f['text'] for f in html_reviews[('acme/shop', 8)]['findings']]),
-                         (None, ['굵은 글씨 없는 설명', '이름이 다르다']))
-        self.assertEqual(html_reviews[('acme/shop', 9)]['commit'], 'fe62d8e4')
-        self.write('pr_reviews/shop/10/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
-                   '<p>다른 저장소 origin/HEAD 3f6d4aa3 기준</p><footer>2026-10-06 15:13 KST · head 8e1b902 · 외부 저장</footer>')
-        self.assertEqual(refresh.read_review_html(self.root / 'pr_reviews', {}, [])[('acme/shop', 10)]['commit'], '8e1b902')
+        self.assertEqual(review['findings'], [{'severity': 'CRITICAL', 'path': 'app/pay.py:9', 'text': '환불 합계가 paid를 넘는다.'}])
+        self.assertIn('abcdef12', review['text'])
+        self.assertEqual([f['text'] for f in html_reviews[('acme/shop', 8)]['findings']], ['굵은 글씨 없는 설명', '이름이 다르다'])
         bots = self.write('bots.md', '## 봇\n\n## 봇 리뷰 판별\n\n| 계정 | 본문 표식 |\n|---|---|\n'
                           '| `one`, `two` | `Team Bot` |\n| `two` | `둘째 봇`, `셋째 봇` |\n\n## 다음\n| `x` | `y` |\n')
         self.assertEqual(refresh.read_bot_markers(bots, '봇 리뷰 판별'),
