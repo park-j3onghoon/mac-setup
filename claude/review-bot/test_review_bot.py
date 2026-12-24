@@ -1569,7 +1569,8 @@ class CodexReviewTest(unittest.TestCase):
         home, rules = self.root / 'claude', self.root / 'rules'
         for folder in ('lib', 'skills'):
             (home / folder).mkdir(parents=True)
-        for name, file in (('guide', 'index.md'), ('tool', '.env'), ('keys', 'nested/API_Token.txt')):
+        for name, file in (('guide', 'index.md'), ('tool', '.env'), ('keys', 'nested/API_Token.txt'),
+                           ('login', 'auth.json')):
             (rules / name / file).parent.mkdir(parents=True)
             (rules / name / file).write_text('fixture only\n')
             (rules / name / 'index.md').write_text('rule\n')
@@ -1588,10 +1589,11 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(paths, opened)
         filesystem = next(setting for setting in command if setting.startswith('permissions.review-bot.filesystem='))
         self.assertIn(json.dumps(str(rules / 'guide')), filesystem)
-        self.assertEqual([name for name in ('tool', 'keys', 'skills') if f'/{name}"' in filesystem or f'/{name}/' in filesystem], [])
+        closed = ('tool', 'keys', 'login', 'skills')
+        self.assertEqual([name for name in closed if f'/{name}"' in filesystem or f'/{name}/' in filesystem], [])
         reads = [rule for rule in allow if rule.startswith('Read(')]
         self.assertIn('Read(~/rules/guide/**)', reads)
-        self.assertEqual([rule for rule in reads if '/tool' in rule or '/keys' in rule or '/skills' in rule], [])
+        self.assertEqual([rule for rule in reads if any(f'/{name}' in rule for name in closed)], [])
 
     def advance_remote(self, rate):
         (self.repo / 'price.py').write_text(f'rate = {rate}\n')

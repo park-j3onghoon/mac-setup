@@ -124,7 +124,7 @@ GH_WRITE_OPTIONS = ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--i
 SECRET_FILES = ('**/.env*', '**/*.pem', '**/*.key')
 REVIEW_PATHS = ('.', *(f':(exclude,glob){pattern}' for pattern in SECRET_FILES))
 RULE_SECRET_NAMES = (*(pattern.removeprefix('**/') for pattern in SECRET_FILES), '*token*', '*api_key*', '*apikey*',
-                     '*credential*')
+                     '*credential*', 'auth.json')
 # launchd의 PATH는 짧다. -p는 마지막 턴 10분 뒤 백그라운드 서브에이전트를 멈추므로 끝까지 기다리게 하고,
 # 전체 시간은 REVIEW_TIMEOUT_SECONDS로 끊는다.
 ENV = {
