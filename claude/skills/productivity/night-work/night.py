@@ -68,10 +68,7 @@ TICK_STALE = 180
 GATE_KEEP_SECONDS = 14 * 86400
 CAP = 90.0
 WEEK_DAYS = 7
-DEFAULT_DAILY = 19
-DAILY_WINDOW_DAYS = 7
-USAGE_KEEP_DAYS = 14
-BOUNDARY_SECONDS = 1800
+DAY_SHARE_DAYS = 7
 SAME_RESET_SECONDS = DAY
 KST = datetime.timezone(datetime.timedelta(hours=9))
 # 달러/백만 토큰: 입력, 5분 캐시 쓰기, 1시간 캐시 쓰기, 캐시 읽기, 출력(공식 가격, 2026-12-24). 모르는 모델은 fable로 센다.
@@ -368,62 +365,23 @@ def permit_expiry(now, personal, usage, limit, end_at):
     return expiry if expiry - now >= PERMIT_SHORTEST else None
 
 
-def daily_usage(root, today):
-    folder = root / 'usage'
-    files = sorted(folder.glob('????-??-??.jsonl'))
-    first_day = datetime.date.fromisoformat(today) - datetime.timedelta(days=DAILY_WINDOW_DAYS)
-    if not files or datetime.date.fromisoformat(files[0].stem) > first_day:
-        return float(DEFAULT_DAILY)
-    values = {}
-    for path in files:
-        for line in path.read_text().splitlines():
-            row = json.loads(line)
-            values.setdefault(row['account'], []).append(row)
-    days = [(first_day + datetime.timedelta(days=offset)).isoformat() for offset in range(DAILY_WINDOW_DAYS)]
-    recorded = [used for used in (day_usage(values, day) for day in days) if used is not None]
-    filler = max(DEFAULT_DAILY, sum(recorded) / len(recorded)) if recorded else DEFAULT_DAILY
-    return (sum(recorded) + filler * (DAILY_WINDOW_DAYS - len(recorded))) / DAILY_WINDOW_DAYS
-
-
-def day_usage(values, day):
-    """두 계정이 그날 쓴 %p의 합. 날 경계 양쪽에 값이 없는 계정이 있으면 None."""
-    start, end = at(day, datetime.time()), at(day, datetime.time()) + DAY
-    total = 0.0
-    for rows in values.values():
-        times = [row['checked_at'] for row in rows]
-        for edge in (start, end):
-            if not (any(edge - BOUNDARY_SECONDS <= moment < edge for moment in times)
-                    and any(edge <= moment <= edge + BOUNDARY_SECONDS for moment in times)):
-                return None
-        rows = sorted(rows, key=lambda row: row['checked_at'])
-        total += sum(rise(before, after) for before, after in zip(rows, rows[1:]) if start <= after['checked_at'] < end)
-    return total
-
-
-def rise(before, after):
-    if after['resets_at'] > before['resets_at'] + SAME_RESET_SECONDS:
-        return after['percent']
-    return max(0.0, after['percent'] - before['percent'])
-
-
-def record_usage(root, accounts, now):
-    folder = root / 'usage'
-    last = read_json(folder / 'last.json')
-    lines = []
-    for role, reading in accounts.items():
-        if reading and reading['checked_at'] != last.get(role):
-            lines.append(json.dumps({'account': role, 'checked_at': reading['checked_at'],
-                                     'percent': reading['percent'], 'resets_at': reading['resets_at']}))
-            last[role] = reading['checked_at']
-    if lines:
-        folder.mkdir(parents=True, exist_ok=True)
-        with open(folder / f'{local(now).date().isoformat()}.jsonl', 'a') as stream:
-            stream.write(''.join(line + '\n' for line in lines))
-        write_json(folder / 'last.json', last)
-    oldest = (local(now).date() - datetime.timedelta(days=USAGE_KEEP_DAYS)).isoformat()
-    for path in folder.glob('????-??-??.jsonl'):
-        if path.stem < oldest:
-            path.unlink()
+def day_share(state, night):
+    """남겨 둘 하루 낮 사용량(평소 기준 %p). 그 밤 01:00까지 최근 7일 모든 대화 기록에서 밤(01:00~08:45) 밖의 응답을
+    가격으로 더해 7로 나눈다. 밤마다 한 번만 센다."""
+    if 'day_share' not in state:
+        end = at(night, START)
+        start = end - DAY_SHARE_DAYS * DAY
+        seen = {}
+        for path in PROJECTS.rglob('*.jsonl'):
+            if path.stat().st_mtime < start:
+                continue
+            with open(path, 'rb') as stream:
+                for _, entry in responses(stream):
+                    if entry and start <= stamp(entry) < end and not START <= local(stamp(entry)).time() < END_AT:
+                        message = entry['message']
+                        seen[message['id']] = max(seen.get(message['id'], 0), response_price(message))
+        state['day_share'] = sum(seen.values()) / DAY_SHARE_DAYS / PRICE_PER_PERCENT
+    return state['day_share']
 
 
 def transcript_files(session_id):
@@ -439,18 +397,26 @@ def spent(ledger, paths):
             continue
         with open(path, 'rb') as stream:
             stream.seek(offsets.get(str(path), 0))
-            for line in iter(stream.readline, b''):
-                if not line.endswith(b'\n'):
-                    break
-                offsets[str(path)] = stream.tell()
-                if b'"usage"' not in line or b'"assistant"' not in line:
-                    continue
-                entry = json.loads(line)
-                message = entry.get('message') or {}
-                if entry.get('type') != 'assistant' or not message.get('id') or not message.get('usage'):
-                    continue
-                seen[message['id']] = max(seen.get(message['id'], 0), response_price(message))
+            for offsets[str(path)], entry in responses(stream):
+                if entry:
+                    message = entry['message']
+                    seen[message['id']] = max(seen.get(message['id'], 0), response_price(message))
     return sum(seen.values())
+
+
+def stamp(entry):
+    return datetime.datetime.fromisoformat(entry['timestamp'].replace('Z', '+00:00')).timestamp()
+
+
+def responses(stream):
+    """완결된 줄마다 (그 줄 뒤 위치, 모델 응답 줄 또는 None)."""
+    for line in iter(stream.readline, b''):
+        if not line.endswith(b'\n'):
+            return
+        entry = json.loads(line) if b'"usage"' in line and b'"assistant"' in line else {}
+        message = entry.get('message') or {}
+        found = entry.get('type') == 'assistant' and message.get('id') and message.get('usage')
+        yield stream.tell(), entry if found else None
 
 
 def switcher_module(name):
@@ -926,7 +892,6 @@ def notify(title, message):
 def observe(root, night, state, control, now, context):
     context['runtime'] = read_json(SWITCHER_STATE / 'runtime.json')
     context['accounts'] = read_accounts(context['runtime'], switcher_config(), now)
-    record_usage(root, context['accounts'], now)
     end = state.get('end')
     personal = context['accounts']['personal']
     if end and personal and personal['checked_at'] > end['at'] and 'after_end' not in state:
@@ -956,7 +921,7 @@ def govern(root, night, state, control, now, context):
     spent_so_far = spent(state.setdefault('spent', {}), session_transcripts(state))
     weeks = state['weeks']
     if personal and new_week(weeks[-1], personal, now):
-        budget = night_budget(now, night, personal, company, daily_usage(root, night))
+        budget = night_budget(now, night, personal, company, day_share(state, night))
         weeks.append(start_week(personal, budget, spent_so_far, False))
     week = weeks[-1]
     if personal:
@@ -1105,7 +1070,7 @@ def begin_week(root, night, state, control, now, accounts):
             return
         company = None
         notify_once(state, 'no-company', '밤 작업', '회사 계정 값이 오지 않아 회사 몫을 0으로 계산했습니다')
-    budget = night_budget(now, night, personal, company, daily_usage(root, night))
+    budget = night_budget(now, night, personal, company, day_share(state, night))
     week = start_week(personal, budget, 0, True)
     room = limit_line(week, spoken_for(control, night)) - personal['percent']
     if rests(room, now):

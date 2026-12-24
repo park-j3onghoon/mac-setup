@@ -314,79 +314,39 @@ def math_floor(value):
     return float(int(value))
 
 
-class DailyUsageTest(Folder):
-    def write_day(self, day, rows):
-        folder = self.root / 'usage'
-        folder.mkdir(exist_ok=True)
-        with open(folder / f'{day}.jsonl', 'a') as stream:
-            for row in rows:
-                stream.write(json.dumps(row) + '\n')
+class DayShareTest(Folder):
+    night = '2026-12-31'
 
-    def series(self, rates, resets_at):
-        """rates: 날짜마다 두 계정이 함께 쓴 %p. 20분마다 값을 적고, rates에 없는 날은 값이 없다."""
-        percent = {'personal': 10.0, 'company': 10.0}
-        for day, per_day in sorted(rates.items()):
-            rows = []
-            for slot in range(72):
-                moment = ts(f'{day}T00:10') + slot * 1200
-                for account in percent:
-                    percent[account] += per_day / 72 / 2
-                    rows.append({'account': account, 'checked_at': moment, 'percent': percent[account],
-                                 'resets_at': resets_at})
-            self.write_day(day, rows)
+    def response(self, folder, message_id, moment, output=1_000_000):
+        path = self.root / folder / 'session.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.fromtimestamp(ts(moment), datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        with open(path, 'a') as stream:
+            stream.write(json.dumps({'type': 'assistant', 'timestamp': stamp, 'message': {
+                'model': 'claude-opus-5-5', 'id': message_id, 'usage': {'output_tokens': output}}}) + '\n')
 
-    def days(self, first, last, skip=(), **special):
-        start = datetime.date.fromisoformat(first)
-        span = (datetime.date.fromisoformat(last) - start).days + 1
-        dates = [(start + datetime.timedelta(days=offset)).isoformat() for offset in range(span)]
-        return {day: special.get('d' + day.replace('-', ''), 8) for day in dates if day not in skip}
+    def test_only_daytime_responses_of_the_last_seven_days_count_from_every_folder(self):
+        self.response('-Users-me-git-x', 'git', '2026-12-30T10:00')
+        self.response('-Users-me-work', 'work', '2026-12-27T23:00')
+        self.response('-Users-me-work', 'first-morning', '2026-12-24T08:45')
+        self.response('-Users-me-work', 'night', '2026-12-30T03:00')
+        self.response('-Users-me-work', 'before-window', '2026-12-24T00:59')
+        self.response('-Users-me-work', 'tonight', '2026-12-31T01:00')
 
-    def test_the_first_seven_days_use_the_default(self):
-        self.series(self.days('2026-12-20', '2026-12-24'), ts('2027-01-31T03:00'))
+        with mock.patch.object(night, 'PROJECTS', self.root):
+            share = night.day_share({}, self.night)
 
-        self.assertEqual(night.daily_usage(self.root, '2026-12-24'), 19)
+        self.assertAlmostEqual(share, 3 * 20 / 7 / night.PRICE_PER_PERCENT, places=9)
 
-    def test_empty_days_take_19_when_the_recorded_average_is_lower(self):
-        self.series(self.days('2026-12-10', '2026-12-24', skip={'2026-12-18'}), ts('2027-01-31T03:00'))
+    def test_the_second_count_of_a_night_reads_no_file(self):
+        self.response('-Users-me-work', 'day', '2026-12-30T10:00')
+        state = {}
+        with mock.patch.object(night, 'PROJECTS', self.root):
+            first = night.day_share(state, self.night)
+            (self.root / '-Users-me-work/session.jsonl').unlink()
 
-        used = night.daily_usage(self.root, '2026-12-24')
-
-        self.assertAlmostEqual(used, (4 * 8 + 3 * 19) / 7, places=6)
-
-    def test_empty_days_take_the_recorded_average_when_it_is_above_19(self):
-        rates = self.days('2026-12-10', '2026-12-24', skip={'2026-12-18'}, d20261220=30, d20261221=30, d20261222=30)
-        self.series(rates, ts('2027-01-31T03:00'))
-
-        used = night.daily_usage(self.root, '2026-12-24')
-
-        self.assertAlmostEqual(used, (30 * 3 + 8) / 4, places=6)
-
-    def test_a_reset_inside_a_day_adds_the_new_value_instead_of_a_negative_rise(self):
-        old, new = ts('2026-12-17T03:00'), ts('2026-12-24T03:00')
-        rows = [{'account': 'personal', 'checked_at': ts(moment), 'percent': percent, 'resets_at': resets}
-                for moment, percent, resets in (('2026-12-16T23:50', 69, old), ('2026-12-17T00:10', 70, old),
-                                                ('2026-12-17T02:10', 72, old), ('2026-12-17T12:10', 5, new),
-                                                ('2026-12-17T23:50', 9, new), ('2026-12-18T00:10', 9, new))]
-
-        self.assertEqual(night.day_usage({'personal': rows}, '2026-12-17'), 1 + 2 + 5 + 4)
-
-    def test_a_day_without_values_at_both_edges_is_empty(self):
-        rows = [{'account': 'personal', 'checked_at': ts('2026-12-17T00:10'), 'percent': 1, 'resets_at': 0},
-                {'account': 'personal', 'checked_at': ts('2026-12-17T15:00'), 'percent': 9, 'resets_at': 0}]
-
-        self.assertIsNone(night.day_usage({'personal': rows}, '2026-12-17'))
-
-    def test_recording_keeps_only_new_values_and_drops_files_older_than_two_weeks(self):
-        self.write_day('2026-12-01', [{'account': 'personal', 'checked_at': 1, 'percent': 1, 'resets_at': 2}])
-        now = ts('2026-12-24T10:00')
-        accounts = {'personal': reading(20, now + night.DAY, now - 5), 'company': None}
-
-        night.record_usage(self.root, accounts, now)
-        night.record_usage(self.root, accounts, now + 60)
-
-        lines = (self.root / 'usage/2026-12-24.jsonl').read_text().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertFalse((self.root / 'usage/2026-12-01.jsonl').exists())
+            self.assertEqual(night.day_share(state, self.night), first)
+        self.assertGreater(first, 0)
 
 
 class SpentTest(Folder):
@@ -903,6 +863,7 @@ class TickTest(Folder):
                    mock.patch.object(night, 'idle_seconds', return_value=3600),
                    mock.patch.object(night, 'daemon_running', return_value=False),
                    mock.patch.object(night, 'notify'),
+                   mock.patch.object(night, 'PROJECTS', self.root / 'projects'),
                    mock.patch.object(night, 'launch', side_effect=lambda *args: self.launched.append(args) or True)]
         self.patch(*patches)
 
