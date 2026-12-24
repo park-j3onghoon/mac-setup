@@ -56,6 +56,21 @@ class KoreanReplyTests(unittest.TestCase):
     def test_short_english_is_allowed(self):
         self.assertIsNone(decide([line('user', '상태'), say('Done: prod 100%.')]))
 
+    def test_blocks_an_offer_that_hides_a_question(self):
+        for offer in ('지금처럼 넘어가는 쪽을 원하시면 말씀해 주세요.',
+                      '제가 대신 보내길 원하시면 DM인지 어느 채널인지 알려주세요.',
+                      '멈춘 동안에도 측정은 계속하길 원하시면 말씀해 주세요. 부딪히지 않습니다.'):
+            with self.subTest(offer):
+                self.assertEqual(decide([line('user', '상태'), say('끝났습니다.\n\n' + offer)]), 'block')
+
+    def test_allows_questions_decisions_and_standing_offers(self):
+        for reply in ('멈췄다 떼면 지금처럼 넘어가게 할까요, 제자리로 돌아오게 할까요?',
+                      '사용자가 원하면 켤 수 있는 설정으로 두었습니다. 결과는 표에 있습니다.',
+                      '폰이 필요하시면 말씀해 주세요. 바로 멈추고 되돌리겠습니다.',
+                      '`원하시면 말씀해 주세요` 같은 문장을 막습니다.'):
+            with self.subTest(reply):
+                self.assertIsNone(decide([line('user', '상태'), say(reply)]))
+
     def test_does_not_block_twice(self):
         self.assertIsNone(decide([line('user', '한글로'), say(ENGLISH)], active=True))
 
