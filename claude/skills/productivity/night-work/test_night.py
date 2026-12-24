@@ -738,6 +738,23 @@ class EndTest(SessionsTest):
         self.assertEqual(night.turns.process_start(child), '')
         self.assertIsNone(outsider.poll())
 
+    def test_a_descendant_that_ends_by_itself_does_not_spare_the_others(self):
+        session = self.process()
+        self.mixed_listing({'w1': session})
+        starts = {901: 'gone', 902: 'stays'}
+        sent = []
+
+        def kill(pid, signal_number):
+            if pid == 901:
+                raise ProcessLookupError(pid)
+            sent.append(pid)
+        with mock.patch.object(night, 'process_tree', return_value={session.pid: list(starts.items())}), \
+                mock.patch.object(night.turns, 'process_start', side_effect=lambda pid: starts.get(pid, '')), \
+                mock.patch.object(night.os, 'kill', side_effect=kill):
+            night.stop_sessions(self.state, json.loads((self.fake / 'agents.json').read_text()))
+
+        self.assertIn(902, sent)
+
     def test_descendants_are_recorded_with_the_start_time_the_turns_compare(self):
         child = self.process()
         with mock.patch.dict(os.environ, {'LANG': 'ko_KR.UTF-8', 'LC_ALL': 'ko_KR.UTF-8'}):

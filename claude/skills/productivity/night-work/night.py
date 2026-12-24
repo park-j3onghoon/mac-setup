@@ -6,7 +6,7 @@
   night.py install | uninstall   1분마다 도는 감시(launchd local.spoblock-night)를 꺼진 채 등록하거나 내린다
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import datetime
 import fcntl
 import json
@@ -710,7 +710,8 @@ def stop_sessions(state, listing, keep=()):
     for sent in (signal.SIGTERM, signal.SIGKILL):
         survivors = [(pid, started) for pid, started in survivors if turns.process_start(pid) == started]
         for pid, _ in survivors:
-            os.kill(pid, sent)
+            with suppress(ProcessLookupError):
+                os.kill(pid, sent)
         deadline = time.monotonic() + STOP_GRACE_SECONDS
         while time.monotonic() < deadline and any(turns.process_start(pid) == started for pid, started in survivors):
             time.sleep(0.2)
