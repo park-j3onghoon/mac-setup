@@ -1248,6 +1248,22 @@ class TickTest(Folder):
         self.assertEqual(state['stage'], 'ended')
         self.assertEqual(state['end']['reason'], 'turned off')
 
+    def test_turning_off_again_waits_for_the_commit_from_the_last_turn_off(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        with mock.patch.object(night, 'commit_holders', return_value=['w1']):
+            night.update_control(self.root, enabled=False)
+            self.confirm_pin(now)
+            self.tick(now)
+            night.update_control(self.root, enabled=True)
+            self.confirm_pin(now + 60)
+            self.tick(now + 60)
+            night.update_control(self.root, enabled=False)
+            self.confirm_pin(now + 1200)
+            state = self.tick(now + 1200)
+
+        self.assertNotIn('end', state)
+
     def test_a_night_left_running_past_its_date_is_ended_and_its_pin_released_the_next_day(self):
         self.setUpControl()
         self.start_night()

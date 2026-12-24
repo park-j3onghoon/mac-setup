@@ -958,6 +958,8 @@ def govern(root, night, state, control, now, context):
         state['pauses'] = state.get('pauses', 0) + 1
     if not control['enabled']:
         state.setdefault('off_at', now)
+    else:
+        state.pop('off_at', None)
     found = next(end_reasons(root, night, state, control, now), None) or measure_and_permit(
         root, night, state, control, now, context)
     if found:
