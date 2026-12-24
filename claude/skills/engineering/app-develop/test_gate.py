@@ -207,6 +207,19 @@ with Path({str(tracker)!r}).open("a") as log:
         self.assertEqual(tracker.read_text().splitlines(), ["리팩터링 order base", "리팩터링 order updated"])
         self.assertEqual(self.source.read_text(), "broken")
 
+    def test_each_check_is_told_the_repository_and_the_tree_its_copy_came_from(self):
+        tracker = self.root / "checks"
+        (self.repo / "tools/check-change.py").write_text(CHECK + f"""
+import os
+with Path({str(tracker)!r}).open("a") as log:
+    print(os.environ["APP_DEVELOP_REPO"], os.environ["APP_DEVELOP_TREE"], file=log)
+""")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")
+        before = self.git("rev-parse", "HEAD^{tree}")
+        self.git("commit", "-qm", self.stage("리팩터링"))
+        after = self.git("rev-parse", "HEAD^{tree}")
+        self.assertEqual(tracker.read_text().splitlines(), [f"{self.repo} {before}", f"{self.repo} {after}"])
+
     def test_refactoring_cannot_silently_repair_a_failing_baseline(self):
         self.source.write_text("broken")
         self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")

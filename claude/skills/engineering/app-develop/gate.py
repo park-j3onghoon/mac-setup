@@ -628,7 +628,9 @@ def check_snapshot(paths: set[str], kind: str, parent: str = "") -> None:
             subprocess.run(["git", "read-tree", parent], env=env, check=True)
         subprocess.run(["git", "checkout-index", "--all", "--prefix=" + str(root) + "/"], env=env, check=True)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        clean["APP_DEVELOP_KIND"] = kind
+        # 사본에는 .git이 없다. 검사가 앞선 이력을 봐야 하면 이 둘로 원래 저장소에서 읽는다.
+        clean.update(APP_DEVELOP_KIND=kind, APP_DEVELOP_REPO=str(Path.cwd()),
+                     APP_DEVELOP_TREE=git("rev-parse", parent + "^{tree}") if parent else git("write-tree"))
         subprocess.run([sys.executable, "-I", "-B", str(CHECK), *sorted(paths)],
                        cwd=root, env=clean, check=True)
 
