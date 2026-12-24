@@ -831,6 +831,321 @@ class RestorePhoneTest(Folder):
         self.assertFalse(self.log.exists())
         self.assertIsNone(self.turns.read(self.root, 'phone')['holder'])
 
+class TickTest(Folder):
+    night = '2026-12-31'
+
+    def setUp(self):
+        super().setUp()
+        self.switcher = self.root / 'switcher'
+        self.switcher.mkdir(mode=0o700)
+        (self.switcher / 'config.json').write_text(json.dumps(CONFIG))
+        self.resets = ts('2027-01-02T03:00:00')
+        self.company_resets = ts('2027-01-03T20:00:00')
+        self.listing = []
+        self.launched = []
+        patches = [mock.patch.object(night, 'SWITCHER_STATE', self.switcher),
+                   mock.patch.object(night, 'launchd_loaded', return_value=True),
+                   mock.patch.object(night, 'agents', side_effect=lambda: self.listing),
+                   mock.patch.object(night, 'idle_seconds', return_value=3600),
+                   mock.patch.object(night, 'daemon_running', return_value=False),
+                   mock.patch.object(night, 'notify'),
+                   mock.patch.object(night, 'working', return_value=True),
+                   mock.patch.object(night, 'launch', side_effect=lambda *args: self.launched.append(args) or True)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def runtime(self, now, personal=30, company=40, checked=None, **extra):
+        checked = now - 30 if checked is None else checked
+        data = {'usage': {PERSONAL: usage_entry(personal, self.resets, checked),
+                          COMPANY: usage_entry(company, self.company_resets, checked)}, **extra}
+        (self.switcher / 'runtime.json').write_text(json.dumps(data))
+
+    def confirm_pin(self, now, personal=30, **extra):
+        state = night.load_state(self.root, self.night)
+        self.runtime(now, personal, preference_at=state['pin']['requested_at'], active=PERSONAL,
+                     reason='account_pinned', **extra)
+
+    def tick(self, now):
+        night.tick(self.root, now)
+        return night.load_state(self.root, self.night)
+
+    def permit_until(self):
+        permit = self.root / 'permit'
+        return permit.stat().st_mtime if permit.exists() else None
+
+    def start_night(self):
+        now = ts(f'{self.night}T01:00:30')
+        self.runtime(now - 600)
+        self.assertEqual(self.tick(now)['stage'], 'starting')
+        now += 60
+        self.runtime(now)
+        self.assertEqual(self.tick(now)['stage'], 'pinning')
+        now += 60
+        self.confirm_pin(now)
+        self.assertEqual(self.tick(now)['stage'], 'working')
+        return now
+
+    def setUpControl(self, enabled=True):
+        night.update_control(self.root, enabled=enabled)
+
+    def test_the_night_starts_after_fresh_values_a_confirmed_pin_and_a_first_permit(self):
+        self.setUpControl()
+
+        now = self.start_night()
+
+        state = night.load_state(self.root, self.night)
+        self.assertTrue(json.loads((self.switcher / 'usage_request.json').read_text())['requested_at'])
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text())['preferred'], PERSONAL)
+        self.assertEqual(state['weeks'][0]['P0'], 30)
+        self.assertTrue(state['weeks'][0]['spoken_allowed'])
+        self.assertLessEqual(self.permit_until(), now + 600)
+        self.assertEqual(self.launched[0][3:5], (f'night-{self.night}-coord', 'coord'))
+
+    def test_nothing_starts_while_off_before_one_or_while_the_user_is_around(self):
+        now = ts(f'{self.night}T01:10:00')
+        self.runtime(now)
+        self.assertEqual(self.tick(now)['stage'], 'waiting')
+        self.setUpControl()
+        self.assertEqual(self.tick(ts(f'{self.night}T00:59:00'))['stage'], 'waiting')
+        self.listing = [{'id': 'u1', 'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy',
+                         'cwd': str(Path.home() / 'git/x'), 'name': 'git-1'}]
+        with mock.patch.object(night, 'idle_seconds', return_value=60):
+            state = self.tick(now)
+        self.assertEqual(state['stage'], 'waiting')
+        self.assertEqual(state['waiting_for'], ['the user used the Mac within 20 minutes', 'busy session git-1'])
+        self.assertFalse((self.switcher / 'preference.json').exists())
+
+    def test_a_session_that_stopped_on_a_usage_limit_blocks_the_start(self):
+        self.setUpControl()
+        projects = self.root / 'projects'
+        folder = projects / '-x'
+        folder.mkdir(parents=True)
+        error = {'type': 'assistant', 'isApiErrorMessage': True, 'apiError': 'usage_limit_reached',
+                 'timestamp': '2026-12-30T15:00:00Z', 'message': {'content': [{'type': 'text', 'text': 'limit'}]}}
+        (folder / 'u2-full.jsonl').write_text(json.dumps(error) + '\n')
+        self.listing = [{'id': 'u2', 'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'cwd': '/x',
+                         'name': 'git-2'}]
+        now = ts(f'{self.night}T01:10:00')
+        self.runtime(now)
+
+        with mock.patch.object(night, 'PROJECTS', projects):
+            state = self.tick(now)
+
+        self.assertEqual(state['waiting_for'], ['session git-2 stopped on a usage limit'])
+
+    def test_a_night_not_ready_by_half_past_three_is_skipped_and_the_pin_released(self):
+        self.setUpControl()
+        now = self.start_night()
+        state = night.load_state(self.root, self.night)
+        state.update(stage='pinning', pinning_at=now)
+        night.save_state(self.root, self.night, state)
+
+        state = self.tick(ts(f'{self.night}T03:30:00'))
+
+        self.assertEqual(state['stage'], 'skipped')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
+    def test_too_little_budget_rests_the_night(self):
+        self.setUpControl()
+        now = ts(f'{self.night}T01:00:30')
+        self.runtime(now - 600, personal=88)
+        self.tick(now)
+        self.runtime(now + 60, personal=88)
+
+        state = self.tick(now + 60)
+
+        self.assertEqual(state['stage'], 'starting')
+        self.assertIn('under 5%p', state['rest_reason'])
+
+    def test_each_tick_extends_the_permit_from_the_value_time_and_ends_on_the_limit_line(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        self.confirm_pin(now, checked=now - 10)
+        self.tick(now)
+        self.assertEqual(self.permit_until(), now - 10 + 600)
+        limit = night.load_state(self.root, self.night)['limit']
+
+        self.confirm_pin(now + 60, personal=limit - 1, checked=now + 50)
+        state = self.tick(now + 60)
+
+        self.assertIsNone(self.permit_until())
+        self.assertIn('limit line', state['end']['reason'])
+        self.assertEqual(state['stage'], 'ended')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
+    def test_a_failing_step_never_extends_the_permit(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        before = self.permit_until()
+        self.confirm_pin(now)
+
+        with mock.patch.object(night, 'count_tokens', side_effect=OSError('disk')):
+            self.tick(now)
+        (self.switcher / 'runtime.json').write_text('{')
+        self.tick(now + 60)
+
+        self.assertEqual(self.permit_until(), before)
+        log = (self.root / self.night / 'tick.log').read_text()
+        self.assertIn('govern failed: OSError', log)
+        self.assertIn('observe failed', log)
+
+    def test_unreadable_or_unconfirmed_values_let_the_permit_lapse(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        before = self.permit_until()
+        state = night.load_state(self.root, self.night)
+        unconfirmed = {'preference_at': state['pin']['requested_at'], 'active': COMPANY, 'reason': 'account_pinned'}
+        for runtime in (None, unconfirmed):
+            if runtime:
+                self.runtime(now, **runtime)
+            else:
+                (self.switcher / 'runtime.json').write_text('{}')
+            state = self.tick(now)
+            self.assertEqual(self.permit_until(), before)
+            self.assertEqual(state['stage'], 'working')
+
+    def test_turning_off_wraps_up_and_ends_once_no_session_holds_a_commit(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        night.update_control(self.root, enabled=False)
+        self.confirm_pin(now)
+
+        state = self.tick(now)
+
+        self.assertEqual(state['end']['reason'], 'turned off')
+
+    def test_a_rising_company_value_ends_the_night(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        self.confirm_pin(now)
+        data = json.loads((self.switcher / 'runtime.json').read_text())
+        data['usage'][COMPANY]['windows'][0]['percent'] = 41
+        (self.switcher / 'runtime.json').write_text(json.dumps(data))
+
+        self.assertIn('company account', self.tick(now)['end']['reason'])
+
+    def test_a_new_week_during_the_night_starts_a_new_line_without_the_spoken_limit(self):
+        self.setUpControl()
+        self.resets = ts(f'{self.night}T03:00:00')
+        self.start_night()
+        later = self.resets + 120
+        self.resets = ts('2027-01-07T03:00:00')
+        self.confirm_pin(later, personal=1, checked=later - 10)
+
+        state = self.tick(later)
+
+        self.assertEqual(len(state['weeks']), 2)
+        self.assertFalse(state['weeks'][1]['spoken_allowed'])
+        self.assertEqual(state['weeks'][1]['P0'], 1)
+        self.assertEqual(self.permit_until(), later - 10 + 600)
+
+    def test_a_held_lock_skips_the_tick(self):
+        with night.night_lock(self.root, True):
+            night.tick(self.root, time.time())
+
+        self.assertFalse((self.root / 'last-tick').exists())
+
+    def test_an_orphaned_pin_waits_for_the_owner_nights_sessions(self):
+        self.setUpControl()
+        self.start_night()
+        state = night.load_state(self.root, self.night)
+        later = ts(f'{self.night}T09:30:00')
+        state.update(stage='ending', end={'reason': 'limit', 'at': later - 3600})
+        self.listing = [{'id': 'c1', 'kind': 'background', 'pid': os.getpid(), 'name': f'night-{self.night}-coord'}]
+        state['sessions'] = {'c1': {'name': f'night-{self.night}-coord', 'role': 'coord'}}
+        night.save_state(self.root, self.night, state)
+
+        with mock.patch.object(night, 'end_night'):
+            night.tick(self.root, later)
+
+        self.assertTrue((self.root / 'pin.json').exists())
+        state = night.load_state(self.root, self.night)
+        state['stage'] = 'ended'
+        night.save_state(self.root, self.night, state)
+        self.listing = []
+        night.tick(self.root, later + 60)
+        self.assertFalse((self.root / 'pin.json').exists())
+
+    def test_status_and_the_morning_report_share_the_night_record(self):
+        self.setUpControl()
+        now = self.start_night()
+        (self.root / self.night / 'done.md').write_text('- card A\n')
+
+        text = night.status_text(self.root, now)
+
+        self.assertIn('밤 작업: 켜짐', text)
+        self.assertIn('지금 단계: 일함', text)
+        self.assertIn('## 4. 끝낸 카드\n- card A', text)
+        self.assertIn('판정 값 30%(실제 30~31%) 미확인', text)
+        self.assertEqual((self.root / self.night / 'morning.md').read_text().splitlines()[0],
+                         f'# {self.night} 밤 작업 아침 보고')
+
+    def test_a_night_without_a_tick_in_the_start_window_is_skipped_and_announced_once(self):
+        self.setUpControl()
+        self.runtime(ts(f'{self.night}T09:00:00'))
+
+        state = self.tick(ts(f'{self.night}T09:00:30'))
+        self.tick(ts(f'{self.night}T09:01:30'))
+
+        self.assertEqual(state['skip_reason'], 'no tick ran between 01:00 and 03:30')
+        night.notify.assert_called_once_with('밤 작업을 건너뜀', 'no tick ran between 01:00 and 03:30')
+
+    def test_old_gate_lines_are_pruned(self):
+        now = time.time()
+        (self.root / 'gate.log').write_text(f'{int(now) - 15 * 86400} Stop a ok\n{int(now)} Stop b ok\n')
+
+        night.prune_gate_log(self.root, now)
+
+        self.assertEqual((self.root / 'gate.log').read_text(), f'{int(now)} Stop b ok\n')
+
+
+class VerdictTest(unittest.TestCase):
+    def test_the_first_value_after_the_end_passes_fails_or_stays_unknown(self):
+        self.assertEqual(night.verdict(29, 30.5), '통과')
+        self.assertEqual(night.verdict(31, 30.5), '넘침')
+        self.assertEqual(night.verdict(30, 30.5), '미확인')
+
+
+class InstallTest(Folder):
+    def test_install_registers_the_tick_with_night_work_off(self):
+        night.update_control(self.root, enabled=True)
+        plist = self.root / 'agent.plist'
+        with mock.patch.object(night, 'PLIST', plist), mock.patch.object(night.subprocess, 'run') as run:
+            night.install(self.root)
+
+        data = night.plistlib.loads(plist.read_bytes())
+        self.assertFalse(night.load_control(self.root)['enabled'])
+        self.assertEqual(data['ProgramArguments'][0], night.PYTHON)
+        self.assertEqual(data['ProgramArguments'][-3:], ['--root', str(self.root), 'tick'])
+        self.assertEqual((data['StartInterval'], data['RunAtLoad']), (60, True))
+        self.assertEqual(run.call_args[0][0][:2], ['/bin/launchctl', 'bootstrap'])
+
+    def test_uninstall_refuses_while_night_sessions_run(self):
+        state = night.load_state(self.root, night.night_of(time.time()))
+        state['sessions'] = {'w1': {'name': 'night-x-w1', 'role': 'worker'}}
+        night.save_state(self.root, night.night_of(time.time()), state)
+        listing = [{'id': 'w1', 'kind': 'background', 'pid': os.getpid(), 'name': 'night-x-w1'}]
+        with mock.patch.object(night, 'agents', return_value=listing), self.assertRaisesRegex(SystemExit, '도는 중'):
+            night.uninstall(self.root, time.time())
+
+
+class StatuslineTest(Folder):
+    def run_line(self):
+        script = HERE.parents[2] / 'statusline-command.sh'
+        return subprocess.run(['/bin/bash', str(script)], input=json.dumps({'workspace': {'current_dir': '/'}}),
+                              capture_output=True, text=True, env={**os.environ, 'NIGHT_WORK_ROOT': str(self.root)},
+                              timeout=10).stdout
+
+    def test_the_status_line_warns_only_when_the_tick_is_stale_and_work_is_on_or_pinned(self):
+        self.assertNotIn('밤 작업', self.run_line())
+        night.update_control(self.root, enabled=True)
+        self.assertIn('밤 작업 감시 멈춤', self.run_line())
+        (self.root / 'pin.json').write_text('{}')
+        self.assertIn('규칙 적용', self.run_line())
+        (self.root / 'last-tick').touch()
+        self.assertNotIn('밤 작업', self.run_line())
+
 
 if __name__ == '__main__':
     unittest.main()

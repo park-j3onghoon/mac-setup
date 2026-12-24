@@ -28,4 +28,15 @@ else
   git_info=""
 fi
 
-printf "${CYAN}%s${RESET}%s\n" "$dir" "$git_info"
+# 밤 작업 감시(night-work)가 3분 넘게 돌지 않았는데 켜져 있거나 계정 고정이 남아 있으면 알린다.
+night_root="${NIGHT_WORK_ROOT:-$HOME/plans/spoblock-night/notes}"
+night_info=""
+if [ $(( $(date +%s) - $(stat -f %m "$night_root/last-tick" 2>/dev/null || echo 0) )) -gt 180 ]; then
+  if [ -f "$night_root/pin.json" ]; then
+    night_info=" ${RED}밤 작업 감시 멈춤. 계정 고정이 남아 있으면 계정 전환기 대시보드에서 「규칙 적용」${RESET}"
+  elif jq -e '.enabled == true' "$night_root/control.json" >/dev/null 2>&1; then
+    night_info=" ${RED}밤 작업 감시 멈춤${RESET}"
+  fi
+fi
+
+printf "${CYAN}%s${RESET}%s%b\n" "$dir" "$git_info" "$night_info"
