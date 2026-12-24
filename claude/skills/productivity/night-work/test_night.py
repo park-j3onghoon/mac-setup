@@ -1442,6 +1442,14 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(night.verdict(30, 30.5), '미확인')
 
 
+    def test_a_value_after_the_end_from_a_new_week_does_not_pass_the_old_week(self):
+        week = {'P0': 20, 'resets_at': 1000, 'spent_at_start': 0, 'budget': 10, 'spoken_allowed': False,
+                'limit': 30.0, 'max_P': 25}
+        state = {'weeks': [week], 'after_end': {'percent': 1.0, 'resets_at': 1000 + 7 * 86400}}
+
+        self.assertIn('판정 값 25%(실제 25~26%) 미확인', '\n'.join(night.usage_section(state)))
+
+
 class InstallTest(Folder):
     def test_install_registers_the_tick_with_night_work_off(self):
         night.update_control(self.root, enabled=True)

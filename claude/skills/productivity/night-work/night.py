@@ -1295,8 +1295,10 @@ def usage_section(state):
     for index, week in enumerate(state['weeks']):
         last = index == len(state['weeks']) - 1
         after = state.get('after_end') if last else None
+        after = after if after and after['resets_at'] <= week['resets_at'] + SAME_RESET_SECONDS else None
         measured = after['percent'] if after else week.get('max_P', week['P0'])
-        judged = verdict(measured, week['limit']) if 'limit' in week and (after or not last) else '미확인(끝낸 뒤 값 없음)'
+        judged = (verdict(measured, week['limit']) if 'limit' in week and (after or not last)
+                  else '미확인(끝낸 뒤 이 주의 값 없음)')
         lines.append(f'- 주 {index + 1}: 한도 선 L {week.get("limit", 0):.1f}% = 시작값 P0 {week["P0"]:.0f}% + '
                      f'{"말로 정한 한도 또는 " if week["spoken_allowed"] else ""}계산 한도 {week["budget"]:.1f}%p, '
                      f'가장 큰 P {week.get("max_P", week["P0"]):.0f}%, U {week.get("max_U", 0):.2f}%, '
