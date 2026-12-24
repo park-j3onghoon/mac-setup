@@ -593,12 +593,16 @@ def launch(root, night, state, name, role, card, work_prompt, now):
     save_state(root, night, state)
     offset = gate_size(root)
     model = ['--model', state['model']] if state.get('model') else []
-    result = claude('--bg', '--name', name, *model, '--settings', night_settings(root), CHECK_PROMPT,
-                    timeout=LAUNCH_TIMEOUT, cwd=SPOBLOCK)
-    found = re.search(r'backgrounded · ([0-9a-f]{8})', result.stdout + result.stderr)
+    try:
+        result = claude('--bg', '--name', name, *model, '--settings', night_settings(root), CHECK_PROMPT,
+                        timeout=LAUNCH_TIMEOUT, cwd=SPOBLOCK)
+        output = result.stdout + result.stderr
+    except subprocess.TimeoutExpired:
+        output = f'timed out after {LAUNCH_TIMEOUT} seconds'
+    found = re.search(r'backgrounded · ([0-9a-f]{8})', output)
     short_id = found.group(1) if found else find_launched(name, now)
     if not short_id:
-        raise RuntimeError(f'claude --bg did not start {name}: {(result.stdout + result.stderr).strip()[-300:]}')
+        raise RuntimeError(f'claude --bg did not start {name}: {output.strip()[-300:]}')
     state['sessions'][short_id] = {'name': name, 'role': role, 'card': card, 'launched_at': now,
                                    'session': session_id_of(short_id)}
     state.pop('launching')

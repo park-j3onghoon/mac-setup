@@ -593,6 +593,20 @@ class SpawnTest(SessionsTest):
 
         self.assertIn('spawned a0000001', self.spawn())
 
+    def test_a_launch_that_timed_out_after_starting_the_session_is_found_by_name(self):
+        real = night.claude
+
+        def claude(*args, **options):
+            result = real(*args, **options)
+            if '--name' in args:
+                raise subprocess.TimeoutExpired('claude', 60)
+            return result
+        with mock.patch.object(night, 'claude', side_effect=claude):
+            self.assertIn('spawned a0000001', self.spawn())
+
+        self.assertIn('a0000001', self.state['sessions'])
+        self.assertNotIn('launching', self.state)
+
     def test_spawn_refuses_without_a_permit_outside_working_or_with_three_workers(self):
         for stage in ('wrapping', 'waiting', 'ending'):
             self.state['stage'] = stage
