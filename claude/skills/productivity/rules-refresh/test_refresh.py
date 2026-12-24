@@ -444,10 +444,30 @@ esac
             (account('writer'), 'self note', False, None),
             (account('writer'), '셀프 리뷰했습니다.', True, 'mine'),
             (account('me'), 'LGTM!', True, 'mine'),
-            (account('me'), 'LGTM!', False, 'human'),
+            (account('me'), 'LGTM!', False, 'mine'),
         ]
         for who, body, ai_review, group in cases:
-            self.assertEqual(refresh.classify(who, body, 'writer', markers, ai_review), group, (who, ai_review))
+            self.assertEqual(refresh.classify(who, body, 'writer', 'me', markers, ai_review), group, (who, ai_review))
+        self.assertIsNone(refresh.classify(account('me'), '답글', 'me', 'me', markers))
+
+    def test_reviews_i_wrote_by_hand_on_another_pr_are_mine_and_not_the_first_external_one(self):
+        def review(who, url, at, oid):
+            return {'author': account(who), 'url': url, 'body': '', 'submittedAt': at, 'commit': {'oid': oid},
+                    'comments': {'nodes': []}}
+        pr = {
+            'number': 9, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
+            'headRefName': 'writer/fix', 'headRefOid': 'b2', 'author': {'login': 'writer'},
+            'commits': {'nodes': [node('a1', '2026-10-01T00:00:00Z', 'z0'), node('b2', '2026-10-03T00:00:00Z', 'a1')]},
+            'reviews': {'nodes': [review('me', 'u#hand', '2026-10-02T00:00:00Z', 'a1'),
+                                  review('me', 'u#ai', '2026-10-02T01:00:00Z', 'a1'),
+                                  review('peer', 'u#peer', '2026-10-04T00:00:00Z', 'b2')]},
+            'comments': {'nodes': [{'author': account('me'), 'body': '확인했습니다', 'createdAt': '2026-10-05T00:00:00Z'}]},
+            'timelineItems': {'nodes': []}, 'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}},
+        }
+        case = refresh.build_case('acme/shop', pr, 'me', {}, {'u#ai'}, None, [], {})
+        self.assertEqual([(r['group'], r['source']) for r in case['reviews']],
+                         [('mine', 'github-review'), ('mine', 'ai-review'), ('human', 'github-review'), ('mine', 'issue-comment')])
+        self.assertEqual(case['first_external_commit'], 'b2')
 
     def test_my_review_records_are_read_from_logs_html_and_bot_table(self):
         self.write('plans/topic/notes/review-log.md', '\n'.join([

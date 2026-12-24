@@ -7,9 +7,9 @@ python3 ~/.claude/skills/rules-refresh/refresh.py pr-collect {YYYY-MM} ~/plans/a
 ```
 
 - PR 묶음: 그 달 머지된 PR 가운데 내가 작성했거나 리뷰했거나 내 리뷰 기록이 있는 PR.
-- 내 리뷰: URL이 `~/pr_reviews/ai-review-urls.txt`에 있는 GitHub 리뷰, `~/plans` 아래 review-log.md의 그 브랜치 항목, `~/pr_reviews/{repo}/{number}/review.html`. 그 GitHub 리뷰의 코멘트와 본문에서 `nit`으로 시작하는 발견은 INFO다.
+- 내 리뷰: 다른 사람의 PR에 내 계정으로 단 GitHub 리뷰와 PR 대화 코멘트, URL이 `~/pr_reviews/ai-review-urls.txt`에 있는 GitHub 리뷰(사례 파일의 `source`가 `ai-review`), `~/plans` 아래 review-log.md의 그 브랜치 항목, `~/pr_reviews/{repo}/{number}/review.html`. 그 GitHub 리뷰의 코멘트와 본문에서 `nit`으로 시작하는 발견은 INFO다.
 - 리뷰봇: GitHub Bot 계정의 리뷰, `~/.claude/lib/review-bots/index.md` 봇 리뷰 판별 절의 계정과 본문 표식이 맞는 리뷰·PR 대화 코멘트. 표식이 없는 Bot 계정의 PR 대화 코멘트(이슈 연결·커버리지·CI 결과)는 리뷰가 아니라 사례 파일의 `skipped_bot_comments`로만 센다.
-- 사람 리뷰: PR 작성자를 뺀 나머지 User 계정의 리뷰·PR 대화 코멘트.
+- 사람 리뷰: PR 작성자와 내 계정을 뺀 나머지 User 계정의 리뷰·PR 대화 코멘트.
 - 리뷰가 본 커밋: GitHub 리뷰의 commit, review.html의 head, review-log 항목 범위의 끝 커밋. 코멘트처럼 커밋이 없으면 그 시각까지 head 줄기에 올라온 마지막 커밋.
 - 첫 외부 리뷰: 내 리뷰를 뺀 리뷰 가운데 가장 이른 것(사례 파일의 `first_external_commit`).
 - 머지 뒤 근거는 판정자가 모은다. `followup_prs`의 후속 PR에서 원래 PR을 언급한 이유와 수정 diff를 확인한다. 저장소에서 원래 PR 번호, 이슈 링크, 변경 경로로 누락된 후속 수정을 찾는다. 보안 사례는 이슈 트래커의 해결된 취약점에서 도입 PR과 수정 PR을 역추적해 이달 PR과 연결한다. 같은 기간에 취약점이 확인되지 않은 일반 PR도 대조에 넣는다. 조회 범위와 종료일, 조회 실패, `references_truncated` 등 누락 가능성을 남긴다. 자동 실행에서 이슈 트래커를 조회할 수 없으면 이미 수집한 근거로 판정하고, 근거가 없는 보안 비교는 미검증으로 표시한다.
@@ -38,7 +38,7 @@ python3 ~/.claude/skills/rules-refresh/refresh.py pr-collect {YYYY-MM} ~/plans/a
 
 PR마다 서브에이전트 하나에 사례 파일 경로, 1절의 머지 뒤 근거 조사 지시, 2·3·4절을 준다. 담당 PR의 근거를 조사하고 결과를 `judged/{owner}__{repo}__{number}.json`에 쓰게 한다. 서브에이전트는 한 메시지에 10개씩 띄운다.
 
-묶음(내 리뷰·리뷰봇·사람 리뷰)마다 그 묶음이 리뷰한 PR에서만 센다. 지적은 코드나 PR의 문제를 가리키는 문장이고, 승인·요약·감사 인사만 있는 리뷰는 지적 0개다. 내 리뷰가 남김·기각·보류로 닫은 발견과 고칠 것이 없다고 적은 INFO는 지적으로 세지 않고 4절 찾고 버림 판정에만 쓴다. review.html의 지적은 사례 파일에서 작성자가 내 계정인 리뷰·코멘트(사람 리뷰 묶음으로 분류된 것 포함)에 같은 문제가 적힌 것(그 PR에 옮겨진 것)만 지적으로 센다.
+묶음(내 리뷰·리뷰봇·사람 리뷰)마다 그 묶음이 리뷰한 PR에서만 센다. 지적은 코드나 PR의 문제를 가리키는 문장이고, 승인·요약·감사 인사만 있는 리뷰는 지적 0개다. 내 리뷰가 남김·기각·보류로 닫은 발견과 고칠 것이 없다고 적은 INFO는 지적으로 세지 않고 4절 찾고 버림 판정에만 쓴다. review.html의 지적은 사례 파일에서 작성자가 내 계정인 리뷰·코멘트에 같은 문제가 적힌 것(그 PR에 옮겨진 것)만 지적으로 세고, 그 둘을 하나로 센다.
 
 - 잡은 것: 지적이 가리킨 문제를 바뀐 곳이 고쳤다.
 - 놓친 것: 그 묶음의 첫 리뷰의 `miss_commits`(그 리뷰 뒤 첫 리뷰 요청 전까지의 커밋, 요청이 없으면 머지까지. 리뷰 시각은 review.html이면 파일 수정 시각, review-log면 그날 끝 시각이다)가 바꾼 곳 가운데 그 묶음의 어느 지적도 가리키지 않은 것.
@@ -71,7 +71,7 @@ PR마다 서브에이전트 하나에 사례 파일 경로, 1절의 머지 뒤 �
 
 잡은 것마다 그 지적을 낸 리뷰 기준(`~/.claude/lib/review/` 아래 파일과 항목)을 적는다.
 
-내 리뷰가 있는 PR에서 당시 diff에 적용할 수 있었던 결함 탐지 기준만 `my_opportunities`에 적는다. 잡은 기준도 포함한다. 예를 들어 Vue 변경이 있을 때 Vue 기준의 적용 위치를 적는다. 출력 형식과 리뷰 진행 절차는 집계에서 뺀다.
+내 리뷰가 있는 PR에서 당시 diff에 적용할 수 있었던 결함 탐지 기준만 `my_opportunities`에 적는다. 잡은 기준도 포함한다. 예를 들어 Vue 변경이 있을 때 Vue 기준의 적용 위치를 적는다. 출력 형식과 리뷰 진행 절차는 집계에서 뺀다. 내 리뷰의 `source`가 모두 `github-review`나 `issue-comment`인 PR은 리뷰 기준 없이 직접 리뷰한 것이라 `my_opportunities`와 `my_caught`를 비운다.
 
 ## 5. 질문
 

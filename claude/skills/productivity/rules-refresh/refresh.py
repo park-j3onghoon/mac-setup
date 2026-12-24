@@ -667,16 +667,17 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
                for node in pr['commits']['nodes']]
     reviews = []
     for node in pr['reviews']['nodes']:
-        group = classify(node['author'], node['body'], author, markers, node['url'] in ai_reviews)
+        ai_review = node['url'] in ai_reviews
+        group = classify(node['author'], node['body'], author, me, markers, ai_review)
         if group:
             findings = [{'path': c['path'], 'line': c['line'] or c['originalLine'], 'text': c['body'][:TEXT_LIMIT]}
                         for c in node['comments']['nodes']]
-            reviews.append({'group': group, 'source': 'github-review', 'author': node['author']['login'],
-                            'commit': (node['commit'] or {}).get('oid'), 'at': to_utc(node['submittedAt']),
-                            'findings': findings, 'body': node['body'][:TEXT_LIMIT]})
+            reviews.append({'group': group, 'source': 'ai-review' if ai_review else 'github-review',
+                            'author': node['author']['login'], 'commit': (node['commit'] or {}).get('oid'),
+                            'at': to_utc(node['submittedAt']), 'findings': findings, 'body': node['body'][:TEXT_LIMIT]})
     skipped = 0
     for node in pr['comments']['nodes']:
-        group = classify(node['author'], node['body'], author, markers)
+        group = classify(node['author'], node['body'], author, me, markers)
         if group == 'bot' and node['author']['login'] not in markers:
             skipped += 1
         elif group:
@@ -711,12 +712,14 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
     }
 
 
-def classify(account, body, author, markers, ai_review=False):
+def classify(account, body, author, me, markers, ai_review=False):
     if ai_review:
         return 'mine'
     if not account or account['login'] == author:
         return None
     login = account['login']
+    if login == me:
+        return 'mine'
     if account['__typename'] == 'Bot' or any(marker in body for marker in markers.get(login, ())):
         return 'bot'
     return 'human'
