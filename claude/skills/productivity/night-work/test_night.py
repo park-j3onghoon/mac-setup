@@ -41,6 +41,7 @@ class Folder(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.patch(mock.patch.object(night, 'notify'))
 
     def patch(self, *patches):
         for patch in patches:
@@ -994,11 +995,10 @@ class RestorePhoneTest(Folder):
     def test_a_failed_restore_is_announced(self):
         self.script(self.tools / 'copies.py', 'print("ok")')
 
-        with mock.patch.object(night, 'notify') as notify:
-            self.restore()
+        self.restore()
 
-        notify.assert_called_once()
-        self.assertIn('폰', notify.call_args[0][0] + notify.call_args[0][1])
+        night.notify.assert_called_once()
+        self.assertIn('폰', night.notify.call_args[0][0] + night.notify.call_args[0][1])
 
     def test_the_restore_gives_up_after_its_time_limit(self):
         self.script(self.tools / 'adb_wait.py', 'import time; time.sleep(5)')
@@ -1007,6 +1007,7 @@ class RestorePhoneTest(Folder):
             self.assertEqual(self.restore(), 1)
 
         self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed')
+        night.notify.assert_called_once_with('밤 작업 폰 되돌리기 실패', 'phone-run: TimeoutExpired')
 
     def test_an_ended_or_missing_phone_test_has_nothing_to_restore(self):
         (self.folder / 'phone.json').unlink()
@@ -1033,7 +1034,6 @@ class TickTest(Folder):
                    mock.patch.object(night, 'agents', side_effect=lambda: self.listing),
                    mock.patch.object(night, 'idle_seconds', return_value=3600),
                    mock.patch.object(night, 'daemon_running', return_value=False),
-                   mock.patch.object(night, 'notify'),
                    mock.patch.object(night, 'PROJECTS', self.root / 'projects'),
                    mock.patch.object(night, 'launch', side_effect=lambda *args: self.launched.append(args) or True)]
         self.patch(*patches)
