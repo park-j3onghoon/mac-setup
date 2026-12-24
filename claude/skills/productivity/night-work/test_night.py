@@ -858,6 +858,14 @@ class WakeTest(SessionsTest):
         self.assertEqual(night.wake(self.root, self.night, self.state, self.now), [])
         self.assertEqual(self.calls(), [])
 
+    def test_a_woken_coordinator_without_hooks_fails_the_night(self):
+        self.state['sessions']['w1']['role'] = 'coord'
+        (self.fake / 'hooks').write_text('UserPromptSubmit')
+
+        night.wake(self.root, self.night, self.state, self.now)
+
+        self.assertIn('coordinator', self.state['failed'])
+
     def resume_times_out(self):
         real = night.claude
 
@@ -1136,6 +1144,22 @@ class TickTest(Folder):
 
         self.assertEqual(state['stage'], 'skipped')
         self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
+    def test_a_coordinator_that_did_not_start_fails_the_night(self):
+        self.setUpControl()
+        with mock.patch.object(night, 'launch', side_effect=RuntimeError('claude --bg did not start')):
+            now = ts(f'{self.night}T01:00:30')
+            self.runtime(now - 600)
+            self.tick(now)
+            self.runtime(now + 60)
+            self.tick(now + 60)
+            self.confirm_pin(now + 120)
+            self.tick(now + 120)
+            self.confirm_pin(now + 180)
+            state = self.tick(now + 180)
+
+        self.assertEqual(state['stage'], 'failed')
+        self.assertIn('coordinator', state['end']['reason'])
 
     def test_a_blocked_window_holds_back_the_first_permit(self):
         self.setUpControl()

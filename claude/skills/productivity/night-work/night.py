@@ -831,10 +831,14 @@ def resume(root, state, woken):
         state['woken'][short_id] = size
         if why == COORD_ENDED:
             state['coord_ends'] += 1
-    return [f'{state["sessions"][short_id]["name"]}: {why}'
-            + ('' if check_then_send(root, state, short_id, offset, CONTINUE_PROMPT,
-                                     'permit hooks did not run when it was woken')
-               else ', hooks did not run on the check prompt') for short_id, entry, why, _ in woken]
+    lines = [f'{state["sessions"][short_id]["name"]}: {why}'
+             + ('' if check_then_send(root, state, short_id, offset, CONTINUE_PROMPT,
+                                      'permit hooks did not run when it was woken')
+                else ', hooks did not run on the check prompt') for short_id, entry, why, _ in woken]
+    if any(state['sessions'][short_id]['role'] == 'coord' and state['sessions'][short_id].get('failed')
+           for short_id, *_ in woken):
+        state['failed'] = 'permit hooks did not run when the coordinator was woken'
+    return lines
 
 
 def restore_phone(root, folder):
@@ -1169,7 +1173,13 @@ def launch_coordinator(root, night, state, control, now, context):
         return
     state.update(stage='working', started_at=now)
     folder = root / night
-    if not launch(root, night, state, f'night-{night}-coord', 'coord', None, COORD_PROMPT.format(folder=folder), now):
+    try:
+        launched = launch(root, night, state, f'night-{night}-coord', 'coord', None, COORD_PROMPT.format(folder=folder),
+                          now)
+    except Exception:
+        state['failed'] = 'the coordinator did not start'
+        raise
+    if not launched:
         state['failed'] = 'the permit hooks did not run on the coordinator check prompt'
         notify_once(state, 'coord-hooks', '밤 작업 실패', state['failed'])
         end_night(root, night, state, state['failed'], now)
