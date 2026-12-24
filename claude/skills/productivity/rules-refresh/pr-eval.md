@@ -7,8 +7,8 @@ python3 ~/.claude/skills/rules-refresh/refresh.py pr-collect {YYYY-MM} ~/plans/a
 ```
 
 - PR 묶음: 그 달 머지된 PR 가운데 내가 작성했거나 리뷰했거나 내 리뷰 기록이 있는 PR.
-- 내 리뷰: 다른 사람의 PR에 내 계정으로 단 GitHub 리뷰와 PR 대화 코멘트, URL이 `~/pr_reviews/ai-review-urls.txt`에 있는 GitHub 리뷰(사례 파일의 `source`가 `ai-review`), `~/plans` 아래 review-log.md의 그 브랜치 항목, `~/pr_reviews/{repo}/{number}/review.html`. 그 GitHub 리뷰의 코멘트와 본문에서 `nit`으로 시작하는 발견은 INFO다.
-- 리뷰봇: GitHub Bot 계정의 리뷰, `~/.claude/lib/review-bots/index.md` 봇 리뷰 판별 절의 계정과 본문 표식이 맞는 리뷰·PR 대화 코멘트. 표식이 없는 Bot 계정의 PR 대화 코멘트(이슈 연결·커버리지·CI 결과)는 리뷰가 아니라 사례 파일의 `skipped_bot_comments`로만 센다.
+- 내 리뷰: 다른 사람의 PR에 내 계정으로 단 GitHub 리뷰와 PR 대화 코멘트, URL이 `~/pr_reviews/ai-review-urls.txt`에 있는 GitHub 리뷰(사례 파일의 `source`가 `ai-review`), `~/plans` 아래 review-log.md의 그 브랜치 항목, `~/pr_reviews/{repo}/{number}/review.html`. review-log 항목은 `body`에 전문이 있으니 `findings`에 빠졌거나 한 줄에 묶인 발견은 `body`에서 센다. 저장소 이름이 바뀌면 `~/pr_reviews/renamed-repos.json`에 옛 이름(`from`), 지금 이름(`to`), 옮겨진 PR 번호 범위(`first`, `last`)를 적는다. 그 GitHub 리뷰의 코멘트와 본문에서 `nit`으로 시작하는 발견은 INFO다.
+- 리뷰봇: GitHub Bot 계정의 리뷰, `~/.claude/lib/review-bots/index.md` 봇 리뷰 판별 절의 계정과 본문 표식이 맞는 리뷰·PR 대화 코멘트(PR 작성자의 계정으로 달린 것도 센다), 같은 PR에 표식이 든 글을 단 계정의 본문이 빈 리뷰. 지적 없이 끝난 결과를 PR 대화 코멘트로만 남기는 봇은 처음 그렇게 끝난 커밋과 시각의 리뷰 하나로 센다. 봇 안내 글 절의 표식이 든 코멘트는 어느 묶음에도 넣지 않는다. 표식이 없는 Bot 계정의 PR 대화 코멘트(이슈 연결·커버리지·CI 결과)는 리뷰가 아니라 사례 파일의 `skipped_bot_comments`로만 센다.
 - 사람 리뷰: PR 작성자와 내 계정을 뺀 나머지 User 계정의 리뷰·PR 대화 코멘트.
 - 리뷰가 본 커밋: GitHub 리뷰의 commit, review.html의 head, review-log 항목 범위의 끝 커밋. 코멘트처럼 커밋이 없으면 그 시각까지 head 줄기에 올라온 마지막 커밋.
 - 첫 외부 리뷰: 내 리뷰를 뺀 리뷰 가운데 가장 이른 것(사례 파일의 `first_external_commit`).

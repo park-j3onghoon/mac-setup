@@ -48,11 +48,15 @@ TABLE_RULE = re.compile(r'^\|[\s:|-]+$')
 DUPLICATE_MIN_CHARS = 20
 
 AI_REVIEW_URLS = HOME / 'pr_reviews/ai-review-urls.txt'
+RENAMED_REPOS = HOME / 'pr_reviews/renamed-repos.json'
 REVIEW_BOTS = HOME / '.claude/lib/review-bots/index.md'
 REVIEW_LOG_HEADER = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (\S+) (?:전체|증분) ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})')
 HTML_HEADS = (r'대상(?: 커밋)? (?:<code>)?([0-9a-f]{7,40})\b',
               r'(?<![/\w])(?:head|HEAD) (?:<(?:span class="mono"|code)>)?([0-9a-f]{7,40})\b')
-REVIEW_LOG_FINDING = re.compile(r'^- (AUTO-FIXED|승인 후 수정|보류|기각|남김) · ([^·]+?) · (.+)$')
+HTML_ISSUE = re.compile(r'<(?:div|article)[^>]* class="issue issue--')
+REVIEW_LOG_FINDING = re.compile(
+    r'^- (AUTO-FIXED|승인 후 수정|고침|반영|수정|보류|기각|남김)(?:\([^)]*\))? · (?:([^·]+?) · )?(.+)$')
+CLEAN_BOT_REVIEW = re.compile(r'No actionable comments were generated.*?\bbetween [0-9a-f]{40} and ([0-9a-f]{40})', re.S)
 PATCH_LINES_PER_FILE = 150
 TEXT_LIMIT = 4000
 REPLAYS_PER_MONTH = 10
@@ -528,11 +532,13 @@ def collect_cases(month, out):
                                '--json', 'repository,number']))
         prs |= {(pr['repository']['nameWithOwner'], pr['number']) for pr in found}
     owners = {name.split('/')[1]: name.split('/')[0] for name, _ in prs}
-    html_reviews = read_review_html(HOME / 'pr_reviews', owners)
+    renames = json.loads(RENAMED_REPOS.read_text()) if RENAMED_REPOS.exists() else []
+    html_reviews = read_review_html(HOME / 'pr_reviews', owners, renames)
     prs |= set(html_reviews)
     logs = read_review_logs(HOME / 'plans')
-    markers = read_bot_markers(REVIEW_BOTS)
-    ai_reviews = set(AI_REVIEW_URLS.read_text().split()) if AI_REVIEW_URLS.exists() else set()
+    markers = read_bot_markers(REVIEW_BOTS, '봇 리뷰 판별')
+    notices = read_bot_markers(REVIEW_BOTS, '봇 안내 글')
+    ai_reviews = {review_id(url) for url in AI_REVIEW_URLS.read_text().split()} if AI_REVIEW_URLS.exists() else set()
     (out / 'cases').mkdir(parents=True, exist_ok=True)
     index, failures = [], {}
     for name, pr_number in sorted(prs):
@@ -540,6 +546,7 @@ def collect_cases(month, out):
             pr = fetch_pr(name, pr_number)
             if not pr['mergedAt'] or not pr['mergedAt'].startswith(month):
                 continue
+            pr['comments']['nodes'] = without_notices(pr['comments']['nodes'], notices)
             resolved = merge_resolutions(name, pr)
             case = build_case(name, pr, me, markers, ai_reviews, html_reviews.get((name, pr_number)), logs.get(pr['headRefName'], []), resolved)
             patch_oids = sorted({oid for oids in case['post_commits'].values() for oid in oids})
@@ -567,7 +574,20 @@ def gh(args):
     return result.stdout
 
 
-def read_review_html(root, owners):
+def review_id(url):
+    """저장소 이름이 바뀌면 리뷰 URL의 앞부분도 바뀌므로 리뷰 번호만 견준다."""
+    return url.rsplit('#', 1)[-1]
+
+
+def without_notices(comments, notices):
+    return [comment for comment in comments if not has_marker(comment['author'], comment['body'], notices)]
+
+
+def has_marker(account, body, markers):
+    return bool(account) and any(marker in body for marker in markers.get(account['login'], ()))
+
+
+def read_review_html(root, owners, renames):
     reviews = {}
     for path in sorted(root.glob('*/*/review.html')):
         text = path.read_text(encoding='utf-8')
@@ -577,16 +597,22 @@ def read_review_html(root, owners):
         head = next(filter(None, (re.search(pattern, text) for pattern in HTML_HEADS)), None)
         if not owner:
             continue
-        findings = [html_finding(block.split('</section>')[0]) for block in text.split('<div class="issue issue--')[1:]]
+        findings = [html_finding(block.split('</section>')[0]) for block in HTML_ISSUE.split(text)[1:]]
         modified = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
-        reviews[(f'{owner}/{repo_name}', number)] = {
+        reviews[(current_repo(f'{owner}/{repo_name}', number, renames), number)] = {
             'group': 'mine', 'source': 'review-html', 'author': 'me', 'commit': head.group(1) if head else None,
             'at': to_utc(modified.isoformat()), 'findings': findings, 'body': ''}
     return reviews
 
 
+def current_repo(name, number, renames):
+    """옛 이름을 새 저장소가 다시 쓸 수 있어 번호 범위까지 맞을 때만 바뀐 이름으로 본다."""
+    return next((rename['to'] for rename in renames
+                 if rename['from'] == name and rename['first'] <= number <= rename['last']), name)
+
+
 def html_finding(block):
-    loc = re.search(r'class="loc mono">(.*?)</span>', block, re.S)
+    loc = re.search(r'class="loc mono">(.*?)</(?:span|div)>', block, re.S)
     return {'severity': re.match(r'\w+', block).group(0).upper(), 'path': strip_tags(loc.group(1)) if loc else '',
             'text': ' '.join(strip_tags(re.split(r'class="desc"[^>]*>', block.split('>', 1)[-1], maxsplit=1)[-1]).split())[:TEXT_LIMIT]}
 
@@ -623,17 +649,19 @@ def read_review_logs(root):
             elif line.startswith('## '):
                 entry = None
             elif entry is not None:
+                # 정해진 꼴을 벗어난 줄도 있어 판정자가 읽을 전문을 함께 남긴다.
+                entry['body'] = f"{entry['body']}\n{line}".strip()
                 finding = REVIEW_LOG_FINDING.match(line)
                 if finding:
                     outcome, location, text = finding.groups()
-                    entry['findings'].append({'severity': outcome, 'path': location.strip(), 'text': text})
+                    entry['findings'].append({'severity': outcome, 'path': (location or '').strip(), 'text': text})
     return entries
 
 
-def read_bot_markers(path):
+def read_bot_markers(path, title):
     if not path.exists():
         return {}
-    section = path.read_text(encoding='utf-8').split('## 봇 리뷰 판별', 1)
+    section = path.read_text(encoding='utf-8').split(f'\n## {title}\n', 1)
     if len(section) == 1:
         return {}
     markers = defaultdict(tuple)
@@ -650,7 +678,7 @@ def fetch_pr(name, number):
         commits(last:250){nodes{commit{oid committedDate messageHeadline parents(first:2){nodes{oid}}}}}
         reviews(first:100){nodes{author{login __typename} url body submittedAt commit{oid}
           comments(first:100){nodes{path line originalLine body}}}}
-        comments(first:100){nodes{author{login __typename} body createdAt}}
+        comments(first:100){nodes{author{login __typename} body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}
         references:timelineItems(itemTypes:[CROSS_REFERENCED_EVENT],first:100){pageInfo{hasNextPage}
           nodes{... on CrossReferencedEvent{source{... on PullRequest{url mergedAt mergeCommit{oid}}}}}}
         timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT],last:100){nodes{... on ReviewRequestedEvent{createdAt}}}}}}'''
@@ -665,10 +693,12 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
                 'headline': node['commit']['messageHeadline'],
                 'parents': [parent['oid'] for parent in node['commit']['parents']['nodes']]}
                for node in pr['commits']['nodes']]
+    bot_accounts = {node['author']['login'] for node in pr['reviews']['nodes'] + pr['comments']['nodes']
+                    if has_marker(node['author'], node['body'], markers)}
     reviews = []
     for node in pr['reviews']['nodes']:
-        ai_review = node['url'] in ai_reviews
-        group = classify(node['author'], node['body'], author, me, markers, ai_review)
+        ai_review = review_id(node['url']) in ai_reviews
+        group = classify(node['author'], node['body'], author, me, markers, bot_accounts, ai_review)
         if group:
             findings = [{'path': c['path'], 'line': c['line'] or c['originalLine'], 'text': c['body'][:TEXT_LIMIT]}
                         for c in node['comments']['nodes']]
@@ -678,12 +708,13 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
     skipped = 0
     for node in pr['comments']['nodes']:
         group = classify(node['author'], node['body'], author, me, markers)
-        if group == 'bot' and node['author']['login'] not in markers:
+        clean_review = first_clean_review(node) if group == 'bot' else None
+        if group == 'bot' and not clean_review and node['author']['login'] not in markers:
             skipped += 1
         elif group:
+            commit, at = clean_review or (None, node['createdAt'])
             reviews.append({'group': group, 'source': 'issue-comment', 'author': node['author']['login'],
-                            'commit': None, 'at': to_utc(node['createdAt']), 'findings': [],
-                            'body': node['body'][:TEXT_LIMIT]})
+                            'commit': commit, 'at': to_utc(at), 'findings': [], 'body': node['body'][:TEXT_LIMIT]})
     if html_review:
         reviews.append(html_review)
     reviews.extend(dict(review) for review in log_reviews
@@ -712,17 +743,29 @@ def build_case(name, pr, me, markers, ai_reviews, html_review, log_reviews, reso
     }
 
 
-def classify(account, body, author, me, markers, ai_review=False):
+def classify(account, body, author, me, markers, bot_accounts=(), ai_review=False):
     if ai_review:
         return 'mine'
+    if has_marker(account, body, markers):
+        return 'bot'
     if not account or account['login'] == author:
         return None
-    login = account['login']
-    if login == me:
+    if account['login'] == me:
         return 'mine'
-    if account['__typename'] == 'Bot' or any(marker in body for marker in markers.get(login, ())):
-        return 'bot'
-    return 'human'
+    # 줄 코멘트만 단 봇 리뷰는 본문이 비어 표식이 없다.
+    line_comments_of_bot = account['login'] in bot_accounts and not body.strip()
+    return 'bot' if account['__typename'] == 'Bot' or line_comments_of_bot else 'human'
+
+
+def first_clean_review(comment):
+    """지적 없이 끝난 리뷰를 코멘트 하나에 고쳐 쓰는 봇이 처음 그렇게 끝낸 커밋과 시각을 수정 이력에서 찾는다."""
+    edits = (comment['userContentEdits'] or {'nodes': []})['nodes']
+    versions = [(edit['editedAt'], edit['diff'] or '') for edit in edits] or [(comment['createdAt'], comment['body'])]
+    for at, body in sorted(versions):
+        found = CLEAN_BOT_REVIEW.search(body)
+        if found:
+            return found.group(1), at
+    return None
 
 
 def first_parent_chain(commits, head):

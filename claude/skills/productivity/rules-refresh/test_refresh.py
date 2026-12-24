@@ -369,7 +369,9 @@ class RefreshTest(unittest.TestCase):
                 'at': refresh.to_utc('2026-10-01T05:00:00Z'), 'findings': [], 'body': ''},
                {'group': 'mine', 'source': 'review-log', 'author': 'me', 'commit': 'other-repo',
                 'at': refresh.to_utc('2026-10-01T06:00:00Z'), 'findings': [], 'body': ''}]
-        case = refresh.build_case('acme/shop', pr, 'me', {'helper': 'Team Bot'}, {'u#r2'}, None, log, {'m3': '++ 충돌 해결'})
+        for comment in pr['comments']['nodes']:
+            comment['userContentEdits'] = None
+        case = refresh.build_case('acme/shop', pr, 'me', {'helper': ('Team Bot',)}, {'r2'}, None, log, {'m3': '++ 충돌 해결'})
         self.assertEqual([(r['group'], r['author']) for r in case['reviews']],
                          [('bot', 'helper'), ('mine', 'me'), ('bot', 'coderabbitai'), ('mine', 'me')])
         self.assertEqual(case['skipped_bot_comments'], 1)
@@ -404,7 +406,7 @@ esac
         out = self.root / 'notes/pr/2026-10'
 
         with mock.patch.multiple(refresh, HOME=self.root, NOTES=self.root / 'notes', REVIEW_BOTS=self.root / 'none',
-                                 AI_REVIEW_URLS=self.root / 'none'), \
+                                 AI_REVIEW_URLS=self.root / 'none', RENAMED_REPOS=self.root / 'none'), \
                 mock.patch.dict(refresh.os.environ, {'PATH': f'{self.root}/bin:/usr/bin:/bin'}), \
                 mock.patch.object(refresh.sys, 'argv', ['refresh', 'pr-collect', '2026-10', str(out)]), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors, \
@@ -442,13 +444,68 @@ esac
             (account('helper-account'), 'Bot Review result', False, 'bot'),
             (account('helper-account'), 'looks good', False, 'human'),
             (account('writer'), 'self note', False, None),
+            (account('writer'), '', False, None),
+            (account('writer', 'Bot'), 'self note', False, None),
             (account('writer'), '셀프 리뷰했습니다.', True, 'mine'),
             (account('me'), 'LGTM!', True, 'mine'),
             (account('me'), 'LGTM!', False, 'mine'),
         ]
         for who, body, ai_review, group in cases:
-            self.assertEqual(refresh.classify(who, body, 'writer', 'me', markers, ai_review), group, (who, ai_review))
+            self.assertEqual(refresh.classify(who, body, 'writer', 'me', markers, ai_review=ai_review), group, (who, ai_review))
         self.assertIsNone(refresh.classify(account('me'), '답글', 'me', 'me', markers))
+        self.assertEqual(refresh.classify(account('helper-account'), 'Bot Review result', 'helper-account', 'me', markers), 'bot')
+
+    def pr_with(self, reviews=(), comments=(), author='writer'):
+        return {'number': 9, 'title': 't', 'url': 'u', 'mergedAt': '2026-10-09T00:00:00Z', 'baseRefName': 'master',
+                'headRefName': 'writer/fix', 'headRefOid': 'b2', 'author': {'login': author},
+                'commits': {'nodes': [node('a1', '2026-10-01T00:00:00Z', 'z0'), node('b2', '2026-10-03T00:00:00Z', 'a1')]},
+                'reviews': {'nodes': list(reviews)}, 'comments': {'nodes': list(comments)}, 'timelineItems': {'nodes': []},
+                'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}
+
+    def test_reviews_without_a_body_follow_the_marked_review_of_the_same_account(self):
+        def review(who, body, at):
+            return {'author': account(who), 'url': 'u#r', 'body': body, 'submittedAt': at, 'commit': {'oid': 'a1'},
+                    'comments': {'nodes': [{'path': 'a.py', 'line': 3, 'originalLine': 3, 'body': '합계가 음수가 된다'}]}}
+        pr = self.pr_with([review('alice', 'Bot Review result', '2026-10-02T00:00:00Z'), review('alice', '', '2026-10-02T01:00:00Z'),
+                           review('alice', 'looks good', '2026-10-02T02:00:00Z'), review('bob', '', '2026-10-02T03:00:00Z'),
+                           review('carol', '', '2026-10-02T04:00:00Z')],
+                          [{'author': account('carol'), 'body': 'Bot Review result', 'createdAt': '2026-10-05T00:00:00Z',
+                            'userContentEdits': None}])
+        markers = {'alice': ('Bot Review',), 'carol': ('Bot Review',)}
+
+        case = refresh.build_case('acme/shop', pr, 'me', markers, set(), None, [], {})
+
+        self.assertEqual([(r['author'], r['body'], r['group']) for r in case['reviews']],
+                         [('alice', 'Bot Review result', 'bot'), ('alice', '', 'bot'), ('alice', 'looks good', 'human'),
+                          ('bob', '', 'human'), ('carol', '', 'bot'), ('carol', 'Bot Review result', 'bot')])
+
+    def test_a_bot_run_that_ends_without_findings_counts_as_a_review_of_the_commit_it_names(self):
+        def body(status, seen):
+            return f'{status}\nReviewing files that changed from the base of the PR and between {"0" * 40} and {seen * 40}.'
+        clean = 'No actionable comments were generated in the recent review.'
+        edits = [('2026-10-05T00:00:00Z', body(clean, 'b')), ('2026-10-01T02:00:00Z', body(clean, 'a')),
+                 ('2026-10-01T01:00:00Z', body('Review in progress', 'a'))]
+
+        def comment(text, edited):
+            return {'author': account('review-app', 'Bot'), 'body': text, 'createdAt': '2026-10-01T01:00:00Z',
+                    'userContentEdits': {'nodes': [{'editedAt': at, 'diff': diff} for at, diff in edited]}}
+        pr = self.pr_with(comments=[comment(body(clean, 'b'), edits), comment('Coverage 90%', [])])
+
+        case = refresh.build_case('acme/shop', pr, 'me', {}, set(), None, [], {})
+
+        self.assertEqual([(r['group'], r['commit'], r['at'], r['findings']) for r in case['reviews']],
+                         [('bot', 'a' * 40, refresh.to_utc('2026-10-01T02:00:00Z'), [])])
+        self.assertEqual(case['skipped_bot_comments'], 1)
+        never_edited = refresh.build_case('acme/shop', self.pr_with(comments=[comment(body(clean, 'b'), [])]), 'me', {}, set(),
+                                          None, [], {})
+        self.assertEqual([(r['commit'], r['at']) for r in never_edited['reviews']],
+                         [('b' * 40, refresh.to_utc('2026-10-01T01:00:00Z'))])
+
+    def test_start_notices_of_bots_are_not_comments_to_judge(self):
+        start, review = ({'author': account('alice'), 'body': body} for body in ('auto-review-start: 1', 'Bot Review result'))
+        gone = {'author': None, 'body': 'auto-review-start: 2'}
+
+        self.assertEqual(refresh.without_notices([start, review, gone], {'alice': ('auto-review-start',)}), [review, gone])
 
     def test_reviews_i_wrote_by_hand_on_another_pr_are_mine_and_not_the_first_external_one(self):
         def review(who, url, at, oid):
@@ -461,10 +518,11 @@ esac
             'reviews': {'nodes': [review('me', 'u#hand', '2026-10-02T00:00:00Z', 'a1'),
                                   review('me', 'u#ai', '2026-10-02T01:00:00Z', 'a1'),
                                   review('peer', 'u#peer', '2026-10-04T00:00:00Z', 'b2')]},
-            'comments': {'nodes': [{'author': account('me'), 'body': '확인했습니다', 'createdAt': '2026-10-05T00:00:00Z'}]},
+            'comments': {'nodes': [{'author': account('me'), 'body': '확인했습니다', 'createdAt': '2026-10-05T00:00:00Z',
+                                    'userContentEdits': None}]},
             'timelineItems': {'nodes': []}, 'references': {'nodes': [], 'pageInfo': {'hasNextPage': False}},
         }
-        case = refresh.build_case('acme/shop', pr, 'me', {}, {'u#ai'}, None, [], {})
+        case = refresh.build_case('acme/shop', pr, 'me', {}, {'ai'}, None, [], {})
         self.assertEqual([(r['group'], r['source']) for r in case['reviews']],
                          [('mine', 'github-review'), ('mine', 'ai-review'), ('human', 'github-review'), ('mine', 'issue-comment')])
         self.assertEqual(case['first_external_commit'], 'b2')
@@ -473,9 +531,13 @@ esac
         self.write('plans/topic/notes/review-log.md', '\n'.join([
             '# 리뷰 기록', '', '## 2026-10-20 me/fix-total 전체 1111111..2222222', '끝 커밋: 3333333',
             '- AUTO-FIXED · app/total.py:12 · 합계가 음수일 때 0으로 바꿨다',
-            '- 남김 · app/view.py:3 · 기존 꼴과 같다', '', '## 2026-10-21 다른 문서 검증', '- 남김 · x · y', '']))
+            '- 남김 · app/view.py:3 · 기존 꼴과 같다', '- 고침 · app/a.py:1 · 이름', '- 수정(0996154) · app/b.py:2 · 순서',
+            '- 반영 · app/c.py:3 · 시험', '- 고침 · `abc1234` 이름과 순서', '- AUTO-FIXED 2:', '  - app/d.py:4 · 둘', '', '## 2026-10-21 다른 문서 검증', '- 남김 · x · y', '']))
         logs = refresh.read_review_logs(self.root / 'plans')
-        self.assertEqual([(e['commit'], len(e['findings'])) for e in logs['me/fix-total']], [('2222222', 2)])
+        self.assertEqual([(e['commit'], [f['severity'] for f in e['findings']]) for e in logs['me/fix-total']],
+                         [('2222222', ['AUTO-FIXED', '남김', '고침', '수정', '반영', '고침'])])
+        self.assertEqual(logs['me/fix-total'][0]['findings'][-1], {'severity': '고침', 'path': '', 'text': '`abc1234` 이름과 순서'})
+        self.assertTrue(logs['me/fix-total'][0]['body'].endswith('- AUTO-FIXED 2:\n  - app/d.py:4 · 둘'))
         self.assertEqual(logs['me/fix-total'][0]['findings'][0]['path'], 'app/total.py:12')
         self.write('pr_reviews/shop/pr-7/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
                    '<span class="pill">head <span class="mono">abcdef12</span></span>'
@@ -488,7 +550,14 @@ esac
                    '</section><p><b>다른 절의 굵은 글씨</b></p>')
         self.write('pr_reviews/shop/9/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
                    '<footer>대상 커밋 <code>fe62d8e4</code></footer>')
-        html_reviews = refresh.read_review_html(self.root / 'pr_reviews', {'shop': 'acme'})
+        self.write('pr_reviews/shop/12/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
+                   '<article class="issue issue--info" id="F1"><div class="loc mono"><a href="x">app/c.py:4</a></div>'
+                   '<div class="desc">설명 하나</div></article><article id="F2" class="issue issue--crit"><div class="desc">둘</div></article>')
+        renames = [{'from': 'acme/shop', 'to': 'acme/shop-old', 'first': 12, 'last': 20}]
+        html_reviews = refresh.read_review_html(self.root / 'pr_reviews', {'shop': 'acme'}, renames)
+        self.assertNotIn(('acme/shop', 12), html_reviews)
+        self.assertEqual(html_reviews[('acme/shop-old', 12)]['findings'],
+                         [{'severity': 'INFO', 'path': 'app/c.py:4', 'text': '설명 하나'}, {'severity': 'CRIT', 'path': '', 'text': '둘'}])
         review = html_reviews[('acme/shop', 7)]
         self.assertEqual((review['commit'], review['findings']),
                          ('abcdef12', [{'severity': 'CRITICAL', 'path': 'app/pay.py:9', 'text': '환불 합계가 paid를 넘는다.'}]))
@@ -497,11 +566,13 @@ esac
         self.assertEqual(html_reviews[('acme/shop', 9)]['commit'], 'fe62d8e4')
         self.write('pr_reviews/shop/10/review.html', '<div class="eyebrow">PR 리뷰 리포트 · acme/shop</div>'
                    '<p>다른 저장소 origin/HEAD 3f6d4aa3 기준</p><footer>2026-10-06 15:13 KST · head 8e1b902 · 외부 저장</footer>')
-        self.assertEqual(refresh.read_review_html(self.root / 'pr_reviews', {})[('acme/shop', 10)]['commit'], '8e1b902')
+        self.assertEqual(refresh.read_review_html(self.root / 'pr_reviews', {}, [])[('acme/shop', 10)]['commit'], '8e1b902')
         bots = self.write('bots.md', '## 봇\n\n## 봇 리뷰 판별\n\n| 계정 | 본문 표식 |\n|---|---|\n'
                           '| `one`, `two` | `Team Bot` |\n| `two` | `둘째 봇`, `셋째 봇` |\n\n## 다음\n| `x` | `y` |\n')
-        self.assertEqual(refresh.read_bot_markers(bots),
+        self.assertEqual(refresh.read_bot_markers(bots, '봇 리뷰 판별'),
                          {'one': ('Team Bot',), 'two': ('Team Bot', '둘째 봇', '셋째 봇')})
+        self.assertEqual(refresh.read_bot_markers(bots, '다음'), {'x': ('y',)})
+        self.assertEqual(refresh.read_bot_markers(bots, '없는 절'), {})
 
     def test_metrics_count_rule_text_and_skip_secrets(self):
         repeated = '- 같은 규칙 문장이 두 파일에 그대로 있다.'
