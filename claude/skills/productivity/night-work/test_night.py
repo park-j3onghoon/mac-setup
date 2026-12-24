@@ -5,6 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -427,6 +430,406 @@ class PinTest(Folder):
             night.pin(self.root, self.state, 1000.5)
 
         self.assertEqual((self.switcher / 'preference.json').read_text(), self.original)
+
+FAKE_CLAUDE = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+fake = Path(os.environ['FAKE_CLAUDE_DIR'])
+args = sys.argv[1:]
+with open(fake / 'calls.jsonl', 'a') as stream:
+    stream.write(json.dumps(args) + '\\n')
+listing = json.loads((fake / 'agents.json').read_text()) if (fake / 'agents.json').exists() else []
+def hooks(short_id):
+    events = (fake / 'hooks').read_text().split() if (fake / 'hooks').exists() else []
+    with open(fake / 'gate.log.path') as path, open(path.read().strip(), 'a') as log:
+        for event in events:
+            log.write(f'{{int(time.time())}} {{event}} {{short_id}}-full ok\\n')
+if args[:1] == ['agents']:
+    print(json.dumps(listing))
+elif args[:1] == ['stop']:
+    for entry in listing:
+        if entry['id'] == args[1] and entry.get('pid') and (fake / 'kill_on_stop').exists():
+            os.kill(entry['pid'], 9)
+            entry.pop('pid')
+    (fake / 'agents.json').write_text(json.dumps(listing))
+elif '--resume' in args:
+    hooks(args[args.index('--resume') + 1])
+elif '--bg' in args:
+    name = args[args.index('--name') + 1]
+    short_id = 'a%07d' % (len(listing) + 1)
+    listing.append({{'id': short_id, 'sessionId': short_id + '-full', 'name': name, 'kind': 'background',
+                    'cwd': os.getcwd(), 'startedAt': int(time.time() * 1000)}})
+    (fake / 'agents.json').write_text(json.dumps(listing))
+    if not (fake / 'no_output').exists():
+        print(f'backgrounded · {{short_id}} · {{name}}')
+    hooks(short_id)
+"""
+
+
+class SessionsTest(Folder):
+    night = '2026-12-25'
+
+    def setUp(self):
+        super().setUp()
+        self.fake = self.root / 'fake'
+        self.fake.mkdir()
+        self.spoblock = self.root / 'spoblock'
+        self.spoblock.mkdir()
+        self.projects = self.root / 'projects'
+        executable = self.fake / 'claude'
+        executable.write_text(FAKE_CLAUDE.format(python=sys.executable))
+        executable.chmod(0o755)
+        (self.fake / 'gate.log.path').write_text(str(self.root / 'gate.log'))
+        (self.fake / 'hooks').write_text('UserPromptSubmit PreToolUse')
+        patches = [mock.patch.dict(os.environ, FAKE_CLAUDE_DIR=str(self.fake)),
+                   mock.patch.object(night, 'CLAUDE', executable), mock.patch.object(night, 'SPOBLOCK', self.spoblock),
+                   mock.patch.object(night, 'PROJECTS', self.projects), mock.patch.object(night, 'HOOK_WAIT_SECONDS', 2),
+                   mock.patch.object(night, 'LAUNCH_TIMEOUT', 5), mock.patch.object(night, 'STOP_GRACE_SECONDS', 1)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.now = time.time()
+        self.state = night.load_state(self.root, self.night)
+        self.state.update(stage='working', started_at=self.now - 60)
+
+    def calls(self):
+        path = self.fake / 'calls.jsonl'
+        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [call for call in calls if call[:1] != ['agents']]
+
+    def set_agents(self, listing):
+        (self.fake / 'agents.json').write_text(json.dumps(listing))
+
+    def transcript(self, session, entries, age):
+        folder = self.projects / ''.join(c if c.isalnum() else '-' for c in str(self.spoblock))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f'{session}.jsonl'
+        path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+        os.utime(path, (self.now - age, self.now - age))
+        return path
+
+    def process(self, with_child=False):
+        code = ('import subprocess, time; subprocess.Popen(["sleep", "300"]); time.sleep(300)' if with_child
+                else 'import time; time.sleep(300)')
+        child = subprocess.Popen([sys.executable, '-c', code])
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        time.sleep(0.3)
+        return child
+
+    def spawn(self, card='https://trello.com/c/x'):
+        return night.spawn(self.root, self.night, self.state, card, 'fix the bug', self.now)
+
+
+class SpawnTest(SessionsTest):
+    def setUp(self):
+        super().setUp()
+        night.write_permit(self.root, self.now + 300)
+        self.patch_working = mock.patch.object(night, 'working', return_value=False)
+        self.patch_working.start()
+        self.addCleanup(self.patch_working.stop)
+        self.patch_send = mock.patch.object(night, 'send_after_turn',
+                                            side_effect=lambda short_id, prompt: night.claude('--bg', '--resume',
+                                                                                              short_id, prompt))
+        self.patch_send.start()
+        self.addCleanup(self.patch_send.stop)
+
+    def test_work_goes_only_after_both_permit_hooks_ran_on_the_check_prompt(self):
+        result = self.spawn()
+
+        launch, resume = self.calls()
+        self.assertIn('spawned a0000001 night-2026-12-25-w1', result)
+        self.assertEqual(launch[:3], ['--bg', '--name', 'night-2026-12-25-w1'])
+        self.assertEqual(launch[-1], night.CHECK_PROMPT)
+        settings = json.loads(launch[launch.index('--settings') + 1])
+        self.assertEqual(set(settings['hooks']), {'UserPromptSubmit', 'PreToolUse', 'Stop', 'SubagentStop'})
+        self.assertIn(str(self.root / 'permit'), settings['hooks']['Stop'][0]['hooks'][0]['command'])
+        self.assertIn('Bash(claude:*)', settings['permissions']['deny'])
+        self.assertIn(f'Edit(/{self.root / "permit"})', settings['permissions']['deny'])
+        self.assertEqual(resume[:3], ['--bg', '--resume', 'a0000001'])
+        self.assertEqual(len(resume), 4)
+        self.assertIn('fix the bug', resume[3])
+
+    def test_old_hook_lines_or_only_the_prompt_hook_do_not_pass(self):
+        (self.root / 'gate.log').write_text('1 PreToolUse a0000001-full ok\n1 UserPromptSubmit a0000001-full ok\n')
+        (self.fake / 'hooks').write_text('UserPromptSubmit')
+
+        with self.assertRaisesRegex(SystemExit, 'spawn failed'):
+            self.spawn()
+
+        self.assertEqual([call[0] for call in self.calls()], ['--bg', 'stop'])
+        self.assertIn('failed', self.state['sessions']['a0000001'])
+
+    def test_a_launch_without_output_is_found_by_name(self):
+        (self.fake / 'no_output').touch()
+
+        self.assertIn('spawned a0000001', self.spawn())
+
+    def test_spawn_refuses_without_a_permit_outside_working_or_with_three_workers(self):
+        for stage in ('wrapping', 'waiting', 'ending'):
+            self.state['stage'] = stage
+            with self.assertRaisesRegex(SystemExit, 'not working'):
+                self.spawn()
+        self.state['stage'] = 'working'
+        self.state['sessions'] = {f'w{n}': {'name': f'night-x-w{n}', 'role': 'worker'} for n in range(3)}
+        with mock.patch.object(night, 'working', return_value=True), self.assertRaisesRegex(SystemExit, 'already'):
+            self.spawn()
+        night.revoke_permit(self.root)
+        with self.assertRaisesRegex(SystemExit, 'no live night permit'):
+            self.spawn()
+        self.assertEqual(self.calls(), [])
+
+
+class HookTest(Folder):
+    def run_hook(self, command, payload):
+        return subprocess.run(['/bin/bash', '-c', command], input=json.dumps(payload), capture_output=True, text=True,
+                              timeout=10).stdout
+
+    def test_the_hook_stops_without_a_permit_with_an_expired_one_or_one_too_far_ahead(self):
+        command = night.hook_command(self.root, 'PreToolUse')
+        permit = self.root / 'permit'
+        now = time.time()
+        cases = [('missing', None), ('expired', now - 5), ('too far', now + 700)]
+        for name, until in cases:
+            permit.unlink(missing_ok=True)
+            if until:
+                night.write_permit(self.root, until)
+            output = json.loads(self.run_hook(command, {'session_id': 's-1', 'tool_name': 'Bash'}))
+            self.assertFalse(output['continue'], name)
+            self.assertEqual(output['hookSpecificOutput']['permissionDecision'], 'deny', name)
+        night.write_permit(self.root, now + 300)
+        self.assertEqual(self.run_hook(command, {'session_id': 's-1'}), '')
+        logged = [line.split() for line in (self.root / 'gate.log').read_text().splitlines()]
+        self.assertEqual([fields[1:] for fields in logged], [['PreToolUse', 's-1', 'stop']] * 3
+                         + [['PreToolUse', 's-1', 'ok']])
+
+    def test_the_stop_hook_output_has_no_tool_decision(self):
+        output = json.loads(self.run_hook(night.hook_command(self.root, 'Stop'), {'session_id': 's-2'}))
+
+        self.assertEqual(output, {'continue': False, 'stopReason': 'night permit is missing or expired'})
+
+    def test_the_guard_denies_remote_agents_and_scheduling_skills_only(self):
+        command = night.guard_command()
+        denied = [{'tool_input': {'isolation': 'remote', 'prompt': 'x'}}, {'tool_input': {'skill': 'schedule'}},
+                  {'tool_input': {'skill': 'refresh-session'}}]
+        for payload in denied:
+            self.assertIn('"deny"', self.run_hook(command, payload), payload)
+        for payload in ({'tool_input': {'isolation': 'worktree'}}, {'tool_input': {'skill': 'phone-test'}}):
+            self.assertEqual(self.run_hook(command, payload), '', payload)
+
+
+class EndTest(SessionsTest):
+    def setUp(self):
+        super().setUp()
+        (self.fake / 'kill_on_stop').touch()
+        self.unpin = mock.patch.object(night, 'unpin', return_value='restored')
+        self.unpinned = self.unpin.start()
+        self.addCleanup(self.unpin.stop)
+
+    def mixed_listing(self, ours):
+        self.bystander = self.process()
+        bystander = self.bystander.pid
+        users = [{'id': 'u1', 'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy', 'pid': bystander,
+                  'name': 'git-1', 'cwd': str(self.spoblock), 'startedAt': 0},
+                 {'id': 'u2', 'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'pid': bystander,
+                  'name': 'night-looking', 'cwd': '/tmp', 'startedAt': 0},
+                 {'id': 'u3', 'sessionId': 'u3-full', 'kind': 'background', 'state': 'blocked', 'name': 'b1'},
+                 {'id': 'u4', 'sessionId': 'u4-full', 'kind': 'background', 'state': 'blocked', 'name': 'b2'},
+                 {'id': 'n9', 'sessionId': 'n9-full', 'kind': 'background', 'pid': bystander, 'name': 'night-x-w9'}]
+        mine = [{'id': short_id, 'sessionId': f'{short_id}-full', 'kind': 'background', 'pid': process.pid,
+                 'name': f'night-{self.night}-{short_id}', 'cwd': str(self.spoblock), 'startedAt': 0}
+                for short_id, process in ours.items()]
+        for short_id in ours:
+            self.state['sessions'][short_id] = {'name': f'night-{self.night}-{short_id}', 'role': 'worker'}
+        self.set_agents(users + mine)
+
+    def test_ending_stops_only_this_devices_sessions_then_releases_the_pin(self):
+        self.mixed_listing({'c1': self.process(), 'w1': self.process()})
+        night.write_permit(self.root, self.now + 300)
+
+        result = night.end_night(self.root, self.night, self.state, 'limit', self.now)
+
+        self.assertEqual(sorted(call[1] for call in self.calls() if call[0] == 'stop'), ['c1', 'w1'])
+        self.assertIsNone(self.bystander.poll())
+        self.assertFalse((self.root / 'permit').exists())
+        self.assertEqual(self.state['stage'], 'ended')
+        self.unpinned.assert_called_once_with(self.root, self.state, [])
+        self.assertIn('ended (limit)', result)
+
+    def test_the_pin_stays_while_a_session_keeps_running(self):
+        (self.fake / 'kill_on_stop').unlink()
+        self.mixed_listing({'w1': self.process()})
+
+        result = night.end_night(self.root, self.night, self.state, 'limit', self.now)
+
+        self.assertEqual(self.state['stage'], 'ending')
+        self.unpinned.assert_not_called()
+        self.assertIn('still running: w1', result)
+
+    def test_recorded_descendants_end_but_other_processes_stay(self):
+        session = self.process(with_child=True)
+        outsider = self.process()
+        child = night.descendants(session.pid)[0][0]
+        self.mixed_listing({'w1': session})
+
+        night.end_night(self.root, self.night, self.state, 'limit', self.now)
+
+        self.assertEqual(night.process_start(child), '')
+        self.assertIsNone(outsider.poll())
+
+    def test_a_commit_turn_held_by_a_stopped_session_needs_recovery(self):
+        session = self.process()
+        self.mixed_listing({'w1': session})
+        turns = night.turns_module()
+        holder = {'session': 'w1-full', 'name': f'night-{self.night}-w1', 'pid': session.pid,
+                  'started': night.process_start(session.pid), 'what': 'commit', 'folder': None}
+        turns.take(self.root, 'commit', holder)
+
+        night.end_night(self.root, self.night, self.state, 'limit', self.now)
+        session.wait(5)
+
+        commit = turns.read(self.root, 'commit')
+        self.assertEqual(commit['recovery'], 'needed')
+        self.assertFalse(commit['closed'])
+
+    def test_a_phone_turn_held_by_a_stopped_session_starts_the_restore(self):
+        session = self.process()
+        self.mixed_listing({'w1': session})
+        turns = night.turns_module()
+        holder = {'session': 'w1-full', 'name': f'night-{self.night}-w1', 'pid': session.pid,
+                  'started': night.process_start(session.pid), 'what': 'phone', 'folder': '/runs/phone-1'}
+        turns.take(self.root, 'phone', holder)
+
+        with mock.patch.object(night, 'start_restore') as started:
+            night.end_night(self.root, self.night, self.state, 'limit', self.now)
+
+        self.assertEqual(turns.read(self.root, 'phone')['recovery'], 'restoring')
+        started.assert_called_once_with(self.root, self.night, '/runs/phone-1')
+
+    def test_sessions_this_device_did_not_start_end_the_night_but_are_never_stopped(self):
+        listing = [{'id': 'x1', 'kind': 'interactive', 'cwd': str(self.spoblock / 'app'), 'name': 'git-2',
+                    'startedAt': (self.now - 2) * 1000},
+                   {'id': 'x2', 'kind': 'background', 'cwd': str(self.spoblock), 'name': 'night-fake',
+                    'startedAt': (self.now - 2) * 1000},
+                   {'id': 'x3', 'kind': 'interactive', 'cwd': str(self.root), 'name': 'git-3',
+                    'startedAt': (self.now - 2) * 1000},
+                   {'id': 'x4', 'kind': 'interactive', 'cwd': str(self.spoblock), 'name': 'git-4',
+                    'startedAt': (self.now - 3600) * 1000}]
+
+        self.assertEqual(night.foreign_sessions(self.state, listing), ['git-2', 'night-fake'])
+        self.set_agents(listing)
+        night.end_night(self.root, self.night, self.state, 'foreign session', self.now)
+        self.assertEqual([call for call in self.calls() if call[0] == 'stop'], [])
+
+
+class WakeTest(SessionsTest):
+    def setUp(self):
+        super().setUp()
+        night.write_permit(self.root, self.now + 300)
+        self.session = self.process()
+        self.set_agents([{'id': 'w1', 'sessionId': 'w1-full', 'kind': 'background', 'pid': self.session.pid,
+                          'name': f'night-{self.night}-w1', 'cwd': str(self.spoblock), 'startedAt': 0}])
+        self.state['sessions']['w1'] = {'name': f'night-{self.night}-w1', 'role': 'worker'}
+        self.transcript('w1-full', [{'type': 'user', 'message': {'content': 'go'}}], age=120)
+        (self.root / 'gate.log').write_text(f'{int(self.now) - 120} PreToolUse w1-full stop\n')
+        self.patch_send = mock.patch.object(night, 'send_after_turn',
+                                            side_effect=lambda short_id, prompt: night.claude('--bg', '--resume',
+                                                                                              short_id, prompt))
+        self.patch_send.start()
+        self.addCleanup(self.patch_send.stop)
+
+    def test_a_session_stopped_by_the_permit_is_woken_once_with_the_check_first(self):
+        woken = night.wake(self.root, self.night, self.state, self.now)
+
+        self.assertEqual(woken, [f'night-{self.night}-w1: permit'])
+        self.assertEqual(self.calls(), [['stop', 'w1'], ['--bg', '--resume', 'w1', night.CHECK_PROMPT],
+                                        ['--bg', '--resume', 'w1', night.CONTINUE_PROMPT]])
+        self.assertEqual(night.wake(self.root, self.night, self.state, self.now + 60), [])
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_no_wake_without_a_permit_or_before_a_minute_idle(self):
+        night.revoke_permit(self.root)
+        self.assertEqual(night.wake(self.root, self.night, self.state, self.now), [])
+        night.write_permit(self.root, self.now + 300)
+        self.transcript('w1-full', [{'type': 'user', 'message': {'content': 'go'}}], age=10)
+        self.assertEqual(night.wake(self.root, self.night, self.state, self.now), [])
+        self.assertEqual(self.calls(), [])
+
+    def test_the_continue_prompt_waits_for_the_check_hooks(self):
+        (self.fake / 'hooks').write_text('UserPromptSubmit')
+
+        woken = night.wake(self.root, self.night, self.state, self.now)
+
+        self.assertIn('hooks did not run', woken[0])
+        self.assertNotIn(['--bg', '--resume', 'w1', night.CONTINUE_PROMPT], self.calls())
+        self.assertIn('failed', self.state['sessions']['w1'])
+
+
+class RestorePhoneTest(Folder):
+    def setUp(self):
+        super().setUp()
+        self.tools = self.root / 'tools'
+        sdk = self.root / 'sdk/platform-tools'
+        for folder in (self.tools, sdk):
+            folder.mkdir(parents=True)
+        self.log = self.root / 'calls.log'
+        self.script(self.tools / 'adb_wait.py', 'print("phone ready")')
+        self.script(self.tools / 'copies.py', 'print("restored and verified: x" if sys.argv[-1] == "end" else "ok")')
+        self.script(sdk / 'adb', 'print("package:com.app.v1\\npackage:com.app.old")', executable=True)
+        self.folder = self.root / 'phone-run'
+        self.folder.mkdir()
+        (self.folder / 'phone.json').write_text(json.dumps({'sdk': str(self.root / 'sdk'), 'app': 'com.app',
+                                                            'ended': False}))
+        patch = mock.patch.object(night, 'PHONE_TEST', self.tools)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.turns = night.turns_module()
+        self.turns.change(self.root, 'phone', lambda data: data.update(
+            holder={'name': 'night-w1', 'session': 's', 'pid': 1, 'started': '', 'what': '', 'folder': None},
+            recovery='restoring'))
+
+    def script(self, path, body, executable=False):
+        header = f'#!{sys.executable}\n' if executable else ''
+        path.write_text(f'{header}import sys\nopen({str(self.log)!r}, "a").write(" ".join([sys.argv[0].split("/")[-1]]'
+                        f' + sys.argv[1:]) + "\\n")\n{body}\n')
+        if executable:
+            path.chmod(0o755)
+
+    def restore(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return night.restore_phone(self.root, self.folder)
+
+    def test_restore_returns_accessibility_keeps_every_copy_and_frees_the_turn(self):
+        self.assertEqual(self.restore(), 0)
+
+        calls = self.log.read_text().splitlines()
+        folder = f'--folder {self.folder}'
+        self.assertEqual(calls, [f'adb_wait.py --sdk {self.root / "sdk"} --timeout 60',
+                                 'adb shell pm list packages com.app.', f'copies.py {folder} use app',
+                                 f'copies.py {folder} remove --keep v1 old', f'copies.py {folder} end'])
+        self.assertIsNone(self.turns.read(self.root, 'phone')['holder'])
+
+    def test_a_failed_end_leaves_the_turn_needing_recovery(self):
+        self.script(self.tools / 'copies.py', 'print("ok")')
+
+        self.assertEqual(self.restore(), 1)
+
+        self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed')
+
+    def test_the_restore_gives_up_after_its_time_limit(self):
+        self.script(self.tools / 'adb_wait.py', 'import time; time.sleep(5)')
+
+        with mock.patch.object(night, 'RESTORE_SECONDS', 1):
+            self.assertEqual(self.restore(), 1)
+
+        self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed')
+
+    def test_an_ended_or_missing_phone_test_has_nothing_to_restore(self):
+        (self.folder / 'phone.json').unlink()
+
+        self.assertEqual(self.restore(), 0)
+
+        self.assertFalse(self.log.exists())
+        self.assertIsNone(self.turns.read(self.root, 'phone')['holder'])
 
 
 if __name__ == '__main__':
