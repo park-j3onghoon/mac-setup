@@ -61,7 +61,7 @@ def take(root, kind, me):
 
 
 def join(data, kind, me):
-    if data['holder'] and data['holder']['session'] == me['session']:
+    if data['holder'] and data['holder']['session'] == me['session'] and not data['recovery']:
         return True
     if all(entry['session'] != me['session'] for entry in data['queue']):
         data['queue'].append(dict(me, since=int(time.time())))
@@ -86,7 +86,7 @@ def give(root, kind, me):
     def edit(data):
         if not data['holder'] or data['holder']['session'] != me['session']:
             return data['holder'] or 'nobody'
-        data['holder'] = None
+        data['holder'] = data['recovery'] = None
         return None
     other = change(root, kind, edit)
     if other:

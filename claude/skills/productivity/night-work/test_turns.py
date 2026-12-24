@@ -80,6 +80,24 @@ class TurnsTest(unittest.TestCase):
         self.assertEqual(turns.read(self.root, 'commit')['holder']['name'], 'b')
         self.assertEqual(turns.read(self.root, 'phone')['recovery'], 'needed')
 
+    def test_the_same_session_resumed_under_a_new_pid_still_goes_through_recovery(self):
+        turns.take(self.root, 'commit', session('a', 101))
+        self.alive.discard(101)
+        resumed = dict(session('a', 102), session='a-id')
+
+        with self.assertRaisesRegex(SystemExit, 'needs recovery'):
+            turns.take(self.root, 'commit', resumed)
+
+    def test_giving_a_turn_clears_its_recovery_so_no_turn_needs_recovery_without_a_holder(self):
+        turns.take(self.root, 'commit', session('a', 101))
+        self.alive.discard(101)
+        turns.describe(self.root)
+
+        turns.give(self.root, 'commit', dict(session('a', 102), session='a-id'))
+
+        data = turns.read(self.root, 'commit')
+        self.assertEqual((data['holder'], data['recovery']), (None, None))
+
     def test_a_waiting_session_that_ended_leaves_the_queue(self):
         turns.take(self.root, 'commit', session('a', 101))
         waiting = self.take_later('commit', session('b', 102))
