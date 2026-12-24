@@ -944,6 +944,15 @@ class RestorePhoneTest(Folder):
 
         self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed')
 
+    def test_an_unexpected_failure_leaves_the_turn_needing_recovery_not_restoring(self):
+        for broken in ('{', json.dumps({'sdk': str(self.root / 'no-sdk'), 'app': 'com.app', 'ended': False})):
+            (self.folder / 'phone.json').write_text(broken)
+            self.turns.mark(self.root, 'phone', 'restoring')
+
+            self.assertEqual(self.restore(), 1, broken)
+
+            self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed', broken)
+
     def test_the_restore_gives_up_after_its_time_limit(self):
         self.script(self.tools / 'adb_wait.py', 'import time; time.sleep(5)')
 

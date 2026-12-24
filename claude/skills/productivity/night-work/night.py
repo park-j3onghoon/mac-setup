@@ -834,15 +834,9 @@ def resume(root, state, woken):
 
 
 def restore_phone(root, folder):
-    """phone-test 2절의 멈춤 순서로 쓰는 앱을 되돌린다. 아무 사본도 지우지 않는다."""
+    """phone-test 2절의 멈춤 순서로 쓰는 앱을 되돌린다. 아무 사본도 지우지 않는다. 어떤 실패든 폰 차례를 복구 필요로 둔다."""
     deadline = time.monotonic() + RESTORE_SECONDS
     state_path = folder / 'phone.json'
-    if not folder.name or not state_path.exists() or json.loads(state_path.read_text())['ended']:
-        print(f'nothing to restore in {folder}: no running phone test', flush=True)
-        turns.release(root, 'phone')
-        return 0
-    phone = json.loads(state_path.read_text())
-    sdk = Path(phone['sdk'])
 
     def run(*command):
         result = subprocess.run([str(part) for part in command], capture_output=True, text=True,
@@ -853,6 +847,12 @@ def restore_phone(root, folder):
         return result.stdout
     copies = [sys.executable, '-I', '-B', PHONE_TEST / 'copies.py', '--folder', folder]
     try:
+        if not folder.name or not state_path.exists() or json.loads(state_path.read_text())['ended']:
+            print(f'nothing to restore in {folder}: no running phone test', flush=True)
+            turns.release(root, 'phone')
+            return 0
+        phone = json.loads(state_path.read_text())
+        sdk = Path(phone['sdk'])
         if 'phone ready' not in run(sys.executable, '-I', '-B', PHONE_TEST / 'adb_wait.py', '--sdk', sdk,
                                     '--timeout', 60):
             raise RuntimeError('the phone is not ready on adb')
@@ -864,9 +864,9 @@ def restore_phone(root, folder):
             run(*copies, 'remove', '--keep', *names)
         if 'restored and verified' not in run(*copies, 'end'):
             raise RuntimeError('copies.py end did not report restored and verified')
-    except (RuntimeError, subprocess.TimeoutExpired) as error:
+    except Exception as error:
         turns.mark(root, 'phone', 'needed')
-        print(f'phone restore failed: {error}', flush=True)
+        print(f'phone restore failed: {type(error).__name__}: {error}', flush=True)
         return 1
     turns.release(root, 'phone')
     return 0
