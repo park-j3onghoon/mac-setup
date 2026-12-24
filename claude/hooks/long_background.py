@@ -14,7 +14,7 @@ SAME_START_SECONDS = 60
 COMMAND = re.compile(r" eval '?(.+?)'?(?: < /dev/null)? && pwd -P")
 REASON = (
     "한 시간 넘게 도는 백그라운드 명령이 있습니다. 결과가 이미 나왔거나 더 기다릴 것이 없으면 TaskStop으로 끄세요"
-    "(docker run이면 docker stop까지). 아직 필요하면 무엇을 언제까지 기다리는지 한 줄로 알리고 마치세요. "
+    "(docker run이면 docker stop까지, 컨테이너가 쓴 CPU는 아래 값에 없습니다). 아직 필요하면 무엇을 언제까지 기다리는지 한 줄로 알리고 마치세요. "
     "같은 명령은 다시 알리지 않습니다.\n"
 )
 
@@ -28,6 +28,15 @@ def seconds(clock):
     return total + int(days or 0) * 86400
 
 
+def process(line):
+    """ps 한 줄을 pid와 나머지로 가른다. 막 끝난 프로세스처럼 시간이 없는 줄은 뺀다."""
+    try:
+        pid, parent, elapsed, cpu, command = line.split(None, 4)
+        return int(pid), (int(parent), seconds(elapsed), seconds(cpu), command)
+    except ValueError:
+        return None
+
+
 def hours_and_minutes(duration):
     hours, minutes = divmod(int(duration) // 60, 60)
     return f"{hours}시간 {minutes}분"
@@ -36,8 +45,7 @@ def hours_and_minutes(duration):
 def handle(payload, processes, hook, folder, now):
     if payload.get("stop_hook_active"):
         return None
-    rows = [line.split(None, 4) for line in processes.splitlines()]
-    rows = {int(row[0]): (int(row[1]), seconds(row[2]), seconds(row[3]), row[4]) for row in rows if len(row) == 5}
+    rows = dict(filter(None, map(process, processes.splitlines())))
     session = hook
     while session in rows and Path(rows[session][3].split()[0]).name != "claude":
         session = rows[session][0]
@@ -46,7 +54,10 @@ def handle(payload, processes, hook, folder, now):
     if not long:
         return None
     told_path = Path(folder, re.sub(r"\W", "_", payload["session_id"]) + ".json")
-    told = json.loads(told_path.read_text()) if told_path.is_file() else {}
+    try:
+        told = json.loads(told_path.read_text())
+    except (FileNotFoundError, ValueError):
+        told = {}
     new = {pid: row for pid, row in long.items()
            if abs(told.get(str(pid), 0) - (now - row[1])) > SAME_START_SECONDS}
     if not new:

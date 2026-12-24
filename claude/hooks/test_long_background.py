@@ -27,12 +27,12 @@ class LongBackgroundTest(unittest.TestCase):
         return found and found["reason"]
 
     def test_tells_the_time_and_cpu_of_a_command_left_for_a_day_with_what_it_started(self):
-        reason = self.reason((20, 10, "23:11:03", "0:00.05", SHELL.format("docker run --rm image build")),
-                             (21, 20, "23:10:18", "0:06.00", "docker run --rm image build"),
+        reason = self.reason((20, 10, "23:11:03", "0:00.05", SHELL.format("./build.sh --watch")),
+                             (21, 20, "23:10:18", "0:06.00", "bash ./build.sh --watch"),
                              (22, 21, "23:10:18", "66:10.00", "worker"))
         self.assertIn("23시간 11분", reason)
         self.assertIn("CPU 66분", reason)
-        self.assertIn("docker run --rm image build", reason)
+        self.assertIn("./build.sh --watch", reason)
         self.assertNotIn("shell-snapshots", reason)
 
     def test_leaves_out_short_commands_servers_of_the_session_and_other_sessions(self):
@@ -49,6 +49,13 @@ class LongBackgroundTest(unittest.TestCase):
         self.assertNotIn("watch.sh", later)
         self.assertIn("new.sh", later)
         self.assertIn("other.sh", self.reason((20, 10, "01:00:00", "0:01.00", SHELL.format("other.sh")), now=1_009_000))
+
+    def test_a_line_or_a_record_it_cannot_read_does_not_hide_the_command(self):
+        old = (20, 10, "02:00:00", "0:01.00", SHELL.format("watch.sh"))
+        self.assertIn("watch.sh", self.reason((30, 1, "-", "-", "(gone)"), old))
+        for record in self.folder.iterdir():
+            record.write_text("{")
+        self.assertIn("watch.sh", self.reason(old))
 
     def test_does_not_stop_a_turn_that_a_stop_hook_already_continued(self):
         self.assertIsNone(self.reason((20, 10, "02:00:00", "0:01.00", SHELL.format("watch.sh")), stop_hook_active=True))
