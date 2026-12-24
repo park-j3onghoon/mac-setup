@@ -725,16 +725,18 @@ class EndTest(SessionsTest):
         self.assertEqual(fake.Popen.call_args[0][0][-3:], ['restore-phone', '--folder', '/runs/phone-1'])
 
     def test_sessions_this_device_did_not_start_end_the_night_but_are_never_stopped(self):
-        listing = [{'id': 'x1', 'kind': 'interactive', 'cwd': str(self.spoblock / 'app'), 'name': 'git-2',
+        listing = [{'sessionId': 'x1-full', 'kind': 'interactive', 'cwd': str(self.spoblock / 'app'), 'name': 'git-2',
                     'startedAt': (self.now - 2) * 1000},
                    {'id': 'x2', 'kind': 'background', 'cwd': str(self.spoblock), 'name': 'night-fake',
                     'startedAt': (self.now - 2) * 1000},
-                   {'id': 'x3', 'kind': 'interactive', 'cwd': str(self.root), 'name': 'git-3',
+                   {'sessionId': 'x3-full', 'kind': 'interactive', 'cwd': str(self.root), 'name': 'git-3',
                     'startedAt': (self.now - 2) * 1000},
-                   {'id': 'x4', 'kind': 'interactive', 'cwd': str(self.spoblock), 'name': 'git-4',
-                    'startedAt': (self.now - 3600) * 1000}]
+                   {'sessionId': 'x4-full', 'kind': 'interactive', 'cwd': str(self.spoblock), 'name': 'git-4',
+                    'startedAt': (self.now - 3600) * 1000},
+                   {'sessionId': 'x5-full', 'kind': 'interactive', 'cwd': str(self.spoblock),
+                    'startedAt': (self.now - 2) * 1000}]
 
-        self.assertEqual(night.foreign_sessions(self.state, listing), ['git-2', 'night-fake'])
+        self.assertEqual(night.foreign_sessions(self.state, listing), ['git-2', 'night-fake', 'x5-full'])
         self.set_agents(listing)
         night.end_night(self.root, self.night, self.state, 'foreign session', self.now)
         self.assertEqual([call for call in self.calls() if call[0] == 'stop'], [])

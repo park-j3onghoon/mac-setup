@@ -656,7 +656,8 @@ def live_sessions(state, listing):
 
 def foreign_sessions(state, listing):
     """밤 시작 뒤 spoblock 아래에 생겼는데 이 장치가 띄우지 않은 세션. 끄지 않고 밤을 끝내는 근거로만 쓴다."""
-    known = set(state['sessions']) | {state.get('launching', {}).get('name')}
+    launching = state.get('launching')
+    known = set(state['sessions']) | ({launching['name']} if launching else set())
     return [entry.get('name') or entry['sessionId'] for entry in listing
             if entry.get('startedAt', 0) / 1000 >= state.get('started_at', float('inf'))
             and Path(entry.get('cwd', '/')).resolve().is_relative_to(SPOBLOCK.resolve())
