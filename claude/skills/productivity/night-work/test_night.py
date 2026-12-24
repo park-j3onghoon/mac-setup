@@ -274,6 +274,11 @@ class PermitTest(unittest.TestCase):
         expiry, now = self.permit(25, age_minutes=9)
         self.assertEqual(expiry - now, 60)
 
+    def test_a_value_stamped_ahead_of_the_mac_clock_does_not_lengthen_the_permit(self):
+        expiry, now = self.permit(27, age_minutes=-59 / 60)
+
+        self.assertEqual(expiry - now, 3 * 60)
+
     def test_the_permit_never_passes_the_end_ten_minutes_or_the_reset(self):
         now = ts('2026-12-25T08:40')
         expiry, _ = self.permit(20, now=now, end_at=ts('2026-12-25T08:45'))
@@ -1100,6 +1105,18 @@ class TickTest(Folder):
             state = self.tick(now)
             self.assertEqual(self.permit_until(), before)
             self.assertEqual(state['stage'], 'working')
+
+    def test_a_new_value_that_cannot_carry_a_minute_removes_the_longer_permit_left_from_before(self):
+        self.setUpControl()
+        now = self.start_night() + 60
+        self.assertGreater(self.permit_until(), now + 300)
+        limit = night.load_state(self.root, self.night)['weeks'][-1]['limit']
+
+        self.confirm_pin(now, personal=limit - 2.5, checked=now - 150)
+        state = self.tick(now)
+
+        self.assertEqual(state['stage'], 'wrapping')
+        self.assertIsNone(self.permit_until())
 
     def test_turning_off_wraps_up_and_ends_once_no_session_holds_a_commit(self):
         self.setUpControl()

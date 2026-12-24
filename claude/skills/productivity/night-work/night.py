@@ -361,9 +361,10 @@ def permit_minutes(room, now):
 
 
 def permit_expiry(now, personal, usage, limit, end_at):
-    """값의 checked_at부터 L - U에 맞춘 계단 길이의 허가 만료 시각. 1분이 안 남으면 None."""
-    expiry = min(personal['checked_at'] + permit_minutes(limit - usage, now) * 60, end_at, now + PERMIT_LONGEST,
-                 personal['resets_at'])
+    """값의 checked_at부터 L - U에 맞춘 계단 길이의 허가 만료 시각. 1분이 안 남으면 None. 맥 시계보다 앞선
+    checked_at은 지금으로 본다."""
+    expiry = min(min(personal['checked_at'], now) + permit_minutes(limit - usage, now) * 60, end_at,
+                 now + PERMIT_LONGEST, personal['resets_at'])
     return expiry if expiry - now >= PERMIT_SHORTEST else None
 
 
@@ -1003,12 +1004,15 @@ def measured_end_reasons(state, now, company, listing, percent, usage, limit):
 
 
 def issue_permit(root, night, state, runtime, personal, usage, limit, now):
-    """고정이 그대로이고 막히지 않은 값을 읽었을 때만 허가를 쓴다. 쓴 만료 시각이나 None."""
+    """고정이 그대로이고 막히지 않은 값을 읽었을 때만 허가를 쓴다. 쓴 만료 시각이나 None. 그 값이 1분짜리 허가도
+    받치지 못하면 앞서 낸 더 긴 허가를 지운다."""
     if not personal or personal['blocked'] or not pin_held(state) or not pin_confirmed(runtime, state):
         return None
     expiry = permit_expiry(now, personal, usage, limit, at(night, END_AT))
     if expiry:
         write_permit(root, expiry)
+    else:
+        revoke_permit(root)
     return expiry
 
 
