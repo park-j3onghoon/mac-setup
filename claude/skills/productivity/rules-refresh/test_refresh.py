@@ -589,6 +589,28 @@ esac
         self.assertIn('reviewed', (out / 'intent.md').read_text())
         self.assertNotIn('later fix', (out / 'intent.md').read_text())
 
+    def test_replay_that_cannot_start_leaves_no_run_to_count(self):
+        upstream = self.root / 'upstream'
+        subprocess.run(['git', 'init', '-qb', 'main', str(upstream)], check=True)
+        for message in ('base', 'reviewed'):
+            (upstream / 'value').write_text(message)
+            refresh.git(upstream, 'add', 'value')
+            refresh.git(upstream, '-c', 'user.name=test', '-c', 'user.email=t@t', 'commit', '-qm', message)
+        head = refresh.git(upstream, 'rev-parse', 'HEAD').strip()
+        (self.root / 'owner').mkdir()
+        subprocess.run(['git', 'clone', '-q', str(upstream), str(self.root / 'owner/full')], check=True)
+        subprocess.run(['git', 'clone', '-q', '--depth=1', f'file://{upstream}', str(self.root / 'owner/shallow')], check=True)
+        month = self.root / '2026-10/replay'
+        stopped = {'no external review': ('full', None, None, 'no external review commit'),
+                   'shallow clone': ('shallow', head, None, 'fetch --unshallow'),
+                   'base is not an ancestor': ('full', head, head, 'strict ancestor')}
+        for reason, (repo, commit, historical_base, message) in stopped.items():
+            case = {'pr': {'name': f'owner/{repo}', 'number': 1, 'base': 'main'}, 'first_external_commit': commit}
+            with self.subTest(reason), mock.patch.object(refresh, 'HOME', self.root):
+                with self.assertRaisesRegex(SystemExit, message):
+                    refresh.replay_review(case, month / f'{repo}-1', None, historical_base)
+                self.assertFalse(month.exists())
+
     def test_replay_command_refuses_the_eleventh_run_of_a_month_and_fails_an_unusable_one(self):
         case = self.write('case.json', json.dumps({'pr': {'name': 'owner/project', 'number': 1}, 'first_external_commit': 'a' * 40}))
         month = self.root / '2026-10/replay'

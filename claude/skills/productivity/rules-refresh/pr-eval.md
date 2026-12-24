@@ -86,7 +86,7 @@ PR마다 서브에이전트 하나에 사례 파일 경로, 1절의 머지 뒤 �
 
 - 재생은 내 리뷰가 없는 PR에 내 리뷰를 만들거나 규칙 변경안을 시험할 때 한다. 변경안 검증용 횟수를 먼저 확보하고 남은 횟수로 내 리뷰가 없는 PR을 외부 리뷰 뒤 바뀐 곳이 많은 순으로 고른다.
 - head는 그 PR의 첫 외부 리뷰가 본 커밋(사례 파일의 `first_external_commit`)으로 고정한다. 그 PR의 코멘트·plan.md·review-log.md는 읽지 않는다.
-- 아래 명령은 그달 폴더에 실패한 실행까지 10회가 있으면 거부하고, 두 조건을 강제한다: head 조상만 든 격리 저장소, 미리 뽑은 diff·커밋 기록·PR 제목과 본문, 사용자 설정을 뺀 허용 목록(Bash·웹·`~/plans`의 다른 파일·`~/pr_reviews` 불가), find-issues 1·2·3·5절.
+- 아래 명령은 그달 폴더에 시작한 뒤 실패한 실행까지 10회가 있으면 거부하고, 두 조건을 강제한다: head 조상만 든 격리 저장소, 미리 뽑은 diff·커밋 기록·PR 제목과 본문, 사용자 설정을 뺀 허용 목록(Bash·웹·`~/plans`의 다른 파일·`~/pr_reviews` 불가), find-issues 1·2·3·5절.
 
   ```bash
   python3 ~/.claude/skills/rules-refresh/refresh.py replay {사례 파일} ~/plans/ai-rules-refresh/notes/pr/{YYYY-MM}/replay/{repo}-{number}-{실행 번호} [--base {당시 merge-base SHA}] [--rules {바꾼 lib/review 사본}]

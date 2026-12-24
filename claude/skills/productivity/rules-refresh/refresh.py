@@ -836,10 +836,11 @@ def replay_review(case, out, rules, historical_base=None):
     if out.parent.is_dir() and sum(run.is_dir() and run != out for run in out.parent.iterdir()) >= REPLAYS_PER_MONTH:
         sys.exit(f'{out.parent} already holds {REPLAYS_PER_MONTH} replays, the monthly limit: '
                  'write what is left to verify in the report and replay next month')
-    out.mkdir(parents=True, exist_ok=True)
-    result, check_file = out / 'result.md', out / 'replay-check.json'
     if not head:
         sys.exit(f'{name}#{number}: no external review commit to pin')
+    if git(clone, 'rev-parse', '--is-shallow-repository').strip() == 'true':
+        sys.exit(f'{clone} is a shallow clone, so the review base cannot be found: '
+                 f'run `git -C {clone} fetch --unshallow origin` and replay again')
     git(clone, 'fetch', 'origin', '--quiet')
     if subprocess.run(['git', '-C', str(clone), 'cat-file', '-e', f'{head}^{{commit}}']).returncode:
         git(clone, 'fetch', 'origin', '--quiet', head)
@@ -848,8 +849,14 @@ def replay_review(case, out, rules, historical_base=None):
                 ['git', '-C', str(clone), 'merge-base', '--is-ancestor', historical_base, head]).returncode:
             sys.exit('historical base must identify a strict ancestor of the review head')
         base = historical_base
+        purpose = git(clone, 'log', '--first-parent', '--format=%B', f'{base}..{head}')
     else:
         base = git(clone, 'merge-base', f"refs/remotes/origin/{case['pr']['base']}", head).strip()
+        pr = json.loads(gh(['pr', 'view', str(number), '-R', name, '--json', 'title,body']))
+        purpose = f"# {pr['title']}\n\n{pr['body']}\n"
+    # 월 한도는 이 폴더 수로 세므로 시작할 수 있을 때만 만든다.
+    out.mkdir(parents=True, exist_ok=True)
+    result, check_file = out / 'result.md', out / 'replay-check.json'
     subprocess.run(['git', 'init', '-q', str(isolated)], check=True)
     git(isolated, 'fetch', '--quiet', '--no-tags', str(clone), head)
     git(isolated, 'checkout', '--quiet', '--detach', head)
@@ -861,11 +868,7 @@ def replay_review(case, out, rules, historical_base=None):
         f'## {path}\n' + git(isolated, 'log', '-n', '20', '--format=%h %ad %an %s', '--date=short', head, '--', path)
         for path in git(isolated, 'diff', '--name-only', base, head).splitlines()))
     intent = out / 'intent.md'
-    if historical_base:
-        intent.write_text(git(isolated, 'log', '--first-parent', '--format=%B', f'{base}..{head}'))
-    else:
-        pr = json.loads(gh(['pr', 'view', str(number), '-R', name, '--json', 'title,body']))
-        intent.write_text(f"# {pr['title']}\n\n{pr['body']}\n")
+    intent.write_text(purpose)
     review = rules_copy(rules, out) if rules else HOME / '.claude/lib/review'
     prompt = REPLAY_PROMPT.format(review=review, diff=diff, base=base, head=head, repo=isolated, intent=intent,
                                   history=history, result=result)
