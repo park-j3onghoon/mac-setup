@@ -1033,10 +1033,11 @@ def commit_holders(root, state):
 
 
 def company_rose(state, company):
+    """시작 때 회사 값이 없었으면 처음 읽힌 회사 값을 기준으로 둔다."""
     before = state.get('company0')
-    if not company or not before:
+    if not company:
         return False
-    if company['resets_at'] > before['resets_at'] + SAME_RESET_SECONDS:
+    if not before or company['resets_at'] > before['resets_at'] + SAME_RESET_SECONDS:
         state['company0'] = company
         return False
     return company['percent'] > before['percent']

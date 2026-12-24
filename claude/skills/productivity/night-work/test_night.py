@@ -1252,6 +1252,34 @@ class TickTest(Folder):
 
         self.assertIn('company account', self.tick(now)['end']['reason'])
 
+    def test_a_night_started_without_a_company_value_watches_the_first_one_that_comes(self):
+        self.setUpControl()
+        now = ts(f'{self.night}T01:00:30')
+
+        def runtime(at, company=None, **extra):
+            entry = usage_entry(company or 40, self.company_resets, at - 30, stale=None if company else 'http 429')
+            self.runtime(at, **extra)
+            data = json.loads((self.switcher / 'runtime.json').read_text())
+            data['usage'][COMPANY] = entry
+            (self.switcher / 'runtime.json').write_text(json.dumps(data))
+        runtime(now - 600)
+        self.tick(now)
+        runtime(now + 60)
+        self.tick(now + 60)
+        runtime(now + 400)
+        self.assertEqual(self.tick(now + 400)['stage'], 'pinning')
+        pinned = {'preference_at': night.load_state(self.root, self.night)['pin']['requested_at'],
+                  'active': PERSONAL, 'reason': 'account_pinned'}
+        runtime(now + 460, **pinned)
+        self.assertIsNone(self.tick(now + 460)['company0'])
+
+        runtime(now + 520, company=40, **pinned)
+        self.assertEqual(self.tick(now + 520)['stage'], 'working')
+        runtime(now + 580, company=41, **pinned)
+        state = self.tick(now + 580)
+
+        self.assertIn('company account', state['end']['reason'])
+
     def test_a_new_week_during_the_night_starts_a_new_line_without_the_spoken_limit(self):
         self.setUpControl()
         self.resets = ts(f'{self.night}T03:00:00')
