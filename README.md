@@ -90,7 +90,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 
 | 모듈 | 내용 |
 |---|---|
-| [`lib/work-style.md`](claude/lib/work-style.md) | 일하는 규칙: 묻는 범위(시스템·데이터 레벨만), 요청 읽기, 알리기, 맡기기, 운영 (`~/.claude/CLAUDE.md`가 import해 모든 작업에 적용) |
+| [`lib/work-style.md`](claude/lib/work-style.md) | 일하는 규칙: 도구와 기술 선택, 묻는 것과 정하는 것, 코드 작업, 요청 읽기, 알리기, 운영, 맥 도구 (`~/.claude/CLAUDE.md`가 import해 모든 작업에 적용) |
 | [`lib/answer-style.md`](claude/lib/answer-style.md) | 답변·문서 작성 규칙 (`~/.claude/CLAUDE.md`가 import해 모든 답변에 적용) |
 | [`lib/slack.md`](claude/lib/slack.md) | Slack 초안의 꼴, 승인 없이 보내는 요청과 그 밖의 전송 승인 절차 |
 | [`lib/mac-tools.md`](claude/lib/mac-tools.md) | 맥 도구 설치 규칙(brew 먼저, 공식 문서의 명령만) · 로컬 docker가 연결되지 않을 때 켜는 법 |

@@ -6,6 +6,8 @@ argument-hint: "[PR URL] [--draft] [--since 커밋]"
 
 ## 1. 리뷰 준비
 
+사용자가 봇 이름을 짚지 않고 다른 사람의 PR을 리뷰 봇이 리뷰하게 해 달라고 하면 사용자의 로컬 리뷰 봇에 맡긴다. 아래 단계 대신 `python3 ~/git/mac-setup/claude/review-bot/review_bot.py review --repo {owner}/{repo} {number}`를 실행한다. 실행이 끝나면 명령 출력과 `~/pr_reviews/review-bot/bot.log`에서 그 PR의 마지막 줄을 읽어, 리뷰가 초안으로 남았으면 그 사실을, 건너뛰었거나 실패했으면 그 이유를 사용자에게 알린다.
+
 코드는 읽기만 한다. 스코프 체크·보안 레벨·이슈 리포트는 3단계 초안으로만 보여 준다.
 
 `~/.claude/lib/review/prepare.md`를 Read하고 수행한다. 인자에 `--since {커밋}`이 있으면 그 커밋을 직전 리뷰의 끝 커밋으로 넘긴다. 단 fetch 뒤 `git -C {클론} merge-base --is-ancestor {커밋} {대상 커밋}`이 0이 아니면(강제 push, 클론에 없는 커밋) 넘기지 않고 전체를 리뷰한다.
