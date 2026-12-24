@@ -439,16 +439,20 @@ def launchd_loaded():
 
 
 def pin(root, state, now):
-    """전환기가 밤 동안 개인 계정만 쓰게 preference.json을 바꾸고, 원래 내용을 state에 둔다."""
+    """전환기가 밤 동안 개인 계정만 쓰게 preference.json을 바꾸고, 원래 내용을 state에 둔다. 원래 내용과 고정 표지를
+    preference.json보다 먼저 디스크에 쓰고, 앞선 시도가 남긴 원래 내용은 그대로 쓴다."""
     if not launchd_loaded():
         raise RuntimeError(f'{LABEL} is not loaded in launchd; run night.py install before pinning')
     storage = switcher_module('storage')
     store = storage.State(SWITCHER_STATE)
     path = SWITCHER_STATE / 'preference.json'
     with store.lock('preference'):
-        state['pin'] = {'original': path.read_text() if path.exists() else None, 'requested_at': now}
+        earlier = state.get('pin')
+        original = earlier['original'] if earlier else path.read_text() if path.exists() else None
+        state['pin'] = {'original': original, 'requested_at': now}
+        save_state(root, night_of(now), state)
+        write_json(root / 'pin.json', {'requested_at': now, 'night': night_of(now)})
         store.save('preference', {'preferred': switcher_config()['primary'], 'requested_at': now, 'immediate': True})
-    write_json(root / 'pin.json', {'requested_at': now, 'night': night_of(now)})
 
 
 def pin_confirmed(runtime, state):

@@ -422,6 +422,15 @@ class PinTest(Folder):
         self.assertEqual((self.switcher / 'preference.json').read_text(), self.original)
         self.assertFalse((self.root / 'pin.json').exists())
 
+    def test_a_pin_cut_off_before_the_tick_saved_its_state_still_restores_the_original(self):
+        night.pin(self.root, self.state, 1000.5)
+        saved = night.load_state(self.root, night.night_of(1000.5))
+
+        night.pin(self.root, saved, 1060.5)
+
+        self.assertEqual(night.unpin(self.root, saved, []), 'restored')
+        self.assertEqual((self.switcher / 'preference.json').read_text(), self.original)
+
     def test_the_pin_counts_only_after_the_switcher_confirms_the_personal_account(self):
         night.pin(self.root, self.state, 1000.5)
         confirmed = {'preference_at': 1000.5, 'active': PERSONAL, 'reason': 'account_pinned'}
