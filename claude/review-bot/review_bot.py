@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import datetime
 import enum
 import fcntl
+import fnmatch
 from functools import partial
 import json
 import os
@@ -122,6 +123,8 @@ GIT_DENIED_OPTIONS = ('--output', '--no-index', '--contents', '-O', '--open-file
 GH_WRITE_OPTIONS = ('-X', '--method', '-f', '-F', '--field', '--raw-field', '--input')
 SECRET_FILES = ('**/.env*', '**/*.pem', '**/*.key')
 REVIEW_PATHS = ('.', *(f':(exclude,glob){pattern}' for pattern in SECRET_FILES))
+# 규칙 폴더에서는 이름에 이 낱말이 든 파일도 비밀로 본다. PR 파일에 쓰면 token.py 같은 코드가 리뷰에서 빠진다.
+RULE_SECRET_FILES = (*SECRET_FILES, '**/*token*', '**/*api_key*', '**/*apikey*', '**/*credential*')
 # launchd의 PATH는 짧다. -p는 마지막 턴 10분 뒤 백그라운드 서브에이전트를 멈추므로 끝까지 기다리게 하고,
 # 전체 시간은 REVIEW_TIMEOUT_SECONDS로 끊는다.
 ENV = {
@@ -1087,10 +1090,17 @@ def sandbox_settings(repo, number, run_dir, codex, servers=None):
 
 
 def instruction_paths():
-    """~/.claude의 지침 파일과 심볼릭 링크가 가리키는 실제 위치. 권한 검사는 링크를 따라간 실제 경로로도 한다."""
+    """~/.claude의 지침 파일과 심볼릭 링크가 가리키는 실제 위치. 권한 검사는 링크를 따라간 실제 경로로도 한다.
+    폴더를 읽기로 열면 그 안의 파일이 모두 열리므로 비밀 파일이 든 곳은 뺀다."""
     links = [CLAUDE_HOME / 'CLAUDE.md', CLAUDE_HOME / 'instructions', CLAUDE_HOME / 'lib', CLAUDE_HOME / 'skills',
              *(CLAUDE_HOME / 'lib').iterdir(), *(CLAUDE_HOME / 'skills').iterdir()]
-    return sorted({*links, *(link.resolve() for link in links)})
+    rules = [link for link in links if not holds_secret(link.resolve())]
+    return sorted({*rules, *(link.resolve() for link in rules)})
+
+
+def holds_secret(path):
+    return any(fnmatch.fnmatchcase(file.name.lower(), pattern.removeprefix('**/'))
+               for file in (path, *path.rglob('*')) for pattern in RULE_SECRET_FILES)
 
 
 def read_rule(path):

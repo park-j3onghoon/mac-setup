@@ -1555,6 +1555,31 @@ class CodexReviewTest(unittest.TestCase):
                                '-c', 'user.email=example@example.invalid', '-c', 'commit.gpgSign=false',
                                '-C', str(self.repo), *args], capture_output=True, text=True, check=True).stdout.strip()
 
+    def test_a_rule_folder_that_holds_a_secret_file_is_opened_to_neither_reviewer(self):
+        """규칙 폴더를 읽기로 열면 그 안의 파일이 모두 열린다. 비밀 파일 이름이 든 폴더는 Claude와 Codex 어느 쪽에도 열지 않는다."""
+        home, rules = self.root / 'claude', self.root / 'rules'
+        for folder in ('lib', 'skills'):
+            (home / folder).mkdir(parents=True)
+        for name, file in (('guide', 'index.md'), ('tool', '.env'), ('keys', 'nested/API_Token.txt')):
+            (rules / name / file).parent.mkdir(parents=True)
+            (rules / name / file).write_text('fixture only\n')
+            (rules / name / 'index.md').write_text('rule\n')
+            (home / 'lib' / name).symlink_to(rules / name)
+        opened = sorted([home / 'CLAUDE.md', home / 'instructions', home / 'lib', home / 'lib/guide', home / 'skills', rules / 'guide'])
+
+        with mock.patch.object(review_bot, 'CLAUDE_HOME', home), mock.patch.object(review_bot, 'HOME', self.root):
+            paths = review_bot.instruction_paths()
+            command = review_bot.codex_command(self.run_dir, self.root / 'source')
+            allow = review_bot.sandbox_settings(REPO, 7, self.run_dir, None)['permissions']['allow']
+
+        self.assertEqual(paths, opened)
+        filesystem = next(setting for setting in command if setting.startswith('permissions.review-bot.filesystem='))
+        self.assertIn(json.dumps(str(rules / 'guide')), filesystem)
+        self.assertEqual([name for name in ('tool', 'keys') if f'/{name}"' in filesystem or f'/{name}/' in filesystem], [])
+        reads = [rule for rule in allow if rule.startswith('Read(')]
+        self.assertIn('Read(~/rules/guide/**)', reads)
+        self.assertEqual([rule for rule in reads if '/tool' in rule or '/keys' in rule], [])
+
     def advance_remote(self, rate):
         (self.repo / 'price.py').write_text(f'rate = {rate}\n')
         self.git('commit', '-qam', f'rate {rate}')
