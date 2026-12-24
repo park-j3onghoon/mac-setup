@@ -660,6 +660,13 @@ class HookTest(Folder):
         for payload in ({'tool_input': {'isolation': 'worktree'}}, {'tool_input': {'skill': 'phone-test'}}):
             self.assertEqual(self.run_hook(command, payload), '', payload)
 
+    def test_a_hook_that_fails_or_times_out_blocks_the_tool_call_and_the_prompt(self):
+        hooks = json.loads(night.night_settings(self.root))['hooks']
+
+        commands = [hook for event in ('PreToolUse', 'UserPromptSubmit') for group in hooks[event] for hook in group['hooks']]
+        self.assertEqual(len(commands), 3)
+        self.assertEqual({hook.get('onFailure') for hook in commands}, {'block'})
+
     def test_night_sessions_cannot_raise_the_limit_revive_the_night_or_switch_the_permit_folder(self):
         with mock.patch.object(night, 'ROOT', self.root):
             deny = json.loads(night.night_settings(self.root))['permissions']['deny']

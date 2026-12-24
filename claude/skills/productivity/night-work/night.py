@@ -545,8 +545,12 @@ def real_root(root):
 
 
 def night_settings(root):
+    def hook(command):
+        # 훅이 실패하거나 시간을 넘기면 Claude Code는 통과시키는 것이 기본이라 막게 한다(Stop 계열에는 효과가 없다).
+        return {'type': 'command', 'command': command, 'onFailure': 'block'}
+
     def hooks(event):
-        return [{'type': 'command', 'command': hook_command(root, event)}]
+        return [hook(hook_command(root, event))]
     guarded = ('permit', 'gate.log', 'control.json', '*/state.json')
     absolute = [f'/{root / name}' for name in guarded]
     night_py = [f'python3 -I -B {home}/.claude/skills/night-work/night.py' for home in ('~', HOME)]
@@ -554,7 +558,7 @@ def night_settings(root):
     return json.dumps({
         'hooks': {'UserPromptSubmit': [{'hooks': hooks('UserPromptSubmit')}],
                   'PreToolUse': [{'matcher': '*', 'hooks': hooks('PreToolUse')},
-                                 {'matcher': 'Agent|Skill', 'hooks': [{'type': 'command', 'command': guard_command()}]}],
+                                 {'matcher': 'Agent|Skill', 'hooks': [hook(guard_command())]}],
                   'Stop': [{'hooks': hooks('Stop')}], 'SubagentStop': [{'hooks': hooks('SubagentStop')}]},
         'permissions': {'deny': ['Bash(claude:*)', 'Bash(~/.local/bin/claude:*)', f'Bash({CLAUDE}:*)',
                                  *[f'Bash({command} {name}:*)' for command in night_py for name in refused],
