@@ -661,7 +661,8 @@ class HookTest(Folder):
             self.assertEqual(self.run_hook(command, payload), '', payload)
 
     def test_night_sessions_cannot_raise_the_limit_revive_the_night_or_switch_the_permit_folder(self):
-        deny = json.loads(night.night_settings(self.root))['permissions']['deny']
+        with mock.patch.object(night, 'ROOT', self.root):
+            deny = json.loads(night.night_settings(self.root))['permissions']['deny']
 
         for prefix in ('python3 -I -B ~/.claude/skills/night-work/night.py',
                        f'python3 -I -B {Path.home()}/.claude/skills/night-work/night.py'):
@@ -670,6 +671,14 @@ class HookTest(Folder):
         for path in ('control.json', '*/state.json'):
             for tool in ('Edit', 'Write'):
                 self.assertIn(f'{tool}(/{self.root / path})', deny)
+
+    def test_rehearsal_sessions_may_name_their_folder_but_still_cannot_raise_the_limit(self):
+        deny = json.loads(night.night_settings(self.root))['permissions']['deny']
+
+        prefix = 'python3 -I -B ~/.claude/skills/night-work/night.py'
+        self.assertNotIn(f'Bash({prefix} --root:*)', deny)
+        for command in ('on', 'budget', 'rehearse-permit'):
+            self.assertIn(f'Bash({prefix} {command}:*)', deny)
 
     def test_the_rehearsal_permit_refuses_the_real_folder_under_another_spelling(self):
         alias = Path(str(self.root).swapcase())
