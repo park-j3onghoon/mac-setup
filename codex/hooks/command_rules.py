@@ -66,7 +66,8 @@ def denied_reason(command, cwd, shell="zsh"):
         if not is_separator(token):
             segment.append(token)
             continue
-        read_by_another = before.endswith("<(") or token.startswith("|") and token != "||"
+        after = token.lstrip(")")
+        read_by_another = before.endswith("<(") or after.startswith("|") and after != "||"
         reason = segment_reason(segment, bodies, cwd, shell, read_by_another)
         if reason:
             return reason
@@ -76,8 +77,10 @@ def denied_reason(command, cwd, shell="zsh"):
 
 def segment_reason(words, bodies, cwd, shell, read_by_another):
     positions = command_positions(words)
-    started = [Path(words[index]).name for index in positions[:1]]
-    inner = started[0] if started and started[0] in SHELLS - {"eval"} else shell
+    # After a wrapper command_positions returns the arguments too: only the word right after it surely runs.
+    runs = {index for index in positions if index == positions[0] or Path(words[index - 1]).name in WRAPPERS}
+    shells = (Path(words[index]).name for index in sorted(runs))
+    inner = next((name for name in shells if name in SHELLS - {"eval"}), shell)
     for word in words:
         if "$(" in word or "`" in word:
             reason = denied_reason(word.replace("$(", "\n").replace("`", "\n"), cwd, inner)
@@ -90,9 +93,9 @@ def segment_reason(words, bodies, cwd, shell, read_by_another):
         if name in SHELLS:
             nested = (denied_reason(text, cwd, inner) for text in [*args, *(bodies if "<<" in args else [])])
             return next(filter(None, nested), None)
-        if name == "yes" and not read_by_another and "timeout" not in words[:index]:
+        if name == "yes" and index in runs and not read_by_another:
             return ENDLESS_LOAD.format(command=" ".join(words[index:]))
-        if name == "jobs" and "-p" in args and shell == "zsh":
+        if name == "jobs" and index in runs and shell == "zsh" and any(re.match(r"-[a-z]*p", word) for word in args):
             return NO_JOB_IDS
         if name == "adb" and {"kill-server", "start-server"} & set(args):
             return ADB_WAIT_ONLY.format(command=" ".join(words[index:]))

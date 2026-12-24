@@ -81,6 +81,7 @@ class CommandRulesTest(unittest.TestCase):
             "yes > /dev/null &",
             "(for n in 1 2 3; do yes > /dev/null & done; sleep 0.2; python3 probe.py | tail -40)",
             "nohup yes >/dev/null 2>&1 &",
+            "command yes > /dev/null &",
             "yes > /dev/null",
         ], "alarm 60")
         self.assert_allowed([
@@ -91,6 +92,11 @@ class CommandRulesTest(unittest.TestCase):
             "perl -e 'alarm 60; exec @ARGV' yes > /dev/null &",
             "echo yes",
             "grep yes order.py",
+            "(yes)|head -3",
+            "time grep -rn yes src/",
+            "find . -name '*.py' | xargs grep -l yes",
+            "command -v yes",
+            "nohup echo yes > out.txt &",
         ])
 
     def test_denies_jobs_p_which_prints_no_process_ids_in_zsh(self):
@@ -98,8 +104,10 @@ class CommandRulesTest(unittest.TestCase):
             "(for n in 1 2; do sleep 5 & done; python3 probe.py; kill $(jobs -p) 2>/dev/null)",
             'sleep 5 & kill "$(jobs -p)"',
             "zsh -c 'sleep 5 & kill $(jobs -p)'",
+            "sleep 5 & kill $(jobs -lp)",
         ], "pids+=($!)")
-        self.assert_allowed(["bash -c 'sleep 5 & kill $(jobs -p)'", "bash <<'EOF'\nkill $(jobs -p)\nEOF", "jobs -l", "grep 'jobs -p' order.py"])
+        self.assert_allowed(["bash -c 'sleep 5 & kill $(jobs -p)'", "bash <<'EOF'\nkill $(jobs -p)\nEOF", "jobs -l", "grep 'jobs -p' order.py",
+                             "nohup bash -c 'sleep 5 & wait $(jobs -p)' &", "xargs -I{} echo jobs -p {}"])
 
     def test_denies_running_every_gradle_task_again(self):
         self.assert_denied([
