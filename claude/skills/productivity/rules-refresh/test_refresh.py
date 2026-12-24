@@ -85,6 +85,12 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(section, [f'(기록 2개, 가장 최근 {codex_minute(120)})', f'{codex_minute(60)} bob new',
                                    f'{codex_minute(120)} alice later'])
 
+    def test_secret_names_cover_env_variants_key_files_and_login_files(self):
+        for name in ('.env', '.env.local', 'server.pem', 'id.KEY', 'auth.json', 'API_Token.txt', 'credentials.md'):
+            self.assertTrue(refresh.is_secret(Path(name)), name)
+        for name in ('rule.md', 'environment.md', 'keys.md', 'author.json'):
+            self.assertFalse(refresh.is_secret(Path(name)), name)
+
     def test_inputs_mark_a_codex_message_cut_at_the_length_limit(self):
         self.codex_history('.codex', (60, 'a' * 1000), (120, 'b' * 1001))
 
@@ -958,6 +964,7 @@ class WeeklyRunTest(unittest.TestCase):
         (rules / 'rule.md').symlink_to(self.repo / 'claude/lib/rule.md')
         (rules / 'tool').symlink_to(self.write('tool/.env', 'KEY=1\n').parent)
         (rules / 'token-notes.md').symlink_to(self.repo / 'claude/lib/rule.md')
+        (rules / 'local').symlink_to(self.write('local/.env.local', 'KEY=1\n').parent)
         company = self.root / '.claude/instructions'
         company.symlink_to(self.repo / 'private/claude/instructions')
 

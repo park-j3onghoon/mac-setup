@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import difflib
 import fcntl
+import fnmatch
 import hashlib
 import html
 import json
@@ -41,7 +42,7 @@ TARGETS = ('claude/CLAUDE.md', 'codex/AGENTS.md', 'claude/lib', 'private/claude/
 RULE_SUFFIXES = ('.md', '.yaml')
 CODE_SUFFIXES = ('.sh', '.py', '.js', '.mjs', '.cjs', '.html', '.css')
 SKIPPED_DIRS = {'vendor', '__pycache__', 'node_modules'}
-SECRET_NAME = re.compile(r'token|api_key|apikey|credential', re.I)
+SECRET_NAMES = ('.env*', '*token*', '*api_key*', '*apikey*', '*credential*', 'auth.json', '*.pem', '*.key')
 LIST_ITEM = re.compile(r'^\s*(?:[-*]|\d+\.)\s+')
 TABLE_RULE = re.compile(r'^\|[\s:|-]+$')
 DUPLICATE_MIN_CHARS = 20
@@ -106,8 +107,7 @@ HEADLESS_TOOLS = 'Read,Grep,Glob,Edit,Write'
 EDITABLE_FILES = ('claude/CLAUDE.md', 'README.md')
 EDITABLE_FOLDERS = ('claude/lib', 'claude/skills')
 EDITABLE_RULES = EDITABLE_FILES + tuple(f'{folder}/**/*.md' for folder in EDITABLE_FOLDERS)
-SECRET_READS = tuple(f'Read(**/{name})' for name in
-                     ('.env*', '*token*', '*api_key*', '*apikey*', '*credential*', 'auth.json', '*.pem', '*.key'))
+SECRET_READS = tuple(f'Read(**/{name})' for name in SECRET_NAMES)
 SECRET_SHAPE = re.compile(r'-----BEGIN|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}'
                           r'|\bsk-[\w-]{20,}|\bxox[a-z]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}',
                           re.ASCII)  # 유니코드 모드에서는 한글도 낱말 문자라 `AKIA…를`, `토큰ghp_…`에 `\b`가 없다.
@@ -236,7 +236,7 @@ def notes_path(path):
 
 
 def is_secret(path):
-    return path.name == '.env' or bool(SECRET_NAME.search(path.name))
+    return any(fnmatch.fnmatchcase(path.name.lower(), name) for name in SECRET_NAMES)
 
 
 def measure_rules(repo):
