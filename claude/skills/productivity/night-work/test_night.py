@@ -915,8 +915,8 @@ class TickTest(Folder):
         permit = self.root / 'permit'
         return permit.stat().st_mtime if permit.exists() else None
 
-    def start_night(self):
-        now = ts(f'{self.night}T01:00:30')
+    def start_night(self, clock='01:00:30'):
+        now = ts(f'{self.night}T{clock}')
         self.runtime(now - 600)
         self.assertEqual(self.tick(now)['stage'], 'starting')
         now += 60
@@ -1152,6 +1152,35 @@ class TickTest(Folder):
         self.assertFalse(state['weeks'][1]['spoken_allowed'])
         self.assertEqual(state['weeks'][1]['P0'], 1)
         self.assertEqual(self.permit_until(), later - 10 + 600)
+
+    def test_a_night_that_starts_in_a_week_begun_after_one_ignores_the_spoken_limit(self):
+        self.setUpControl()
+        night.update_control(self.root, spoken={'value': 'all', 'night': self.night})
+        self.resets = ts('2027-01-07T03:00:00')
+
+        self.start_night('03:10:30')
+
+        week = night.load_state(self.root, self.night)['weeks'][0]
+        self.assertFalse(week['spoken_allowed'])
+        self.assertLess(week['limit'], night.CAP)
+
+    def test_a_week_that_turns_while_the_pin_is_confirmed_starts_over_without_a_permit(self):
+        self.setUpControl()
+        self.resets = ts(f'{self.night}T03:00:00')
+        now = ts(f'{self.night}T02:56:30')
+        self.runtime(now - 600)
+        self.tick(now)
+        self.runtime(now + 60)
+        self.assertEqual(self.tick(now + 60)['stage'], 'pinning')
+        self.resets = ts('2027-01-07T03:00:00')
+        later = ts(f'{self.night}T03:01:00')
+        self.confirm_pin(later, personal=0, checked=later - 10)
+
+        state = self.tick(later)
+
+        self.assertEqual(state['stage'], 'waiting')
+        self.assertIsNone(self.permit_until())
+        self.assertEqual(self.launched, [])
 
     def test_a_held_lock_skips_the_tick(self):
         with night.night_lock(self.root, True):

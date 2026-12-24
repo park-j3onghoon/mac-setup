@@ -1099,7 +1099,8 @@ def begin_week(root, night, state, control, now, accounts):
         company = None
         notify_once(state, 'no-company', '밤 작업', '회사 계정 값이 오지 않아 회사 몫을 0으로 계산했습니다')
     budget = night_budget(now, night, personal, company, day_share(state, night))
-    week = start_week(personal, budget, 0, True)
+    # 말로 정한 한도는 초기화 전까지만 쓰므로, 그 밤 01:00 뒤에 시작한 주에서는 쓰지 않는다.
+    week = start_week(personal, budget, 0, personal['resets_at'] - WEEK_DAYS * DAY <= at(night, START))
     room = limit_line(week, spoken_for(control, night)) - personal['percent']
     if rests(room, now):
         state['rest_reason'] = f'tonight budget {room:.1f}%p cannot carry a 10-minute permit'
@@ -1124,6 +1125,9 @@ def launch_coordinator(root, night, state, control, now, context):
         return
     personal = context['accounts']['personal']
     week = state['weeks'][-1]
+    if personal and new_week(week, personal, now):
+        back_to_waiting(root, state)
+        return
     week['limit'] = limit_line(week, spoken_for(control, night))
     usage = personal and estimate_usage(week, personal['percent'], week['spent_at_start'], now)
     if not issue_permit(root, night, state, context['runtime'], personal, usage, week['limit'], now):
