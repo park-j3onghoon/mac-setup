@@ -619,18 +619,15 @@ def check_title(task: dict, title: str) -> None:
         raise ValueError("확인한 커밋 제목과 다릅니다. 다른 목적의 변경은 별도 계획과 커밋으로 분리하세요.")
 
 
-def check_snapshot(paths: set[str], kind: str, parent: str = "") -> None:
+def check_snapshot(paths: set[str], kind: str, tree: str) -> None:
     with tempfile.TemporaryDirectory(prefix="app-develop-") as folder:
         root = Path(folder) / "source"
-        env = os.environ.copy()
-        if parent:
-            env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
-            subprocess.run(["git", "read-tree", parent], env=env, check=True)
+        env = os.environ | {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+        subprocess.run(["git", "read-tree", tree], env=env, check=True)
         subprocess.run(["git", "checkout-index", "--all", "--prefix=" + str(root) + "/"], env=env, check=True)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # 사본에는 .git이 없다. 검사가 앞선 이력을 봐야 하면 이 둘로 원래 저장소에서 읽는다.
-        clean.update(APP_DEVELOP_KIND=kind, APP_DEVELOP_REPO=str(Path.cwd()),
-                     APP_DEVELOP_TREE=git("rev-parse", parent + "^{tree}") if parent else git("write-tree"))
+        clean.update(APP_DEVELOP_KIND=kind, APP_DEVELOP_REPO=str(Path.cwd()), APP_DEVELOP_TREE=tree)
         subprocess.run([sys.executable, "-I", "-B", str(CHECK), *sorted(paths)],
                        cwd=root, env=clean, check=True)
 
@@ -808,11 +805,11 @@ def check_commit() -> None:
                              f"{proof['review']['title']!r}")
     if kind == "리팩터링":
         print("리팩터링 전 검사", parent[:12], flush=True)
-        check_snapshot(paths, kind, parent)
+        check_snapshot(paths, kind, git("rev-parse", parent + "^{tree}"))
     if "PROJECT-CONFIG.md" in paths and settings().get("separate_changes"):
         committed_config("")
         signals("")
-    check_snapshot(paths, kind)
+    check_snapshot(paths, kind, tree)
     if parent != git("rev-parse", "HEAD") or tree != git("write-tree") or task != require_task(paths):
         raise ValueError("검사 중 커밋 대상이 바뀌었습니다. 다시 검사하세요.")
     check_record(proof)

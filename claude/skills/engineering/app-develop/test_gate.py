@@ -220,6 +220,20 @@ with Path({str(tracker)!r}).open("a") as log:
         after = self.git("rev-parse", "HEAD^{tree}")
         self.assertEqual(tracker.read_text().splitlines(), [f"{self.repo} {before}", f"{self.repo} {after}"])
 
+    def test_a_change_staged_during_a_check_reaches_neither_the_copy_nor_its_tree(self):
+        tracker = self.root / "checks"
+        (self.repo / "tools/check-change.py").write_text(CHECK + f"""
+import os, subprocess
+with Path({str(tracker)!r}).open("a") as log:
+    print(os.environ["APP_DEVELOP_TREE"], Path("late").exists(), file=log)
+Path(os.environ["APP_DEVELOP_REPO"], "late").write_text("another session")
+subprocess.run(["git", "-C", os.environ["APP_DEVELOP_REPO"], "add", "late"], check=True)
+""")
+        self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")
+        title, checked = self.stage("리팩터링"), self.git("write-tree")
+        self.git("commit", "-qm", title, ok=False)
+        self.assertEqual(tracker.read_text().splitlines()[1], f"{checked} False")
+
     def test_refactoring_cannot_silently_repair_a_failing_baseline(self):
         self.source.write_text("broken")
         self.git("-c", "core.hooksPath=unused", "commit", "-qam", "test setup")
