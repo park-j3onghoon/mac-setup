@@ -967,6 +967,34 @@ class TickTest(Folder):
         self.assertEqual(state['waiting_for'], ['the user used the Mac within 20 minutes', 'busy session git-1'])
         self.assertFalse((self.switcher / 'preference.json').exists())
 
+    def test_the_start_conditions_are_checked_again_right_before_the_pin(self):
+        self.setUpControl()
+        now = ts(f'{self.night}T01:00:30')
+        self.runtime(now - 600)
+        self.assertEqual(self.tick(now)['stage'], 'starting')
+        self.runtime(now + 60)
+
+        with mock.patch.object(night, 'idle_seconds', return_value=30):
+            state = self.tick(now + 60)
+
+        self.assertEqual(state['stage'], 'waiting')
+        self.assertEqual(state['waiting_for'], ['the user used the Mac within 20 minutes'])
+        self.assertFalse((self.switcher / 'preference.json').exists())
+
+    def test_turning_off_while_the_pin_waits_for_confirmation_releases_it_at_once(self):
+        self.setUpControl()
+        now = ts(f'{self.night}T01:00:30')
+        self.runtime(now - 600)
+        self.tick(now)
+        self.runtime(now + 60)
+        self.assertEqual(self.tick(now + 60)['stage'], 'pinning')
+        night.update_control(self.root, enabled=False)
+
+        state = self.tick(now + 120)
+
+        self.assertEqual(state['stage'], 'waiting')
+        self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
     def test_a_session_that_stopped_on_a_usage_limit_blocks_the_start(self):
         self.setUpControl()
         projects = self.root / 'projects'

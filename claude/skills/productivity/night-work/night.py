@@ -1064,7 +1064,11 @@ def release_orphan_pin(root, night, state, control, now, context):
 
 
 def start(root, night, state, control, now, context):
-    if state['stage'] not in STARTING or not control['enabled'] or now < at(night, START):
+    if state['stage'] not in STARTING or now < at(night, START):
+        return
+    if not control['enabled']:
+        if state['stage'] == 'pinning':
+            back_to_waiting(root, state)
         return
     if now >= at(night, START_UNTIL):
         if state.get('pin'):
@@ -1108,6 +1112,10 @@ def begin_week(root, night, state, control, now, accounts):
         state['rest_reason'] = f'tonight budget {room:.1f}%p cannot carry a 10-minute permit'
         if now - requested_at >= REREAD_REST_SECONDS:
             request_usage(state, now)
+        return
+    blockers = start_blockers(root, now)
+    if blockers:
+        state.update(stage='waiting', waiting_for=blockers)
         return
     state.update(weeks=[week], company0=company, users_at_start=user_sessions(state, agents()))
     state.pop('rest_reason', None)
