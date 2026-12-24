@@ -9,7 +9,6 @@ import argparse
 from contextlib import contextmanager
 import datetime
 import fcntl
-import io
 import json
 import math
 import os
@@ -69,21 +68,24 @@ TICK_STALE = 180
 GATE_KEEP_SECONDS = 14 * 86400
 CAP = 90.0
 WEEK_DAYS = 7
-REST_BELOW = 5
 DEFAULT_DAILY = 19
 DAILY_WINDOW_DAYS = 7
 USAGE_KEEP_DAYS = 14
 BOUNDARY_SECONDS = 1800
 SAME_RESET_SECONDS = DAY
-# 11월 관측 기록(전환기 measurements/2026-11-*.jsonl) 개인 계정 1%p당 가중 토큰 16개: 하위 10% 372만, 중앙값 536만.
-TOKENS_PER_PERCENT = 3_700_000
-TOKEN_WEIGHTS = {'input_tokens': 1, 'cache_creation_input_tokens': 1.25, 'cache_read_input_tokens': 0.1,
-                 'output_tokens': 5}
-PERMIT_STEPS = ((3.31, 10), (2.15, 6), (1.18, 3))
+KST = datetime.timezone(datetime.timedelta(hours=9))
+# 달러/백만 토큰: 입력, 5분 캐시 쓰기, 1시간 캐시 쓰기, 캐시 읽기, 출력(공식 가격, 2026-12-24). 모르는 모델은 fable로 센다.
+PRICES = {'fable': (8, 10, 16, 0.2, 40), 'opus': (4, 5, 8, 0.2, 20), 'sonnet': (2, 2.5, 4, 0.1, 10),
+          'haiku': (0.1, 0.125, 0.2, 0.01, 0.5)}
+# 평소 주간 한도 1%p의 값. 두 계정 세 구간에서 21.3, 21.5, 21.6달러어치로 쟀다(2026-12-24).
+PRICE_PER_PERCENT = 21.0
+# 연말 행사 동안 주간 한도는 절반만 줄어든다.
+PROMO = (datetime.datetime(2026, 12, 22, 4, tzinfo=KST).timestamp(),
+         datetime.datetime(2027, 1, 4, 9, tzinfo=KST).timestamp())
+# 최근 2주(12-10~12-24) 가장 많이 쓴 세션 넷의 합(달러어치)과 그 구간 분.
+PEAK_PRICES = ((144.8, 10), (94.0, 6), (53.2, 3))
 PERMIT_LONGEST = 600
 PERMIT_SHORTEST = 60
-WRAP_MARGIN = 3
-END_MARGIN = 2
 ACTIVE = ('working', 'wrapping')
 FINISHED = ('ended', 'skipped', 'failed')
 STARTING = ('waiting', 'starting', 'pinning')
@@ -284,7 +286,8 @@ def read_accounts(runtime, config, now):
 
 
 def night_budget(now, night, personal, company, daily):
-    """그 밤에 개인 계정 주간 한도에서 쓸 %p. company는 믿을 수 있는 회사 값이거나 None."""
+    """그 밤에 개인 계정 주간 한도에서 쓸 %p. daily는 남겨 둘 하루 낮 사용량(평소 기준 %p), company는 믿을 수 있는
+    회사 값이거나 None."""
     t = (personal['resets_at'] - now) / DAY
     left = max(0.0, CAP - personal['percent'])
     company_share = 0.0
@@ -292,15 +295,16 @@ def night_budget(now, night, personal, company, daily):
         tc = (company['resets_at'] - now) / DAY
         company_share = max(0.0, CAP - company['percent']) * min(1.0, t / tc) + CAP * max(0.0, t - tc) / WEEK_DAYS
     nights = math.ceil((personal['resets_at'] - at(night, START)) / DAY)
-    return max(0.0, min(left, left + company_share - daily * t)) / nights
+    need = daily * usage_days(now, personal['resets_at'])
+    return max(0.0, min(left, left + company_share - need)) / nights
 
 
 def new_week(week, personal, now):
     return now > week['resets_at'] and personal['resets_at'] > week['resets_at'] + SAME_RESET_SECONDS
 
 
-def start_week(personal, budget, tokens, spoken_allowed):
-    return {'P0': personal['percent'], 'resets_at': personal['resets_at'], 'tokens_at_start': tokens,
+def start_week(personal, budget, spent_so_far, spoken_allowed):
+    return {'P0': personal['percent'], 'resets_at': personal['resets_at'], 'spent_at_start': spent_so_far,
             'budget': budget, 'spoken_allowed': spoken_allowed}
 
 
@@ -311,25 +315,55 @@ def limit_line(week, spoken):
     return min(CAP, week['P0'] + budget)
 
 
-def estimate_usage(week, percent, tokens):
-    return max(percent + 1, week['P0'] + 1 + (tokens - week['tokens_at_start']) / TOKENS_PER_PERCENT)
+def percent_price(now):
+    return PRICE_PER_PERCENT * (2 if PROMO[0] <= now < PROMO[1] else 1)
 
 
-def wrapping_up(percent, usage, limit):
-    return percent >= limit - WRAP_MARGIN or usage >= limit - END_MARGIN
+def usage_days(start, end):
+    """start부터 end까지 주간 한도가 줄어드는 날 수. 행사와 겹친 시간은 절반으로 센다."""
+    overlap = max(0.0, min(end, PROMO[1]) - max(start, PROMO[0]))
+    return (end - start - overlap / 2) / DAY
 
 
-def over_limit(percent, usage, limit):
-    return percent >= limit - END_MARGIN or usage >= limit - (END_MARGIN - 1)
+def response_price(message):
+    usage = message['usage']
+    model = next((name for name in PRICES if name in (message.get('model') or '')), 'fable')
+    hour = (usage.get('cache_creation') or {}).get('ephemeral_1h_input_tokens') or 0
+    counts = (usage.get('input_tokens') or 0, (usage.get('cache_creation_input_tokens') or 0) - hour, hour,
+              usage.get('cache_read_input_tokens') or 0, usage.get('output_tokens') or 0)
+    return sum(count * price for count, price in zip(counts, PRICES[model])) / 1e6
 
 
-def permit_minutes(room):
-    return next((minutes for floor, minutes in PERMIT_STEPS if room >= floor), 0)
+def estimate_usage(week, percent, spent_so_far, now):
+    return max(percent + 1, week['P0'] + 1 + share(week, spent_so_far, now))
+
+
+def share(week, spent_so_far, now):
+    """이 장치가 그 주 시작부터 쓴 몫(%p)."""
+    return (spent_so_far - week['spent_at_start']) / percent_price(now)
+
+
+def wrapping_up(usage, limit, now):
+    return permit_minutes(limit - usage, now) <= PEAK_PRICES[-1][1]
+
+
+def over_limit(usage, limit, now):
+    return permit_minutes(limit - usage, now) == 0
+
+
+def rests(room, now):
+    """시작할 때 10분 허가를 낼 수 없는 한도면 그 밤은 쉰다."""
+    return permit_minutes(room - 1, now) < PEAK_PRICES[0][1]
+
+
+def permit_minutes(room, now):
+    """L - U 안에 최근 2주 최대 사용이 들어가는 가장 긴 허가 분."""
+    return next((minutes for price, minutes in PEAK_PRICES if room * percent_price(now) >= price), 0)
 
 
 def permit_expiry(now, personal, usage, limit, end_at):
     """값의 checked_at부터 L - U에 맞춘 계단 길이의 허가 만료 시각. 1분이 안 남으면 None."""
-    expiry = min(personal['checked_at'] + permit_minutes(limit - usage) * 60, end_at, now + PERMIT_LONGEST,
+    expiry = min(personal['checked_at'] + permit_minutes(limit - usage, now) * 60, end_at, now + PERMIT_LONGEST,
                  personal['resets_at'])
     return expiry if expiry - now >= PERMIT_SHORTEST else None
 
@@ -394,12 +428,11 @@ def record_usage(root, accounts, now):
 
 def transcript_files(session_id):
     folder = switcher_module('refresh').project_folder(PROJECTS, str(SPOBLOCK))
-    return [folder / f'{session_id}.jsonl', *sorted((folder / session_id / 'subagents').glob('*.jsonl'))]
+    return [folder / f'{session_id}.jsonl', *sorted((folder / session_id / 'subagents').rglob('*.jsonl'))]
 
 
-def count_tokens(ledger, paths):
-    """대화 기록에서 message.id마다 가장 큰 카운터로 센 가중 토큰의 합. ledger의 읽은 위치와 메시지별 값을 이어 쓴다."""
-    transcript_usage = switcher_module('transcript_usage')
+def spent(ledger, paths):
+    """대화 기록에서 message.id마다 가장 큰 카운터를 공식 가격으로 센 값의 합. ledger의 읽은 위치와 메시지별 값을 이어 쓴다."""
     offsets, seen = ledger.setdefault('offsets', {}), ledger.setdefault('seen', {})
     for path in paths:
         if not path.exists():
@@ -412,12 +445,11 @@ def count_tokens(ledger, paths):
                 offsets[str(path)] = stream.tell()
                 if b'"usage"' not in line or b'"assistant"' not in line:
                     continue
-                row = transcript_usage.project(io.BytesIO(line), len(line), tuple(TOKEN_WEIGHTS))
-                message = row.get('message') or {}
-                if row.get('type') != 'assistant' or not message.get('id') or not message.get('usage'):
+                entry = json.loads(line)
+                message = entry.get('message') or {}
+                if entry.get('type') != 'assistant' or not message.get('id') or not message.get('usage'):
                     continue
-                weighted = sum((message['usage'].get(name) or 0) * weight for name, weight in TOKEN_WEIGHTS.items())
-                seen[message['id']] = max(seen.get(message['id'], 0), weighted)
+                seen[message['id']] = max(seen.get(message['id'], 0), response_price(message))
     return sum(seen.values())
 
 
@@ -708,9 +740,8 @@ def end_night(root, night, state, reason, now, wait=False):
     """허가를 지우고 이 장치의 세션을 멈춘 뒤, 모두 멈췄을 때만 고정을 푼다. 다 멈출 때까지 tick마다 다시 부른다."""
     revoke_permit(root)
     if state['stage'] != 'ending':
-        ledger = state.setdefault('tokens', {})
-        tokens = count_tokens(ledger, session_transcripts(state))
-        state.update(stage='ending', end={'reason': reason, 'at': now, 'tokens': tokens,
+        ledger = state.setdefault('spent', {})
+        state.update(stage='ending', end={'reason': reason, 'at': now, 'spent': spent(ledger, session_transcripts(state)),
                                           'calls': len(ledger.get('seen', {}))})
         turns.close_commit(root, True)
     deadline = time.monotonic() + (STOP_GRACE_SECONDS * 3 if wait else 0)
@@ -922,17 +953,17 @@ def govern(root, night, state, control, now, context):
     if state['stage'] not in ACTIVE:
         return
     runtime, personal, company = context['runtime'], context['accounts']['personal'], context['accounts']['company']
-    tokens = count_tokens(state.setdefault('tokens', {}), session_transcripts(state))
+    spent_so_far = spent(state.setdefault('spent', {}), session_transcripts(state))
     weeks = state['weeks']
     if personal and new_week(weeks[-1], personal, now):
         budget = night_budget(now, night, personal, company, daily_usage(root, night))
-        weeks.append(start_week(personal, budget, tokens, False))
+        weeks.append(start_week(personal, budget, spent_so_far, False))
     week = weeks[-1]
     if personal:
         state['last_P'] = personal['percent']
     limit = limit_line(week, spoken_for(control, night))
     percent = state.get('last_P', week['P0'])
-    usage = estimate_usage(week, percent, tokens)
+    usage = estimate_usage(week, percent, spent_so_far, now)
     week.update(limit=limit, max_P=max(week.get('max_P', 0), percent), max_U=max(week.get('max_U', 0), usage))
     state['last_U'] = usage
     listing = agents()
@@ -944,7 +975,7 @@ def govern(root, night, state, control, now, context):
         end_night(root, night, state, reason, now)
         return
     if state['stage'] == 'working' and (not control['enabled'] or local(now).time() >= WRAP_AT
-                                        or wrapping_up(percent, usage, limit)):
+                                        or wrapping_up(usage, limit, now)):
         state['stage'] = 'wrapping'
         turns.close_commit(root, True)
     if not control['enabled']:
@@ -958,13 +989,15 @@ def govern(root, night, state, control, now, context):
     remaining = (root / 'permit').stat().st_mtime - now if (root / 'permit').exists() else 0
     if remaining < REREAD_BELOW and now - state.get('usage_requested_at', 0) >= REREAD_EVERY:
         request_usage(state, now)
-    if personal and usage - (personal['percent'] + 1) > LATE_VALUE_GAP:
-        notify_once(state, 'late-value', '밤 작업', '사용률 값이 로컬 토큰 셈보다 늦습니다')
+    mine, risen = share(week, spent_so_far, now), percent - week['P0']
+    if abs(mine - risen) > LATE_VALUE_GAP:
+        notify_once(state, 'late-value', '밤 작업', f'이 장치가 쓴 몫 {mine:.1f}%p와 사용률 오름 {risen:.0f}%p가 '
+                    f'{LATE_VALUE_GAP}%p 넘게 다릅니다. 값이 늦거나, 다른 세션이 쓰거나, 환산이 낡았을 수 있습니다')
 
 
 def end_reasons(root, night, state, control, now, company, listing, percent, usage, limit):
     """밤을 끝낼 까닭과 알릴지를 순서대로 낸다. 앞 까닭이 맞으면 뒤는 계산하지 않는다."""
-    if over_limit(percent, usage, limit):
+    if over_limit(usage, limit, now):
         yield f'reached the limit line {limit:.1f}% (P {percent:.0f}, U {usage:.2f})', False
     if now >= at(night, END_AT):
         yield 'the night ended at 08:45', False
@@ -1075,8 +1108,8 @@ def begin_week(root, night, state, control, now, accounts):
     budget = night_budget(now, night, personal, company, daily_usage(root, night))
     week = start_week(personal, budget, 0, True)
     room = limit_line(week, spoken_for(control, night)) - personal['percent']
-    if room < REST_BELOW:
-        state['rest_reason'] = f'tonight budget {room:.1f}%p is under {REST_BELOW}%p'
+    if rests(room, now):
+        state['rest_reason'] = f'tonight budget {room:.1f}%p cannot carry a 10-minute permit'
         if now - requested_at >= REREAD_REST_SECONDS:
             request_usage(state, now)
         return
@@ -1099,7 +1132,7 @@ def launch_coordinator(root, night, state, control, now, context):
     personal = context['accounts']['personal']
     week = state['weeks'][-1]
     week['limit'] = limit_line(week, spoken_for(control, night))
-    usage = personal and estimate_usage(week, personal['percent'], week['tokens_at_start'])
+    usage = personal and estimate_usage(week, personal['percent'], week['spent_at_start'], now)
     if not issue_permit(root, night, state, context['runtime'], personal, usage, week['limit'], now):
         return
     state.update(stage='working', started_at=now)
@@ -1236,10 +1269,10 @@ def usage_section(state):
         lines.append(f'- 회사 계정 밤 전 {state["company0"]["percent"]:.0f}%')
     lines.append(f'- 잠시 멈춤 {state.get("pauses", 0)}번')
     if state.get('end'):
-        ledger = state.setdefault('tokens', {})
-        tokens = count_tokens(ledger, session_transcripts(state)) - state['end']['tokens']
+        ledger = state.setdefault('spent', {})
+        after_end = (spent(ledger, session_transcripts(state)) - state['end']['spent']) / percent_price(state['end']['at'])
         calls = len(ledger.get('seen', {})) - state['end']['calls']
-        lines.append(f'- 끝낸 뒤 이 장치 세션의 모델 호출 {calls}번, 가중 토큰 {tokens:,.0f}')
+        lines.append(f'- 끝낸 뒤 이 장치 세션의 모델 호출 {calls}번, 쓴 몫 {after_end:.2f}%p')
         lines.append(f'- 끝낸 뒤 고쳐진 다른 대화 기록 {others_after(state)}개')
     return lines
 

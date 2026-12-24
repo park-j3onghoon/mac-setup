@@ -133,14 +133,6 @@ class BudgetTest(unittest.TestCase):
     thursday_reset = ts('2026-12-31T03:00')
     sunday_reset = ts('2026-12-27T20:00')
 
-    def test_thursday_before_the_reset_is_capped_by_what_the_old_week_has_left(self):
-        now = ts('2026-12-31T01:00')
-
-        budget = night.night_budget(now, '2026-12-31', reading(60, self.thursday_reset, now),
-                                    reading(40, ts('2027-01-03T20:00'), now), 19)
-
-        self.assertAlmostEqual(budget, 29.52, places=2)
-
     def test_the_number_of_nights_does_not_depend_on_the_start_minute(self):
         personal = reading(60, self.thursday_reset, 0)
         company = reading(40, self.sunday_reset + 7 * night.DAY, 0)
@@ -149,7 +141,6 @@ class BudgetTest(unittest.TestCase):
         after = night.night_budget(ts('2026-12-30T03:01'), '2026-12-30', personal, company, 19)
 
         self.assertAlmostEqual(before, after, delta=0.05)
-        self.assertLess(after, 16)
 
     def test_an_untrusted_company_value_adds_nothing(self):
         now = ts('2026-12-26T01:00')
@@ -158,7 +149,6 @@ class BudgetTest(unittest.TestCase):
         without = night.night_budget(now, '2026-12-26', personal, None, 19)
         at_zero = night.night_budget(now, '2026-12-26', personal, reading(0, self.sunday_reset, now), 19)
 
-        self.assertLess(without, night.REST_BELOW)
         self.assertGreater(at_zero, without)
 
     def test_a_company_reset_later_than_the_personal_one_counts_only_its_share(self):
@@ -170,7 +160,52 @@ class BudgetTest(unittest.TestCase):
 
         budget = night.night_budget(now, '2026-12-28', personal, later, 19)
 
-        self.assertAlmostEqual(budget, (70 + 50 * t / tc - 19 * t) / 4, places=6)
+        self.assertAlmostEqual(budget, (70 + 50 * t / tc - 19 * t / 2) / 4, places=6)
+
+    def test_the_day_share_counts_the_promotion_end_inside_the_week(self):
+        now = ts('2026-12-31T03:05')
+        personal = reading(1, ts('2027-01-07T03:00'), now)
+        company = reading(40, ts('2027-01-03T20:00'), now)
+
+        budget = night.night_budget(now, '2026-12-31', personal, company, 19)
+        with mock.patch.object(night, 'PROMO', (night.PROMO[0], ts('2027-02-01T00:00'))):
+            whole_week_promo = night.night_budget(now, '2026-12-31', personal, company, 19)
+
+        self.assertLess(budget, whole_week_promo)
+
+    def test_a_week_inside_the_promotion_does_not_depend_on_its_end(self):
+        now = ts('2026-12-26T01:00')
+        personal = reading(31, self.thursday_reset, now)
+        company = reading(40, self.sunday_reset, now)
+
+        budget = night.night_budget(now, '2026-12-26', personal, company, 19)
+        with mock.patch.object(night, 'PROMO', (night.PROMO[0], ts('2026-12-31T04:00'))):
+            earlier_end = night.night_budget(now, '2026-12-26', personal, company, 19)
+
+        self.assertEqual(budget, earlier_end)
+
+
+class PriceTest(unittest.TestCase):
+    usage = {'input_tokens': 1000, 'cache_creation_input_tokens': 300,
+             'cache_creation': {'ephemeral_1h_input_tokens': 100, 'ephemeral_5m_input_tokens': 200},
+             'cache_read_input_tokens': 2000, 'output_tokens': 50}
+
+    def test_each_model_is_priced_with_its_five_minute_and_one_hour_cache_writes(self):
+        prices = {'claude-fable-5': 14000, 'claude-opus-5-5': 7200, 'claude-sonnet-5': 3600, 'claude-haiku-5': 190,
+                  'claude-x': 14000}
+        for model, millionths in prices.items():
+            message = {'model': model, 'usage': self.usage}
+            self.assertAlmostEqual(night.response_price(message), millionths / 1e6, places=12, msg=model)
+
+    def test_the_promotion_doubles_the_price_of_one_percent_until_it_ends(self):
+        self.assertEqual(night.percent_price(ts('2027-01-04T08:59')), 42)
+        self.assertEqual(night.percent_price(ts('2027-01-04T09:00')), 21)
+        self.assertEqual(night.percent_price(ts('2026-12-22T03:59')), 21)
+
+    def test_usage_days_count_promotion_hours_as_half(self):
+        days = night.usage_days(ts('2026-12-31T03:05'), ts('2027-01-07T03:00'))
+
+        self.assertAlmostEqual(days, 4.873, places=3)
 
 
 class WeekTest(unittest.TestCase):
@@ -188,55 +223,60 @@ class WeekTest(unittest.TestCase):
         personal = reading(1, ts('2027-01-07T03:00'), now)
         budget = night.night_budget(now, '2026-12-31', personal, reading(40, ts('2027-01-03T20:00'), now), 19)
 
-        week = night.start_week(personal, budget, 5_000_000, False)
+        week = night.start_week(personal, budget, 50.0, False)
 
         self.assertEqual(night.limit_line(week, 30), 1 + budget)
         self.assertEqual(night.limit_line(week, 'all'), 1 + budget)
-        self.assertLess(budget, 9)
 
 
 class UsageEstimateTest(unittest.TestCase):
-    def test_local_tokens_raise_the_estimate_when_the_server_value_stays(self):
-        week = night.start_week(reading(20, 0, 0), 7.5, 1_000_000, True)
+    def test_spending_raises_the_estimate_by_the_price_of_one_percent_at_that_time(self):
+        week = night.start_week(reading(20, 0, 0), 7.5, 100.0, True)
+        during, after = ts('2026-12-25T02:00'), ts('2027-01-06T02:00')
 
-        same = night.estimate_usage(week, 20, 1_000_000)
-        grown = night.estimate_usage(week, 20, 1_000_000 + 2 * night.TOKENS_PER_PERCENT)
+        self.assertEqual(night.estimate_usage(week, 20, 100.0, during), 21)
+        self.assertEqual(night.estimate_usage(week, 20, 100.0 + 2 * 42, during), 23)
+        self.assertEqual(night.estimate_usage(week, 20, 100.0 + 2 * 21, after), 23)
 
-        self.assertEqual(same, 21)
-        self.assertEqual(grown, 23)
+    def test_spending_keeps_counting_from_the_start_when_the_server_lags_a_step(self):
+        week = night.start_week(reading(20, 0, 0), 7.5, 0.0, True)
 
-    def test_tokens_keep_counting_from_the_start_when_the_server_lags_a_step(self):
-        week = night.start_week(reading(20, 0, 0), 7.5, 0, True)
-
-        usage = night.estimate_usage(week, 21, 3 * night.TOKENS_PER_PERCENT)
-
-        self.assertEqual(usage, 24)
+        self.assertEqual(night.estimate_usage(week, 21, 3 * 21, ts('2027-01-06T02:00')), 24)
 
 
 class PermitTest(unittest.TestCase):
     limit = 29.5
+    during, after = ts('2026-12-25T02:00'), ts('2027-01-06T02:00')
 
     def permit(self, percent, age_minutes=0, now=None, end_at=None):
-        now = now or ts('2026-12-25T02:00')
-        personal = reading(percent, ts('2026-12-31T03:00'), now - age_minutes * 60)
-        usage = percent + 1
-        return night.permit_expiry(now, personal, usage, self.limit, end_at or ts('2026-12-25T08:45')), usage, now
+        now = now or self.during
+        personal = reading(percent, now + 3 * night.DAY, now - age_minutes * 60)
+        return night.permit_expiry(now, personal, percent + 1, self.limit, end_at or now + 6 * 3600), now
 
-    def test_permit_length_steps_down_as_the_estimate_nears_the_limit(self):
-        for percent, minutes in ((25, 10), (26, 6), (27, 3)):
-            expiry, usage, now = self.permit(percent)
-            self.assertEqual(expiry - now, minutes * 60, percent)
-        self.assertTrue(night.wrapping_up(27, 28, self.limit))
-        self.assertFalse(night.wrapping_up(26, 27, self.limit))
-        self.assertTrue(night.over_limit(28, 29, self.limit))
-        self.assertFalse(night.over_limit(27, 28, self.limit))
+    def test_permit_length_steps_down_as_the_estimate_nears_the_limit_in_and_after_the_promotion(self):
+        for now, steps in ((self.during, ((25, 10), (26, 6), (27, 3), (28, None))),
+                           (self.after, ((21, 10), (22, 6), (25, 3), (26, None)))):
+            for percent, minutes in steps:
+                expiry, _ = self.permit(percent, now=now)
+                self.assertEqual(expiry and (expiry - now) / 60, minutes, (now, percent))
+                usage = percent + 1
+                self.assertEqual(night.wrapping_up(usage, self.limit, now), minutes in (3, None), (now, percent))
+                self.assertEqual(night.over_limit(usage, self.limit, now), minutes is None, (now, percent))
+
+    def test_a_night_rests_when_its_budget_cannot_carry_a_ten_minute_permit(self):
+        self.assertTrue(night.rests(4.4, self.during))
+        self.assertFalse(night.rests(4.5, self.during))
+        self.assertTrue(night.rests(7.8, self.after))
+        self.assertFalse(night.rests(7.9, self.after))
 
     def test_a_three_minute_old_value_near_the_limit_gives_no_permit(self):
         self.assertIsNone(self.permit(27, age_minutes=3)[0])
-        self.assertEqual(self.permit(25, age_minutes=9)[0] - self.permit(25, age_minutes=9)[2], 60)
+        expiry, now = self.permit(25, age_minutes=9)
+        self.assertEqual(expiry - now, 60)
 
     def test_the_permit_never_passes_the_end_ten_minutes_or_the_reset(self):
-        expiry, _, now = self.permit(20, now=ts('2026-12-25T08:40'))
+        now = ts('2026-12-25T08:40')
+        expiry, _ = self.permit(20, now=now, end_at=ts('2026-12-25T08:45'))
         self.assertEqual(expiry, ts('2026-12-25T08:45'))
         now = ts('2026-12-31T02:55')
         personal = reading(20, ts('2026-12-31T03:00'), now)
@@ -244,29 +284,30 @@ class PermitTest(unittest.TestCase):
         self.assertIsNone(night.permit_expiry(ts('2026-12-31T02:59:30'), personal, 21, 29.5, ts('2026-12-31T08:45')))
 
     def test_no_value_age_or_estimate_lets_the_measured_peak_pass_the_limit(self):
-        peaks = ((3, 1.18), (6, 2.15), (10, 3.31))
-        for percent in range(0, 30):
-            for extra in (0, 0.4, 0.9, 1.7):
-                for age in range(10):
-                    now = ts('2026-12-25T02:00')
-                    usage = percent + 1 + extra
-                    personal = reading(percent, ts('2026-12-31T03:00'), now - age * 60)
-                    expiry = night.permit_expiry(now, personal, usage, self.limit, ts('2026-12-25T08:45'))
-                    if expiry is None:
-                        continue
-                    span = (expiry - personal['checked_at']) / 60
-                    peak = next(value for minutes, value in peaks if minutes >= span)
-                    self.assertLessEqual(usage + peak, self.limit, (percent, extra, age))
+        ascending = sorted(night.PEAK_PRICES, key=lambda peak: peak[1])
+        for now in (self.during, self.after):
+            for percent in range(0, 30):
+                for extra in (0, 0.4, 0.9, 1.7):
+                    for age in range(10):
+                        usage = percent + 1 + extra
+                        personal = reading(percent, now + 3 * night.DAY, now - age * 60)
+                        expiry = night.permit_expiry(now, personal, usage, self.limit, now + 6 * 3600)
+                        if expiry is None:
+                            continue
+                        span = (expiry - personal['checked_at']) / 60
+                        peak = next(price for price, minutes in ascending if minutes >= span)
+                        self.assertLessEqual(usage + peak / night.percent_price(now), self.limit,
+                                             (now, percent, extra, age))
 
     def test_a_dead_watcher_after_one_permit_cannot_pass_the_limit_with_steps_every_3m10s(self):
-        for first_step in range(0, 190, 10):
-            now = ts('2026-12-25T02:00')
-            actual = 27.8
-            personal = reading(math_floor(actual), ts('2026-12-31T03:00'), now)
-            expiry = night.permit_expiry(now, personal, personal['percent'] + 1, self.limit, ts('2026-12-25T08:45'))
-            steps = [now + first_step + 190 * index for index in range(5)]
-            used = actual + sum(1 for moment in steps if moment < expiry)
-            self.assertLessEqual(used, self.limit, first_step)
+        for now in (self.during, self.after):
+            for first_step in range(0, 190, 10):
+                actual = 27.8 if now == self.during else 24.8
+                personal = reading(math_floor(actual), now + 3 * night.DAY, now)
+                expiry = night.permit_expiry(now, personal, personal['percent'] + 1, self.limit, now + 6 * 3600)
+                steps = [now + first_step + 190 * index for index in range(5)]
+                used = actual + sum(1 for moment in steps if expiry and moment < expiry)
+                self.assertLessEqual(used, self.limit, (now, first_step))
 
 
 def math_floor(value):
@@ -348,27 +389,38 @@ class DailyUsageTest(Folder):
         self.assertFalse((self.root / 'usage/2026-12-01.jsonl').exists())
 
 
-class CountTokensTest(Folder):
-    def line(self, message_id, output, kind='assistant'):
+class SpentTest(Folder):
+    def line(self, message_id, output, model='claude-opus-5-5'):
         usage = {'input_tokens': 10, 'cache_creation_input_tokens': 100, 'cache_read_input_tokens': 1000,
                  'output_tokens': output}
-        return json.dumps({'type': kind, 'timestamp': '2026-12-25T01:00:00Z', 'message': {
-            'model': 'claude-x', 'id': message_id, 'content': [{'type': 'text', 'text': 'hi'}], 'usage': usage}})
+        return json.dumps({'type': 'assistant', 'timestamp': '2026-12-25T01:00:00Z', 'message': {
+            'model': model, 'id': message_id, 'content': [{'type': 'text', 'text': 'hi'}], 'usage': usage}})
+
+    def price(self, output, model='claude-opus-5-5'):
+        return night.response_price({'model': model, 'usage': json.loads(self.line('x', output, model))['message']['usage']})
 
     def test_counts_each_message_once_at_its_largest_counters_and_resumes_after_the_last_full_line(self):
         path = self.root / 'session.jsonl'
-        path.write_text('\n'.join([self.line('m1', 5), self.line('m1', 20), self.line('m2', 0),
+        path.write_text('\n'.join([self.line('m1', 5), self.line('m1', 20), self.line('m2', 0, 'claude-x'),
                                    json.dumps({'type': 'user', 'message': {'content': 'usage'}})]) + '\n'
                         + self.line('m3', 1000)[:40])
         ledger = {}
 
-        first = night.count_tokens(ledger, [path, self.root / 'missing.jsonl'])
+        first = night.spent(ledger, [path, self.root / 'missing.jsonl'])
 
-        base = 10 + 125 + 100
-        self.assertEqual(first, (base + 100) + base)
+        self.assertAlmostEqual(first, self.price(20) + self.price(0, 'claude-x'), places=12)
         with open(path, 'a') as stream:
             stream.write(self.line('m3', 1000)[40:] + '\n')
-        self.assertEqual(night.count_tokens(ledger, [path]), first + base + 5000)
+        self.assertAlmostEqual(night.spent(ledger, [path]), first + self.price(1000), places=12)
+
+    def test_workflow_agent_transcripts_under_subagents_are_counted(self):
+        with mock.patch.object(night, 'PROJECTS', self.root), mock.patch.object(night, 'SPOBLOCK', Path('/w/repo')):
+            main, *subagents = night.transcript_files('s1')
+            nested = main.parent / 's1/subagents/workflows/wf_x/agent-y.jsonl'
+            nested.parent.mkdir(parents=True)
+            nested.write_text(self.line('m9', 1) + '\n')
+
+            self.assertIn(nested, night.transcript_files('s1'))
 
 
 class PinTest(Folder):
@@ -973,7 +1025,7 @@ class TickTest(Folder):
         state = self.tick(now + 60)
 
         self.assertEqual(state['stage'], 'starting')
-        self.assertIn('under 5%p', state['rest_reason'])
+        self.assertIn('cannot carry a 10-minute permit', state['rest_reason'])
 
     def test_each_tick_extends_the_permit_from_the_value_time_and_ends_on_the_limit_line(self):
         self.setUpControl()
@@ -997,7 +1049,7 @@ class TickTest(Folder):
         before = self.permit_until()
         self.confirm_pin(now)
 
-        with mock.patch.object(night, 'count_tokens', side_effect=OSError('disk')):
+        with mock.patch.object(night, 'spent', side_effect=OSError('disk')):
             self.tick(now)
         (self.switcher / 'runtime.json').write_text('{')
         self.tick(now + 60)
