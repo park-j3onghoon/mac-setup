@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,11 @@ class Folder(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def patch(self, *patches):
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
 
 class ControlTest(Folder):
@@ -195,8 +199,8 @@ class UsageEstimateTest(unittest.TestCase):
     def test_local_tokens_raise_the_estimate_when_the_server_value_stays(self):
         week = night.start_week(reading(20, 0, 0), 7.5, 1_000_000, True)
 
-        same = night.estimate_usage(week, reading(20, 0, 0), 1_000_000)
-        grown = night.estimate_usage(week, reading(20, 0, 0), 1_000_000 + 2 * night.TOKENS_PER_PERCENT)
+        same = night.estimate_usage(week, 20, 1_000_000)
+        grown = night.estimate_usage(week, 20, 1_000_000 + 2 * night.TOKENS_PER_PERCENT)
 
         self.assertEqual(same, 21)
         self.assertEqual(grown, 23)
@@ -204,7 +208,7 @@ class UsageEstimateTest(unittest.TestCase):
     def test_tokens_keep_counting_from_the_start_when_the_server_lags_a_step(self):
         week = night.start_week(reading(20, 0, 0), 7.5, 0, True)
 
-        usage = night.estimate_usage(week, reading(21, 0, 0), 3 * night.TOKENS_PER_PERCENT)
+        usage = night.estimate_usage(week, 21, 3 * night.TOKENS_PER_PERCENT)
 
         self.assertEqual(usage, 24)
 
@@ -374,10 +378,8 @@ class PinTest(Folder):
         (self.switcher / 'config.json').write_text(json.dumps(CONFIG))
         self.original = '{"preferred": "work@example.org", "requested_at": 5, "immediate": true}\n'
         (self.switcher / 'preference.json').write_text(self.original)
-        for patch in (mock.patch.object(night, 'SWITCHER_STATE', self.switcher),
-                      mock.patch.object(night, 'launchd_loaded', return_value=True)):
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.patch(*(mock.patch.object(night, 'SWITCHER_STATE', self.switcher),
+                      mock.patch.object(night, 'launchd_loaded', return_value=True)))
         self.state = {}
 
     def preference(self):
@@ -448,7 +450,7 @@ if args[:1] == ['agents']:
     print(json.dumps(listing))
 elif args[:1] == ['stop']:
     for entry in listing:
-        if entry['id'] == args[1] and entry.get('pid') and (fake / 'kill_on_stop').exists():
+        if entry.get('id') == args[1] and entry.get('pid') and (fake / 'kill_on_stop').exists():
             os.kill(entry['pid'], 9)
             entry.pop('pid')
     (fake / 'agents.json').write_text(json.dumps(listing))
@@ -483,11 +485,11 @@ class SessionsTest(Folder):
         (self.fake / 'hooks').write_text('UserPromptSubmit PreToolUse')
         patches = [mock.patch.dict(os.environ, FAKE_CLAUDE_DIR=str(self.fake)),
                    mock.patch.object(night, 'CLAUDE', executable), mock.patch.object(night, 'SPOBLOCK', self.spoblock),
-                   mock.patch.object(night, 'PROJECTS', self.projects), mock.patch.object(night, 'HOOK_WAIT_SECONDS', 2),
-                   mock.patch.object(night, 'LAUNCH_TIMEOUT', 5), mock.patch.object(night, 'STOP_GRACE_SECONDS', 1)]
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
+                   mock.patch.object(night, 'PROJECTS', self.projects), mock.patch.object(night, 'HOOK_WAIT_SECONDS', 0),
+                   mock.patch.object(night, 'LAUNCH_TIMEOUT', 5), mock.patch.object(night, 'STOP_GRACE_SECONDS', 1),
+                   mock.patch.object(night, 'send_after_turn', side_effect=lambda session, short_id, prompt:
+                                     night.claude('--bg', '--resume', short_id, prompt))]
+        self.patch(*patches)
         self.now = time.time()
         self.state = night.load_state(self.root, self.night)
         self.state.update(stage='working', started_at=self.now - 60)
@@ -501,9 +503,8 @@ class SessionsTest(Folder):
         (self.fake / 'agents.json').write_text(json.dumps(listing))
 
     def transcript(self, session, entries, age):
-        folder = self.projects / ''.join(c if c.isalnum() else '-' for c in str(self.spoblock))
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f'{session}.jsonl'
+        path = night.transcript_files(session)[0]
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
         os.utime(path, (self.now - age, self.now - age))
         return path
@@ -524,14 +525,6 @@ class SpawnTest(SessionsTest):
     def setUp(self):
         super().setUp()
         night.write_permit(self.root, self.now + 300)
-        self.patch_working = mock.patch.object(night, 'working', return_value=False)
-        self.patch_working.start()
-        self.addCleanup(self.patch_working.stop)
-        self.patch_send = mock.patch.object(night, 'send_after_turn',
-                                            side_effect=lambda short_id, prompt: night.claude('--bg', '--resume',
-                                                                                              short_id, prompt))
-        self.patch_send.start()
-        self.addCleanup(self.patch_send.stop)
 
     def test_work_goes_only_after_both_permit_hooks_ran_on_the_check_prompt(self):
         result = self.spawn()
@@ -571,7 +564,8 @@ class SpawnTest(SessionsTest):
                 self.spawn()
         self.state['stage'] = 'working'
         self.state['sessions'] = {f'w{n}': {'name': f'night-x-w{n}', 'role': 'worker'} for n in range(3)}
-        with mock.patch.object(night, 'working', return_value=True), self.assertRaisesRegex(SystemExit, 'already'):
+        with mock.patch.object(night, 'running_workers', return_value=['a', 'b', 'c']), \
+                self.assertRaisesRegex(SystemExit, 'already'):
             self.spawn()
         night.revoke_permit(self.root)
         with self.assertRaisesRegex(SystemExit, 'no live night permit'):
@@ -628,9 +622,9 @@ class EndTest(SessionsTest):
     def mixed_listing(self, ours):
         self.bystander = self.process()
         bystander = self.bystander.pid
-        users = [{'id': 'u1', 'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy', 'pid': bystander,
+        users = [{'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy', 'pid': bystander,
                   'name': 'git-1', 'cwd': str(self.spoblock), 'startedAt': 0},
-                 {'id': 'u2', 'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'pid': bystander,
+                 {'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'pid': bystander,
                   'name': 'night-looking', 'cwd': '/tmp', 'startedAt': 0},
                  {'id': 'u3', 'sessionId': 'u3-full', 'kind': 'background', 'state': 'blocked', 'name': 'b1'},
                  {'id': 'u4', 'sessionId': 'u4-full', 'kind': 'background', 'state': 'blocked', 'name': 'b2'},
@@ -639,7 +633,8 @@ class EndTest(SessionsTest):
                  'name': f'night-{self.night}-{short_id}', 'cwd': str(self.spoblock), 'startedAt': 0}
                 for short_id, process in ours.items()]
         for short_id in ours:
-            self.state['sessions'][short_id] = {'name': f'night-{self.night}-{short_id}', 'role': 'worker'}
+            self.state['sessions'][short_id] = {'name': f'night-{self.night}-{short_id}', 'role': 'worker',
+                                                'session': f'{short_id}-full'}
         self.set_agents(users + mine)
 
     def test_ending_stops_only_this_devices_sessions_then_releases_the_pin(self):
@@ -655,6 +650,15 @@ class EndTest(SessionsTest):
         self.unpinned.assert_called_once_with(self.root, self.state, [])
         self.assertIn('ended (limit)', result)
 
+    def test_a_failed_night_ends_in_the_failed_stage(self):
+        self.mixed_listing({'c1': self.process()})
+        self.state['failed'] = 'the coordinator ended twice without done'
+
+        result = night.end_night(self.root, self.night, self.state, self.state['failed'], self.now)
+
+        self.assertEqual(self.state['stage'], 'failed')
+        self.assertTrue(result.startswith('failed'))
+
     def test_the_pin_stays_while_a_session_keeps_running(self):
         (self.fake / 'kill_on_stop').unlink()
         self.mixed_listing({'w1': self.process()})
@@ -668,20 +672,20 @@ class EndTest(SessionsTest):
     def test_recorded_descendants_end_but_other_processes_stay(self):
         session = self.process(with_child=True)
         outsider = self.process()
-        child = night.descendants(session.pid)[0][0]
+        child = night.descendants(night.process_tree(), session.pid)[0][0]
         self.mixed_listing({'w1': session})
 
         night.end_night(self.root, self.night, self.state, 'limit', self.now)
 
-        self.assertEqual(night.process_start(child), '')
+        self.assertEqual(night.turns.process_start(child), '')
         self.assertIsNone(outsider.poll())
 
     def test_a_commit_turn_held_by_a_stopped_session_needs_recovery(self):
         session = self.process()
         self.mixed_listing({'w1': session})
-        turns = night.turns_module()
+        turns = night.turns
         holder = {'session': 'w1-full', 'name': f'night-{self.night}-w1', 'pid': session.pid,
-                  'started': night.process_start(session.pid), 'what': 'commit', 'folder': None}
+                  'started': night.turns.process_start(session.pid), 'what': 'commit', 'folder': None}
         turns.take(self.root, 'commit', holder)
 
         night.end_night(self.root, self.night, self.state, 'limit', self.now)
@@ -694,16 +698,19 @@ class EndTest(SessionsTest):
     def test_a_phone_turn_held_by_a_stopped_session_starts_the_restore(self):
         session = self.process()
         self.mixed_listing({'w1': session})
-        turns = night.turns_module()
+        turns = night.turns
         holder = {'session': 'w1-full', 'name': f'night-{self.night}-w1', 'pid': session.pid,
-                  'started': night.process_start(session.pid), 'what': 'phone', 'folder': '/runs/phone-1'}
+                  'started': night.turns.process_start(session.pid), 'what': 'phone', 'folder': '/runs/phone-1'}
         turns.take(self.root, 'phone', holder)
 
         with mock.patch.object(night, 'start_restore') as started:
             night.end_night(self.root, self.night, self.state, 'limit', self.now)
 
-        self.assertEqual(turns.read(self.root, 'phone')['recovery'], 'restoring')
         started.assert_called_once_with(self.root, self.night, '/runs/phone-1')
+        with mock.patch.object(night, 'subprocess') as fake:
+            night.start_restore(self.root, self.night, '/runs/phone-1')
+        self.assertEqual(turns.read(self.root, 'phone')['recovery'], 'restoring')
+        self.assertEqual(fake.Popen.call_args[0][0][-3:], ['restore-phone', '--folder', '/runs/phone-1'])
 
     def test_sessions_this_device_did_not_start_end_the_night_but_are_never_stopped(self):
         listing = [{'id': 'x1', 'kind': 'interactive', 'cwd': str(self.spoblock / 'app'), 'name': 'git-2',
@@ -727,15 +734,12 @@ class WakeTest(SessionsTest):
         night.write_permit(self.root, self.now + 300)
         self.session = self.process()
         self.set_agents([{'id': 'w1', 'sessionId': 'w1-full', 'kind': 'background', 'pid': self.session.pid,
-                          'name': f'night-{self.night}-w1', 'cwd': str(self.spoblock), 'startedAt': 0}])
-        self.state['sessions']['w1'] = {'name': f'night-{self.night}-w1', 'role': 'worker'}
+                          'name': f'night-{self.night}-w1', 'cwd': str(self.spoblock), 'startedAt': 0},
+                         {'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'idle', 'pid': os.getpid(),
+                          'name': 'git-1', 'cwd': '/tmp', 'startedAt': 0}])
+        self.state['sessions']['w1'] = {'name': f'night-{self.night}-w1', 'role': 'worker', 'session': 'w1-full'}
         self.transcript('w1-full', [{'type': 'user', 'message': {'content': 'go'}}], age=120)
         (self.root / 'gate.log').write_text(f'{int(self.now) - 120} PreToolUse w1-full stop\n')
-        self.patch_send = mock.patch.object(night, 'send_after_turn',
-                                            side_effect=lambda short_id, prompt: night.claude('--bg', '--resume',
-                                                                                              short_id, prompt))
-        self.patch_send.start()
-        self.addCleanup(self.patch_send.stop)
 
     def test_a_session_stopped_by_the_permit_is_woken_once_with_the_check_first(self):
         woken = night.wake(self.root, self.night, self.state, self.now)
@@ -779,10 +783,8 @@ class RestorePhoneTest(Folder):
         self.folder.mkdir()
         (self.folder / 'phone.json').write_text(json.dumps({'sdk': str(self.root / 'sdk'), 'app': 'com.app',
                                                             'ended': False}))
-        patch = mock.patch.object(night, 'PHONE_TEST', self.tools)
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.turns = night.turns_module()
+        self.patch(mock.patch.object(night, 'PHONE_TEST', self.tools))
+        self.turns = night.turns
         self.turns.change(self.root, 'phone', lambda data: data.update(
             holder={'name': 'night-w1', 'session': 's', 'pid': 1, 'started': '', 'what': '', 'folder': None},
             recovery='restoring'))
@@ -849,11 +851,8 @@ class TickTest(Folder):
                    mock.patch.object(night, 'idle_seconds', return_value=3600),
                    mock.patch.object(night, 'daemon_running', return_value=False),
                    mock.patch.object(night, 'notify'),
-                   mock.patch.object(night, 'working', return_value=True),
                    mock.patch.object(night, 'launch', side_effect=lambda *args: self.launched.append(args) or True)]
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.patch(*patches)
 
     def runtime(self, now, personal=30, company=40, checked=None, **extra):
         checked = now - 30 if checked is None else checked
@@ -908,7 +907,7 @@ class TickTest(Folder):
         self.assertEqual(self.tick(now)['stage'], 'waiting')
         self.setUpControl()
         self.assertEqual(self.tick(ts(f'{self.night}T00:59:00'))['stage'], 'waiting')
-        self.listing = [{'id': 'u1', 'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy',
+        self.listing = [{'sessionId': 'u1-full', 'kind': 'interactive', 'status': 'busy',
                          'cwd': str(Path.home() / 'git/x'), 'name': 'git-1'}]
         with mock.patch.object(night, 'idle_seconds', return_value=60):
             state = self.tick(now)
@@ -924,7 +923,7 @@ class TickTest(Folder):
         error = {'type': 'assistant', 'isApiErrorMessage': True, 'apiError': 'usage_limit_reached',
                  'timestamp': '2026-12-30T15:00:00Z', 'message': {'content': [{'type': 'text', 'text': 'limit'}]}}
         (folder / 'u2-full.jsonl').write_text(json.dumps(error) + '\n')
-        self.listing = [{'id': 'u2', 'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'cwd': '/x',
+        self.listing = [{'sessionId': 'u2-full', 'kind': 'interactive', 'status': 'idle', 'cwd': '/x',
                          'name': 'git-2'}]
         now = ts(f'{self.night}T01:10:00')
         self.runtime(now)
@@ -938,13 +937,31 @@ class TickTest(Folder):
         self.setUpControl()
         now = self.start_night()
         state = night.load_state(self.root, self.night)
-        state.update(stage='pinning', pinning_at=now)
+        state['stage'] = 'pinning'
         night.save_state(self.root, self.night, state)
 
         state = self.tick(ts(f'{self.night}T03:30:00'))
 
         self.assertEqual(state['stage'], 'skipped')
         self.assertEqual(json.loads((self.switcher / 'preference.json').read_text()), {})
+
+    def test_a_blocked_window_holds_back_the_first_permit(self):
+        self.setUpControl()
+        now = ts(f'{self.night}T01:00:30')
+        self.runtime(now - 600)
+        self.tick(now)
+        self.runtime(now + 60)
+        self.tick(now + 60)
+        self.confirm_pin(now + 120)
+        data = json.loads((self.switcher / 'runtime.json').read_text())
+        data['usage'][PERSONAL]['windows'][0]['blocked'] = True
+        (self.switcher / 'runtime.json').write_text(json.dumps(data))
+
+        state = self.tick(now + 120)
+
+        self.assertEqual(state['stage'], 'pinning')
+        self.assertIsNone(self.permit_until())
+        self.assertEqual(self.launched, [])
 
     def test_too_little_budget_rests_the_night(self):
         self.setUpControl()
@@ -964,7 +981,7 @@ class TickTest(Folder):
         self.confirm_pin(now, checked=now - 10)
         self.tick(now)
         self.assertEqual(self.permit_until(), now - 10 + 600)
-        limit = night.load_state(self.root, self.night)['limit']
+        limit = night.load_state(self.root, self.night)['weeks'][-1]['limit']
 
         self.confirm_pin(now + 60, personal=limit - 1, checked=now + 50)
         state = self.tick(now + 60)

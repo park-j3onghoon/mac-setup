@@ -115,7 +115,7 @@ def close_commit(root, closed):
 
 
 def read(root, kind):
-    return change(root, kind, lambda data: json.loads(json.dumps(data)))
+    return change(root, kind, lambda data: data)
 
 
 def describe(root):
@@ -137,13 +137,15 @@ def change(root, kind, edit):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f'{kind}.json'
     with locked(folder / f'{kind}.lock'):
-        data = json.loads(path.read_text()) if path.exists() else {
-            'holder': None, 'queue': [], 'recovery': None, 'closed': False}
+        before = path.read_text() if path.exists() else ''
+        data = json.loads(before) if before else {'holder': None, 'queue': [], 'recovery': None, 'closed': False}
         settle(data)
         result = edit(data)
-        temporary = path.with_suffix('.new')
-        temporary.write_text(json.dumps(data, ensure_ascii=False))
-        os.replace(temporary, path)
+        after = json.dumps(data, ensure_ascii=False)
+        if after != before:
+            temporary = path.with_suffix('.new')
+            temporary.write_text(after)
+            os.replace(temporary, path)
         return result
 
 

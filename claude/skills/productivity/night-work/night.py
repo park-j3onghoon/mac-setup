@@ -84,6 +84,11 @@ PERMIT_LONGEST = 600
 PERMIT_SHORTEST = 60
 WRAP_MARGIN = 3
 END_MARGIN = 2
+ACTIVE = ('working', 'wrapping')
+FINISHED = ('ended', 'skipped', 'failed')
+STARTING = ('waiting', 'starting', 'pinning')
+sys.path[:0] = [str(HERE), str(SWITCHER)]
+import turns  # noqa: E402  같은 폴더의 차례 도구. 경로를 넣은 뒤에만 import된다.
 
 
 def main():
@@ -190,18 +195,16 @@ def at(day, clock):
     return datetime.datetime.combine(datetime.date.fromisoformat(day), clock).timestamp()
 
 
-def read_json(path, default=None):
+def read_json(path):
     try:
         return json.loads(path.read_text())
     except FileNotFoundError:
-        return {} if default is None else default
+        return {}
 
 
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f'.{path.name}.new')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1))
-    os.replace(temporary, path)
+    switcher_module('storage').write_text(path, json.dumps(value, ensure_ascii=False, indent=1))
 
 
 def load_control(root):
@@ -253,10 +256,10 @@ def status_text(root, now):
               f'지금 단계: {STAGES.get(state["stage"], state["stage"])}'
               + (f' ({"; ".join(state["waiting_for"])})' if state.get('waiting_for') else ''),
               f'허가 만료: {f"{local(permit.stat().st_mtime):%H:%M:%S}" if permit.exists() else "없음"}',
-              f'한도 선: {state["limit"]:.1f}% (시작 {week["P0"]:.0f}%, 지금 {state.get("last_P", week["P0"]):.0f}%, '
-              f'추정 {state.get("last_U", 0):.2f}%)' if week and 'limit' in state else '한도 선: 아직 없음',
+              f'한도 선: {week["limit"]:.1f}% (시작 {week["P0"]:.0f}%, 지금 {state.get("last_P", week["P0"]):.0f}%, '
+              f'추정 {state.get("last_U", 0):.2f}%)' if week and 'limit' in week else '한도 선: 아직 없음',
               '이 장치의 세션: ' + (', '.join(record['name'] for record in state['sessions'].values()) or '없음'),
-              turns_module().describe(root),
+              turns.describe(root),
               f'마지막 감시: {f"{local(last_tick):%m-%d %H:%M:%S}" if last_tick else "없음"}', '']
     return '\n'.join(lines) + morning_report(root, night, state, now)
 
@@ -308,8 +311,8 @@ def limit_line(week, spoken):
     return min(CAP, week['P0'] + budget)
 
 
-def estimate_usage(week, personal, tokens):
-    return max(personal['percent'] + 1, week['P0'] + 1 + (tokens - week['tokens_at_start']) / TOKENS_PER_PERCENT)
+def estimate_usage(week, percent, tokens):
+    return max(percent + 1, week['P0'] + 1 + (tokens - week['tokens_at_start']) / TOKENS_PER_PERCENT)
 
 
 def wrapping_up(percent, usage, limit):
@@ -389,15 +392,14 @@ def record_usage(root, accounts, now):
             path.unlink()
 
 
-def transcript_files(session_id, cwd):
-    folder = PROJECTS / ''.join(character if character.isalnum() else '-' for character in str(cwd))
+def transcript_files(session_id):
+    folder = switcher_module('refresh').project_folder(PROJECTS, str(SPOBLOCK))
     return [folder / f'{session_id}.jsonl', *sorted((folder / session_id / 'subagents').glob('*.jsonl'))]
 
 
 def count_tokens(ledger, paths):
     """대화 기록에서 message.id마다 가장 큰 카운터로 센 가중 토큰의 합. ledger의 읽은 위치와 메시지별 값을 이어 쓴다."""
-    sys.path.insert(0, str(SWITCHER))
-    import transcript_usage
+    transcript_usage = switcher_module('transcript_usage')
     offsets, seen = ledger.setdefault('offsets', {}), ledger.setdefault('seen', {})
     for path in paths:
         if not path.exists():
@@ -420,7 +422,7 @@ def count_tokens(ledger, paths):
 
 
 def switcher_module(name):
-    sys.path.insert(0, str(SWITCHER))
+    """전환기 모듈은 쓸 때 import한다. switcher는 python 3.10 이상이 필요하다."""
     return __import__(name)
 
 
@@ -521,7 +523,7 @@ def guard_command():
 def night_settings(root):
     def hooks(event):
         return [{'type': 'command', 'command': hook_command(root, event)}]
-    absolute = [f'//{path}'.replace('///', '//') for path in (root / 'permit', root / 'gate.log')]
+    absolute = [f'/{path}' for path in (root / 'permit', root / 'gate.log')]
     return json.dumps({
         'hooks': {'UserPromptSubmit': [{'hooks': hooks('UserPromptSubmit')}],
                   'PreToolUse': [{'matcher': '*', 'hooks': hooks('PreToolUse')},
@@ -553,10 +555,10 @@ def gate_lines(root, offset=0):
         return [line.split() for line in stream.read().decode('utf-8', 'replace').splitlines() if line.strip()]
 
 
-def hooks_seen(root, short_id, offset):
+def hooks_seen(root, session, offset):
     deadline = time.monotonic() + HOOK_WAIT_SECONDS
     while True:
-        events = {fields[1] for fields in gate_lines(root, offset) if len(fields) == 4 and fields[2].startswith(short_id)}
+        events = {fields[1] for fields in gate_lines(root, offset) if len(fields) == 4 and fields[2] == session}
         if {'UserPromptSubmit', 'PreToolUse'} <= events:
             return True
         if time.monotonic() >= deadline:
@@ -580,12 +582,20 @@ def launch(root, night, state, name, role, card, work_prompt, now):
                                    'session': session_id_of(short_id)}
     state.pop('launching')
     save_state(root, night, state)
-    if not hooks_seen(root, short_id, offset):
-        claude('stop', short_id)
-        state['sessions'][short_id]['failed'] = 'permit hooks did not run on the check prompt'
+    if not check_then_send(root, state, short_id, offset, work_prompt, 'permit hooks did not run on the check prompt'):
         return None
-    send_after_turn(short_id, work_prompt)
     return short_id
+
+
+def check_then_send(root, state, short_id, offset, prompt, failure):
+    """적어 둔 길이 뒤에 그 세션의 허가 훅 두 줄이 생긴 뒤에만 일을 보낸다. 안 생기면 멈추고 False."""
+    record = state['sessions'][short_id]
+    if not hooks_seen(root, record['session'], offset):
+        claude('stop', short_id)
+        record['failed'] = failure
+        return False
+    send_after_turn(record['session'], short_id, prompt)
+    return True
 
 
 def find_launched(name, now):
@@ -598,10 +608,10 @@ def find_launched(name, now):
     return None
 
 
-def send_after_turn(short_id, prompt):
+def send_after_turn(session, short_id, prompt):
     refresh = switcher_module('refresh')
     deadline = time.monotonic() + HOOK_WAIT_SECONDS
-    while time.monotonic() < deadline and not refresh.completed(last_entry(short_id)):
+    while time.monotonic() < deadline and not refresh.completed(last_entry(session)):
         time.sleep(1)
     claude('--bg', '--resume', short_id, prompt, timeout=LAUNCH_TIMEOUT)
 
@@ -610,13 +620,9 @@ def session_id_of(short_id):
     return next((entry['sessionId'] for entry in agents() if entry.get('id') == short_id), short_id)
 
 
-def last_entry(short_id):
-    refresh = switcher_module('refresh')
-    session = session_id_of(short_id)
-    try:
-        return refresh.last_message(PROJECTS, session)
-    except refresh.SessionUnavailable:
-        return None
+def last_entry(session):
+    transcript = transcript_files(session)[0]
+    return switcher_module('refresh').last_entry(transcript) if transcript.exists() else None
 
 
 def spawn(root, night, state, card, text, now):
@@ -624,8 +630,7 @@ def spawn(root, night, state, card, text, now):
         raise SystemExit('spawn refused: no live night permit')
     if state['stage'] != 'working':
         raise SystemExit(f'spawn refused: the night is {state["stage"]}, not working; do not hand out new work')
-    if sum(1 for short_id, record in state['sessions'].items() if record['role'] == 'worker'
-           and not record.get('failed') and working(short_id)) >= MAX_WORKERS:
+    if len(running_workers(state)) >= MAX_WORKERS:
         raise SystemExit(f'spawn refused: {MAX_WORKERS} workers are already working')
     number = 1 + sum(1 for record in state['sessions'].values() if record['role'] == 'worker')
     prompt = WORKER_PROMPT.format(card=card, folder=root / night, text=text)
@@ -635,8 +640,10 @@ def spawn(root, night, state, card, text, now):
     return f'spawned {short_id} night-{night}-w{number} for {card}'
 
 
-def working(short_id):
-    return not switcher_module('refresh').completed(last_entry(short_id))
+def running_workers(state):
+    refresh = switcher_module('refresh')
+    return [record['name'] for record in state['sessions'].values() if record['role'] == 'worker'
+            and not record.get('failed') and not refresh.completed(last_entry(record['session']))]
 
 
 def ours(state, entry):
@@ -645,29 +652,20 @@ def ours(state, entry):
 
 
 def live_sessions(state, listing):
-    return [entry['id'] for entry in listing if ours(state, entry) and entry.get('pid') and pid_alive(entry['pid'])]
+    return [entry['id'] for entry in listing if ours(state, entry) and entry.get('pid')
+            and turns.pid_alive(entry['pid'])]
 
 
 def foreign_sessions(state, listing):
     """밤 시작 뒤 spoblock 아래에 생겼는데 이 장치가 띄우지 않은 세션. 끄지 않고 밤을 끝내는 근거로만 쓴다."""
     known = set(state['sessions']) | {state.get('launching', {}).get('name')}
-    return [entry.get('name') or entry['id'] for entry in listing
+    return [entry.get('name') or entry['sessionId'] for entry in listing
             if entry.get('startedAt', 0) / 1000 >= state.get('started_at', float('inf'))
             and Path(entry.get('cwd', '/')).resolve().is_relative_to(SPOBLOCK.resolve())
             and entry.get('id') not in known and entry.get('name') not in known]
 
 
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def descendants(pid):
+def process_tree():
     rows = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,lstart='], capture_output=True, text=True,
                           timeout=COMMAND_TIMEOUT).stdout.splitlines()
     children = {}
@@ -675,6 +673,10 @@ def descendants(pid):
         fields = row.split(None, 2)
         if len(fields) == 3:
             children.setdefault(int(fields[1]), []).append((int(fields[0]), fields[2].strip()))
+    return children
+
+
+def descendants(children, pid):
     found, queue = [], [pid]
     while queue:
         for child in children.get(queue.pop(), []):
@@ -685,38 +687,31 @@ def descendants(pid):
 
 def stop_sessions(state, listing, keep=()):
     """이 장치의 세션만 claude stop하고, 멈추기 전에 적어 둔 자손 가운데 같은 프로세스로 살아 있는 것만 끝낸다."""
-    for entry in listing:
-        if not ours(state, entry) or entry['id'] in keep or not entry.get('pid'):
-            continue
-        recorded = descendants(entry['pid'])
+    targets = [entry for entry in listing if ours(state, entry) and entry['id'] not in keep and entry.get('pid')]
+    if not targets:
+        return
+    children = process_tree()
+    recorded = [child for entry in targets for child in descendants(children, entry['pid'])]
+    for entry in targets:
         claude('stop', entry['id'])
-        survivors = [(pid, started) for pid, started in recorded if process_start(pid) == started]
-        for sent in (signal.SIGTERM, signal.SIGKILL):
-            for pid, started in survivors:
-                if process_start(pid) == started:
-                    os.kill(pid, sent)
-            deadline = time.monotonic() + STOP_GRACE_SECONDS
-            while time.monotonic() < deadline and any(process_start(pid) == started for pid, started in survivors):
-                time.sleep(0.2)
-
-
-def process_start(pid):
-    return subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
-                          timeout=COMMAND_TIMEOUT).stdout.strip()
-
-
-def turns_module():
-    sys.path.insert(0, str(HERE))
-    import turns
-    return turns
+    survivors = [(pid, started) for pid, started in recorded if turns.process_start(pid) == started]
+    for sent in (signal.SIGTERM, signal.SIGKILL):
+        survivors = [(pid, started) for pid, started in survivors if turns.process_start(pid) == started]
+        for pid, _ in survivors:
+            os.kill(pid, sent)
+        deadline = time.monotonic() + STOP_GRACE_SECONDS
+        while time.monotonic() < deadline and any(turns.process_start(pid) == started for pid, started in survivors):
+            time.sleep(0.2)
 
 
 def end_night(root, night, state, reason, now, wait=False):
     """허가를 지우고 이 장치의 세션을 멈춘 뒤, 모두 멈췄을 때만 고정을 푼다. 다 멈출 때까지 tick마다 다시 부른다."""
     revoke_permit(root)
-    turns = turns_module()
     if state['stage'] != 'ending':
-        state.update(stage='ending', end={'reason': reason, 'at': now})
+        ledger = state.setdefault('tokens', {})
+        tokens = count_tokens(ledger, session_transcripts(state))
+        state.update(stage='ending', end={'reason': reason, 'at': now, 'tokens': tokens,
+                                          'calls': len(ledger.get('seen', {}))})
         turns.close_commit(root, True)
     deadline = time.monotonic() + (STOP_GRACE_SECONDS * 3 if wait else 0)
     while True:
@@ -726,29 +721,38 @@ def end_night(root, night, state, reason, now, wait=False):
         if not live or time.monotonic() >= deadline:
             break
         time.sleep(2)
-    hand_back_phone(root, night, state, turns)
+    hand_back_phone(root, night, state)
     if live:
         return f'ending ({reason}); still running: {", ".join(live)}'
-    state['pin_release'] = unpin(root, state, live)
-    state['stage'] = 'ended'
+    unpin(root, state, live)
+    state['stage'] = 'failed' if state.get('failed') else 'ended'
     turns.close_commit(root, False)
-    return f'ended ({reason}); account pin: {state["pin_release"] or "none"}'
+    return f'{state["stage"]} ({reason}); account pin: {pin_status(state)}'
 
 
-def hand_back_phone(root, night, state, turns):
+def pin_status(state):
+    if not state.get('pin'):
+        return 'none'
+    return state['pin'].get('released') or ('held' if pin_held(state) else 'released')
+
+
+def hand_back_phone(root, night, state):
     phone = turns.read(root, 'phone')
     holder = phone['holder']
-    names = {record['name'] for record in state['sessions'].values()}
-    if not holder or holder['name'] not in names or phone['recovery'] == 'restoring':
+    if not holder or holder['session'] not in our_session_ids(state) or phone['recovery'] == 'restoring':
         return
     if not holder.get('folder'):
         turns.mark(root, 'phone', 'needed')
         return
-    turns.mark(root, 'phone', 'restoring')
     start_restore(root, night, holder['folder'])
 
 
+def our_session_ids(state):
+    return {record.get('session') for record in state['sessions'].values()}
+
+
 def start_restore(root, night, folder):
+    turns.mark(root, 'phone', 'restoring')
     (root / night).mkdir(parents=True, exist_ok=True)
     with open(root / night / 'restore-phone.log', 'a') as log:
         subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--root', str(root),
@@ -758,22 +762,22 @@ def start_restore(root, night, folder):
 
 def wake(root, night, state, now):
     """허가 훅이나 한도 오류, 끊김으로 멈춘 이 장치의 세션을 같은 멈춤마다 한 번만 깨운다."""
-    if state['stage'] not in ('working', 'wrapping') or not permit_alive(root, now):
+    if state['stage'] not in ACTIVE or not permit_alive(root, now):
         return []
     refresh = switcher_module('refresh')
-    listing = {entry['id']: entry for entry in agents()}
+    listing = {entry['id']: entry for entry in agents() if 'id' in entry}
     last_gate = {fields[2]: fields[3] for fields in gate_lines(root) if len(fields) == 4}
     woken = []
     for short_id, record in state['sessions'].items():
         entry = listing.get(short_id)
         if record.get('failed') or not entry or not ours(state, entry):
             continue
-        transcript = transcript_files(entry['sessionId'], SPOBLOCK)[0]
+        transcript = transcript_files(record['session'])[0]
         if not transcript.exists() or state['woken'].get(short_id) == transcript.stat().st_size:
             continue
         idle = now - transcript.stat().st_mtime
         last = refresh.last_entry(transcript)
-        if last_gate.get(entry['sessionId']) == 'stop' and idle >= PERMIT_WAKE_IDLE:
+        if last_gate.get(record['session']) == 'stop' and idle >= PERMIT_WAKE_IDLE:
             why = 'permit'
         elif (refresh.is_limit_error(last) or refresh.is_interruption(last)) and idle >= LIMIT_WAKE_IDLE:
             why = 'limit or interruption'
@@ -781,33 +785,31 @@ def wake(root, night, state, now):
               and idle >= COORD_IDLE):
             state['coord_ends'] += 1
             if state['coord_ends'] > 1:
-                state['coord_failed'] = True
+                state['failed'] = 'the coordinator ended twice without done'
                 continue
             why = 'coordinator ended without done'
         else:
             continue
         state['woken'][short_id] = transcript.stat().st_size
-        woken.append(f'{record["name"]}: {why}' if resume(root, state, short_id, entry)
-                     else f'{record["name"]}: {why}, hooks did not run on the check prompt')
-    return woken
+        woken.append((short_id, entry, why))
+    return resume(root, state, woken)
 
 
-def resume(root, state, short_id, entry):
-    if entry.get('pid') and pid_alive(entry['pid']):
-        claude('stop', short_id)
+def resume(root, state, woken):
+    """멈춘 세션마다 확인 지시를 먼저 다 보내고, 훅 두 줄이 생긴 세션에만 이어하기 지시를 보낸다."""
     offset = gate_size(root)
-    claude('--bg', '--resume', short_id, CHECK_PROMPT, timeout=LAUNCH_TIMEOUT)
-    if not hooks_seen(root, short_id, offset):
-        claude('stop', short_id)
-        state['sessions'][short_id]['failed'] = 'permit hooks did not run when it was woken'
-        return False
-    send_after_turn(short_id, CONTINUE_PROMPT)
-    return True
+    for short_id, entry, _ in woken:
+        if entry.get('pid') and turns.pid_alive(entry['pid']):
+            claude('stop', short_id)
+        claude('--bg', '--resume', short_id, CHECK_PROMPT, timeout=LAUNCH_TIMEOUT)
+    return [f'{state["sessions"][short_id]["name"]}: {why}'
+            + ('' if check_then_send(root, state, short_id, offset, CONTINUE_PROMPT,
+                                     'permit hooks did not run when it was woken')
+               else ', hooks did not run on the check prompt') for short_id, entry, why in woken]
 
 
 def restore_phone(root, folder):
     """phone-test 2절의 멈춤 순서로 쓰는 앱을 되돌린다. 아무 사본도 지우지 않는다."""
-    turns = turns_module()
     deadline = time.monotonic() + RESTORE_SECONDS
     state_path = folder / 'phone.json'
     if not folder.name or not state_path.exists() or json.loads(state_path.read_text())['ended']:
@@ -856,6 +858,7 @@ def tick(root, now):
         state = load_state(root, night)
         control = load_control(root)
         context = {}
+        saved = json.dumps(state)
         for step in (observe, govern, release_orphan_pin, start, wake_step, report_step):
             try:
                 step(root, night, state, control, now, context)
@@ -864,7 +867,9 @@ def tick(root, now):
                 notify_once(state, f'error:{step.__name__}:{type(error).__name__}', '밤 작업 감시 오류',
                             f'{step.__name__}: {type(error).__name__}')
             finally:
-                save_state(root, night, state)
+                if json.dumps(state) != saved:
+                    save_state(root, night, state)
+                    saved = json.dumps(state)
 
 
 def log(root, night, text):
@@ -899,8 +904,13 @@ def observe(root, night, state, control, now, context):
 
 
 def prune_gate_log(root, now):
-    lines = gate_lines(root)
-    if lines and float(lines[0][0]) < now - GATE_KEEP_SECONDS:
+    path = root / 'gate.log'
+    if not path.exists():
+        return
+    with open(path, 'rb') as stream:
+        first = stream.readline().split()
+    if first and float(first[0]) < now - GATE_KEEP_SECONDS:
+        lines = gate_lines(root)
         kept = [' '.join(fields) for fields in lines if float(fields[0]) >= now - GATE_KEEP_SECONDS]
         (root / 'gate.log').write_text(''.join(line + '\n' for line in kept))
 
@@ -909,7 +919,7 @@ def govern(root, night, state, control, now, context):
     if state['stage'] == 'ending':
         end_night(root, night, state, state['end']['reason'], now)
         return
-    if state['stage'] not in ('working', 'wrapping'):
+    if state['stage'] not in ACTIVE:
         return
     runtime, personal, company = context['runtime'], context['accounts']['personal'], context['accounts']['company']
     tokens = count_tokens(state.setdefault('tokens', {}), session_transcripts(state))
@@ -922,26 +932,25 @@ def govern(root, night, state, control, now, context):
         state['last_P'] = personal['percent']
     limit = limit_line(week, spoken_for(control, night))
     percent = state.get('last_P', week['P0'])
-    usage = max(percent + 1, week['P0'] + 1 + (tokens - week['tokens_at_start']) / TOKENS_PER_PERCENT)
+    usage = estimate_usage(week, percent, tokens)
     week.update(limit=limit, max_P=max(week.get('max_P', 0), percent), max_U=max(week.get('max_U', 0), usage))
-    state.update(limit=limit, last_U=usage)
+    state['last_U'] = usage
     listing = agents()
-    reason = end_reason(root, night, state, control, now, company, listing, percent, usage, limit)
+    reason, alert = next(end_reasons(root, night, state, control, now, company, listing, percent, usage, limit),
+                         (None, False))
     if reason:
+        if alert:
+            notify_once(state, 'early-end', '밤 작업을 일찍 끝냄', reason)
         end_night(root, night, state, reason, now)
         return
     if state['stage'] == 'working' and (not control['enabled'] or local(now).time() >= WRAP_AT
                                         or wrapping_up(percent, usage, limit)):
         state['stage'] = 'wrapping'
-        turns_module().close_commit(root, True)
+        turns.close_commit(root, True)
     if not control['enabled']:
         state.setdefault('off_at', now)
         stop_sessions(state, listing, keep=commit_holders(root, state))
-    expiry = None
-    if personal and not personal['blocked'] and pin_held(state) and pin_confirmed(runtime, state):
-        expiry = permit_expiry(now, personal, usage, limit, at(night, END_AT))
-    if expiry:
-        write_permit(root, expiry)
+    if issue_permit(root, night, state, runtime, personal, usage, limit, now):
         state['paused_since'] = None
     elif not permit_alive(root, now) and not state.get('paused_since'):
         state['paused_since'] = now
@@ -953,31 +962,43 @@ def govern(root, night, state, control, now, context):
         notify_once(state, 'late-value', '밤 작업', '사용률 값이 로컬 토큰 셈보다 늦습니다')
 
 
-def end_reason(root, night, state, control, now, company, listing, percent, usage, limit):
-    reasons = [
-        (over_limit(percent, usage, limit), f'reached the limit line {limit:.1f}% (P {percent:.0f}, U {usage:.2f})'),
-        (now >= at(night, END_AT), 'the night ended at 08:45'),
-        (not control['enabled'] and (not commit_holders(root, state) or now - state.get('off_at', now) >= OFF_GRACE),
-         'turned off'),
-        (state.get('coord_done') and not any(record['role'] == 'worker' and not record.get('failed')
-                                             and working(short_id) for short_id, record in state['sessions'].items()),
-         'the coordinator finished'),
-        (not pin_held(state), 'the account pin was released'),
-        (company_rose(state, company), 'the company account usage rose during the night'),
-        (bool(foreign_sessions(state, listing)), 'a session this device did not start appeared under spoblock: '
-         + ', '.join(foreign_sessions(state, listing))),
-        (state.get('paused_since') and now - state['paused_since'] >= PAUSE_LIMIT, 'paused for 30 minutes'),
-        (state.get('coord_failed'), 'the coordinator ended twice without done'),
-    ]
-    found = next((text for hit, text in reasons if hit), None)
-    if found and 'limit line' not in found and 'ended at' not in found and 'finished' not in found:
-        notify_once(state, f'end:{found[:30]}', '밤 작업을 일찍 끝냄', found)
-    return found
+def end_reasons(root, night, state, control, now, company, listing, percent, usage, limit):
+    """밤을 끝낼 까닭과 알릴지를 순서대로 낸다. 앞 까닭이 맞으면 뒤는 계산하지 않는다."""
+    if over_limit(percent, usage, limit):
+        yield f'reached the limit line {limit:.1f}% (P {percent:.0f}, U {usage:.2f})', False
+    if now >= at(night, END_AT):
+        yield 'the night ended at 08:45', False
+    if not control['enabled'] and (not commit_holders(root, state) or now - state.get('off_at', now) >= OFF_GRACE):
+        yield 'turned off', False
+    if state.get('coord_done') and not running_workers(state):
+        yield 'the coordinator finished', False
+    if not pin_held(state):
+        yield 'the account pin was released', True
+    if company_rose(state, company):
+        yield 'the company account usage rose during the night', True
+    foreign = foreign_sessions(state, listing)
+    if foreign:
+        yield 'a session this device did not start appeared under spoblock: ' + ', '.join(foreign), True
+    if state.get('paused_since') and now - state['paused_since'] >= PAUSE_LIMIT:
+        yield 'paused for 30 minutes', True
+    if state.get('failed'):
+        yield state['failed'], True
+
+
+def issue_permit(root, night, state, runtime, personal, usage, limit, now):
+    """고정이 그대로이고 막히지 않은 값을 읽었을 때만 허가를 쓴다. 쓴 만료 시각이나 None."""
+    if not personal or personal['blocked'] or not pin_held(state) or not pin_confirmed(runtime, state):
+        return None
+    expiry = permit_expiry(now, personal, usage, limit, at(night, END_AT))
+    if expiry:
+        write_permit(root, expiry)
+    return expiry
 
 
 def commit_holders(root, state):
-    holder = turns_module().read(root, 'commit')['holder']
-    return [short_id for short_id, record in state['sessions'].items() if holder and holder['name'] == record['name']]
+    holder = turns.read(root, 'commit')['holder']
+    return [short_id for short_id, record in state['sessions'].items()
+            if holder and holder['session'] == record.get('session')]
 
 
 def company_rose(state, company):
@@ -992,7 +1013,7 @@ def company_rose(state, company):
 
 def session_transcripts(state):
     return [path for record in state['sessions'].values() if record.get('session')
-            for path in transcript_files(record['session'], SPOBLOCK)]
+            for path in transcript_files(record['session'])]
 
 
 def request_usage(state, now):
@@ -1007,16 +1028,15 @@ def release_orphan_pin(root, night, state, control, now, context):
         return
     owner_night = marker['night']
     owner = state if owner_night == night else load_state(root, owner_night)
-    finished = owner['stage'] in ('ended', 'skipped', 'failed') or (
-        now >= at(owner_night, END_AT) and owner['stage'] not in ('working', 'wrapping', 'ending'))
+    finished = owner['stage'] in FINISHED or (now >= at(owner_night, END_AT) and owner['stage'] not in (*ACTIVE, 'ending'))
     if finished:
-        owner['pin_release'] = unpin(root, owner, live_sessions(owner, agents()))
+        unpin(root, owner, live_sessions(owner, agents()))
         if owner is not state:
             save_state(root, owner_night, owner)
 
 
 def start(root, night, state, control, now, context):
-    if state['stage'] not in ('waiting', 'starting', 'pinning') or not control['enabled'] or now < at(night, START):
+    if state['stage'] not in STARTING or not control['enabled'] or now < at(night, START):
         return
     if now >= at(night, START_UNTIL):
         if state.get('pin'):
@@ -1031,12 +1051,11 @@ def start(root, night, state, control, now, context):
         state['waiting_for'] = start_blockers(root, now)
         if state['waiting_for']:
             return
-        phone = turns_module().read(root, 'phone')
+        phone = turns.read(root, 'phone')
         if phone['recovery'] == 'needed' and phone['holder'].get('folder'):
-            turns_module().mark(root, 'phone', 'restoring')
             start_restore(root, night, phone['holder']['folder'])
         request_usage(state, now)
-        state.update(stage='starting', requested_at=now)
+        state['stage'] = 'starting'
     elif state['stage'] == 'starting':
         begin_week(root, night, state, control, now, accounts)
     else:
@@ -1045,10 +1064,11 @@ def start(root, night, state, control, now, context):
 
 def begin_week(root, night, state, control, now, accounts):
     personal, company = accounts['personal'], accounts['company']
-    if not personal or personal['checked_at'] <= state['requested_at']:
+    requested_at = state['usage_requested_at']
+    if not personal or personal['checked_at'] <= requested_at:
         return
-    if not company or company['checked_at'] <= state['requested_at']:
-        if now - state['requested_at'] < COMPANY_WAIT_SECONDS:
+    if not company or company['checked_at'] <= requested_at:
+        if now - requested_at < COMPANY_WAIT_SECONDS:
             return
         company = None
         notify_once(state, 'no-company', '밤 작업', '회사 계정 값이 오지 않아 회사 몫을 0으로 계산했습니다')
@@ -1057,44 +1077,43 @@ def begin_week(root, night, state, control, now, accounts):
     room = limit_line(week, spoken_for(control, night)) - personal['percent']
     if room < REST_BELOW:
         state['rest_reason'] = f'tonight budget {room:.1f}%p is under {REST_BELOW}%p'
-        if now - state['requested_at'] >= REREAD_REST_SECONDS:
+        if now - requested_at >= REREAD_REST_SECONDS:
             request_usage(state, now)
-            state['requested_at'] = now
         return
-    state.update(weeks=[week], company0=company, users_at_start=user_sessions(agents()))
+    state.update(weeks=[week], company0=company, users_at_start=user_sessions(state, agents()))
     state.pop('rest_reason', None)
     pin(root, state, now)
-    state.update(stage='pinning', pinning_at=now)
+    state['stage'] = 'pinning'
 
 
 def launch_coordinator(root, night, state, control, now, context):
     if not pin_confirmed(context['runtime'], state):
-        if now - state['pinning_at'] >= PIN_CONFIRM_SECONDS:
-            unpin(root, state, [])
-            state.pop('pin')
-            state['stage'] = 'waiting'
+        if now - state['pin']['requested_at'] >= PIN_CONFIRM_SECONDS:
+            back_to_waiting(root, state)
             notify_once(state, 'pin-unconfirmed', '밤 작업', '계정 고정을 확인하지 못해 다시 시도합니다')
         return
     blockers = start_blockers(root, now)
     if blockers:
-        unpin(root, state, [])
-        state.pop('pin')
-        state.update(stage='waiting', waiting_for=blockers)
+        back_to_waiting(root, state, waiting_for=blockers)
         return
     personal = context['accounts']['personal']
     week = state['weeks'][-1]
-    limit = limit_line(week, spoken_for(control, night))
-    expiry = personal and permit_expiry(now, personal, max(personal['percent'] + 1, week['P0'] + 1), limit,
-                                        at(night, END_AT))
-    if not expiry:
+    week['limit'] = limit_line(week, spoken_for(control, night))
+    usage = personal and estimate_usage(week, personal['percent'], week['tokens_at_start'])
+    if not issue_permit(root, night, state, context['runtime'], personal, usage, week['limit'], now):
         return
-    write_permit(root, expiry)
-    state.update(stage='working', started_at=now, limit=limit)
+    state.update(stage='working', started_at=now)
     folder = root / night
     if not launch(root, night, state, f'night-{night}-coord', 'coord', None, COORD_PROMPT.format(folder=folder), now):
         state['failed'] = 'the permit hooks did not run on the coordinator check prompt'
         notify_once(state, 'coord-hooks', '밤 작업 실패', state['failed'])
         end_night(root, night, state, state['failed'], now)
+
+
+def back_to_waiting(root, state, **changes):
+    unpin(root, state, [])
+    state.pop('pin')
+    state.update(stage='waiting', **changes)
 
 
 def start_blockers(root, now):
@@ -1106,12 +1125,11 @@ def start_blockers(root, now):
     for entry in listing:
         if entry.get('kind') != 'interactive':
             continue
-        name = entry.get('name') or entry['id']
+        name = entry.get('name') or entry['sessionId']
         if entry.get('status') == 'busy' and Path(entry.get('cwd', '/')).resolve().is_relative_to(HOME / 'git'):
             blockers.append(f'busy session {name}')
-        elif refresh.ended_with_limit_error(PROJECTS, entry['sessionId']):
+        elif refresh.ended_with_limit_error(PROJECTS, entry['sessionId'], user_transcript(refresh, entry)):
             blockers.append(f'session {name} stopped on a usage limit')
-    turns = turns_module()
     for kind in turns.KINDS:
         data = turns.read(root, kind)
         if data['holder'] and not data['recovery']:
@@ -1119,6 +1137,11 @@ def start_blockers(root, now):
     if daemon_running():
         blockers.append('a claude daemon is running')
     return blockers
+
+
+def user_transcript(refresh, entry):
+    transcript = refresh.project_folder(PROJECTS, entry.get('cwd', '')) / f"{entry['sessionId']}.jsonl"
+    return transcript if transcript.exists() else None
 
 
 def idle_seconds():
@@ -1132,9 +1155,9 @@ def daemon_running():
                           timeout=COMMAND_TIMEOUT).returncode == 0
 
 
-def user_sessions(listing):
+def user_sessions(state, listing):
     return [{'session': entry.get('sessionId'), 'pid': entry.get('pid'), 'name': entry.get('name')}
-            for entry in listing if not str(entry.get('name', '')).startswith('night-')]
+            for entry in listing if entry.get('sessionId') not in our_session_ids(state)]
 
 
 def wake_step(root, night, state, control, now, context):
@@ -1143,10 +1166,13 @@ def wake_step(root, night, state, control, now, context):
 
 
 def report_step(root, night, state, control, now, context):
-    if state['stage'] in ('ended', 'skipped', 'failed') and 'users_at_end' not in state and 'users_at_start' in state:
-        state['users_at_end'] = user_sessions(agents())
-    if state['stage'] != 'waiting':
-        write_text(root / night / 'morning.md', morning_report(root, night, state, now))
+    if state['stage'] in FINISHED and 'users_at_end' not in state and 'users_at_start' in state:
+        state['users_at_end'] = user_sessions(state, agents())
+    if state['stage'] == 'waiting' or state.get('report_final'):
+        return
+    write_text(root / night / 'morning.md', morning_report(root, night, state, now))
+    if state['stage'] in FINISHED and (state.get('after_end') or not state.get('end')):
+        state['report_final'] = True
 
 
 def write_text(path, text):
@@ -1156,11 +1182,10 @@ def write_text(path, text):
 
 def morning_report(root, night, state, now):
     folder = root / night
-    turns = turns_module()
 
     def read(name):
         path = folder / name
-        return path.read_text().strip() if path.exists() and path.read_text().strip() else '없음'
+        return (path.read_text().strip() if path.exists() else '') or '없음'
     first = [f'- 실패: {state["failed"]}'] if state.get('failed') else []
     if state['stage'] == 'skipped':
         first.append(f'- 건너뜀: {state.get("skip_reason")}')
@@ -1170,7 +1195,7 @@ def morning_report(root, night, state, now):
             first.append(f'- {label} 차례 {"복구 필요" if data["recovery"] == "needed" else "복구 중"}: '
                          f'{data["holder"]["name"]} {recovery_detail(kind, data, state, folder)}')
     if state.get('pin'):
-        first.append(f'- 계정 고정: {state.get("pin_release") or ("고정 중" if pin_held(state) else "풀림")}')
+        first.append(f'- 계정 고정: {pin_status(state)}')
     if state.get('end'):
         first.append(f'- 밤을 끝낸 까닭: {state["end"]["reason"]} ({local(state["end"]["at"]):%H:%M})')
     return '\n'.join([f'# {night} 밤 작업 아침 보고', '', '## 1. 먼저 알릴 것', *(first or ['- 없음']), '',
@@ -1185,7 +1210,7 @@ def recovery_detail(kind, data, state, folder):
         last = log_path.read_text().strip().splitlines()[-1:] if log_path.exists() else []
         return f'폴더 {data["holder"].get("folder")}, 되돌리기 끝 줄: {last[0] if last else "없음"}'
     card = next((record.get('card') for record in state['sessions'].values()
-                 if record['name'] == data['holder']['name']), None)
+                 if record.get('session') == data['holder']['session']), None)
     changed = subprocess.run(['git', '-C', str(SPOBLOCK), 'status', '--porcelain'], capture_output=True, text=True,
                              timeout=COMMAND_TIMEOUT).stdout.splitlines()
     unpushed = subprocess.run(['git', '-C', str(SPOBLOCK), 'rev-list', '--count', '@{upstream}..HEAD'],
@@ -1211,7 +1236,9 @@ def usage_section(state):
         lines.append(f'- 회사 계정 밤 전 {state["company0"]["percent"]:.0f}%')
     lines.append(f'- 잠시 멈춤 {state.get("pauses", 0)}번')
     if state.get('end'):
-        calls, tokens = usage_after(session_transcripts(state), state['end']['at'])
+        ledger = state.setdefault('tokens', {})
+        tokens = count_tokens(ledger, session_transcripts(state)) - state['end']['tokens']
+        calls = len(ledger.get('seen', {})) - state['end']['calls']
         lines.append(f'- 끝낸 뒤 이 장치 세션의 모델 호출 {calls}번, 가중 토큰 {tokens:,.0f}')
         lines.append(f'- 끝낸 뒤 고쳐진 다른 대화 기록 {others_after(state)}개')
     return lines
@@ -1221,23 +1248,6 @@ def verdict(percent, limit):
     if percent + 1 <= limit:
         return '통과'
     return '넘침' if percent > limit else '미확인'
-
-
-def usage_after(paths, since):
-    seen = {}
-    for path in paths:
-        if not path.exists():
-            continue
-        for line in path.read_text().splitlines():
-            entry = json.loads(line)
-            message = entry.get('message') or {}
-            stamp = entry.get('timestamp')
-            if entry.get('type') != 'assistant' or not message.get('usage') or not stamp:
-                continue
-            if datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() > since:
-                weighted = sum((message['usage'].get(name) or 0) * w for name, w in TOKEN_WEIGHTS.items())
-                seen[message.get('id')] = max(seen.get(message.get('id'), 0), weighted)
-    return len(seen), sum(seen.values())
 
 
 def others_after(state):
@@ -1280,7 +1290,7 @@ def uninstall(root, now):
     marker = read_json(root / 'pin.json')
     if marker:
         owner = load_state(root, marker['night'])
-        owner['pin_release'] = unpin(root, owner, [])
+        unpin(root, owner, [])
         save_state(root, marker['night'], owner)
     subprocess.run(['/bin/launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], capture_output=True,
                    timeout=COMMAND_TIMEOUT)
