@@ -194,6 +194,16 @@
             "statusMessage": "답이 한국어인지 점검"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/long_background.py\"",
+            "timeout": 5,
+            "statusMessage": "한 시간 넘게 도는 백그라운드 명령 점검"
+          }
+        ]
       }
     ],
     "PostToolUse": [

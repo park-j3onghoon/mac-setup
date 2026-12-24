@@ -1,0 +1,76 @@
+"""이 세션이 띄운 명령이 한 시간 넘게 돌고 있으면 턴을 마칠 때 한 번 알려, 끄거나 기다리는 까닭을 밝히게 한다."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+LIMIT_SECONDS = 3600
+SAME_START_SECONDS = 60
+COMMAND = re.compile(r" eval '?(.+?)'?(?: < /dev/null)? && pwd -P")
+REASON = (
+    "한 시간 넘게 도는 백그라운드 명령이 있습니다. 결과가 이미 나왔거나 더 기다릴 것이 없으면 TaskStop으로 끄세요"
+    "(docker run이면 docker stop까지). 아직 필요하면 무엇을 언제까지 기다리는지 한 줄로 알리고 마치세요. "
+    "같은 명령은 다시 알리지 않습니다.\n"
+)
+
+
+def seconds(clock):
+    """ps의 [[일-]시:]분:초를 초로 바꾼다."""
+    days, _, rest = clock.rpartition("-")
+    total = 0.0
+    for part in rest.split(":"):
+        total = total * 60 + float(part)
+    return total + int(days or 0) * 86400
+
+
+def hours_and_minutes(duration):
+    hours, minutes = divmod(int(duration) // 60, 60)
+    return f"{hours}시간 {minutes}분"
+
+
+def handle(payload, processes, hook, folder, now):
+    if payload.get("stop_hook_active"):
+        return None
+    rows = [line.split(None, 4) for line in processes.splitlines()]
+    rows = {int(row[0]): (int(row[1]), seconds(row[2]), seconds(row[3]), row[4]) for row in rows if len(row) == 5}
+    session = hook
+    while session in rows and Path(rows[session][3].split()[0]).name != "claude":
+        session = rows[session][0]
+    long = {pid: row for pid, row in rows.items() if row[0] == session and session in rows
+            and ".claude/shell-snapshots/" in row[3] and row[1] >= LIMIT_SECONDS}
+    if not long:
+        return None
+    told_path = Path(folder, re.sub(r"\W", "_", payload["session_id"]) + ".json")
+    told = json.loads(told_path.read_text()) if told_path.is_file() else {}
+    new = {pid: row for pid, row in long.items()
+           if abs(told.get(str(pid), 0) - (now - row[1])) > SAME_START_SECONDS}
+    if not new:
+        return None
+    told_path.parent.mkdir(parents=True, exist_ok=True)
+    told_path.write_text(json.dumps({pid: now - row[1] for pid, row in long.items()}))
+    return {"decision": "block", "reason": REASON + "\n".join(describe(pid, rows) for pid in sorted(new))}
+
+
+def describe(pid, rows):
+    family, found = {pid}, {pid}
+    while found:
+        found = {child for child, row in rows.items() if row[0] in found} - family
+        family |= found
+    _, elapsed, _, command = rows[pid]
+    shown = COMMAND.search(command)
+    text = " ".join((shown[1] if shown else command).replace("\\012", " ").split())
+    return f"- pid {pid}, {hours_and_minutes(elapsed)}째, CPU {int(sum(rows[one][2] for one in family)) // 60}분: {text[:160]}"
+
+
+if __name__ == "__main__":
+    listing = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,etime=,time=,command="],
+                             capture_output=True, text=True, errors="replace")
+    result = handle(json.load(sys.stdin), listing.stdout, os.getpid(),
+                    Path(tempfile.gettempdir(), "claude-long-background"), time.time())
+    if result:
+        print(json.dumps(result, ensure_ascii=False))
