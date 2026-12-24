@@ -975,6 +975,15 @@ class RestorePhoneTest(Folder):
 
             self.assertEqual(self.turns.read(self.root, 'phone')['recovery'], 'needed', broken)
 
+    def test_a_failed_restore_is_announced(self):
+        self.script(self.tools / 'copies.py', 'print("ok")')
+
+        with mock.patch.object(night, 'notify') as notify:
+            self.restore()
+
+        notify.assert_called_once()
+        self.assertIn('폰', notify.call_args[0][0] + notify.call_args[0][1])
+
     def test_the_restore_gives_up_after_its_time_limit(self):
         self.script(self.tools / 'adb_wait.py', 'import time; time.sleep(5)')
 
@@ -1440,6 +1449,21 @@ class TickTest(Folder):
         self.assertIn('판정 값 30%(실제 30~31%) 미확인', text)
         self.assertEqual((self.root / self.night / 'morning.md').read_text().splitlines()[0],
                          f'# {self.night} 밤 작업 아침 보고')
+
+    def test_the_morning_report_stays_open_while_the_phone_is_being_restored(self):
+        self.setUpControl()
+        now = self.start_night()
+        state = night.load_state(self.root, self.night)
+        state.update(stage='ended', end={'reason': 'x', 'at': now, 'spent': 0, 'calls': 0},
+                     after_end={'percent': 30.0, 'resets_at': self.resets, 'checked_at': now + 60})
+        night.save_state(self.root, self.night, state)
+        night.turns.change(self.root, 'phone', lambda data: data.update(
+            holder={'name': 'night-w1', 'session': 's', 'pid': 1, 'started': '', 'what': '', 'folder': '/x'},
+            recovery='restoring'))
+
+        self.assertNotIn('report_final', self.tick(now + 120))
+        night.turns.release(self.root, 'phone')
+        self.assertTrue(self.tick(now + 180)['report_final'])
 
     def test_a_night_without_a_tick_in_the_start_window_is_skipped_and_announced_once(self):
         self.setUpControl()

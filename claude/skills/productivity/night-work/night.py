@@ -875,6 +875,7 @@ def restore_phone(root, folder):
     except Exception as error:
         turns.mark(root, 'phone', 'needed')
         print(f'phone restore failed: {type(error).__name__}: {error}', flush=True)
+        notify('밤 작업 폰 되돌리기 실패', f'{folder.name}: {type(error).__name__}')
         return 1
     turns.release(root, 'phone')
     return 0
@@ -1252,7 +1253,8 @@ def report_step(root, night, state, control, now, context):
     if state['stage'] == 'waiting' or state.get('report_final'):
         return
     write_text(root / night / 'morning.md', morning_report(root, night, state, now))
-    if state['stage'] in FINISHED and (state.get('after_end') or not state.get('end')):
+    if (state['stage'] in FINISHED and (state.get('after_end') or not state.get('end'))
+            and turns.read(root, 'phone')['recovery'] != 'restoring'):
         state['report_final'] = True
 
 
