@@ -40,7 +40,7 @@ python3 -I -B "$GATE" commit "$PLAN"
 - 커밋 제목과 PR 제목·본문은 한글로 쓴다.
 - 커밋 전 검증: 코드 변경은 `~/.claude/lib/coding/tests.md`를 Read하고 Before commit의 검증을 통과시킨다. 커밋 해시와 메시지를 결과에 적는다.
 - 여러 세션이 함께 쓰는 작업 트리에서는 `git add`를 경로를 지정해 커밋 바로 앞에 하고 곧바로 커밋한다. 한 파일에 다른 세션의 줄이 섞였으면 그 줄을 뺀 내용으로 blob을 만들어 `git update-index --cacheinfo`로 내 변경만 스테이징한다.
-- push 직전에 `git ls-remote origin refs/heads/{브랜치}`로 원격 해시를 읽고(원격에 브랜치가 없으면 같은 방법으로 읽은 기본 브랜치 해시를 쓴다) `git log --oneline {원격 해시}..HEAD`가 이번 작업의 커밋뿐인지 본다. 원격 해시가 로컬에 없으면 멈추고 알린다. 다른 커밋이 섞였으면 개인 저장소는 `~/.claude/lib/side-project.md` 커밋 절대로 함께 push하고, 그 밖의 저장소는 멈추고 알린다.
+- push 직전에 `git ls-remote origin refs/heads/{브랜치}`로 원격 해시를 읽고(원격에 브랜치가 없으면 같은 방법으로 읽은 기본 브랜치 해시를 쓴다) `git log --oneline {원격 해시}..HEAD`가 이번 작업의 커밋뿐인지 본다. 원격 해시가 로컬에 없으면 멈추고 알린다. 다른 커밋이 섞였으면 `~/.claude/lib/side-project.md` 커밋 절이 묻지 않고 push하게 한 저장소는 그 절대로 함께 push하고, 그 밖의 저장소는 멈추고 알린다.
 - push 전에는 최종 커밋의 검증 결과를 확인하고, 검증 뒤 코드가 바뀌었으면 해당 검증을 다시 돌린다.
 
 ## PR 본문
@@ -82,4 +82,5 @@ python3 -I -B "$GATE" commit "$PLAN"
 - 위 PR이 아래 PR이 만든 코드를 고치거나 쓸 때만 스택으로 쌓는다. 서로의 코드를 쓰지 않는 기능 PR은 기본 브랜치에서 따로 만든다.
 - base 브랜치에 push한 뒤 의존 브랜치에 merge로 전파한다. conflict는 즉시, 어느 쪽이 최신인지 판단해 해결한다: base(master)에 이미 머지·검증된 코드가 최신이면 base 기준으로 해결한다.
 - 각 PR 브랜치는 자기 base 대비 변경만 담는다. 다른 PR 브랜치의 변경을 가져와야 하면 사용자 확인 후에 merge한다.
+- stack 구성을 바꿀 때는 바꿀 구성과 그에 필요한 브랜치 사이 merge, PR base 변경, 흡수된 PR close, push를 목록으로 함께 보여 주고 한 번에 승인받는다. 승인받은 목록의 단계는 다시 묻지 않고 하고, 목록에 없는 단계가 생기면 그 단계를 승인받는다. 사람 리뷰를 받은 PR 브랜치의 push는 `~/.claude/lib/push.md` push 절대로 사용자가 `!`로 실행한다. push 전 검사가 실패하거나 브랜치·커밋 절의 멈춤 조건에 걸리면 멈추고 알린다.
 - 압축이 필요하면 force push 없이 끝단 PR의 base를 재지정하고(`gh pr edit --base`) 흡수된 PR을 close한다.

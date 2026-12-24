@@ -1,1 +1,2 @@
 claude/lib/side-project.md ~/.claude/skills/card-priority/SKILL.md
+claude/lib/gates.md ~/.claude/skills/app-develop/SKILL.md
