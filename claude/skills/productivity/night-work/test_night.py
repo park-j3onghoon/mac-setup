@@ -818,6 +818,47 @@ class WakeTest(SessionsTest):
         self.assertEqual(night.wake(self.root, self.night, self.state, self.now), [])
         self.assertEqual(self.calls(), [])
 
+    def resume_times_out(self):
+        real = night.claude
+
+        def claude(*args, **options):
+            if '--resume' in args:
+                raise subprocess.TimeoutExpired('claude', 60)
+            return real(*args, **options)
+        return mock.patch.object(night, 'claude', side_effect=claude)
+
+    def test_a_wake_whose_resume_timed_out_is_tried_again_on_the_next_tick(self):
+        with self.resume_times_out(), self.assertRaises(subprocess.TimeoutExpired):
+            night.wake(self.root, self.night, self.state, self.now)
+
+        self.assertEqual(night.wake(self.root, self.night, self.state, self.now + 60),
+                         [f'night-{self.night}-w1: permit'])
+
+    def test_a_coordinator_end_counts_only_once_its_resume_went_out(self):
+        self.state['sessions']['w1']['role'] = 'coord'
+        done = {'type': 'assistant', 'message': {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'x'}]}}
+        self.transcript('w1-full', [done], age=130)
+        (self.root / 'gate.log').write_text(f'{int(self.now) - 130} Stop w1-full ok\n')
+
+        with self.resume_times_out(), self.assertRaises(subprocess.TimeoutExpired):
+            night.wake(self.root, self.night, self.state, self.now)
+        self.assertEqual(self.state['coord_ends'], 0)
+        night.wake(self.root, self.night, self.state, self.now + 60)
+
+        self.assertEqual(self.state['coord_ends'], 1)
+        self.assertNotIn('failed', self.state)
+
+    def test_after_turning_off_only_a_session_holding_the_commit_turn_is_woken(self):
+        off = {'enabled': False}
+        night.wake_step(self.root, self.night, self.state, off, self.now, {})
+        self.assertEqual(self.calls(), [])
+
+        night.turns.take(self.root, 'commit', {'session': 'w1-full', 'name': f'night-{self.night}-w1',
+                                               'pid': self.session.pid, 'what': 'commit', 'folder': None,
+                                               'started': night.turns.process_start(self.session.pid)})
+        night.wake_step(self.root, self.night, self.state, off, self.now, {})
+        self.assertIn(['--bg', '--resume', 'w1', night.CONTINUE_PROMPT], self.calls())
+
     def test_the_continue_prompt_waits_for_the_check_hooks(self):
         (self.fake / 'hooks').write_text('UserPromptSubmit')
 

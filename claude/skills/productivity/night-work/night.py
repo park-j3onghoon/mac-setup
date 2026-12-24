@@ -47,6 +47,7 @@ COORD_PROMPT = '스킬 night-work의 조율 절을 따라 오늘 밤 spoblock �
 WORKER_PROMPT = '스킬 night-work의 일할 세션 절을 따른다. 카드: {card}. 밤 폴더: {folder}\n\n{text}'
 CONTINUE_PROMPT = '밤 작업 허가나 사용 한도가 끊겨 멈췄다가 이어 받았다. 앞에서 하던 일을 확인하고 이어 가라.'
 REFUSED_SKILLS = ('schedule', 'refresh-session')
+COORD_ENDED = 'coordinator ended without done'
 # 한도를 올리거나 끈 밤을 되살리거나 다른 폴더의 허가로 세션을 띄우는 명령. 사용자만 부르고 밤 세션에는 막는다.
 USER_COMMANDS = ('on', 'budget', 'rehearse-permit', '--root')
 
@@ -771,8 +772,8 @@ def start_restore(root, night, folder):
                          start_new_session=True)
 
 
-def wake(root, night, state, now):
-    """허가 훅이나 한도 오류, 끊김으로 멈춘 이 장치의 세션을 같은 멈춤마다 한 번만 깨운다."""
+def wake(root, night, state, now, only=None):
+    """허가 훅이나 한도 오류, 끊김으로 멈춘 이 장치의 세션을 같은 멈춤마다 한 번만 깨운다. only가 있으면 그 세션만."""
     if state['stage'] not in ACTIVE or not permit_alive(root, now):
         return []
     refresh = switcher_module('refresh')
@@ -781,7 +782,7 @@ def wake(root, night, state, now):
     woken = []
     for short_id, record in state['sessions'].items():
         entry = listing.get(short_id)
-        if record.get('failed') or not entry or not ours(state, entry):
+        if record.get('failed') or not entry or not ours(state, entry) or only is not None and short_id not in only:
             continue
         transcript = transcript_files(record['session'])[0]
         if not transcript.exists() or state['woken'].get(short_id) == transcript.stat().st_size:
@@ -794,29 +795,31 @@ def wake(root, night, state, now):
             why = 'limit or interruption'
         elif (record['role'] == 'coord' and refresh.completed(last) and not state.get('coord_done')
               and idle >= COORD_IDLE):
-            state['coord_ends'] += 1
-            if state['coord_ends'] > 1:
+            if state['coord_ends']:
                 state['failed'] = 'the coordinator ended twice without done'
                 continue
-            why = 'coordinator ended without done'
+            why = COORD_ENDED
         else:
             continue
-        state['woken'][short_id] = transcript.stat().st_size
-        woken.append((short_id, entry, why))
+        woken.append((short_id, entry, why, transcript.stat().st_size))
     return resume(root, state, woken)
 
 
 def resume(root, state, woken):
-    """멈춘 세션마다 확인 지시를 먼저 다 보내고, 훅 두 줄이 생긴 세션에만 이어하기 지시를 보낸다."""
+    """멈춘 세션마다 확인 지시를 먼저 다 보내고, 훅 두 줄이 생긴 세션에만 이어하기 지시를 보낸다. 확인 지시가 나간
+    멈춤만 깨운 것으로 적으므로, 그 전에 실패하면 다음 tick이 다시 깨운다."""
     offset = gate_size(root)
-    for short_id, entry, _ in woken:
+    for short_id, entry, why, size in woken:
         if entry.get('pid') and turns.pid_alive(entry['pid']):
             claude('stop', short_id)
         claude('--bg', '--resume', short_id, CHECK_PROMPT, timeout=LAUNCH_TIMEOUT)
+        state['woken'][short_id] = size
+        if why == COORD_ENDED:
+            state['coord_ends'] += 1
     return [f'{state["sessions"][short_id]["name"]}: {why}'
             + ('' if check_then_send(root, state, short_id, offset, CONTINUE_PROMPT,
                                      'permit hooks did not run when it was woken')
-               else ', hooks did not run on the check prompt') for short_id, entry, why in woken]
+               else ', hooks did not run on the check prompt') for short_id, entry, why, _ in woken]
 
 
 def restore_phone(root, folder):
@@ -1208,7 +1211,8 @@ def user_sessions(state, listing):
 
 
 def wake_step(root, night, state, control, now, context):
-    for line in wake(root, night, state, now):
+    """끈 뒤에는 방금 멈춘 세션을 되살리지 않고, 놓을 때까지 기다리는 커밋 차례를 쥔 세션만 깨운다."""
+    for line in wake(root, night, state, now, None if control['enabled'] else commit_holders(root, state)):
         log(root, night, f'woke {line}')
 
 
