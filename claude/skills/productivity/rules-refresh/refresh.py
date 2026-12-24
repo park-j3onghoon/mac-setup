@@ -771,10 +771,11 @@ def pr_streaks(folder):
 
 
 def tally_judged(judged):
-    lines = [f'PR {len(judged)}개', '| 묶음 | 리뷰한 PR | 잡은 것 | 놓친 것 | 헛짚은 것 |', '|---|---|---|---|---|']
+    lines = [f'PR {len(judged)}개', '| 묶음 | 리뷰한 PR | 잡은 것 | 놓친 것 | 헛짚은 것 | 커밋 밖에서 해결 |',
+             '|---|---|---|---|---|---|']
     for group, label in (('mine', '내 리뷰'), ('bot', '리뷰봇'), ('human', '사람 리뷰')):
         rows = [j['groups'][group] for j in judged if j['groups'].get(group)]
-        sums = (sum(row.get(key, 0) for row in rows) for key in ('caught', 'missed', 'false_positive'))
+        sums = (sum(row.get(key, 0) for row in rows) for key in ('caught', 'missed', 'false_positive', 'resolved_elsewhere'))
         lines.append(f'| {label} | {len(rows)} | ' + ' | '.join(map(str, sums)) + ' |')
     classes = Counter(miss['class'] for j in judged for miss in j.get('my_misses', []))
     lines.append('내가 놓친 것: ' + ' · '.join(f'{name} {classes[name]}' for name in ('맥락 밖', '찾고 버림', '지식 공백', '탐지 공백')))

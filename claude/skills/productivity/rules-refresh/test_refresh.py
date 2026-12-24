@@ -426,13 +426,13 @@ esac
 
     def test_tally_sums_groups_only_where_they_reviewed(self):
         judged = [
-            {'groups': {'mine': {'caught': 2, 'missed': 1, 'false_positive': 0}, 'bot': {'caught': 0, 'missed': 3, 'false_positive': 2}},
+            {'groups': {'mine': {'caught': 2, 'missed': 1, 'false_positive': 0}, 'bot': {'caught': 0, 'missed': 3, 'false_positive': 2, 'resolved_elsewhere': 4}},
              'my_misses': [{'class': '탐지 공백'}], 'my_caught': [{'criterion': 'code.md:2. 정확성'}, {'criterion': 'code.md:2. 정확성'}]},
             {'groups': {'bot': {'caught': 1, 'missed': 0, 'false_positive': 1}, 'human': {}}, 'my_misses': [], 'my_caught': []},
         ]
         self.assertEqual(refresh.tally_judged(judged).split('\n'), [
-            'PR 2개', '| 묶음 | 리뷰한 PR | 잡은 것 | 놓친 것 | 헛짚은 것 |', '|---|---|---|---|---|',
-            '| 내 리뷰 | 1 | 2 | 1 | 0 |', '| 리뷰봇 | 2 | 1 | 3 | 3 |', '| 사람 리뷰 | 0 | 0 | 0 | 0 |',
+            'PR 2개', '| 묶음 | 리뷰한 PR | 잡은 것 | 놓친 것 | 헛짚은 것 | 커밋 밖에서 해결 |', '|---|---|---|---|---|---|',
+            '| 내 리뷰 | 1 | 2 | 1 | 0 | 0 |', '| 리뷰봇 | 2 | 1 | 3 | 3 | 4 |', '| 사람 리뷰 | 0 | 0 | 0 | 0 | 0 |',
             '내가 놓친 것: 맥락 밖 0 · 찾고 버림 0 · 지식 공백 0 · 탐지 공백 1', '잡은 리뷰 기준: code.md:2. 정확성 2'])
 
     def test_reviews_split_into_mine_bot_and_human(self):
