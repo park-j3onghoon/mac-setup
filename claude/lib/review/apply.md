@@ -3,7 +3,7 @@
 `~/.claude/lib/pr-rules.md`의 작업 분리 절로 나눈 수정 묶음마다 그 문서의 커밋 전 검증을 통과시킨 뒤 새 커밋으로 남기고 호출자에게 검증 결과와 커밋 해시를 넘긴다. 사용자가 커밋을 미뤘거나 검증이 끝나지 않았으면 작업 트리에 수정분을 두고 그 상태를 넘긴다.
 
 1. 기존 패턴 확인: `~/.claude/lib/coding/process.md`를 Read하고 Existing patterns first를 발견에 적용한다.
-2. 분류: AUTO-FIX = 작업 레포의 관례나 `~/.claude/lib/coding/index.md` 규칙으로 답이 정해지는 코드 레벨 수정(import 정리, 오타, 누락 필드, 모듈 안 구조·이름·오류 처리). ASK = 시스템·데이터 레벨 결정이 필요한 것(`~/.claude/lib/work-style.md`의 묻는 것과 정하는 것 절). 새로 넣자는 방어 코드(assert, 중복 `updated_count` 검사, 손으로 넣는 `updated_at`)는 그 경우가 실제로 생기는 근거(계약·코드 경로·데이터)가 있으면 원인을 고치는 수정으로, 없으면 남김으로 분류하고, 어느 쪽이든 DB 스키마(`ON UPDATE CURRENT_TIMESTAMP`)나 프레임워크(Django `auto_now`)가 이미 처리하는지 확인한 결과를 적는다. 남김 = 고치지 않을 INFO 또는 적용 규칙·승인된 판단과 대조해 위반이 아닌 것으로 확인한 발견. 남김은 적용 규칙이나 승인 출처 등 이유를 한 줄로 적는다. 이 대조는 발견의 출처나 출처 수와 관계없이 모두 적용한다.
+2. 분류: AUTO-FIX = 작업 레포의 관례나 `~/.claude/lib/coding/index.md` 규칙으로 답이 정해지는 코드 레벨 수정(import 정리, 오타, 누락 필드, 모듈 안 구조·이름·오류 처리). ASK = 시스템·데이터 레벨 결정이 필요한 것(`~/.claude/lib/work-style.md`의 묻는 것과 정하는 것 절). 변경 전과 동작이 달라진 곳을 짚은 발견은 `~/.claude/lib/review/find-issues.md` 결과 통합 절의 조건에 맞을 때만 남김으로 분류한다. 새로 넣자는 방어 코드(assert, 중복 `updated_count` 검사, 손으로 넣는 `updated_at`)는 그 경우가 실제로 생기는 근거(계약·코드 경로·데이터)가 있으면 원인을 고치는 수정으로, 없으면 남김으로 분류하고, 어느 쪽이든 DB 스키마(`ON UPDATE CURRENT_TIMESTAMP`)나 프레임워크(Django `auto_now`)가 이미 처리하는지 확인한 결과를 적는다. 남김 = 고치지 않을 INFO 또는 적용 규칙·승인된 판단과 대조해 위반이 아닌 것으로 확인한 발견. 남김은 적용 규칙이나 승인 출처 등 이유를 한 줄로 적는다. 이 대조는 발견의 출처나 출처 수와 관계없이 모두 적용한다.
 3. AUTO-FIX 적용: 주석을 고칠 때는 `~/.claude/lib/coding/comments.md`를 Read하고 남길 이유를 판정한다. 수정마다 한 줄: `[AUTO-FIXED] [file:line] 문제 → 조치 (근거: 따른 관례·규칙)`.
 4. ASK는 사용자가 발견 원문을 보지 못했다고 가정하고 설명한다.
    1. 목록: 묻기 전에 ASK 전체를 번호 목록으로 한 번 보여 준다.
