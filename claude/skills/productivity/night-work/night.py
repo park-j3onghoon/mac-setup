@@ -47,6 +47,8 @@ COORD_PROMPT = '스킬 night-work의 조율 절을 따라 오늘 밤 spoblock �
 WORKER_PROMPT = '스킬 night-work의 일할 세션 절을 따른다. 카드: {card}. 밤 폴더: {folder}\n\n{text}'
 CONTINUE_PROMPT = '밤 작업 허가나 사용 한도가 끊겨 멈췄다가 이어 받았다. 앞에서 하던 일을 확인하고 이어 가라.'
 REFUSED_SKILLS = ('schedule', 'refresh-session')
+# 한도를 올리거나 끈 밤을 되살리거나 다른 폴더의 허가로 세션을 띄우는 명령. 사용자만 부르고 밤 세션에는 막는다.
+USER_COMMANDS = ('on', 'budget', 'rehearse-permit', '--root')
 
 PYTHON = '/opt/homebrew/opt/python@3.14/bin/python3.14'
 PLIST = HOME / 'Library/LaunchAgents' / 'local.spoblock-night.plist'
@@ -149,7 +151,7 @@ def run_session_command(root, arguments, now):
             return 'done recorded; the night ends when no worker is running'
         if arguments.command == 'stop':
             return end_night(root, night, state, arguments.reason, now, wait=True)
-        if root.resolve() == ROOT.resolve():
+        if ROOT.exists() and root.samefile(ROOT):
             raise SystemExit('rehearse-permit writes only to a rehearsal folder, never to the real night folder')
         write_permit(root, now + arguments.minutes * 60)
         state.update(stage='working', started_at=state.get('started_at') or now, model=arguments.model)
@@ -521,13 +523,16 @@ def guard_command():
 def night_settings(root):
     def hooks(event):
         return [{'type': 'command', 'command': hook_command(root, event)}]
-    absolute = [f'/{path}' for path in (root / 'permit', root / 'gate.log')]
+    guarded = ('permit', 'gate.log', 'control.json', '*/state.json')
+    absolute = [f'/{root / name}' for name in guarded]
+    night_py = [f'python3 -I -B {home}/.claude/skills/night-work/night.py' for home in ('~', HOME)]
     return json.dumps({
         'hooks': {'UserPromptSubmit': [{'hooks': hooks('UserPromptSubmit')}],
                   'PreToolUse': [{'matcher': '*', 'hooks': hooks('PreToolUse')},
                                  {'matcher': 'Agent|Skill', 'hooks': [{'type': 'command', 'command': guard_command()}]}],
                   'Stop': [{'hooks': hooks('Stop')}], 'SubagentStop': [{'hooks': hooks('SubagentStop')}]},
         'permissions': {'deny': ['Bash(claude:*)', 'Bash(~/.local/bin/claude:*)', f'Bash({CLAUDE}:*)',
+                                 *[f'Bash({command} {name}:*)' for command in night_py for name in USER_COMMANDS],
                                  *[f'{tool}({path})' for path in absolute for tool in ('Edit', 'Write')]]}})
 
 

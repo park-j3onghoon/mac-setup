@@ -622,6 +622,28 @@ class HookTest(Folder):
         for payload in ({'tool_input': {'isolation': 'worktree'}}, {'tool_input': {'skill': 'phone-test'}}):
             self.assertEqual(self.run_hook(command, payload), '', payload)
 
+    def test_night_sessions_cannot_raise_the_limit_revive_the_night_or_switch_the_permit_folder(self):
+        deny = json.loads(night.night_settings(self.root))['permissions']['deny']
+
+        for prefix in ('python3 -I -B ~/.claude/skills/night-work/night.py',
+                       f'python3 -I -B {Path.home()}/.claude/skills/night-work/night.py'):
+            for command in ('on', 'budget', 'rehearse-permit', '--root'):
+                self.assertIn(f'Bash({prefix} {command}:*)', deny)
+        for path in ('control.json', '*/state.json'):
+            for tool in ('Edit', 'Write'):
+                self.assertIn(f'{tool}(/{self.root / path})', deny)
+
+    def test_the_rehearsal_permit_refuses_the_real_folder_under_another_spelling(self):
+        alias = Path(str(self.root).swapcase())
+        if not alias.exists():
+            self.skipTest('the volume is case-sensitive')
+        arguments = mock.Mock(command='rehearse-permit', minutes=10, model=None)
+
+        with mock.patch.object(night, 'ROOT', self.root), self.assertRaisesRegex(SystemExit, 'never to the real'):
+            night.run_session_command(alias, arguments, time.time())
+
+        self.assertFalse((self.root / 'permit').exists())
+
 
 class EndTest(SessionsTest):
     def setUp(self):
