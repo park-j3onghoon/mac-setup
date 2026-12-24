@@ -76,6 +76,49 @@ class CommandRulesTest(unittest.TestCase):
             "echo gitploy deploy --dry-run",
         ])
 
+    def test_denies_a_load_that_never_ends_by_itself(self):
+        self.assert_denied([
+            "yes > /dev/null &",
+            "(for n in 1 2 3; do yes > /dev/null & done; sleep 0.2; python3 probe.py | tail -40)",
+            "nohup yes >/dev/null 2>&1 &",
+            "yes > /dev/null",
+        ], "alarm 60")
+        self.assert_allowed([
+            "yes | head -100",
+            "yes y | sdkmanager --licenses",
+            "shuf -n 26 --random-source=<(yes 1) order.py",
+            "timeout 60 yes > /dev/null &",
+            "perl -e 'alarm 60; exec @ARGV' yes > /dev/null &",
+            "echo yes",
+            "grep yes order.py",
+        ])
+
+    def test_denies_jobs_p_which_prints_no_process_ids_in_zsh(self):
+        self.assert_denied([
+            "(for n in 1 2; do sleep 5 & done; python3 probe.py; kill $(jobs -p) 2>/dev/null)",
+            'sleep 5 & kill "$(jobs -p)"',
+            "zsh -c 'sleep 5 & kill $(jobs -p)'",
+        ], "pids+=($!)")
+        self.assert_allowed(["bash -c 'sleep 5 & kill $(jobs -p)'", "bash <<'EOF'\nkill $(jobs -p)\nEOF", "jobs -l", "grep 'jobs -p' order.py"])
+
+    def test_denies_running_every_gradle_task_again(self):
+        self.assert_denied([
+            "./gradlew :domain:test --rerun-tasks --tests '*OrderTest'",
+            "./trial/scripts/check.sh --offline --rerun-tasks",
+            "bash trial/scripts/check.sh --offline --rerun-tasks > check.log 2>&1",
+            "cd copy/trial && caffeinate -i ./scripts/check.sh --offline --rerun-tasks",
+            "ANDROID_HOME=/sdk python3 -I -B turn.py heavy ./gradlew test --rerun-tasks",
+            "bash -c './gradlew test --rerun-tasks'",
+        ], "--rerun을")
+        self.assert_allowed([
+            "./gradlew :domain:test --rerun --tests '*OrderTest'",
+            "./trial/scripts/check.sh --offline",
+            "python3 -I -B tools/check-change.py --full",
+            "grep -rn -- --rerun-tasks trial/scripts/check.sh",
+            "echo ./gradlew --rerun-tasks",
+            "cat > plan.md <<'EOF'\n./gradlew test --rerun-tasks\nEOF",
+        ])
+
     def test_hook_prints_a_deny_decision_only_for_a_denied_command(self):
         for command, expected in (("git rebase main", "deny"), ("git status", None)):
             payload = {"tool_input": {"command": command}, "cwd": self.cwd}
