@@ -147,6 +147,18 @@ class HeavyTest(unittest.TestCase):
                 holder.stderr.close()
 
 
+    def test_a_ticket_left_by_a_killed_command_does_not_hold_the_line_when_its_pid_is_reused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            line = turns.heavy_folder(root) / 'line'
+            (line / f'1-{turns.os.getpid()}').write_text('Mon Jan  1 00:00:00 2026')
+
+            subprocess.run([sys.executable, str(HERE / 'turns.py'), '--root', str(root), 'heavy',
+                            'touch', str(root / 'ran')], stderr=subprocess.DEVNULL, timeout=10)
+
+            self.assertTrue((root / 'ran').exists())
+
+
 class ProcessStartTest(unittest.TestCase):
     def test_the_start_time_reads_the_same_in_a_korean_terminal_and_under_launchd(self):
         pid = turns.os.getpid()

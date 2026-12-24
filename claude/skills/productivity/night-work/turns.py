@@ -207,7 +207,7 @@ def heavy(root, command):
     folder = heavy_folder(root)
     mine = f'{time.time_ns()}-{os.getpid()}'
     ticket = folder / 'line' / mine
-    ticket.touch()
+    ticket.write_text(process_start(os.getpid()))
     try:
         slot = wait_for_slot(folder, mine)
     finally:
@@ -225,7 +225,7 @@ def heavy_folder(root):
 
 def wait_for_slot(folder, mine):
     while True:
-        earlier = [name for name in os.listdir(folder / 'line') if name < mine and pid_alive(int(name.split('-')[1]))]
+        earlier = [name for name in os.listdir(folder / 'line') if name < mine and ticket_alive(folder / 'line' / name)]
         if not earlier:
             for number in range(HEAVY_SLOTS):
                 slot = open(folder / f'slot.{number}', 'w')
@@ -235,6 +235,15 @@ def wait_for_slot(folder, mine):
                 except BlockingIOError:
                     slot.close()
         time.sleep(POLL_SECONDS)
+
+
+def ticket_alive(path):
+    """신호로 끝난 명령은 표를 지우지 못하므로, 표의 pid가 그 표를 쓴 프로세스일 때만 산 것으로 본다."""
+    try:
+        started = path.read_text()
+    except FileNotFoundError:
+        return False
+    return process_start(int(path.name.split('-')[1])) == started
 
 
 def pid_alive(pid):
