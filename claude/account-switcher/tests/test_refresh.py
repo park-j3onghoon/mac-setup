@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import itertools
 import json
 import os
 from pathlib import Path
@@ -62,6 +63,18 @@ def limit_menu(choices=LIMIT_CHOICES, focus=0):
              '  What do you want to do?', '']
     lines += choice_lines(choices, focus, numbered=True)
     return '\n'.join([*lines, '', '  enter to confirm · esc to cancel'])
+
+
+RESUME_AS_IS = 'Resume full session as-is'
+RESUME_CHOICES = ('Resume from summary (instant, recommended)', RESUME_AS_IS, "Don't ask again")
+CONFIRM_HINT_LINES = ('', '  enter to confirm · esc to cancel')
+
+
+def resume_question(choices=RESUME_CHOICES, focus=0, hint=()):
+    """Claude Code 2.1.358이 `/restart` 뒤 긴 세션에서 띄운 창(2026-12-27 16:36, 사용자가 붙인 화면에는 안내 줄이 없다)."""
+    lines = ['❯ /restart', '  ⎿  Session resumed', '─' * 40, '  This session is 2h 9m old and 352.4k tokens.', '',
+             '  Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.', '']
+    return '\n'.join([*lines, *choice_lines(choices, focus, numbered=True), *hint])
 
 
 MODEL_CHOICES = ('Default (recommended)', 'Opus')
@@ -498,6 +511,19 @@ class LimitMenuRunner(QuestionRunner):
 
     def __init__(self, fixture, choices=LIMIT_CHOICES, focus=0, at_restart=False):
         super().__init__(fixture, [(limit_menu, choices, focus, STOP_AND_WAIT)], at_restart)
+
+
+class ResumeQuestionRunner(QuestionRunner):
+    def __init__(self, fixture, choices=RESUME_CHOICES, hint=(), opens_after=0):
+        self.opens_after = opens_after
+        super().__init__(fixture, [(lambda shown, focus: resume_question(shown, focus, hint), choices, 0, RESUME_AS_IS)],
+                         at_restart=True)
+
+    def ask(self, page=0):
+        if not self.opens_after:
+            return super().ask(page)
+        opens_at, self.opens_after = self.fixture.started_at() + self.opens_after, 0
+        self.fixture.clock.at(opens_at, self.ask)
 
 
 class RedrawnLimitMenuRunner(LimitMenuRunner):
@@ -1269,6 +1295,43 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('restart_refused:session_owner', [], [], ['/restart']))
         self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_a_restarted_session_asked_how_to_resume_takes_the_full_session(self):
+        """12-27 16:36 전환이 다시 띄운 세션이 이어하기 선택창에서 22분 멈췄고, 도우미는 창이 뜨기 전에 끝났다."""
+        turns = {'finished': ((user_text('작업해 줘'), assistant_text('끝')), 'restarted', []),
+                 'cut': ((user_text('작업해 줘'), tool_call()), 'restarted_and_continued', [CONTINUE_PROMPT])}
+        for (turn, (entries, expected, continued)), hint, opens_after in itertools.product(
+                turns.items(), ((), CONFIRM_HINT_LINES), (0, 2)):
+            with self.subTest(turn=turn, hint=bool(hint), opens_after=opens_after):
+                fixture = SessionFixture(Path(self.tmp.name) / f'{turn}-{len(hint)}-{opens_after}')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(*entries)
+                runner = ResumeQuestionRunner(fixture, hint=hint, opens_after=opens_after)
+
+                outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
+                                 (expected, [RESUME_AS_IS], ['down', 'enter'], ['/restart', *continued]))
+
+    def test_a_resume_question_without_the_full_session_is_left_to_the_user(self):
+        fixture = self.fixture()
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝'))
+        runner = ResumeQuestionRunner(fixture, choices=(RESUME_CHOICES[0], RESUME_CHOICES[2]))
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.pressed, runner.typed), ('restart_refused:resume_choice', [], ['/restart']))
+        self.assertEqual(found_by_sweep(fixture), [])
+
+    def test_a_restarted_session_left_at_an_unknown_dialog_is_logged_as_such(self):
+        fixture = self.fixture()
+        fixture.transcript(user_text('작업해 줘'), assistant_text('끝'))
+        runner = QuestionRunner(fixture, [(lambda *_: question_above_another_dialog(resume_question(hint=('',))),
+                                           RESUME_CHOICES, 0, None)], at_restart=True)
+
+        outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.pressed, runner.typed), ('restarted_dialog_open', [], ['/restart']))
 
     def test_interruption_and_account_handoff_share_one_submission_for_the_same_turn(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -2997,6 +3060,7 @@ class ParkingTests(unittest.TestCase):
         helper = fixture.restart(runner)
 
         record = self.park(helper, helper.run)
+        runner.at_restart = False
         runner.ask()
         due = self.take_up(fixture, runner, record).parked_due(record)
         keys_from_the_watcher = runner.typed + runner.pressed

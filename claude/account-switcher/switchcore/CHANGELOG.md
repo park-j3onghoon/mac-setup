@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 2.0.1 (2026-12-27)
+
+- Claude 전환기: 다시 띄운 긴 세션이 이어하기 선택창(「Resume from summary」, 「Resume full session as-is」)에 멈췄다(12-27 16:36, 22분). 도우미는 그 창이 뜨기 전에 `restarted`를 남기고 끝났다. 이제 새 프로세스가 뜬 지 5초가 지나고 입력창이 보일 때까지 확인하고, 이 창에서는 「Resume full session as-is」만 고른다. 도우미가 모르는 창이 남으면 `restarted_dialog_open`을 남긴다.
+
 ### 2.0.0 (2026-12-27)
 
 - Claude 전환기: `earliest-reset` 규칙이 주간 한도만 있는 계정에 남기던 8%p 예비분을 없앤다. 먼저 초기화되는 계정을 `threshold`까지 쓴다. 한도에 걸릴 때까지 쓰려면 `threshold`를 100으로 둔다.

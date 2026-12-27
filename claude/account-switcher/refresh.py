@@ -100,8 +100,13 @@ OWNER_QUESTIONS = ((OWNER_TEXT, re.compile(re.escape(DONT_ASK_AGAIN)), 'session_
                     ('Exit Claude Code', 'Change login', 'Copy to ', DONT_ASK_AGAIN)),
                    (OWNER_CONFIRM_TEXT, re.compile('Continue$'), 'session_owner', ('Continue', 'Go Back')))
 # 「Stop and wait for limit to reset」 is found by its first words, which a narrow pane keeps on its first line.
-QUESTIONS = (*OWNER_QUESTIONS, ('What do you want to do?', re.compile('Stop and wait'), 'limit_options',
-                                ('Stop and wait', 'Wait here', 'Switch to usage credits', 'Upgrade your plan')))
+LIMIT_QUESTION = ('What do you want to do?', re.compile('Stop and wait'), 'limit_options',
+                  ('Stop and wait', 'Wait here', 'Switch to usage credits', 'Upgrade your plan'))
+RESUME_QUESTION = ('Resuming the full session', re.compile('Resume full session'), 'resume_choice',
+                   ('Resume from summary', 'Resume full session', "Don't ask again"))
+QUESTIONS = (*OWNER_QUESTIONS, LIMIT_QUESTION, RESUME_QUESTION)
+# Claude Code 2.1.358은 다시 뜬 지 1.9초 뒤에 이어하기 선택창을 띄웠다(2026-12-27 16:36).
+STARTUP_QUESTION_SECONDS = 5
 # The focus mark and the number in front of a choice (「❯ 1. Stop and wait for limit to reset」).
 CHOICE_MARKS = re.compile(r'(?:❯\s*)?(?:\d+\.\s+)?')
 # The user's rule (2026-11-24): 30 seconds after an error, at most 3 tries at one stuck point and
@@ -404,14 +409,16 @@ def question(screen):
     it onto: a copy of a question in the output above another dialog, whose own focus line is no choice, is not it
     (12-10 review)."""
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    if not ends_with_question([line.casefold() for line in lines]):
-        return None
+    hinted = ends_with_question([line.casefold() for line in lines])
     titles = [(i, kind) for i, line in enumerate(lines) for kind in QUESTIONS if line.startswith(kind[0])]
     if not titles:
         return None
     start, kind = titles[-1]
-    body = lines[start + 1:-1]
+    body = lines[start + 1:-1] if hinted else lines[start + 1:]
     texts = [CHOICE_MARKS.sub('', line, count=1) for line in body]
+    # Claude Code 2.1.358의 이어하기 선택창은 안내 줄 없이 선택지로 끝나기도 한다.
+    if not hinted and not (kind is RESUME_QUESTION and texts and texts[-1].startswith(kind[3])):
+        return None
     starts = [i for i, text in enumerate(texts) if text.startswith(kind[3])]
     focus = [i for i, line in enumerate(body) if line.startswith('❯')]
     if len(focus) != 1 or focus[0] not in starts:
@@ -421,10 +428,11 @@ def question(screen):
 
 
 def questions_at(site):
-    """The questions the long wait at site answers. The usage-limit menu stays with the user while a helper waits for a
-    switch, a resume of a cut turn or a continue put off after the restart: none of them changes the account that hit
-    the limit, and the restart helper of the switch under way, or of the next one, takes the menu. A session
-    managed_session.py runs gets no restart helper; its handoff takes QUESTIONS after the switch instead."""
+    """The questions the long wait at site answers. The usage-limit menu and the resume question stay with the user
+    while a helper waits for a switch, a resume of a cut turn or a continue put off after the restart: none of them
+    changes the account that hit the limit, and the restart helper of the switch under way, or of the next one, takes
+    them. A session managed_session.py runs gets no restart helper; its handoff takes QUESTIONS after the switch
+    instead."""
     return OWNER_QUESTIONS if site in ('switch', 'resume', 'deferred') else QUESTIONS
 
 
@@ -1396,18 +1404,24 @@ class SelfRestart:
         return self.continue_restarted(pending)
 
     def continue_restarted(self, pending):
-        """Continue a limit stop or an unfinished turn in the restarted session."""
+        """Answer what the restarted session asks at its start, then continue a limit stop or an unfinished turn."""
         def needs_continuation():
             return self.limited() or bool(pending.get('unfinished') and self.unfinished_id() == pending['unfinished'])
 
         if not needs_continuation():
-            outcome = 'restarted'
-        elif (self.wait(self.after_questions(self.ready, QUESTIONS), RESTART_TIMEOUT_SECONDS)
+            opened = self.wait(self.after_questions(self.opened, QUESTIONS), RESTART_TIMEOUT_SECONDS)
+            outcome = 'restarted_dialog_open' if not opened and self.waits_on_dialog() else 'restarted'
+        elif (self.wait(self.after_questions(lambda: self.opened() and self.ready(), QUESTIONS), RESTART_TIMEOUT_SECONDS)
               and self.type(CONTINUE_PROMPT, only_if=needs_continuation, once_for=pending.get('unfinished'))):
             outcome = 'restarted_and_continued'
         else:
             outcome = 'restarted_continuation_deferred'
         return self.finish(pending, outcome)
+
+    def opened(self):
+        session = self.session()
+        return (bool(session) and self.clock() - session['startedAt'] / 1000 >= STARTUP_QUESTION_SECONDS
+                and self.read_input() is not None)
 
     def continue_deferred(self, receipt):
         """Type the continue a helper put off after restarting the session for the pending switch, once the

@@ -451,8 +451,8 @@ account, so nothing was sent.」 항목으로 끝난다(StopFailure의 `error`�
 읽어 「Continue, and don't ask again for <시작 계정> → <로그인 계정>」으로 초점을 한 줄씩 옮기고, 옮겨진
 것을 화면에서 확인한 뒤 그 선택지에서만 Enter를 누른다(2026-12-10 사용자 결정). 2.1.341은 그 뒤 「Continuing this
 conversation in a new account shares its history …」로 한 번 더 묻고 초점을 「Go Back」에 둔다. 도우미는 같은 잠금
-안에서 위로 한 줄 옮겨 「Continue」에서 Enter를 누른다. 이것도 같은 결정의 일부다. 도우미가 고르는 창(이 두 창과
-한도 선택창)은 창 제목 아래의 초점 줄이 하나이고 그 줄이 그 창의 선택지일 때만 그 창으로 읽는다. 세션 출력에 찍힌
+안에서 위로 한 줄 옮겨 「Continue」에서 Enter를 누른다. 이것도 같은 결정의 일부다. 도우미가 고르는 창(이 두 창,
+한도 선택창과 이어하기 선택창)은 창 제목 아래의 초점 줄이 하나이고 그 줄이 그 창의 선택지일 때만 그 창으로 읽는다. 세션 출력에 찍힌
 창의 글자 아래에서 다른 창이 기다리면 아무 키도 넣지 않는다. 좁은 창이 선택지를 여러 줄로 접어 그리면 선택지마다
 첫 줄로 찾는다. 그 뒤 Claude Code는 같은 방향의
 계정 이동을 다시 묻지 않는다. 고르는 것은 재시작과 이어하기 도우미뿐이다. 기다림을 맡은 감시는 키를 넣지 않고 그
@@ -467,7 +467,7 @@ conversation in a new account shares its history …」로 한 번 더 묻고 �
 to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 모두 다시 띄우고 이어 갔다. 재시작 도우미는 이 창에서
 「Stop and wait for limit to reset」만 고르고, 사용 크레딧(「Switch to usage credits」), 업그레이드,
 「Wait here, then continue automatically」는 고르지 않는다(2026-12-10 사용자 규칙, 월 구독만 쓴다). 이어 가기는
-도우미가 맡는다. 전환 뒤 재시작을 기다릴 때, 다시 띄운 뒤 이어하기 지시를 넣기 전, 한도 멈춤을 재시작 없이 이어 가기를
+도우미가 맡는다. 전환 뒤 재시작을 기다릴 때, 다시 띄운 뒤 시작 창을 확인할 때, 한도 멈춤을 재시작 없이 이어 가기를
 기다릴 때만 고른다. 전환을 기다리는 동안, 끊긴 턴의 이어하기 도우미와 재시작 뒤 미룬 이어하기를 기다리는 동안에는 이
 창을 사용자에게 둔다. 이 기다림들은 한도에 걸린 계정을 바꾸지 않아 창을 닫아도 이어 갈 수 없고, 전환 뒤 재시작을
 기다리는 도우미(진행 중인 전환이 없으면 다음 전환의 도우미)가 이 창을 고른다. zsh 관리 실행기(`claude`, `cl`)로 연
@@ -477,6 +477,14 @@ to reset」에서 Enter를 손으로 누르자 몇 초 안에 세 도우미가 �
 「Switch to usage credits」, 「Upgrade your plan」으로 시작) 중 하나에 있는데 「Stop and wait」로 시작하는 선택지가
 없으면 아무 키도 넣지 않고 `restart_refused:limit_options`를 남긴다. 초점이 그 밖의 줄에 있는 창은 이 창으로 읽지 않아
 키도 결과도 남기지 않는다. 같은 제목의 다른 창(체험 종료 등)이 있는지와 그 선택지는 화면으로 확인하지 않았다.
+
+다시 띄운 긴 세션은 이어하기 선택창(「Resume from summary」, 「Resume full session as-is」, 「Don't ask again」)을 띄울 수
+있다. 2026-12-27 16:36:34에 `/restart`한 2.1.358 세션이 1.9초 뒤 이 창을 띄우고 22분 멈췄는데, 도우미는 그 직전에
+`restarted`를 남기고 끝났다. 재시작 도우미는 새 프로세스가 뜬 지 5초가 지나고 입력창이 보일 때까지 확인하며, 이 창에서는
+「Resume full session as-is」만 고른다(2026-12-27 사용자 결정). 전체 대화를 이어 가므로 새 계정의 한도를 더 쓴다. 이 창은
+안내 줄(「enter to confirm」) 없이 선택지로 끝나도 읽는다. 그 선택지가 없으면 `restart_refused:resume_choice`를, 도우미가
+모르는 창이 120초 뒤에도 남으면 `restarted_dialog_open`을 남기고 사용자에게 둔다. 관리 실행기(`claude`, `cl`)가 직접 다시
+띄운 세션의 이어하기 선택창은 다음 전환의 인계 확인 전까지 사용자에게 둔다.
 
 두 창 모두 초점은 cmux `send-key`의 키 이름(`down`, `up`, `enter`)으로 한 키씩 옮긴다. 2026-12-10에 계정 창에서
 손으로 확인한 방법이다(키마다 초점이 한 줄씩 옮겨졌고 Esc로 읽히지 않았다). 1.1.0~1.2.1이 보내던 화살표의 escape
@@ -795,6 +803,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | 결과 | 뜻 |
 |---|---|
 | `restarted`, `restarted_and_continued`, `restarted_continuation_deferred` | 다시 띄움. 이어하기 지시를 넣었거나 넣을 빈 입력창을 찾지 못함 |
+| `restarted_dialog_open` | 다시 띄웠지만 도우미가 모르는 창이 열려 있음. 사용자에게 둠 |
 | `continued_after_window`, `continued_after_restart` | 재시작 없이 이어하기 지시를 넣음 |
 | `continuation_deferred` | 이어하기 지시를 넣을 빈 입력창을 찾지 못함 |
 | `continuation_already_tried` | 같은 멈춤에 이미 이어하기 지시를 넣음 |
@@ -802,7 +811,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), 그 둘 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), `resume_choice`(이어하기 선택창에 「Resume full session as-is」가 없음), 그 셋 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |
