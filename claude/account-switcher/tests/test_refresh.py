@@ -3095,6 +3095,29 @@ class StuckSessionTests(unittest.TestCase):
         with patch('refresh.time.time', return_value=now), patch('macos.process_environment', reader):
             return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock())
 
+    def test_the_sweep_records_the_limit_an_error_names_and_asks_for_one_reading(self):
+        """한도 오류가 알려 준 한도와 초기화 시각을, 도우미가 맡지 않는 관리 실행기 세션이라도 기록하고 사용량 조회를 요청한다.
+        같은 오류를 다시 보면 요청을 되풀이하지 않고, 이미 초기화된 한도의 오류는 기록하지 않는다."""
+        error = {**limit_error(at=SWITCHED_AT), 'apiError': 'usage_limit_reached', 'quotaLimits': {
+            'status': 'rejected', 'resetsAt': SWITCHED_AT + 9000, 'rateLimitType': 'seven_day'}}
+        past = {**error, 'quotaLimits': {**error['quotaLimits'], 'resetsAt': SWITCHED_AT + 1}}
+        managed = f'CMUX_SURFACE_ID={SURFACE} MAC_SETUP_MANAGED_CLAUDE_SESSION_ID={SESSION}'
+        fixture = SessionFixture(self.tmp.name)
+        fixture.transcript(user_text('작업해 줘'), error)
+
+        self.assertEqual(self.found(environment=managed, fixture=fixture), [])
+
+        self.assertEqual(fixture.state.load('limit_rejections'), {'windows': [
+            {'window': 'seven_day', 'resets_at': SWITCHED_AT + 9000, 'at': SWITCHED_AT}]})
+        self.assertEqual(fixture.state.load('usage_request'), {'requested_at': SWITCHED_AT + 60})
+        fixture.state.save('usage_request', {})
+        self.found(environment=managed, fixture=fixture)
+        self.assertEqual(fixture.state.load('usage_request'), {})
+        expired = SessionFixture(Path(self.tmp.name) / 'expired')
+        expired.transcript(user_text('작업해 줘'), past)
+        self.found(environment=managed, fixture=expired)
+        self.assertEqual(expired.state.load('limit_rejections'), {})
+
     def test_switch_scans_every_old_interactive_session_on_its_own_surface(self):
         fixture = SessionFixture(self.tmp.name)
         fixture.transcript(user_text('running'))

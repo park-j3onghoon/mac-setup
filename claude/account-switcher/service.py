@@ -13,7 +13,7 @@ from api import ApiError, BackoffWait, model_family, unrecognized_windows, windo
 from compatibility import (CompatibilityStepFailed, IncompatibleLayout, binary_identity,
                            check as check_compatibility)
 from macos import KeychainError, SavedCredentialError, system_awake
-from refresh import DEFAULT_TERMINAL, record_switch
+from refresh import DEFAULT_TERMINAL, LIMIT_REJECTIONS, record_switch
 from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint, read_json
 from switchcore.choices import TERMINALS, pick
 from switchcore.policy import LONGEST_POLL_SECONDS, POLICIES, Decision, PriorityPolicy, poll_interval
@@ -31,6 +31,7 @@ SLEEP_GAP_SECONDS = 30
 LOGIN_EXPIRY_NOTICE_SECONDS = 3 * 86400
 CLAUDE_POLICIES = {**POLICIES, 'earliest-reset': EarliestResetPolicy}
 RATE_LIMIT_QUIET_SECONDS = 600
+EARLY_RESETS = 'early_resets'
 # The pending-swap journal keeps each login it carries in its own vault item. A swap journal holds two
 # logins, about 2.6 KB, which exceeds the 4032-character line `security -i` reads, and a longer item goes
 # through the command's arguments, which any process of this user can list (ps).
@@ -137,6 +138,12 @@ def saved_usage(value):
         Window(w.get('name', ''), w.get('percent'), w.get('resets_at'), w.get('blocked', False),
                w.get('binding', True))
         for w in value.get('windows', [])))
+
+
+def same_window(window, name, resets_at):
+    """Whether window is the one called name that resets at resets_at; the usage API gives the same reset a
+    fraction of a second apart between answers."""
+    return window.name == name and window.resets_at is not None and abs(window.resets_at - resets_at) < 60
 
 
 class Switcher:
@@ -275,7 +282,25 @@ class Switcher:
         reading = self.request_metadata(email, 'usage', started, self.api.usage, oauth, started)
         windows = tuple(replace(w, binding=default is None or window_model(w.name) in (None, default))
                         for w in reading.windows)
-        return replace(reading, checked_at=clock(), windows=windows)
+        return self.with_limit_rejections(email, replace(reading, checked_at=clock(), windows=windows))
+
+    def with_limit_rejections(self, email, reading):
+        """The reading with each window a limit error named (refresh.record_limit_rejections) blocked, whatever
+        percentage it reports. Usage only grows until a reset, so a lower percentage than the last reading of the
+        same window means the provider reset it early, which leaves its reset time as it was (2026-12-24: a
+        weekly limit refused requests at 02:55 and had room again at 13:19); errors before that no longer count."""
+        previous = saved_usage(self.state.load('runtime').get('usage', {}).get(email))
+        for before in previous.windows if previous else ():
+            if before.percent is not None and before.resets_at is not None and any(
+                    same_window(w, before.name, before.resets_at) and w.percent is not None
+                    and w.percent < before.percent for w in reading.windows):
+                self.state.save(EARLY_RESETS, {**self.state.load_record(EARLY_RESETS), email: reading.checked_at})
+                break
+        reset_at = self.state.load_record(EARLY_RESETS).get(email, 0)
+        rejections = [r for r in self.state.load_record(LIMIT_REJECTIONS).get('windows', []) if r['at'] > reset_at]
+        return replace(reading, windows=tuple(
+            replace(w, blocked=w.blocked or any(same_window(w, r['window'], r['resets_at']) for r in rejections))
+            for w in reading.windows))
 
     def ownership_record(self, bundle):
         account = bundle['account']
