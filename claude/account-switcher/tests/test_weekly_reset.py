@@ -25,9 +25,10 @@ class WeeklyResetTests(unittest.TestCase):
         }
         self.app.api.usage = lambda oauth, now: Usage(now, tuple(self.readings[oauth['accessToken']]))
 
-    def test_earlier_week_then_reserve_then_release_then_short_window_reset(self):
-        for work, short, target in [(53, 2, self.work), (86.9, 40, self.work), (87, 40, self.personal),
-                                    (88, 95, self.work), (89, 0, self.personal), (95, 95, None)]:
+    def test_the_earlier_week_is_used_up_to_the_threshold(self):
+        """주간 한도가 먼저 초기화되는 회사 계정을, 5시간 한도가 있는 개인 계정에 여유가 있어도 기준까지 쓴다."""
+        for work, short, target in [(53, 2, self.work), (94.9, 40, self.work), (95, 40, self.personal),
+                                    (95, 95, None)]:
             with self.subTest(work=work, short=short):
                 self.readings['token-work'][0] = Window('seven_day', work, NOW + 4000)
                 self.readings['token-personal'][0] = Window('five_hour', short, NOW + 500)
@@ -76,6 +77,51 @@ class WeeklyResetTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.app.tick(apply=True, now=NOW)
+
+    def use_up_limits(self):
+        self.readings['token-personal'] = [Window('seven_day', 39, NOW + 8000)]
+        self.app = type(self.app)(dict(self.app.config, threshold=100), self.app.state, self.app.live,
+                                  self.app.vault, self.app.api)
+
+    def reject(self, at, resets_at=NOW + 4000):
+        self.app.state.save('limit_rejections', {'windows': [
+            {'window': 'seven_day', 'resets_at': resets_at, 'at': at}]})
+        self.app.state.save('usage_request', {'requested_at': at})
+
+    def test_a_limit_error_moves_off_an_account_still_reported_below_100(self):
+        """기준 100%에서 회사 주간 99%는 계속 쓰지만, 그 주간 한도의 오류가 기록되면 99%여도 개인 계정으로 넘기고 머문다."""
+        self.use_up_limits()
+        self.readings['token-work'][0] = Window('seven_day', 99, NOW + 4000.4)
+        self.app.tick(apply=True, now=NOW)
+        self.assertEqual(self.app.state.load('runtime')['active'], self.work)
+
+        self.reject(NOW + 50)
+        self.assertTrue(self.app.tick(apply=True, now=NOW + 60)['switched'])
+
+        self.assertEqual(self.app.tick(apply=True, now=NOW + 700)['target'], self.personal)
+
+    def test_a_limit_error_of_another_reset_blocks_nothing(self):
+        """초기화 시각이 다른 한도 오류(다른 계정이나 지난 주의 한도)는 회사 계정을 막지 않는다."""
+        self.use_up_limits()
+        self.reject(NOW - 10, resets_at=NOW + 6000)
+
+        self.assertEqual(self.app.tick(apply=True, now=NOW)['target'], self.work)
+
+    def test_an_early_reset_makes_the_rejected_account_usable_again(self):
+        """한도 오류 뒤 초기화 시각은 그대로인데 사용률이 내려가면 일찍 초기화된 것이므로 회사 계정으로 돌아오고, 다시 99%가
+        되어도 옛 오류로 막지 않는다. 그 뒤에 난 새 오류는 막는다."""
+        self.use_up_limits()
+        self.reject(NOW - 10)
+        self.readings['token-work'][0] = Window('seven_day', 99, NOW + 4000)
+        self.assertEqual(self.app.tick(apply=True, now=NOW)['target'], self.personal)
+
+        self.readings['token-work'][0] = Window('seven_day', 3, NOW + 4000)
+        self.assertEqual(self.app.tick(apply=True, now=NOW + 600)['target'], self.work)
+        self.readings['token-work'][0] = Window('seven_day', 99, NOW + 4000)
+        self.assertEqual(self.app.tick(apply=True, now=NOW + 1200)['target'], self.work)
+
+        self.reject(NOW + 1250)
+        self.assertEqual(self.app.tick(apply=True, now=NOW + 1260)['target'], self.personal)
 
     def test_unknown_weekly_deadline_holds_current_account(self):
         for incomplete in ([], [Window('seven_day', 10, None)], [Window('seven_day', 10, NOW - 1)]):

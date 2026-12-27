@@ -117,6 +117,7 @@ REACH_SECONDS = 5
 STOP_PROMPTS = {'resume': RESUME_PROMPT, 'continue': CONTINUE_PROMPT}
 # The sweep's prompt counts of stopped sessions by transcript size and mtime.
 STOP_COUNTS = 'stop_counts'
+LIMIT_REJECTIONS = 'limit_rejections'
 # State files kept per session under session_key(): the once-per-stop record and its lock, the stop a
 # helper gave up on, and the background work reported at the turn end.
 SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-')
@@ -628,6 +629,31 @@ def is_limit_error(entry):
     return bool(LIMIT_ERROR.search(text))
 
 
+def limit_rejection(entry):
+    """The quota window a limit error names and when it resets, else None. Claude Code 2.1.333~2.1.358 copies
+    them from the server's answer; the reset time also tells which account the refused request used."""
+    limits = entry.get('quotaLimits') if is_api_error(entry) and entry.get('apiError') == LIMIT_REACHED else None
+    if not isinstance(limits, dict) or type(limits.get('resetsAt')) not in (int, float):
+        return None
+    return {'window': limits.get('rateLimitType'), 'resets_at': limits['resetsAt'], 'at': entry_time(entry)}
+
+
+def record_limit_rejections(state, found, now):
+    """Keep the newest rejection of each window until it resets, and ask the service for a reading when one is
+    new: the usage API may still report less than 100% for a window whose requests the server refuses."""
+    saved = state.load_record(LIMIT_REJECTIONS).get('windows', [])
+    newest = {}
+    for rejection in sorted([*saved, *found], key=lambda item: item['at']):
+        if rejection['resets_at'] > now:
+            newest[rejection['window'], rejection['resets_at']] = rejection
+    windows = list(newest.values())
+    if windows == saved:
+        return
+    state.save(LIMIT_REJECTIONS, {'windows': windows})
+    if any(rejection not in saved for rejection in windows):
+        state.save('usage_request', {'requested_at': now})
+
+
 def transcript_lines(path):
     """Locate record boundaries backwards without retaining the preceding transcript."""
     with path.open('rb') as stream:
@@ -799,7 +825,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
     passed over before its cut turn is walked: the sweep walked it every minute only to drop it (12-01 P-014)."""
     from macos import process_environment
     config_home, now, found, registered = Path(config_home), time.time(), [], {}
-    cache, counted = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}
+    cache, counted, rejections = state.load_record(STOP_COUNTS) if switched_at is None else {}, {}, []
     switching = switch_pending(state, now) if switched_at is None else None
     for path in (config_home / 'sessions').glob('*.json'):
         try:
@@ -813,7 +839,11 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
         try:
             if switched_at is None:
                 transcript = session_transcript(config_home, entry)
-                mode = stop_mode(state, session_id, last_entry(transcript))
+                last = last_entry(transcript)
+                rejection = limit_rejection(last)
+                if rejection:
+                    rejections.append(rejection)
+                mode = stop_mode(state, session_id, last)
             else:
                 # Only the start time tells which login a session holds: one without a transcript yet
                 # (no message sent) holds the old one too.
@@ -852,6 +882,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             found.append((session_id, pane, pid, '--switch-helper' if switched_at else mode))
     if switched_at is not None:
         return found
+    record_limit_rejections(state, rejections, now)
     if counted != cache:
         state.save(STOP_COUNTS, counted)
     prune_session_records(state, registered, now)
