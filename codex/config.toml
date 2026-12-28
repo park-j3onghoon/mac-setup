@@ -1,6 +1,8 @@
 model = "gpt-6-astra"
 model_reasoning_effort = "xhigh"
 service_tier = "default"
+project_doc_max_bytes = 262144
+project_doc_fallback_filenames = ["CLAUDE.md"]
 
 approval_policy = "on-request"
 approvals_reviewer = "auto_review"
