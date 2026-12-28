@@ -217,6 +217,9 @@ SCHEDULED_TASK = 'scheduled task'
 FSMONITOR_DAEMON = 'fsmonitor--daemon'  # the git subcommand of git_fsmonitor()
 QUESTION_LINES = 60
 DECLINE_KEY = '\x1b'
+# An `/exit` question nobody answered this long is closed: the session's scheduled tasks and messages wait behind it
+# (2026-12-28 20:52: a report due at 22:00 did).
+UNATTENDED_QUESTION_SECONDS = 120
 # User entries Claude Code writes itself. Background task notifications keep arriving after a
 # limit stop (2026-11-16 11:08~11:09), so they do not mean the user asked to go on.
 GENERATED_PREFIXES = ('<command-', '<local-command', '<task-notification>')
@@ -856,8 +859,7 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             if not (mode or switching):
                 continue
             environment = process_environment(pid)
-            if (any(environment.get(key) for key in ALTERNATE_PROFILE_ENV)
-                    or environment.get('TMUX') or environment.get('STY')):
+            if out_of_reach(environment):
                 continue
             pane = terminal.pane_in(environment)
             receipt = state.load_record(receipt_name(session_id, pane)) if pane and not mode else {}
@@ -891,6 +893,37 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
         state.save(STOP_COUNTS, counted)
     prune_session_records(state, registered, now)
     return found + relaunches_due(state, registered, now, runner)
+
+
+def out_of_reach(environment):
+    """True for a session of another profile, or one inside tmux or screen, whose pane may show something else."""
+    return bool(any(environment.get(key) for key in ALTERNATE_PROFILE_ENV)
+                or environment.get('TMUX') or environment.get('STY'))
+
+
+def close_unattended_exit_questions(config_home, state, terminal):
+    """Close each `/exit` question about background work that nobody answered for UNATTENDED_QUESTION_SECONDS,
+    which leaves the session and all its work running; returns the session ids. One whose helper is at work is
+    left to that helper."""
+    from macos import process_environment
+    closed = []
+    for path in (Path(config_home) / 'sessions').glob('*.json'):
+        try:
+            entry = json.loads(path.read_text())
+            session_id, pid = entry['sessionId'], entry['pid']
+            if (entry.get('kind') != 'interactive' or path.stem != str(pid) or entry.get('waitingFor') != OPEN_DIALOG
+                    or time.time() - entry['statusUpdatedAt'] / 1000 < UNATTENDED_QUESTION_SECONDS):
+                continue
+            environment = process_environment(pid)
+            pane = None if out_of_reach(environment) else terminal.pane_in(environment)
+            if not pane or any(helper_running(state, mode, session_id, pane) for mode in ('--helper', '--resume')):
+                continue
+            if asks_about_background_work(terminal.read_screen(pane, QUESTION_LINES)):
+                terminal.type_keys(pane, DECLINE_KEY)
+                closed.append(session_id)
+        except (OSError, KeyError, ValueError, TypeError, TerminalUnavailable, subprocess.SubprocessError):
+            continue  # gone, being written or its pane out of reach: the next sweep looks again
+    return closed
 
 
 def prune_session_records(state, registered, now):

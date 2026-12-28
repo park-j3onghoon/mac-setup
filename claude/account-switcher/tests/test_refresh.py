@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import itertools
 import json
@@ -767,6 +768,37 @@ def found_by_sweep(fixture):
     with patch('refresh.time.time', return_value=fixture.clock()), \
             patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
         return stuck_sessions(fixture.home, fixture.state, CmuxTerminal(), Mock())
+
+
+class UnattendedExitQuestionTests(unittest.TestCase):
+    def close(self, asked_ago, shown=None, environment=None, held=None):
+        """(sessions closed, keys typed) for a session whose dialog opened asked_ago seconds ago."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = SessionFixture(tmp)
+            now = fixture.clock()
+            fixture.register('waiting', SWITCHED_AT - 600, waitingFor='dialog open',
+                             statusUpdatedAt=int((now - asked_ago) * 1000))
+            terminal = Mock(pane_in=CmuxTerminal(path='cmux').pane_in,
+                            read_screen=Mock(return_value=stop_tasks_question() if shown is None else shown))
+            with patch('refresh.time.time', return_value=now), \
+                    patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE, **(environment or {})}), \
+                    (fixture.state.lock(refresh.helper_lock(held, SESSION, SURFACE)) if held else nullcontext()):
+                closed = refresh.close_unattended_exit_questions(fixture.home, fixture.state, terminal)
+            return closed, [call.args for call in terminal.type_keys.call_args_list]
+
+    def test_an_exit_question_left_unanswered_is_closed(self):
+        """2026-12-28 20:52: 매니저 세션이 이 창에 멈춰 22:00 보고와 받은 메시지가 막혔다."""
+        self.assertEqual(self.close(refresh.UNATTENDED_QUESTION_SECONDS), ([SESSION], [(SURFACE, '\x1b')]))
+
+    def test_a_question_someone_may_still_answer_or_another_dialog_is_left_alone(self):
+        waited = refresh.UNATTENDED_QUESTION_SECONDS
+        cases = {'just asked': {'asked_ago': waited - 1}, 'another dialog': {'asked_ago': waited, 'shown': screen()},
+                 'inside tmux': {'asked_ago': waited, 'environment': {'TMUX': '/tmp/tmux'}},
+                 'restart helper': {'asked_ago': waited, 'held': '--helper'},
+                 'resume helper': {'asked_ago': waited, 'held': '--resume'}}
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.close(**case), ([], []))
 
 
 class InputReadyTests(unittest.TestCase):

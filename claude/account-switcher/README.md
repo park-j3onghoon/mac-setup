@@ -761,6 +761,9 @@ Claude Code 2.1.333이 자기 재시작에서 지키는 옵션을 따르되 다�
 도우미를 띄운다. 그런 세션은 이어하기 횟수를 세려고 대화 기록을 훑기 전에 거른다. 감시는
 상태 폴더를 kqueue로 지켜봐 새 전환도 바로 분배한다. 전환 분배와 1분 점검은 서로의 실패에 막히지 않는다.
 어느 단계든 실패한 차례 뒤에는 그사이 상태 폴더가 바뀌어도 3초(`WAIT_STEP_SECONDS`)를 쉬고 나서 다시 본다.
+같은 1분 점검은 `/exit`의 「Background work is running」 창이 2분(`UNATTENDED_QUESTION_SECONDS`) 넘게 답 없이
+떠 있으면 Esc로 닫는다. 창이 떠 있는 동안에는 예약 작업과 받은 메시지가 멈추고, 닫으면 그대로 이어진다
+(2.1.358, 2026-12-28 실측). 도우미가 다루는 세션의 창은 그 도우미에게 둔다.
 세션의 cmux 창은 그 프로세스 환경의 `CMUX_SURFACE_ID`로 찾는다. cmux는 cmux 안에서 시작한
 프로세스만 받으므로(「only processes started inside cmux can connect」) 상시 서비스가 아니라 세션
 훅이 감시를 띄운다. 턴 끝 훅은 감시가 없거나 뜬 지 1시간이 넘었거나 `refresh_hook.py`나 `refresh.py`가
@@ -812,6 +815,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
+| `exit_question_closed` | 2분 넘게 답이 없는 `/exit` 확인 창을 닫음. 세션은 이어짐 |
 | `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), `resume_choice`(이어하기 선택창에 「Resume full session as-is」가 없음), 그 셋 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |

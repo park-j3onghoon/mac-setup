@@ -28,8 +28,8 @@ sys.path.insert(0, str(HERE))
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE,  # noqa: E402
                      LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, OWNER_TEXT, PARK_SECONDS, PARKED,
                      REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
-                     helper_lock, helper_running, hook_ancestors, is_interruption, is_limit_error, last_message,
-                     note_turn_end, process_children, stuck_sessions, switch_pending)
+                     close_unattended_exit_questions, helper_lock, helper_running, hook_ancestors, is_interruption,
+                     is_limit_error, last_message, note_turn_end, process_children, stuck_sessions, switch_pending)
 from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -365,6 +365,10 @@ def watch_switches(state):
                     helpers += sweep_background(state)
                 except Exception as error:
                     failed.add(type(error).__name__)
+                try:
+                    close_exit_questions(state)
+                except Exception as error:
+                    failed.add(type(error).__name__)
             for name in sorted(failed - logged):
                 record_outcome(state, 'watch', f'watch_error:{name}')
             logged = failed
@@ -545,6 +549,13 @@ def sweep(state, *, switched_at=None):
         environment = helper_environment(state, terminal_name, {'CLAUDE_SWITCHER_REGISTRY_PID': str(pid)})
         helpers.append(launch([mode, session_id, pane], environment))
     return helpers
+
+
+def close_exit_questions(state):
+    """Close the `/exit` questions left unanswered and log each."""
+    terminal = pick('terminal', configured_terminal(state), TERMINALS)()
+    for session_id in close_unattended_exit_questions(Path.home() / '.claude', state, terminal):
+        record_outcome(state, session_id, 'exit_question_closed')
 
 
 def open_background_sessions(state):

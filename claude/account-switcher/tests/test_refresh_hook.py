@@ -728,6 +728,10 @@ class WatcherTests(unittest.TestCase):
         monotonic = patch.object(refresh_hook.time, 'monotonic', lambda: self.clock)
         monotonic.start()
         self.addCleanup(monotonic.stop)
+        # The sessions of this Mac are not the tests' to type into.
+        questions = patch.object(refresh_hook, 'close_unattended_exit_questions', return_value=[])
+        self.closes = questions.start()
+        self.addCleanup(questions.stop)
 
     def watch(self, wakes, *, on_wake=None):
         """watch_switches on a fake clock for the given number of waits, each running out its timeout;
@@ -944,6 +948,15 @@ class WatcherTests(unittest.TestCase):
         rested = refresh.WAIT_STEP_SECONDS
         self.assertEqual((sweeps.call_count, rests.call_count, log), (3, 3, ['watch_error:KeyError']))
         self.assertEqual(waits, [refresh_hook.SWEEP_SECONDS - rested] * 3)
+
+    def test_exit_questions_are_closed_every_minute_and_logged(self):
+        self.closes.return_value = ['abc-123']
+        with patch.object(refresh_hook, 'stuck_sessions', return_value=[]), \
+                patch.object(refresh_hook, 'sweep_background', return_value=[]):
+            self.watch(2)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertEqual((self.closes.call_count, log), (2, ['exit_question_closed'] * 2))
 
     def test_background_sessions_are_swept_every_minute_and_their_failure_holds_up_no_other_step(self):
         with patch.object(refresh_hook, 'sweep_background', side_effect=subprocess.TimeoutExpired('claude', 60)) as sweeps, \
