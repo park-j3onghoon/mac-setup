@@ -697,17 +697,18 @@ Claude Code 2.1.333이 자기 재시작에서 지키는 옵션을 따르되 다�
   10분(`TASK_GRACE_SECONDS`)이 지나도 작업이 돌면 그 작업을 멈춘다(2026-11-30 사용자 결정).
   Claude Code 2.1.332는 백그라운드 작업이 돌면 `/restart`를 거부하므로(실행 파일의 「Can't restart
   while work is running in the background」) `/restart`는 넣지 않는다. `/exit`를 넣으면 「Background
-  work is running」 선택창이 뜬다. 도우미는 선택된 「Exit and stop tasks」에 Enter를 누르고 위처럼
+  work is running」 선택창이 뜬다. 도우미는 그 프로세스에 SIGTERM을 보내 끝내고 위처럼
   다시 띄운 뒤 이어하기 지시를 넣는다. 그 지시를 받은 Claude가 멈춘 작업을 확인해 필요하면 다시 띄운다.
+  「Exit and stop tasks」는 고르지 않는다. 그 선택은 예약 작업(`/loop`, cron)을 아예 끝내 `--resume` 뒤에도
+  돌아오지 않는다. SIGTERM은 선택창이 떠 있어도 세션과 백그라운드 셸을 끝내고, 예약 작업은 `--resume` 뒤에
+  돌아온다. `/restart`도 예약 작업을 지킨다(2026-12-28 2.1.358 시험 세션).
   선택창은 초점과 관계없이 첫 선택지 「1. Exit and stop tasks」와 마지막 줄 「Enter to confirm」으로 알아본다.
   선택창 문구는 대소문자와 관계없이 비교한다. 2.1.351은 마지막 줄을 「enter to confirm」으로 그려, 대소문자를 가리던
   판정이 선택창을 놓치고 세션을 옛 계정으로 그 앞에 두었다(2026-12-18 03:52).
-  「Stay」에 초점이 있으면 고르지 않고 Esc로 닫는다. 선택창에 예약 작업(`/loop`, cron의 「scheduled task」 줄)이
-  있거나, 목록을 줄인 「… +N items」 줄이 있거나(2.1.333은 행 수 − 13개까지만 보여 주고 맨 끝의 예약 작업부터
-  가린다), 목록 위쪽이 화면 밖이면 Esc로 닫고
-  `restart_refused:scheduled_tasks`를 남긴다. 2.1.333에서는 그 선택이 예약 작업을 아예 끝내기 때문이다.
-  한도에 멈추지 않은 세션은 전처럼 작업이 끝나기를 기다린다. 이런 세션에서 `/exit`가 선택창을 띄우면
-  Esc로 닫고 `not_ready:background_work`를 남긴다.
+  한도에 멈추지 않은 세션은 전처럼 작업이 끝나기를 기다린다. 이런 세션에서 `/exit`가 선택창을 띄우면 목록이
+  모두 예약 작업(「scheduled task」 줄)일 때만 같은 방법으로 다시 띄운다. 다른 작업이 있거나, 목록을 줄인
+  「… +N items」 줄이 있거나(행 수 − 13개까지만 보여 준다), 목록 위쪽이 화면 밖이면 Esc로 닫고
+  `not_ready:background_work`를 남긴다.
 - 백그라운드 세션(`/background`나 `claude --bg`로 띄운 세션, 등록 `kind: bg`)은 다루지 않는다.
   `/restart`가 없고, 유일한 재시작인 `claude respawn <id>`는 그 세션을 보던 창을 셸이나 세션 목록으로
   떨어뜨린다. 한도에 멈추면 `claude respawn <id>`로 다시 띄운 뒤 세션을 열어 이어서 입력한다.
@@ -811,7 +812,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `not_ready`, `not_ready:background_work`, `not_ready:exiting` | 조용한 빈 입력창을 찾지 못해 넣지 못함, 백그라운드 작업 대기, 다른 도우미가 보낸 `/exit`가 끝나기 전 |
 | `not_ready:input_<사정>`, `continuation_deferred:input_<사정>` | 넣는 사이 입력창이 바뀌었거나 훅이 막아 넣지 못함. `mixed`(입력창이 명령으로 끝나지 않거나 지우기 직전 입력창이 바뀌어 그대로 둠), `changed`(명령 앞 사용자 글자는 두고 명령만 지움), `slow`(3초 안에 다 그려지지 않아 지움), `hidden`(입력창이 안 보여 그대로 둠), `touched`(지우다 사용자 글자를 지웠을 수 있음), `queued`(cmux가 쌓아 둔 입력을 거둠), `blocked`(프롬프트 훅이 막음, 다시 넣음) |
 | `no_switch` | 기다린 전환이 오지 않음 |
-| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `scheduled_tasks`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), `resume_choice`(이어하기 선택창에 「Resume full session as-is」가 없음), 그 셋 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
+| `restart_refused:<이유>` | `not_relaunchable`, `remote_control`, `other`, `session_owner`(계정을 묻는 창에 「Continue, and don't ask again」이 없거나 확인 창에 「Continue」가 없음), `limit_options`(한도 선택창에 「Stop and wait for limit to reset」이 없음), `resume_choice`(이어하기 선택창에 「Resume full session as-is」가 없음), 그 셋 뒤의 `:focus_unmoved`(화살표 뒤 30초 동안 초점이 옮겨지지 않은 창)와 `:enter_undrawn`(Enter 뒤 30초 동안 그대로인 창). 사용자에게 둠 |
 | `relaunch_failed`, `relaunch_failed:not_exited`, `relaunch_failed:not_registered`, `relaunch_failed:still_running` | 다시 띄우기 실패. `not_exited`와 `not_registered`는 다음 sweep이, `still_running`은 다음 도우미가 재시작부터 이어받음 |
 | `session_ended:<이유>` | `gone`(프로세스 끝남), `unregistered`(등록 없음), `user_continued`(사용자가 한도 멈춤 뒤 이어 감) |
 | `hook_error:<예외>` | 훅의 한 단계가 예외로 실패함 |

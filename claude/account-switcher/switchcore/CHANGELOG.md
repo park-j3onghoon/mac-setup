@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 2.2.0 (2026-12-28)
+
+- Claude 전환기: 예약 작업(`/loop`, cron)이 있는 세션도 다시 띄우고 예약을 지킨다. 전에는 `/exit`의 「Background work is running」 선택창에 예약 작업이 보이면 창을 닫고 그 세션을 옛 계정에 남겼다. 이제 「Exit and stop tasks」를 고르는 대신 SIGTERM으로 끝내서, `--resume` 뒤에 예약이 돌아온다. `restart_refused:scheduled_tasks` 결과는 더 생기지 않는다.
+
 ### 2.1.0 (2026-12-28)
 
 - Claude 전환기: 백그라운드 세션(`claude --bg`, `/bg`)도 계정 전환, 한도 멈춤과 끊김 뒤에 이어 간다. 전에는 대화형 세션만 봤다. 백그라운드 세션이 물려받은 cmux 창에는 도우미와 감시를 띄우지 않는다.

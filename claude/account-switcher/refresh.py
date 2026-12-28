@@ -12,6 +12,7 @@ ends normally starts the count again.
 import contextlib
 from datetime import datetime
 import functools
+import itertools
 import json
 import os
 from pathlib import Path
@@ -206,14 +207,13 @@ OTHER_REFUSALS = ("Can't restart", "Couldn't save this session", "/restart isn't
 # helper gave up (2026-12-18 03:52~03:54), leaving the session on the old account at its limit.
 CONFIRM_HINT = 'enter to confirm'
 STOP_TASKS_OPTION = '1. exit and stop tasks'  # the question's first choice, whichever it focuses
-STOP_TASKS_CHOICE = '❯ ' + STOP_TASKS_OPTION
-# The `/exit` question lists the work that would stop, scheduled tasks (/loop, cron) last as
-# 「scheduled task · wakes in 5m · …」, which 2.1.333 ends for good on 「Exit and stop tasks」. It lists
-# as many items as the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc
-# declines it like 「Stay」 (`declineValue: "stay"`).
-BACKGROUND_QUESTION = 'background work is running'
+# The `/exit` question lists the work that would stop as 「<kind> · …」. 「Exit and stop tasks」 ends the scheduled
+# tasks (/loop, cron) for good, while SIGTERM, also with the question open, ends the session and its background
+# shells and leaves the scheduled tasks to `--resume` (2.1.358, measured 2026-12-28). It lists as many items as
+# the terminal has rows (rows − 13), the rest as one 「… +N items」 line (`Xw`), and Esc declines it like 「Stay」
+# (`declineValue: "stay"`).
+WORK_LIST = 'the following will stop when you exit:'  # the line above the list
 SCHEDULED_TASK = 'scheduled task'
-HIDDEN_ITEMS = '… +'
 FSMONITOR_DAEMON = 'fsmonitor--daemon'  # the git subcommand of git_fsmonitor()
 QUESTION_LINES = 60
 DECLINE_KEY = '\x1b'
@@ -386,19 +386,15 @@ def asks_about_background_work(screen):
     return ends_with_question(lines) and any(line.endswith(STOP_TASKS_OPTION) for line in lines)
 
 
-def offers_stop_tasks(screen):
-    """True while the `/exit` question about background work has 「Exit and stop tasks」 selected."""
-    return asks_about_background_work(screen) and STOP_TASKS_CHOICE in question_lines(screen)
-
-
-def lists_scheduled_task(screen):
-    """True when the `/exit` question lists a scheduled task or may hide one: its top is off the screen, or
-    it shortens its list, which hides scheduled tasks first (12-01 review 2)."""
+def lists_only_scheduled_tasks(screen):
+    """True when everything the `/exit` question lists is a scheduled task. A list whose top is off the screen or
+    that hides items may hold other work."""
     lines = question_lines(screen)
-    if BACKGROUND_QUESTION not in lines:
-        return True
-    start = len(lines) - lines[::-1].index(BACKGROUND_QUESTION)
-    return any(line.startswith((SCHEDULED_TASK, HIDDEN_ITEMS)) for line in lines[start:])
+    if WORK_LIST not in lines:
+        return False
+    start = len(lines) - lines[::-1].index(WORK_LIST)
+    listed = list(itertools.takewhile(lambda line: not line.endswith(STOP_TASKS_OPTION), lines[start:]))
+    return bool(listed) and all(line.startswith(SCHEDULED_TASK) for line in listed)
 
 
 def question(screen):
@@ -1501,10 +1497,10 @@ class SelfRestart:
 
     def relaunch(self, pending, *, stop_tasks):
         """Exit the session and start it again from its shell with the command line of its process; None
-        once the new process registers, else the outcome. The `/exit` question about background work
-        gets 「Exit and stop tasks」 only when stop_tasks (a session stalled at a limit, the user's rule of
-        2026-11-30) and it lists no scheduled task, which that choice ends for good since 2.1.333;
-        otherwise the helper declines it and the session stays. The command is recorded before `/exit`
+        once the new process registers, else the outcome. When `/exit` asks about background
+        work, SIGTERM ends the session if stop_tasks (a session stalled at a limit, the user's rule of
+        2026-11-30) or if only scheduled tasks are listed, which come back with the session;
+        otherwise the helper declines the question and the session stays. The command is recorded before `/exit`
         until the session runs again, so the next sweep starts it from its shell when this helper cannot
         (2026-11-29 22:06: cmux did not confirm a paste and the helper ended with an error)."""
         from macos import process_arguments, process_environment
@@ -1528,20 +1524,24 @@ class SelfRestart:
         if not self.type('/exit'):
             self.drop_relaunch()
             return self.unready('not_ready')
+        terminated = False
 
         def exited():
             """True once the shell holds the pane and the process left, the outcome once the helper declined the
             question. A zsh without job control shows itself in front while Claude still exits."""
+            nonlocal terminated
             if '+' in process_state(shell, self.runner)[0] and self.left(record):
                 return True
             screen = self.terminal.read_screen(self.pane, QUESTION_LINES)
-            if not asks_about_background_work(screen):
+            if terminated or not asks_about_background_work(screen):
                 return None
-            if stop_tasks and offers_stop_tasks(screen) and not lists_scheduled_task(screen):
-                self.terminal.press_enter(self.pane)
+            if stop_tasks or lists_only_scheduled_tasks(screen):
+                if not self.left(record):
+                    self.runner(['/bin/kill', '-TERM', str(pid)], capture_output=True, timeout=5, check=True)
+                    terminated = True
                 return None
             self.terminal.type_keys(self.pane, DECLINE_KEY)
-            return 'restart_refused:scheduled_tasks' if lists_scheduled_task(screen) else 'not_ready:background_work'
+            return 'not_ready:background_work'
 
         result = self.wait(exited, RESTART_TIMEOUT_SECONDS)
         if result is True:

@@ -53,7 +53,7 @@
 - `pane_in(environment)`: 그 환경 변수를 가진 프로세스가 떠 있는 창. 이 터미널 밖이면 None이다. 훅은 자기 환경으로, 멈춘 세션 찾기는 다른 Claude 프로세스의 환경으로 부른다.
 - `read_screen(pane, lines)`: 창의 마지막 줄들. 지금 못 읽으면 `TerminalUnavailable`을 낸다. 도우미는 기다리는 동안에는 이것을 「아직 준비 안 됨」으로 보고 다시 본다.
 - `submit(pane, text)`: 글자와 Enter를 한 요청으로 넣는다. 도우미는 이어하기 지시 같은 글에만 쓴다. 제출을 확인하지 못하면 `OSError`이고, 이때는 글이 들어갔을 수도 있다.
-- `press_enter(pane)`: Enter만 누른다. 도우미는 `type_keys`로 넣은 슬래시 명령이 입력창에 정확히 그려졌을 때 보내거나, `/exit`가 띄운 백그라운드 작업 선택창에서 선택된 「Exit and stop tasks」를 고를 때 쓴다. 터미널이 키를 받지 않으면 `OSError`다.
+- `press_enter(pane)`: Enter만 누른다. 도우미는 `type_keys`로 넣은 슬래시 명령이 입력창에 정확히 그려졌을 때 보낸다. 터미널이 키를 받지 않으면 `OSError`다.
 - `press_key(pane, key)`: 이름 붙은 키 하나(`down`, `up`, `enter`)를 키 이벤트로 누른다. 도우미는 Claude Code가 묻는 창(계정 창, 그 확인 창, 한도 선택창)에서 초점을 한 줄씩 옮기고 고를 때 쓴다. 2.1.341의 계정 창에서 cmux `send-key down`과 `up`이 초점을 한 줄씩 옮기고 Esc로 읽히지 않는 것을 손으로 확인했다(2026-12-10). 터미널이 키를 받지 않으면 `OSError`다.
 - `type_keys(pane, keys)`: 키를 붙여 넣기 표시 없이 친 그대로 한 요청으로 넣는다. 셸의 줄 편집기가 ESC 같은 제어 문자를 읽어야 할 때와 Claude Code 입력창에 Enter 없이 슬래시 명령이나 Backspace를 넣을 때 쓴다. 도우미는 `/restart`, `/exit`와 그 명령을 거두는 Backspace(0x7f), `/exit` 뒤 zsh에 다시 띄울 명령, 백그라운드 작업 선택창을 닫는 Esc, plugin 복구 단축키(Ctrl+Q)를 넣는다. zsh에 넣는 명령 앞에는 zsh push-line(ESC q)을 붙여 사용자가 셸에 쓰던 줄을 비켜 둔다. 그 줄은 명령이 끝나면 돌아온다(cmux 0.64.22 시험 창에서 확인). 터미널이 그 창의 프로그램이 시작할 때까지 키를 쌓아 두었다가 뒤에 넣은 키와 함께 순서대로 보내면 True, 바로 보냈으면 False를 돌려준다(cmux 0.64.22의 `queued`). 터미널이 키를 받지 않으면 `OSError`다.
 

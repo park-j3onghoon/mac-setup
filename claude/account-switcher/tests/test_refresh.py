@@ -425,21 +425,24 @@ class RefusingRunner(FakeRunner):
 
 
 class TaskStoppingRunner(RefusingRunner):
-    """Claude Code 2.1.332 with background work running: `/exit` first asks whether to stop it, and
-    Enter on the selected 「Exit and stop tasks」 stops the work and exits (2026-11-30 14:40). Work ps
-    cannot see (2.1.333 MCP tasks) asks without children. pressed records the keys the question got."""
+    """Claude Code with background work running: `/exit` first asks whether to stop it, and SIGTERM ends the
+    session with the question open, keeping its scheduled tasks for `--resume` (2.1.358, 2026-12-28). Work ps
+    cannot see (2.1.333 MCP tasks) asks without children. pressed records the keys the question got, and
+    terminated the pids sent SIGTERM."""
 
     def __init__(self, fixture, children, question=stop_tasks_question(), note=UNKNOWN_COMMAND):
         super().__init__(fixture, note=note)
-        self.children, self.question, self.pressed = children, question, []
+        self.children, self.question, self.pressed, self.terminated = children, question, [], []
 
     def __call__(self, argv, **kwargs):
         if argv[1:2] == ['send-key'] and not refresh.input_text(self.screen_text):
             self.pressed.append(argv[-1])
-            if self.screen_text == self.question:
-                self.children, self.screen_text = '', screen()
-                self.exit()
             return Mock(returncode=0, stdout='OK\n')
+        if argv[:2] == ['/bin/kill', '-TERM']:
+            self.terminated.append(argv[-1])
+            self.children, self.screen_text = '', screen()
+            self.exit()
+            return Mock(returncode=0, stdout='')
         return super().__call__(argv, **kwargs)
 
     def entered(self, text):
@@ -1502,8 +1505,8 @@ class SelfRestartTests(unittest.TestCase):
             outcome = fixture.restart(runner).run()
 
         relaunch = shell_keys(shlex.join([CLAUDE, '--resume', SESSION, *HOOK_SETTINGS, *OPTIONS]))
-        self.assertEqual((outcome, runner.typed, runner.pressed),
-                         ('restarted_and_continued', ['/exit', relaunch, CONTINUE_PROMPT], ['enter']))
+        self.assertEqual((outcome, runner.typed, runner.pressed, runner.terminated),
+                         ('restarted_and_continued', ['/exit', relaunch, CONTINUE_PROMPT], [], ['101']))
         self.assertGreaterEqual(fixture.started_at(pid=102), stopped_at + TASK_GRACE_SECONDS)
         self.assertLess(fixture.started_at(pid=102), stopped_at + 2 * TASK_GRACE_SECONDS)
 
@@ -1517,7 +1520,7 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, *HOOK_SETTINGS, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.typed[0], runner.pressed), ('restarted_and_continued', '/exit', ['enter']))
+        self.assertEqual((outcome, runner.typed[0], runner.terminated), ('restarted_and_continued', '/exit', ['101']))
 
     def test_receipt_of_a_limit_stopped_session_stops_endless_background_work_the_same_way(self):
         """앞선 도우미의 대기 기록을 이어받은 한도 멈춤 세션도 멈추고 10분이 지나도 백그라운드 셸이 돌면 그 작업을 멈추고 다시 띄워 이어서 넣는다."""
@@ -1532,8 +1535,8 @@ class SelfRestartTests(unittest.TestCase):
         with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
             outcome = restart.run()
 
-        self.assertEqual((outcome, runner.typed[0], runner.pressed),
-                         ('restarted_and_continued', '/exit', ['enter']))
+        self.assertEqual((outcome, runner.typed[0], runner.terminated),
+                         ('restarted_and_continued', '/exit', ['101']))
 
     def test_a_receipt_of_an_earlier_switch_does_not_hold_back_the_next_one(self):
         """11-30: 12:21 전환을 기다리던 도우미가 죽어 대기 기록에 옛 pid가 남아도, 15:00 전환의 도우미는 그 기록을 따르지 않고 지금 프로세스를 다시 띄운다."""
@@ -2065,30 +2068,58 @@ class SelfRestartTests(unittest.TestCase):
                 checks = [call for call in runner.call_args_list if '-ax' in call.args[0]]
                 self.assertEqual(checks, [])
 
-    def test_a_stalled_session_listing_a_scheduled_task_is_not_exited(self):
-        """2.1.333의 「Exit and stop tasks」는 세션의 예약 작업(/loop·cron)까지 끝내므로, 한도에 멈추고 10분이 지난 세션이라도 `/exit` 질문에 예약 작업이 있으면 고르지 않고 질문을 닫은 채 그대로 둔다."""
-        fixture = self.fixture(status='shell')
-        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
-        question = stop_tasks_question('  scheduled task · wakes in 5m · 배포 상태 확인')
-        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+    def test_a_stalled_session_is_terminated_whatever_the_exit_question_lists(self):
+        """한도에 멈추고 10분이 지난 세션은 `/exit` 질문에 예약 작업이 있든, 목록이 줄었든, 제목이 화면 밖이든, 초점이 「Stay」든 SIGTERM으로 끝내고 다시 띄운다. 「Exit and stop tasks」는 예약 작업을 영구히 끝내므로 고르지 않는다(12-28 2.1.358 측정)."""
+        focused_on_stay = (stop_tasks_question().replace('  ❯ 1. Exit and stop tasks', '    1. Exit and stop tasks')
+                           .replace('    3. Stay', '  ❯ 3. Stay'))
+        tall = '\n'.join(stop_tasks_question(*(f'  shell · job {n}' for n in range(70))).splitlines()[-60:])
+        questions = {'scheduled': stop_tasks_question('  scheduled task · wakes in 5m · 배포 상태 확인'),
+                     'shortened': stop_tasks_question('  … +1 item'), 'stay': focused_on_stay, 'tall': tall}
+        for name, question in questions.items():
+            with self.subTest(name):
+                fixture = SessionFixture(Path(self.tmp.name) / name, status='shell')
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
+                runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
+
+                with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(runner).run()
+
+                self.assertEqual((outcome, runner.typed[0], runner.pressed, runner.terminated),
+                                 ('restarted_and_continued', '/exit', [], ['101']))
+
+    def test_a_session_whose_exit_question_lists_only_scheduled_tasks_is_restarted(self):
+        """12-28 20:52: 예약 작업만 있는 세션은 `/exit` 질문 앞에 멈췄다. 예약은 SIGTERM 뒤 `--resume`에서 돌아오므로, 한도에 멈추지 않은 세션도 끝내고 다시 띄운다."""
+        fixture = self.fixture()
+        question = stop_tasks_question('  scheduled task · every day at 8:50 PM · 보고 준비',
+                                       '  scheduled task · every day at 7:50 AM · 보고 준비')
+        question = question.replace('  shell · Run the Android 14 emulator in the background\n', '')
+        runner = TaskStoppingRunner(fixture, children='', question=question, note=None)
 
         with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
             outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.typed, runner.pressed),
-                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
-        self.assertTrue((fixture.home / 'sessions' / '101.json').exists())
+        self.assertEqual((outcome, runner.typed[:2], runner.pressed, runner.terminated),
+                         ('restarted', ['/restart', '/exit'], [], ['101']))
 
     def test_the_exit_question_of_a_session_not_stalled_at_a_limit_is_declined(self):
-        """한도에 멈추지 않은 세션은 `/restart`에 답이 없어 다시 띄우려다 `/exit` 질문이 뜨면(ps가 못 본 작업) 작업을 멈추지 않고 질문을 닫아 기다린다."""
-        fixture = self.fixture()
-        runner = TaskStoppingRunner(fixture, children='', note=None)
+        """한도에 멈추지 않은 세션은 `/restart`에 답이 없어 다시 띄우려다 `/exit` 질문이 뜨면(ps가 못 본 작업), 예약 작업 말고 다른 작업이 있거나 목록이 가려진 동안은 멈추지 않고 질문을 닫아 기다린다."""
+        only_scheduled = stop_tasks_question('  scheduled task · wakes in 5m · 확인', '  … +1 item').replace(
+            '  shell · Run the Android 14 emulator in the background\n', '')
+        tall = '\n'.join(stop_tasks_question(*(f'  scheduled task · job {n}' for n in range(70))).splitlines()[-60:])
+        questions = {'shell': stop_tasks_question(), 'shell_and_scheduled': stop_tasks_question('  scheduled task · wakes in 5m · 확인'),
+                     'shortened': only_scheduled, 'tall': tall}
+        for name, question in questions.items():
+            with self.subTest(name):
+                fixture = SessionFixture(Path(self.tmp.name) / name)
+                record_switch(fixture.state, SWITCHED_AT)
+                runner = TaskStoppingRunner(fixture, children='', question=question, note=None)
 
-        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
-            outcome = fixture.restart(runner).run()
+                with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
+                    outcome = fixture.restart(runner).run()
 
-        self.assertEqual((outcome, runner.typed, runner.pressed),
-                         ('not_ready:background_work', ['/restart', '/exit', '\x1b'], []))
+                self.assertEqual((outcome, runner.typed, runner.pressed, runner.terminated),
+                                 ('not_ready:background_work', ['/restart', '/exit', '\x1b'], [], []))
 
     def test_a_command_that_did_not_start_the_session_from_its_shell_is_typed_again(self):
         """`/exit` 뒤 셸에 넣은 명령을 cmux가 거부하거나(아무것도 안 들어감) Claude Code가 뜨지 않고 셸이 다시 창을 잡으면, 같은 명령을 다시 넣어 세션을 띄운다."""
@@ -2233,45 +2264,6 @@ class SelfRestartTests(unittest.TestCase):
         self.assertEqual((outcomes, runner.typed),
                          (['relaunch_failed:still_running'] * 2, ['/restart', '/exit', '/restart', '/exit']))
         self.assertEqual(list(fixture.state.root.glob('relaunch-*.json')), [])
-
-    def test_a_question_that_hides_part_of_its_list_is_declined(self):
-        """12-01 재시작 검토 2: 2.1.333은 `/exit` 질문 목록을 화면 높이에 맞춰 자르고 「… +N items」 한 줄로 줄이는데 예약 작업은 맨 끝이라 먼저 가려진다. 가려진 항목이 있으면 예약 작업이 있을 수 있다고 보고 「Exit and stop tasks」를 고르지 않는다."""
-        fixture = self.fixture(status='shell')
-        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
-        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=stop_tasks_question('  … +1 item'))
-
-        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
-            outcome = fixture.restart(runner).run()
-
-        self.assertEqual((outcome, runner.typed, runner.pressed),
-                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
-
-    def test_a_question_that_focuses_stay_is_closed(self):
-        """12-01 재시작 검토 8: 백그라운드 전환을 거절한 뒤처럼 `/exit` 질문이 「Stay」에 초점을 두면, 도우미는 그 질문을 질문으로 알아보지 못해 2분을 기다리고 질문을 열어 둔 채 끝났다. 「Exit and stop tasks」가 골라져 있지 않으면 Esc로 닫는다."""
-        fixture = self.fixture(status='shell')
-        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
-        question = stop_tasks_question().replace('  ❯ 1. Exit and stop tasks', '    1. Exit and stop tasks')
-        question = question.replace('    3. Stay', '  ❯ 3. Stay')
-        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
-
-        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
-            outcome = fixture.restart(runner).run()
-
-        self.assertEqual((outcome, runner.typed, runner.pressed), ('not_ready:background_work', ['/exit', '\x1b'], []))
-
-    def test_a_question_taller_than_the_lines_read_is_still_declined(self):
-        """12-01 재시작 검토 8: 화면이 읽는 60줄보다 높으면 `/exit` 질문의 제목이 읽은 줄 밖으로 밀린다. 제목 없이도 선택지와 「Enter to confirm」으로 질문을 알아보고, 목록 위쪽을 못 봤으니 예약 작업이 있을 수 있다고 보고 Esc로 닫는다."""
-        fixture = self.fixture(status='shell')
-        fixture.transcript(user_text('폰 써'), limit_error(at=fixture.clock()))
-        question = stop_tasks_question(*(f'  shell · job {n}' for n in range(70)))
-        question = '\n'.join(question.splitlines()[-60:])
-        runner = TaskStoppingRunner(fixture, children='201 101 /bin/zsh\n', question=question)
-
-        with patch('macos.process_arguments', return_value=[CLAUDE, '--resume', SESSION, *OPTIONS]):
-            outcome = fixture.restart(runner).run()
-
-        self.assertEqual((outcome, runner.typed, runner.pressed),
-                         ('restart_refused:scheduled_tasks', ['/exit', '\x1b'], []))
 
     def test_a_relaunched_session_keeps_what_the_cmux_wrapper_gave_its_process(self):
         """12-01 재시작 검토 9: cmux의 claude 래퍼는 훅이 부르는 cmux 경로, 다시 띄울 실행 정보, 자기 pid(exec로 Claude의 pid)를 환경으로 넘긴다. 다시 띄우는 명령은 옛 프로세스의 이 값을 넘기고, CMUX_CLAUDE_PID는 새 프로세스의 pid가 되게 한다. 쓰던 기록은 0600 파일에만 남는다."""
