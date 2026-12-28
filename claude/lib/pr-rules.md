@@ -67,6 +67,15 @@ python3 -I -B "$GATE" commit "$PLAN"
 - 레포의 PR 템플릿(`.github/pull_request_template.md`)이 있어도 이 구조로 쓴다.
 - 진행 상황, 설계 논의, 중간 과정, 여러 PR에 걸친 전체 계획은 코멘트로 쓴다.
 
+## 사람 판별
+
+사람 리뷰는 PR 리뷰 가운데 계정 `type`이 `User`이고 PR 작성자가 아니며 사내 AI 리뷰 봇이 사람 계정으로 단 리뷰가 아닌 리뷰다. 사람이 단 PR 코멘트도 같은 조건으로 가린다. `~/.claude/lib/review-bots/index.md`가 있으면 Read하고 그 문서 봇 리뷰 판별 절의 명령으로 사람 리뷰 계정을 센다. 파일이 없으면 아래 명령으로 센다. `{작성자}`는 `gh pr view {번호} --json author --jq .author.login`으로 정한다.
+
+```bash
+gh api repos/{owner}/{repo}/pulls/{번호}/reviews --paginate \
+  --jq '.[] | select(.user.type == "User" and .user.login != "{작성자}") | .user.login' | sort -u
+```
+
 ## 리뷰 대응
 
 - 바꾼 곳은 커밋 해시 대신 바뀐 내용으로 가리킨다.
@@ -82,5 +91,5 @@ python3 -I -B "$GATE" commit "$PLAN"
 - 위 PR이 아래 PR이 만든 코드를 고치거나 쓸 때만 스택으로 쌓는다. 서로의 코드를 쓰지 않는 기능 PR은 기본 브랜치에서 따로 만든다.
 - base 브랜치에 push한 뒤 의존 브랜치에 merge로 전파한다. conflict는 즉시, 어느 쪽이 최신인지 판단해 해결한다: base(master)에 이미 머지·검증된 코드가 최신이면 base 기준으로 해결한다.
 - 각 PR 브랜치는 자기 base 대비 변경만 담는다. 다른 PR 브랜치의 변경을 가져와야 하면 사용자 확인 후에 merge한다.
-- stack 구성을 바꿀 때는 바꿀 구성과 그에 필요한 브랜치 사이 merge, PR base 변경, 흡수된 PR close, push를 목록으로 함께 보여 주고 한 번에 승인받는다. 승인받은 목록의 단계는 다시 묻지 않고 하고, 목록에 없는 단계가 생기면 그 단계를 승인받는다. 사람 리뷰를 받은 PR 브랜치의 push는 `~/.claude/lib/push.md` push 절대로 사용자가 `!`로 실행한다. push 전 검사가 실패하거나 브랜치·커밋 절의 멈춤 조건에 걸리면 멈추고 알린다.
+- stack 구성을 바꿀 때는 바꿀 구성과 그에 필요한 브랜치 사이 merge, PR base 변경, 흡수된 PR close, push를 목록으로 함께 보여 주고 한 번에 승인받는다. 승인받은 목록의 단계는 다시 묻지 않고 하고, 목록에 없는 단계가 생기면 그 단계를 승인받는다. push 전 검사가 실패하거나 브랜치·커밋 절의 멈춤 조건에 걸리면 멈추고 알린다.
 - 압축이 필요하면 force push 없이 끝단 PR의 base를 재지정하고(`gh pr edit --base`) 흡수된 PR을 close한다.

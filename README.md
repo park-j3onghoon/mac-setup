@@ -64,7 +64,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`/plan-review`](claude/skills/engineering/plan-review/SKILL.md) | 구현 전 계획의 범위, 실패 가능성과 검증 방법을 리뷰한다. 영향이 크거나 불확실하면 관련 분야 리뷰어와 다른 AI로 교차 검증한다. 구현한 코드와 PR의 리뷰에는 쓰지 않는다. |
 | [`/policy-record`](claude/skills/engineering/policy-record/SKILL.md) | 개인 프로젝트에서 개발 정책이나 도메인 정책을 정하거나 바꿨을 때 기록한다. 개발 정책은 저장소 정책 파일에만 적고 Trello에는 그 파일 링크 카드만 둔다. 도메인 정책은 Trello 정책 리스트의 상위 카드에 정해진 정책 문장을, 정책마다 하위 카드에 정한 상황, 시각, 근거와 바뀐 이력을 올린다. 정책을 정하는 질문에는 쓰지 않는다. |
 | [`/pr-create`](claude/skills/engineering/pr-create/SKILL.md) | 새 PR을 Draft로 만들거나 기존 PR에 AI 리뷰를 요청할 때 쓴다. 기본으로 CodeRabbit을 포함한 AI 리뷰어 4개에 요청하고 지적에 대응한다. 기존 PR의 리뷰 답글만 요청받으면 사용자 말투로 초안을 보여 준다. PR 없이 push만 하는 요청과 다른 사람의 PR 리뷰에는 쓰지 않는다. |
-| [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. 사람 리뷰를 받기 전이면 Claude가 push하고, 받은 뒤면 사용자가 push한다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
+| [`/push-commit`](claude/skills/engineering/push-commit/SKILL.md) | 사용자가 push를 요청할 때 변경을 커밋하고 브랜치를 push한 뒤, PR이 있으면 제목·본문을 코드에 맞춘다. push 요청이 없는 로컬 커밋에는 쓰지 않는다. |
 | [`/card-priority`](claude/skills/engineering/card-priority/SKILL.md) | 개인 프로젝트 Trello 할 일 리스트에 카드를 만들거나 할 일로 되돌렸을 때 그 카드를 우선순위 자리에 끼워 넣고, 요청하면 리스트 전체를 다시 줄 세운다. 카드 글 작성과 진행 기록에는 쓰지 않는다. |
 | [`/release-record`](claude/skills/engineering/release-record/SKILL.md) | 개인 프로젝트의 테스트 앱을 게시한 뒤 Trello 배포 리스트의 상위 카드를 현재 배포 버전으로 고치고, 이번 배포에서 바뀐 것을 요약한 하위 카드를 만든다. 배포 자체에는 쓰지 않는다. |
 | [`/structure-review`](claude/skills/engineering/structure-review/SKILL.md) | 개인 프로젝트의 구조를 점검해 달라고 하거나 테스트 앱을 새로 게시한 뒤, 코드와 버그 이력을 읽어 정리할 곳을 최대 3곳 고른다. 사용자가 정할 구조와 데이터 문제는 지금 구조와 바꾼 구조를 그림으로 보여 하나씩 고침, 미룸, 그대로 둠을 받고, 고칠 곳은 다음 기능보다 먼저 할 카드로 남긴다. 계획이나 커밋의 리뷰, 함수 단위 정리에는 쓰지 않는다. |
@@ -110,8 +110,8 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`lib/codex.md`](claude/lib/codex.md) | 공유 스킬의 도구·질문·서브에이전트 호출을 Codex에 맞추는 규칙 |
 | [`lib/owasp.md`](claude/lib/owasp.md) | OWASP 5종 점검 항목·source→sink 증명 |
 | [`lib/plans-path.md`](claude/lib/plans-path.md) | 작업 산출물 저장 경로 규칙 · HTML 파일 백업·열기 |
-| [`lib/pr-rules.md`](claude/lib/pr-rules.md) | 브랜치·커밋·PR 본문·리뷰 대응·stacked PR 규칙 |
-| [`lib/push.md`](claude/lib/push.md) | 대상 확정(브랜치·저장소·PR), push(사람 리뷰 여부로 push할 사람을 정함·stacked 전파), PR 제목·본문 갱신 절차 |
+| [`lib/pr-rules.md`](claude/lib/pr-rules.md) | 브랜치·커밋·PR 본문·사람 판별·리뷰 대응·stacked PR 규칙 |
+| [`lib/push.md`](claude/lib/push.md) | 대상 확정(브랜치·저장소·PR), push(push 전 검사·stacked 전파), PR 제목·본문 갱신 절차 |
 | [`lib/review/`](claude/lib/review/) | 코드 리뷰 기준(공통·언어별·도구별·관점·보안 게이트) · 리뷰 준비(PR 링크 → diff) · 문제 지점 찾기(리뷰 공통 절차) · 지적 반영(AUTO-FIX·ASK) · 주장 검증 |
 | [`lib/skill-agents.md`](claude/lib/skill-agents.md) | 스킬에 적힌 역할의 에이전트를 부르고 결과를 이어받는 순서 |
 | [`lib/skill-writing.md`](claude/lib/skill-writing.md) | 스킬·모듈 작성 규칙 25개 |

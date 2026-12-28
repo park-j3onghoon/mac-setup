@@ -1,25 +1,12 @@
-대상은 현재 작업 디렉토리의 브랜치다. 그 절대경로를 적어 두고 git 명령은 `git -C {작업 디렉토리}`로 부르며, `git -C {작업 디렉토리} branch --show-current`·`git -C {작업 디렉토리} status --short --branch`·`gh repo view --json nameWithOwner -q .nameWithOwner`·`gh pr list --head {브랜치} --json number,url,author`로 브랜치·`{owner}/{repo}`·PR 번호와 작성자를 정한다.
+대상은 현재 작업 디렉토리의 브랜치다. 그 절대경로를 적어 두고 git 명령은 `git -C {작업 디렉토리}`로 부르며, `git -C {작업 디렉토리} branch --show-current`·`git -C {작업 디렉토리} status --short --branch`·`gh repo view --json nameWithOwner -q .nameWithOwner`·`gh pr list --head {브랜치} --json number,url`로 브랜치·`{owner}/{repo}`·PR 번호를 정한다.
 
 ## push
 
-먼저 `~/.claude/lib/pr-rules.md`를 Read하고 그 문서의 push 직전 커밋 범위 확인을 한다. 그다음 `~/git/mac-setup/mac/git/prepush-checks run`을 작업 디렉토리에서 Bash 기한 600000ms로 돌리고 종료 코드를 받을 때까지 기다린다. 10분을 넘길 레포는 `run_in_background`로 돌리고 끝난 알림을 기다린다. Codex는 `.git`에 쓰고 네트워크를 쓰므로 `exec_command`의 `sandbox_permissions="require_escalated"`로 돌리고, `session_id`를 돌려주면 `write_stdin`으로 `exit_code`가 나올 때까지 기다린다. 실패하면 출력 끝과 출력에 적힌 전체 로그에서 실패를 찾아 고쳐 새 커밋을 만들고 다시 돌린다. 그다음 사람 리뷰를 받은 PR인지 본다. 사람 리뷰는 PR 리뷰 가운데 계정 `type`이 `User`이고 PR 작성자가 아니며 사내 AI 리뷰 봇이 사람 계정으로 단 리뷰가 아닌 리뷰다. `~/.claude/lib/review-bots/index.md`가 있으면 Read하고 그 문서 봇 리뷰 판별 절의 명령으로 사람 리뷰 계정을 센다. 파일이 없으면 아래 명령으로 센다.
+먼저 `~/.claude/lib/pr-rules.md`를 Read하고 그 문서의 push 직전 커밋 범위 확인을 한다. 그다음 `~/git/mac-setup/mac/git/prepush-checks run`을 작업 디렉토리에서 Bash 기한 600000ms로 돌리고 종료 코드를 받을 때까지 기다린다. 10분을 넘길 레포는 `run_in_background`로 돌리고 끝난 알림을 기다린다. Codex는 `.git`에 쓰고 네트워크를 쓰므로 `exec_command`의 `sandbox_permissions="require_escalated"`로 돌리고, `session_id`를 돌려주면 `write_stdin`으로 `exit_code`가 나올 때까지 기다린다. 실패하면 출력 끝과 출력에 적힌 전체 로그에서 실패를 찾아 고쳐 새 커밋을 만들고 다시 돌린다. 검사를 통과하면 직접 push한다. origin에 없는 브랜치면 `push -u origin {브랜치}`로 올린다.
 
 ```bash
-gh api repos/{owner}/{repo}/pulls/{번호}/reviews --paginate \
-  --jq '.[] | select(.user.type == "User" and .user.login != "{작성자}") | .user.login' | sort -u
+git -C {작업 디렉토리} push
 ```
-
-- PR이 없거나 사람 리뷰가 없으면 직접 push한다. origin에 없는 브랜치면 `push -u origin {브랜치}`로 올린다.
-
-  ```bash
-  git -C {작업 디렉토리} push
-  ```
-
-- 사람 리뷰가 있으면 리뷰어 이름과 명령을 보여 주고, 사용자가 `!` 접두사로 실행하기를 기다린다.
-
-  ```
-  ! git -C {작업 디렉토리 절대경로} push
-  ```
 
 push한 브랜치를 base로 쓰는 열린 PR이 있으면(`gh pr list --base {브랜치} --json number,headRefName`) 그 목록을 보여 주고, `~/.claude/lib/pr-rules.md`의 stacked PR 절을 따라 전파할지 묻는다. 전파한 브랜치도 이 절 규칙대로 push한다.
 
