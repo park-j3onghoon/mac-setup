@@ -96,6 +96,7 @@ Claude Code에서는 `/이름`, Codex에서는 `$이름`으로 실행한다. 공
 | [`lib/slack.md`](claude/lib/slack.md) | Slack 초안의 꼴, 승인 없이 보내는 요청과 그 밖의 전송 승인 절차 |
 | [`lib/mac-tools.md`](claude/lib/mac-tools.md) | 맥 도구 설치 규칙(brew 먼저, 공식 문서의 명령만) · 로컬 docker가 연결되지 않을 때 켜는 법 |
 | [`lib/debug.md`](claude/lib/debug.md) | 문제 원인을 찾고 고치는 순서: 증상 → 이론과 코드 → 원인 후보 → 실험 → 수정 → 판정 |
+| [`lib/cleanup.md`](claude/lib/cleanup.md) | 작업이 만든 파일을 둘 곳, 쓰고 나서 지울 때와 남길 때의 기준 |
 | [`lib/document-tone.md`](claude/lib/document-tone.md) | PR 본문·RFC·카드 같은 문서의 문장 끝 규칙 |
 | [`lib/comment-tone.md`](claude/lib/comment-tone.md) | 내 계정으로 다는 리뷰 코멘트·리뷰 본문·답글의 말투 (직접 쓴 GitHub 코멘트에서 뽑은 문장 끝·묻는 법·nit·LGTM·감사 표현) |
 | [`lib/diagram/`](claude/lib/diagram/) | 도식 형식 고르기(코드블록 · markdown 표 · HTML) · HTML 틀 둘(양의 이동을 보이는 생키 도식, 단계별 흐름과 경로를 비교하는 흐름 지도) |

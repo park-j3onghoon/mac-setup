@@ -12,7 +12,7 @@ effort: medium
 
 ## 1. 빌드와 검사
 
-산출물 폴더의 `phone-test.md` 끝에 `## {YYYY-MM-DD HH:MM} {이름} vs {이름}` 절을 더하고 이번 테스트의 빌드와 검사를 적는다. 도구에 줄 `{폴더}`는 산출물 폴더 아래 `phone-test/{YYYYMMDD-HHMM}/`이다.
+산출물 폴더의 `phone-test.md` 끝에 `## {YYYY-MM-DD HH:MM} {이름} vs {이름}` 절을 더하고 이번 테스트의 빌드와 검사를 적는다. 도구에 줄 `{폴더}`는 산출물 폴더 아래 `phone-test/{YYYYMMDD-HHMM}/`이다. APK와 녹화를 둘 `{임시 폴더}`는 세션 scratchpad 아래 `phone-test/{YYYYMMDD-HHMM}/`이다.
 
 - 빌드: 요청에 적힌 빌드를 쓴다. 없으면 같은 작업에서 마지막으로 테스트한 빌드와 작업 트리의 HEAD를 견주고, 같은 작업의 첫 테스트면 배포판과 HEAD를 견준다. 배포판 커밋은 설정 파일 Trello 절의 배포 리스트에서 이름이 `현재 배포:`로 시작하는 카드 설명에 있다.
 - 이름: 배포판은 `release`, 같은 작업에서 고친 차례는 `fix1`, `fix2`, …, 한 기능의 여러 후보는 `a`, `b`, `c`, …다. 앞선 절에서 같은 이름을 다른 커밋에 썼으면 다음 번호나 다음 글자를 쓴다.
@@ -40,7 +40,7 @@ effort: medium
 
 ## 3. 사본 빌드와 설치
 
-`begin` 출력에서 `versionName`이 `+{커밋}`으로 끝나는 같은 이름의 사본은 같은 빌드다. 그 빌드는 앞선 테스트 폴더의 `{이름}.apk`를 쓰고, 나머지 빌드는 설정 파일 이전 버전 절의 명령으로 `{폴더}/{이름}.apk`를 만든다. 빌드마다 `copies.py --folder {폴더} install {이름} {APK}`를 돌린다.
+`begin` 출력에서 `versionName`이 `+{커밋}`으로 끝나는 같은 이름의 사본은 같은 빌드다. 그 빌드는 폰에 깔린 사본의 APK를 `adb shell pm path {사본 패키지}`가 낸 경로에서 `adb pull`로 `{임시 폴더}/{이름}.apk`에 받아 쓴다. 나머지 빌드는 설정 파일 이전 버전 절의 명령에서 APK를 옮길 곳만 `{임시 폴더}`로 바꿔 만든다. 계측 테스트 APK도 `{임시 폴더}`에 둔다. 빌드마다 `copies.py --folder {폴더} install {이름} {APK}`를 돌린다.
 
 `install`이 다른 빌드라며 멈추면 1단계 이름 규칙대로 다음 이름을 붙여 다시 빌드한다. 패키지 이름이 다르다며 멈추면 빌드 명령의 `applicationId` 바꾸기가 그 커밋에서 맞지 않은 것이니 그 커밋의 앱 모듈 `build.gradle.kts`를 보고 명령을 맞춰 다시 빌드한다.
 
@@ -48,7 +48,7 @@ effort: medium
 
 ## 4. 검사
 
-검사마다 빌드를 같은 순서로 돌린다. 빌드 하나를 시작할 때 `copies.py --folder {폴더} use {이름}`으로 그 사본만 켠다. 조작은 설정 파일 adb로 `am start -n {사본 패키지}/{액티비티}`, `input tap`, `input swipe`, `input text`를 보내고, 결과는 `uiautomator dump`와 `screencap -p`로 남긴다. 증거 파일은 `{폴더}/{이름}/`에 둔다.
+검사마다 빌드를 같은 순서로 돌린다. 빌드 하나를 시작할 때 `copies.py --folder {폴더} use {이름}`으로 그 사본만 켠다. 조작은 설정 파일 adb로 `am start -n {사본 패키지}/{액티비티}`, `input tap`, `input swipe`, `input text`를 보내고, 결과는 `uiautomator dump`와 `screencap -p`로 남긴다. 증거 파일은 `{폴더}/{이름}/`에 둔다. 녹화는 `{임시 폴더}`에 두고 판정에 쓴 장면만 화면 사진으로 뽑아 증거 폴더에 남긴다.
 
 - 덮개의 자리와 시각을 재는 검사에는 `uiautomator dump`를 쓰지 않고 `screencap`과 화면 녹화만 쓴다. dump는 대상 창을 잠깐 숨겨 덮개가 약 1.3초 사라진다.
 - 다른 앱의 목록을 맨 위로 되돌릴 때는 던지기를 여러 번 보내지 않는다. 남은 거리만큼 끊어 끌고 맨 위에 닿았는지 캡처로 확인한다. 맨 위에서 더 끌면 당겨서 새로고침이 걸려 사용자 페이지를 다시 불러온다.
@@ -69,7 +69,9 @@ effort: medium
 
 사본은 `copies.py --folder {폴더} remove`로 지운다(남길 사본은 `--keep {이름}`). 그 뒤 `copies.py --folder {폴더} end`를 돌린다. `restored and verified`가 나오면 끝난다. 다른 항목을 출력하고 멈추면 쓰는 앱을 손대지 않고 멈춘 출력과 백업 폴더 경로를 사용자에게 알린다. 검사 중 오류로 멈췄을 때도 `use app`, `remove`, `end` 순서로 돌린다.
 
-→ 완료: `end`가 `restored and verified`를 출력했거나, 다른 항목과 백업 경로를 사용자에게 알렸다.
+되돌리기가 끝나면 `{임시 폴더}`와 빌드하려고 꺼낸 소스 폴더를 지운다. 뒤 단계에서 다시 볼 녹화가 있으면 그 파일만 남기고 `phone-test.md`에 쓸 단계와 지울 시점을 적는다.
+
+→ 완료: `end`가 `restored and verified`를 출력했거나, 다른 항목과 백업 경로를 사용자에게 알렸다. `{임시 폴더}`에는 `phone-test.md`에 적은 파일만 남았다.
 
 ## 6. 기록
 
