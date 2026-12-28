@@ -106,11 +106,16 @@ def start_helpers(payload, state):
             or os.environ.get('TMUX') or os.environ.get('STY')
             or any(os.environ.get(key) for key in ALTERNATE_PROFILE_ENV)):
         return
+    registration = parent_registration(session_id)
+    if registration and registration['kind'] == 'bg':
+        # Claude Code gives a background session the CMUX_SURFACE_ID of the terminal that started it.
+        if payload.get('hook_event_name') == 'StopFailure' and payload.get('error') == LIMIT_FAILURE:
+            request_limit_check(state, session_id)
+        return
     try:
         start_watcher_if_due(state)
     except (SwitcherError, OSError, ValueError) as failure:
         record_outcome(state, session_id, f'hook_error:{type(failure).__name__}')
-    registration = parent_registration(session_id)
     try:
         # Claude Code lists the session's background tasks only in this payload (12-01 S-070).
         note_turn_end(state, session_id, payload, time.time(), (registration or {}).get('startedAt'))
@@ -240,8 +245,8 @@ def parent_registration(session_id):
         entry = read_json(Path.home() / '.claude/sessions' / f'{pid}.json')
     except (FileNotFoundError, ValueError, SwitcherError):
         return None
-    owned = (entry.get('pid'), entry.get('sessionId'), entry.get('kind')) == (pid, session_id, 'interactive')
-    return entry if owned else None
+    owned = (entry.get('pid'), entry.get('sessionId')) == (pid, session_id)
+    return entry if owned and entry.get('kind') in ('interactive', 'bg') else None
 
 
 def configured_terminal(state):
@@ -299,7 +304,7 @@ def watcher_current(state):
 def code_version():
     """When the watcher's code last changed. A change in another module takes effect with the next
     replacement by age."""
-    return max(os.stat(HERE / name).st_mtime_ns for name in ('refresh_hook.py', 'refresh.py'))
+    return max(os.stat(HERE / name).st_mtime_ns for name in ('refresh_hook.py', 'refresh.py', 'background_sessions.py'))
 
 
 def run_sweep():
@@ -354,6 +359,10 @@ def watch_switches(state):
                         helpers += sweep(state)
                 except LockBusy:
                     pass  # a sweep that could not take the watch runs now
+                except Exception as error:
+                    failed.add(type(error).__name__)
+                try:
+                    helpers += sweep_background(state)
                 except Exception as error:
                     failed.add(type(error).__name__)
             for name in sorted(failed - logged):
@@ -538,6 +547,42 @@ def sweep(state, *, switched_at=None):
     return helpers
 
 
+def open_background_sessions(state):
+    from background_sessions import BackgroundSessions
+    return BackgroundSessions(state, Path.home() / '.claude', state.load('config')['claude_executable'])
+
+
+def sweep_background(state):
+    """Start a helper for each background session due for one that none handles now; returns them."""
+    if not state.load('config'):
+        return []
+    from background_sessions import record_name
+    helpers = []
+    for session_id in open_background_sessions(state).due():
+        if state.lock_held(record_name(session_id)):
+            continue
+        if helpers:
+            time.sleep(DISPATCH_GAP_SECONDS)
+        environment = dict(os.environ, ACCOUNT_SWITCHER_STATE_DIR=str(state.root))
+        helpers.append(launch(['--background', session_id], environment))
+    return helpers
+
+
+def background_helper(session_id):
+    from background_sessions import record_name
+    state = State(state_dir())
+    try:
+        with state.lock(record_name(session_id)):
+            outcome = open_background_sessions(state).carry_on(session_id)
+    except LockBusy:
+        return 0
+    except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as error:
+        outcome = f'background_error:{type(error).__name__}'
+    if outcome is not None:
+        record_outcome(state, session_id, outcome)
+    return 0
+
+
 def helper(session_id, pane, mode='--helper'):
     """Handle the session in pane as mode says and log the outcome. A long wait goes on in the watcher once it
     outlasts PARK_SECONDS here while the watcher wakes parked waits (a parked- record, no outcome yet); a helper
@@ -639,6 +684,8 @@ if __name__ == '__main__':
         sys.exit(run_sweep())
     if len(sys.argv) == 4 and sys.argv[1] in ('--helper', '--switch-helper', '--resume'):
         sys.exit(helper(sys.argv[2], sys.argv[3], sys.argv[1]))
+    if len(sys.argv) == 3 and sys.argv[1] == '--background':
+        sys.exit(background_helper(sys.argv[2]))
     if len(sys.argv) == 4 and sys.argv[1] == '--reload-plugin':
         from plugin_recovery import reload_session
         state = State(state_dir())

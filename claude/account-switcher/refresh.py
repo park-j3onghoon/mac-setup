@@ -125,7 +125,7 @@ STOP_COUNTS = 'stop_counts'
 LIMIT_REJECTIONS = 'limit_rejections'
 # State files kept per session under session_key(): the once-per-stop record and its lock, the stop a
 # helper gave up on, and the background work reported at the turn end.
-SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-')
+SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-', 'background-')
 RECORD_DAYS = 7
 STATE = 'session_refresh'
 # Access tokens last 8 hours (2026-11-16: refreshed at 04:50 and 08:27, expiring at 12:50 and

@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import background_sessions
 import refresh
 import refresh_hook
 from refresh import SessionEnded, SessionUnavailable, session_key
@@ -373,6 +374,45 @@ class HookTests(unittest.TestCase):
         restart.return_value.run.assert_not_called()
         log = (self.state_dir / refresh_hook.LOG).read_text()
         self.assertEqual(json.loads(log)['outcome'], 'resumed')
+
+    def test_a_background_session_starts_nothing_in_the_terminal_it_inherited(self):
+        for payload, asked in (({'hook_event_name': 'Stop'}, False),
+                               ({'hook_event_name': 'StopFailure', 'error': 'rate_limit'}, True),
+                               ({'hook_event_name': 'StopFailure', 'error': 'server_error'}, False)):
+            state = State(self.state_dir)
+            state.save('usage_request', {})
+            registered = {'pid': os.getppid(), 'sessionId': 'abc-123', 'kind': 'bg', 'startedAt': 1}
+            with self.subTest(payload=payload), patch.object(refresh_hook, 'read_json', return_value=registered), \
+                    patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), \
+                    patch.object(refresh_hook, 'start_watcher_if_due') as watcher, patch('subprocess.Popen') as popen, \
+                    patch('sys.stdin', io.StringIO(json.dumps(dict(payload, session_id='abc-123')))):
+                refresh_hook.hook()
+
+                popen.assert_not_called()
+                watcher.assert_not_called()
+                self.assertEqual(bool(state.load('usage_request')), asked)
+
+    def test_the_sweep_starts_a_background_helper_only_for_a_session_none_holds(self):
+        state = State(self.state_dir)
+        state.save('config', {'claude_executable': '/bin/claude'})
+        with patch('background_sessions.BackgroundSessions.due', return_value=['held', 'free']), \
+                patch('subprocess.Popen') as popen, state.lock(background_sessions.record_name('held')):
+            refresh_hook.sweep_background(state)
+
+        self.assertEqual([call.args[0][-2:] for call in popen.call_args_list], [['--background', 'free']])
+        self.assertEqual(popen.call_args.kwargs['env']['ACCOUNT_SWITCHER_STATE_DIR'], str(state.root))
+
+    def test_a_background_helper_logs_the_outcome_and_a_failed_command(self):
+        State(self.state_dir).save('config', {'claude_executable': '/bin/claude'})
+        for result, logged in (({'return_value': 'background_continued'}, 'background_continued'),
+                               ({'side_effect': subprocess.TimeoutExpired('claude', 60)},
+                                'background_error:TimeoutExpired')):
+            with self.subTest(logged=logged), \
+                    patch('background_sessions.BackgroundSessions.carry_on', **result):
+                refresh_hook.background_helper('fixture')
+
+                log = (self.state_dir / refresh_hook.LOG).read_text().splitlines()
+                self.assertEqual(json.loads(log[-1])['outcome'], logged)
 
     def test_sweep_starts_a_helper_only_for_a_stopped_session_no_helper_holds(self):
         """멈춘 세션마다 도우미를 띄우되, 이미 그 세션을 맡은 도우미가 있으면 띄우지 않는다."""
@@ -904,6 +944,15 @@ class WatcherTests(unittest.TestCase):
         rested = refresh.WAIT_STEP_SECONDS
         self.assertEqual((sweeps.call_count, rests.call_count, log), (3, 3, ['watch_error:KeyError']))
         self.assertEqual(waits, [refresh_hook.SWEEP_SECONDS - rested] * 3)
+
+    def test_background_sessions_are_swept_every_minute_and_their_failure_holds_up_no_other_step(self):
+        with patch.object(refresh_hook, 'sweep_background', side_effect=subprocess.TimeoutExpired('claude', 60)) as sweeps, \
+                patch.object(refresh_hook, 'stuck_sessions', return_value=[]) as interactive, \
+                patch.object(refresh_hook.time, 'sleep'):
+            self.watch(3)
+
+        log = [json.loads(line)['outcome'] for line in (self.state.root / refresh_hook.LOG).read_text().splitlines()]
+        self.assertEqual((sweeps.call_count, interactive.call_count, log), (3, 3, ['watch_error:TimeoutExpired']))
 
     def test_a_dispatch_that_keeps_failing_lets_the_watcher_rest_on_its_real_folder_wait(self):
         """전환 분배가 실패할 때마다 상태 폴더를 건드려도(디스크가 차서 session_scan 저장이 임시 파일만 만들고 지운다) 감시는 그 변화로 곧바로 다시 돌지 않고 실패한 라운드 뒤 WAIT_STEP_SECONDS를 쉬며, 1분 점검은 분배와 따로 돈다. 실제 폴더 대기(kqueue)로 돈다(12-07 3회차 리뷰 W6: 5초에 15600라운드를 돌았고 1분 점검은 한 번도 돌지 않았다)."""
