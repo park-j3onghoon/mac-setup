@@ -10,7 +10,9 @@
 # tab은 새 탭에서 칠 명령을 클립보드에 넣고 출력한다. restart는 세션 종류에 따라 다시 띄우고 사용자에게 보일 줄을 출력한다.
 #   Claude Code 백그라운드 세션: 새 백그라운드 세션을 띄우고, 이 세션은 턴이 끝나면 claude stop한다.
 #     claude respawn은 붙어 있던 화면을 떼어 내서(이어서 입력할 곳이 사라진다) 쓰지 않는다.
-#   cmux 탭의 대화형 세션: 이 탭에 /exit를 입력해 두고, 세션 프로세스가 끝나면 같은 탭 셸에 재시작 명령을 입력한다.
+#   cmux 탭의 Claude Code 세션: 턴이 끝나면 SIGTERM으로 끝내고, 같은 탭 셸에 재시작 명령을 입력한다.
+#     /exit는 예약이나 백그라운드 작업이 있으면 「Background work is running」 창에서 답을 기다려 쓰지 않는다.
+#   cmux 탭의 Codex 세션: 이 탭에 /exit를 입력해 두고, 세션 프로세스가 끝나면 같은 탭 셸에 재시작 명령을 입력한다.
 #   그 밖(세션 pid나 Claude Code 세션 종류를 확인하지 못한 경우 포함): 재시작 명령을 클립보드에 넣는다.
 # 턴이 끝나기를 기다리는 일은 떼어 낸 프로세스가 하고, 그 기록은 ~/.claude/state/refresh-session/restart.log에 남는다.
 set -euo pipefail
@@ -29,6 +31,7 @@ main() {
 	codex-tab:2) copy_tab_command "$1" codex "$2" ;;
 	codex-restart:2) restart "$1" "${CMUX_CODEX_PID:-}" codex "$2" ;;
 	stop-when-idle:2) stop_when_idle "$@" ;;
+	end-when-idle:3) end_when_idle "$@" ;;
 	type-after-exit:3) type_after_exit "$@" ;;
 	*)
 		echo "사용: restart.sh tab <디렉토리> <에이전트 명령> <첫 프롬프트> | restart <디렉토리> <세션 pid> <에이전트 명령> <첫 프롬프트> | codex-tab <디렉토리> <첫 프롬프트> | codex-restart <디렉토리> <첫 프롬프트>" >&2
@@ -50,7 +53,7 @@ restart() {
 	local dir=$1 pid=$2 agent=$3 prompt=$4 name=${3%% *} kind= id=
 	# pid가 틀리면 기다리는 쪽이 곧바로 끝난 것으로 보고, 아직 도는 세션 입력칸에 명령을 친다.
 	if [[ $pid =~ ^[0-9]+$ && $(ps -o command= -p "$pid" 2>/dev/null) == *"$name"* ]]; then
-		# 탭에 /exit를 치는 일은 그 탭에서 도는 대화형 세션으로 확인될 때만 한다.
+		# 세션을 끝내고 탭에 명령을 치는 일은 그 탭에서 도는 대화형 세션으로 확인될 때만 한다.
 		# Claude Code agent view 목록 화면에 치면 새 세션이 생겨서 목록에서 종류를 확인한다.
 		if [[ $name == claude ]]; then
 			read -r kind id _ <<<"$(session_info pid "$pid" || true)" || true
@@ -94,10 +97,14 @@ restart_background() {
 restart_in_tab() {
 	local cmd
 	cmd=$(restart_command "$1" "$2" "$3")
-	# Claude Code는 턴 중에 입력한 /exit를 턴이 끝날 때까지 큐에 두고, Codex는 곧바로 끝난다(원격 화면이면 턴은 서버에서 마저 돈다).
-	cmux send --surface "$CMUX_SURFACE_ID" -- /exit >/dev/null
-	cmux send-key --surface "$CMUX_SURFACE_ID" enter >/dev/null
-	detach type-after-exit "$4" "$CMUX_SURFACE_ID" "$cmd"
+	if [[ ${2%% *} == claude ]]; then
+		detach end-when-idle "$4" "$CMUX_SURFACE_ID" "$cmd"
+	else
+		# Codex는 /exit를 받으면 곧바로 끝난다(원격 화면이면 턴은 서버에서 마저 돈다).
+		cmux send --surface "$CMUX_SURFACE_ID" -- /exit >/dev/null
+		cmux send-key --surface "$CMUX_SURFACE_ID" enter >/dev/null
+		detach type-after-exit "$4" "$CMUX_SURFACE_ID" "$cmd"
+	fi
 	printf '세션을 끄고 같은 탭에서 다시 띄웁니다: `%s`\n' "$cmd"
 }
 
@@ -130,6 +137,24 @@ stop_when_idle() {
 		waited=$((waited + 2))
 	done
 	notify "세션 ${id}의 턴이 ${wait_limit}초 안에 끝나지 않아 멈추지 않았습니다. 직접 멈추려면: claude stop $id"
+}
+
+# end_when_idle <세션 pid> <cmux 탭> <명령>: 그 세션의 턴과 백그라운드 작업이 끝나면 세션을 끝내고, 그 탭 셸에 명령을 입력한다.
+end_when_idle() {
+	local pid=$1 cmd=$3 waited=0
+	while kill -0 "$pid" 2>/dev/null; do
+		if [[ $(session_info pid "$pid" || true) == "interactive "*" $pid idle" ]]; then
+			kill -TERM "$pid" 2>/dev/null || true
+			break
+		fi
+		if ((waited >= wait_limit)); then
+			notify "세션(pid $pid)의 턴이나 백그라운드 작업이 ${wait_limit}초 안에 끝나지 않아 다시 띄우지 않았습니다: $cmd"
+			return
+		fi
+		sleep 2
+		waited=$((waited + 2))
+	done
+	type_after_exit "$@"
 }
 
 # type_after_exit <세션 pid> <cmux 탭> <명령>: 그 세션 프로세스가 끝나면 그 탭 셸에 명령을 입력한다.
