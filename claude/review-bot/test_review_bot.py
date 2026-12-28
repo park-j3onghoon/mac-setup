@@ -1530,6 +1530,14 @@ class ClaudeReviewTest(unittest.TestCase):
         self.assertEqual(command[command.index('--model') + 1], 'claude-opus-5-5')
         self.assertEqual(command[command.index('--effort') + 1], 'xhigh')
 
+    def test_connected_tools_load_only_when_the_reviewer_searches_for_them(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(subprocess, 'run') as run:
+            directory = Path(temp)
+            review_bot.run_claude('review', directory / 'settings.json', directory, 'session')
+        command = run.call_args.args[0]
+        # ToolSearch가 빠지면 Claude Code가 연결한 도구의 설명서를 모든 요청에 싣는다.
+        self.assertIn('ToolSearch', command[command.index('--tools') + 1].split(','))
+
 
 class CodexReviewTest(unittest.TestCase):
     def setUp(self):
