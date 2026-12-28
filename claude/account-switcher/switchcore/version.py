@@ -1,3 +1,3 @@
 """CHANGELOG.md in this folder says when and how SWITCHER_VERSION goes up."""
 
-SWITCHER_VERSION = '2.2.0'
+SWITCHER_VERSION = '2.2.1'

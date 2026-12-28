@@ -22,6 +22,10 @@
 
 ## 기록
 
+### 2.2.1 (2026-12-28)
+
+- Claude 전환기: Claude Code 2.1.358의 기본 모드 표시줄 「⏸ manual mode on」도 빈 입력창으로 알아본다. 전에는 기본 모드 세션에 `/restart`와 이어하기 지시를 넣지 못했다.
+
 ### 2.2.0 (2026-12-28)
 
 - Claude 전환기: 예약 작업(`/loop`, cron)이 있는 세션도 다시 띄우고 예약을 지킨다. 전에는 `/exit`의 「Background work is running」 선택창에 예약 작업이 보이면 창을 닫고 그 세션을 옛 계정에 남겼다. 이제 「Exit and stop tasks」를 고르는 대신 SIGTERM으로 끝내서, `--resume` 뒤에 예약이 돌아온다. `restart_refused:scheduled_tasks` 결과는 더 생기지 않는다.

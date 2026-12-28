@@ -339,7 +339,7 @@ def input_ready(screen):
     # shortcuts」 (2.1.333). Status items after the mode come and go with Claude Code versions
     # (2.1.332: 「PR #947」, 「1 shell」); only 「esc to interrupt」 means the session is still answering.
     return not footer or bool(re.fullmatch(
-        r'(?:(?:⏵⏵ |⏸ )?(?:auto mode on|accept edits on|plan mode on|bypass permissions on)'
+        r'(?:(?:⏵⏵ |⏸ )?(?:auto mode on|manual mode on|accept edits on|plan mode on|bypass permissions on)'
         r'(?: \(shift\+tab to cycle\))?|\? for shortcuts)(?: · (?!esc to interrupt)[^·]+)*', footer[-1], re.I))
 
 

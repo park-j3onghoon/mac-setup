@@ -1025,9 +1025,11 @@ class InputReadyTests(unittest.TestCase):
             self.assertTrue(ready, footer)
 
     def test_the_default_mode_line_is_an_empty_input_box_too(self):
-        """기본 모드(shift+tab으로 돌리거나 다른 --permission-mode로 띄운 세션)는 모드 기호 대신 「? for shortcuts」를 쓴다. 이 줄도 빈 입력창으로 보고, 응답 중 표시가 붙으면 보지 않는다."""
+        """기본 모드(shift+tab으로 돌리거나 다른 --permission-mode로 띄운 세션)는 모드 기호 대신 「? for shortcuts」를 쓰고, 2.1.358은 「⏸ manual mode on」을 앞에 붙인다. 이 줄도 빈 입력창으로 보고, 응답 중 표시가 붙으면 보지 않는다."""
         for footer, ready in (('  ? for shortcuts', True), ('  ? for shortcuts · ← 2 agents', True),
-                              ('  ? for shortcuts · esc to interrupt', False)):
+                              ('  ? for shortcuts · esc to interrupt', False),
+                              ('  ⏸ manual mode on · ? for shortcuts · ← 3 agents', True),
+                              ('  ⏸ manual mode on · esc to interrupt · ← 2 agents', False)):
             with self.subTest(footer=footer):
                 self.assertEqual(input_ready(screen(footer=footer)), ready)
 
