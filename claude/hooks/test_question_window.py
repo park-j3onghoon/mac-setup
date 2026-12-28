@@ -57,6 +57,24 @@ class QuestionWindowTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertIsNone(self.decision(4, typed('이거 고쳐줘'), row))
 
+    def test_a_recommended_choice_shows_the_earlier_words_and_why_they_do_not_settle_it(self):
+        def reason(question, *labels, header='릴스'):
+            questions = [{'header': header, 'question': question, 'options': [{'label': label} for label in labels]}]
+            with tempfile.NamedTemporaryFile('w', suffix='.jsonl', encoding='utf-8') as transcript:
+                result = handle({'tool_input': {'questions': questions}, 'transcript_path': transcript.name})
+            return result and result['hookSpecificOutput']['permissionDecisionReason']
+
+        searched = '찾아본 지난 말씀: 12-28 "버그 다 고치자"'
+        undecided = '정할 수 없는 까닭: 1번, 다른 릴스가 2초 보인다'
+        for label in ('넣기 (Recommended)', '넣기 (추천)'):
+            for question in ('넣을까요?', f'넣을까요?\n{searched}', f'넣을까요?\n{undecided}',
+                             '넣을까요?\n찾아본 지난 말씀:\n정할 수 없는 까닭:'):
+                with self.subTest(label=label, question=question):
+                    self.assertIn('찾아본 지난 말씀', reason(question, label, '빼기'))
+            self.assertIsNone(reason(f'넣을까요?\n{searched}\n{undecided}', label, '빼기'))
+        self.assertIsNone(reason('이 지급액은 얼마일까요?', '힌트 보기', '잠시 쉬기'))
+        self.assertIsNone(reason('여섯 개가 남았습니다.', '하나씩 (Recommended)', '한 번에', header=HOW_TO_ASK))
+
     def test_the_choice_ends_when_the_user_speaks_again(self):
         self.assertEqual(self.decision(3, answered(HOW_TO_ASK, '한 번에'), typed('다음 일 해줘')), 'deny')
         self.assertIsNone(self.decision(3, answered(HOW_TO_ASK, '한 번에'), answered('배포', '보류')))

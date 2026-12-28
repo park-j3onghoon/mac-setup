@@ -1957,6 +1957,7 @@ subprocess.run(["git", "-C", os.environ["APP_DEVELOP_REPO"], "add", "late"], che
         for part in (str(self.plan), "'- {이름}: {계획 항목}. {계획 때 이 결정을 놓친 까닭}'", "빠진 이름: 홈 복귀",
                      "계획, 정책과 마감 규칙으로 정할 수 있는 결정이면 묻지 않고 정해서 진행한다", "'등록 뒤 질문' 절"):
             self.assertIn(part, denied["permissionDecisionReason"])
+        self.assertNotIn("늘 묻는다", denied["permissionDecisionReason"])
         self.assertEqual(self.ask("홈 복귀", session="other"), {})
         text = self.plan.read_text()
         self.decide("- 홈 복귀: 떠났다 돌아옴. 계획은 영향 없음으로 적었는데 덮개가 늦게 뜨는 것을 봤다.",

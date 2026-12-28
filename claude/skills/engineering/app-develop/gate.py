@@ -409,9 +409,9 @@ def structure(plan: Path) -> str:
     value = section(plan, "설계 점검", (STRUCTURE,))[STRUCTURE]
     decided = re.fullmatch(r"(?:영향 없음|승인)\. +(\S.*)", value)
     if not decided or placeholder(decided[1]):
-        raise ValueError(f"설계 점검의 '{STRUCTURE}'은 '영향 없음. <근거>'나 '승인. <정한 것과 사용자 답의 출처>'로 적으세요. "
+        raise ValueError(f"설계 점검의 '{STRUCTURE}'은 '영향 없음. <근거>'나 '승인. <정한 것과 그 근거나 사용자 답의 출처>'로 적으세요. "
                          "상태를 갖는 곳, 저장하는 값과 뜻, 모듈 경계와 port, 새 의존성, 외부 연동과 권한 가운데 바뀌는 것이 "
-                         "있으면 사용자에게 먼저 물으세요.")
+                         "있으면 ~/.claude/lib/gates.md 작업 분리 절대로 정하거나 사용자에게 먼저 물으세요.")
     return value
 
 
@@ -1207,7 +1207,7 @@ def question_check(plans: list[tuple[Path, Path]], headers: list[str]) -> str:
     return (f"구현 중인 계획({', '.join(str(plan) for _, plan in plans)})의 결정을 묻기 전에 그 계획의 '## 중간 결정'에 "
             f"{DECISION_FORM} 줄을 적으세요. 빠진 이름: {', '.join(missing) or '(빈 이름)'}. 계획 항목은 상황 이름, "
             f"{', '.join(DECISION_ITEMS)} 가운데 하나입니다.{rename} 계획, 정책과 마감 규칙으로 정할 수 있는 결정이면 "
-            f"묻지 않고 정해서 진행한다. {STRUCTURE} 다섯 가지가 바뀌면 늘 묻는다. 결정이 아닌 승인과 확인 요청(밖으로 나가는 행동의 승인, 기기를 써도 되는지)이면 "
+            f"묻지 않고 정해서 진행한다. {STRUCTURE}이 바뀌면 작업 분리 절대로 정하거나 묻는다. 결정이 아닌 승인과 확인 요청(밖으로 나가는 행동의 승인, 기기를 써도 되는지)이면 "
             "중간 결정에 적지 말고 질문 창과 '결정 질문' 표식 없이 글로 묻고, 승인을 받기 전에는 그 행동을 하지 않는다. "
             + question_guide(plans))
 
