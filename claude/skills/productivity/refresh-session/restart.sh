@@ -43,7 +43,7 @@ main() {
 # copy_tab_command <디렉토리> <에이전트 명령> <첫 프롬프트>
 copy_tab_command() {
 	local cmd
-	cmd=$(restart_command "$@")
+	cmd=$(restart_command "$1" "$2" "$(quote "$3")")
 	printf '%s' "$cmd" | pbcopy
 	printf '%s\n' "$cmd"
 }
@@ -95,8 +95,11 @@ restart_background() {
 
 # restart_in_tab <디렉토리> <에이전트 명령> <첫 프롬프트> <세션 pid>
 restart_in_tab() {
-	local cmd
-	cmd=$(restart_command "$1" "$2" "$3")
+	# 셸이 입력칸을 띄우기 전에 친 줄은 터미널이 1024바이트에서 자르고 Enter도 버린다. 첫 프롬프트는 파일에 두고 짧은 명령만 친다.
+	local cmd prompt_file="$state_dir/prompt-$CMUX_SURFACE_ID.txt"
+	mkdir -p "$state_dir"
+	printf '%s' "$3" >"$prompt_file"
+	cmd=$(restart_command "$1" "$2" "\"\$(< $(shell_path "$prompt_file"))\"")
 	if [[ ${2%% *} == claude ]]; then
 		detach end-when-idle "$4" "$CMUX_SURFACE_ID" "$cmd"
 	else
@@ -111,7 +114,7 @@ restart_in_tab() {
 # copy_command <디렉토리> <에이전트 명령> <첫 프롬프트>
 copy_command() {
 	local cmd
-	cmd=$(restart_command "$@")
+	cmd=$(restart_command "$1" "$2" "$(quote "$3")")
 	printf '%s' "$cmd" | pbcopy
 	printf '`/exit` 뒤 붙여 넣으세요. 클립보드에 복사했습니다: `%s`\n' "$cmd"
 }
@@ -168,10 +171,11 @@ type_after_exit() {
 		sleep 1
 		waited=$((waited + 1))
 	done
-	if cmux send --surface "$surface" -- "$cmd" >/dev/null && cmux send-key --surface "$surface" enter >/dev/null; then
+	# Enter를 따로 보내면 cmux가 글자를 넣고도 시간 초과로 실패를 돌려줄 때 Enter가 빠진다.
+	if cmux send --surface "$surface" -- "$cmd\n" >/dev/null; then
 		log "탭 ${surface}에 입력했습니다: $cmd"
 	else
-		notify "탭에 재시작 명령을 입력하지 못했습니다: $cmd"
+		notify "탭에 재시작 명령이 들어갔는지 확인하지 못했습니다. 세션이 뜨지 않았으면 치세요: $cmd"
 	fi
 }
 
@@ -213,16 +217,16 @@ installed_version() {
 	claude --version | cut -d' ' -f1
 }
 
-# restart_command <디렉토리> <에이전트 명령> <첫 프롬프트>: 셸에 칠 재시작 명령을 출력한다.
+# restart_command <디렉토리> <에이전트 명령> <첫 프롬프트를 나타내는 셸 표현>: 셸에 칠 재시작 명령을 출력한다.
 restart_command() {
 	local words quoted=() w
 	read -r -a words <<<"$2"
 	for w in "${words[@]}"; do quoted+=("$(word "$w")"); done
-	printf 'cd %s && %s -- %s' "$(shell_dir "$1")" "${quoted[*]}" "$(quote "$3")"
+	printf 'cd %s && %s -- %s' "$(shell_path "$1")" "${quoted[*]}" "$3"
 }
 
-# shell_dir <디렉토리>: 홈 아래이고 셸 특수 문자가 없으면 ~/…로, 아니면 작은따옴표로 감싸 출력한다.
-shell_dir() {
+# shell_path <경로>: 홈 아래이고 셸 특수 문자가 없으면 ~/…로, 아니면 작은따옴표로 감싸 출력한다.
+shell_path() {
 	local rest=${1#"$HOME"/}
 	if [[ $rest != "$1" && $rest =~ ^[A-Za-z0-9._/-]+$ ]]; then printf '~/%s' "$rest"; else quote "$1"; fi
 }
