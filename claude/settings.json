@@ -229,6 +229,18 @@
           }
         ]
       }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/agent_context_size.py\"",
+            "timeout": 5,
+            "statusMessage": "맡은 담당의 대화 크기 확인"
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
