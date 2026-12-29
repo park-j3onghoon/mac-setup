@@ -5,12 +5,15 @@ import re
 import sys
 
 
-DELAY = re.compile(r'^\s*(?:/bin/)?sleep\s+\d+(?:\.\d+)?[smh]?[ \t]*(?:;|&&|\n)\s*')
-TASK_PATH = re.compile(r'/tmp/claude-\d+/(?:s/[^/\s]+/scratchpad|(?:[^/\s]+/){1,2}tasks)(?:/|\s|$)')
+DELAY = re.compile(r'^\s*(?:/bin/)?sleep\s+(\d+(?:\.\d+)?)([smh]?)[ \t]*(?:;|&&|\n)\s*')
+TASK_PATH = re.compile(r'/tmp/claude-\d+/(?:[^/\s]+/){1,2}(?:scratchpad|tasks)(?:/|\s|$)')
 CHECK = re.compile(
     r'(?:(?:cd\s+\S+\s*&&|\w+=/\S+;|date;|sleep 0;)\s*)?'
     r'(?:cat|tail|head|grep|rg|wc|cut|sed|ls|date|for)(?:\s|;|$)'
 )
+PULL_REQUEST = re.compile(r'(?:cd\s+\S+\s*(?:&&|;)\s*)?gh\s+(?:pr|run)\s+(?:view|checks|list)\b')
+LONG_DELAY_SECONDS = 20
+SECONDS = {'': 1, 's': 1, 'm': 60, 'h': 3600}
 TIMER = re.compile(r"echo (?:waited|done)|date(?: '\+%H:%M(?::%S)?')?")
 
 
@@ -24,7 +27,9 @@ def handle(payload):
         return None
     check = command[delay.end():].strip()
     reads_task = CHECK.match(check) and TASK_PATH.search(check)
-    if not reads_task and not TIMER.fullmatch(check):
+    waits_for_pull_request = (float(delay[1]) * SECONDS[delay[2]] >= LONG_DELAY_SECONDS
+                              and PULL_REQUEST.match(check))
+    if not reads_task and not waits_for_pull_request and not TIMER.fullmatch(check):
         return None
     return {'hookSpecificOutput': {
         'hookEventName': 'PreToolUse',

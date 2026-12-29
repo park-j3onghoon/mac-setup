@@ -27,6 +27,10 @@ class WaitForCompletionTests(unittest.TestCase):
             'sleep 60; tail -5 /private/tmp/claude-501/project/session/tasks/review.output',
             'sleep 90; L=/tmp/claude-501/s/123/scratchpad/logs; ls "$L"',
             'sleep 170; cd /tmp/claude-501/s/123/scratchpad && ls',
+            'sleep 60; cat /private/tmp/claude-501/-Users-alice-repo/0a1b2c/scratchpad/build.log',
+            'sleep 60; wc -l < /tmp/claude-501/-Users-alice-repo/0a1b2c/scratchpad/build.log',
+            'sleep 25; gh pr view 12 --json mergeStateStatus',
+            'sleep 1m; cd /repo && gh pr checks 12',
             'sleep 175; echo waited',
             "sleep 120; date '+%H:%M:%S'",
         ]:
@@ -42,6 +46,8 @@ class WaitForCompletionTests(unittest.TestCase):
             'sleep 1; until grep -q exit /tmp/claude-501/p/tasks/a.output; do sleep 1; done',
             'echo "sleep 120; cat /tmp/claude-501/project/tasks/review.output"',
             'sleep 60; tail /tmp/application.log',
+            'sleep 5; gh pr view 12 --json state',
+            'sleep 30; gh pr merge 12 --squash',
             'sleep 120; echo done; run_tests',
         ]:
             with self.subTest(command=command):
