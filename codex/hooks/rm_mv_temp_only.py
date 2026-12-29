@@ -24,10 +24,9 @@ TEMP_ROOTS = {os.path.realpath(path) for path in ("/tmp", tempfile.gettempdir(),
 ENVIRONMENT = {name: os.environ[name] for name in ("HOME", "TMPDIR") if name in os.environ}
 UNKNOWN = "(실행할 때 정해짐)"
 REASON = (
-    "임시 폴더(/tmp, $TMPDIR, 세션 scratchpad, ~/plans/temp) 밖이거나 실행할 때 정해지는 경로는 rm, unlink, find -delete로 "
-    "지우거나 mv로 옮기지 않습니다. 막은 대상: {targets}. 임시 파일이면 변수, $(...), xargs, cd 뒤 상대 경로 대신 "
-    "절대 경로를 글자 그대로 써서 다시 실행하세요. 임시 폴더 밖 파일이면 기다리지 말고 남은 일을 계속하세요. "
-    "지우거나 옮길 경로와 이유는 사용자에게 알려 사용자가 `! <명령>`으로 직접 실행하게 하세요."
+    "막은 대상: {targets}. 임시 폴더(/tmp, $TMPDIR, 세션 scratchpad, ~/plans/temp) 밖이거나 실행 시 정해지는 경로는 "
+    "rm, unlink, find -delete, mv 금지. 임시 파일은 변수, $(...), xargs, cd 뒤 상대 경로 대신 절대 경로를 그대로 써서 재시도하세요. "
+    "임시 폴더 밖이면 삭제나 이동 경로와 이유를 알려 사용자가 `! <명령>`으로 직접 실행하게 하고 기다리지 말고 남은 일을 계속하세요."
 )
 
 

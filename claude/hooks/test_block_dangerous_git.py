@@ -97,6 +97,16 @@ class PushHookBypassTests(unittest.TestCase):
 
 
 class ChangePurposeTests(unittest.TestCase):
+    def test_brief_commit_denial_keeps_review_and_merge_instructions(self):
+        gate = 'python3 -I -B ~/.claude/skills/app-develop/gate.py'
+        reason = decision('git commit')
+
+        self.assertIsNotNone(reason)
+        self.assertLess(len(reason), 263)
+        for detail in ['한 목적', '~/.claude/lib/pr-rules.md', '작업 분리', 'gate.py start', 'inspect',
+                       f'{gate} commit <계획 경로>', '원격 기본 브랜치', '충돌', 'git add', f'{gate} merge-commit']:
+            self.assertIn(detail, reason)
+
     def test_agent_must_commit_the_reviewed_change(self):
         for command in [
             'git commit --no-verify -m wip',

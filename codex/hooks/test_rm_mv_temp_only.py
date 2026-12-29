@@ -131,6 +131,19 @@ class TempOnlyTest(unittest.TestCase):
         self.assertIn("`! <명령>`", denied["permissionDecisionReason"])
         self.assertEqual(self.run_hook(f"rm -f {self.temp}/a"), "")
 
+    def test_brief_denial_preserves_target_order_and_both_recovery_paths(self):
+        output = self.run_hook("rm README.md draft.md README.md")
+        reason = json.loads(output)["hookSpecificOutput"]["permissionDecisionReason"]
+
+        self.assertLess(len(reason), 309)
+        for detail in [
+            "막은 대상: README.md, draft.md, README.md.", "/tmp", "$TMPDIR", "세션 scratchpad", "~/plans/temp",
+            "실행 시", "rm", "unlink", "find -delete", "mv", "변수", "$(...)", "xargs", "cd 뒤 상대 경로",
+            "절대 경로", "그대로", "재시도", "경로와 이유", "사용자", "`! <명령>`", "직접 실행",
+            "기다리지 말고 남은 일",
+        ]:
+            self.assertIn(detail, reason)
+
     def run_hook(self, command):
         payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(REPO)}
         completed = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),

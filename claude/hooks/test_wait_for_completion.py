@@ -13,6 +13,15 @@ def decision(command, background=False):
 
 
 class WaitForCompletionTests(unittest.TestCase):
+    def test_brief_denial_explains_waiting_with_and_without_notifications(self):
+        result = handle({'tool_input': {'command': 'sleep 120; echo done'}})
+        reason = result['hookSpecificOutput']['permissionDecisionReason']
+
+        self.assertLess(len(reason), 134)
+        for detail in ['sleep', '상태 확인', '재시도', '담당자나 백그라운드 명령의 완료 알림',
+                       '기다', '결과를 한 번', '알림이 없으면', '종료 조건과 기한', '백그라운드 명령 하나']:
+            self.assertIn(detail, reason)
+
     def test_bash_runs_the_check_once(self):
         settings = Path(__file__).resolve().parents[1] / 'settings.json'
         groups = json.loads(settings.read_text())['hooks']['PreToolUse']

@@ -35,8 +35,7 @@ def handle(payload):
         'hookEventName': 'PreToolUse',
         'permissionDecision': 'deny',
         'permissionDecisionReason': (
-            'sleep 뒤에 작업 상태를 확인하는 명령입니다. 같은 확인을 재시도하지 마세요. '
-            '담당자나 백그라운드 명령의 완료 알림을 기다리고 알림이 오면 결과를 한 번 읽으세요. '
+            'sleep 뒤 상태 확인 재시도 금지. 담당자나 백그라운드 명령의 완료 알림을 기다렸다가 결과를 한 번 읽으세요. '
             '알림이 없으면 종료 조건과 기한을 둔 백그라운드 명령 하나로 기다리세요.'
         ),
     }}
