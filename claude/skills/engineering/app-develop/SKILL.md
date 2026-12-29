@@ -137,6 +137,6 @@ python3 -I -B ~/.claude/skills/app-develop/verify.py run "{산출물 폴더}/{�
    - `git fetch origin` 뒤 `origin/{브랜치}`가 HEAD의 조상이다. 원격에만 있는 커밋이 있으면 그 목록을 알리고 멈춘다. 원격에 브랜치가 없으면 push할지 묻는다. `git log origin/{브랜치}..HEAD`에 있는 다른 작업의 커밋은 묻지 않고 함께 올리고 9단계에서 목록을 알린다.
 9. 마감. `plan.md` 목표와 실제 커밋 및 push 범위를 대조한다. 현재 상태에 종료 시각과 시작부터 대기까지 포함한 경과 시간, 재작업 및 사람 개입 횟수를 남긴다. 작업 카드 절대로 마감하고 사용자에게 비교 판정, 리뷰 결과, push 범위, `trello-pending.md`의 미게시 항목과 남은 일을 알린다. 새 계획 규칙을 받는 계획은 8단계 `finish`가 낸 "기록된 중간 결정" 건수와 이름, "다른 작업" 건수와 이름도 알린다.
 
-   이 세션에서 다음 카드를 이어 할 때는 `~/.claude/lib/skill-agents.md` 카드를 마치면 새 세션 절을 따른다.
+   이 세션에서 다음 카드를 이어 할 때 `~/.claude/lib/skill-agents.md` 카드를 마치면 새 세션 절의 조건이 맞으면 `~/.claude/skills/refresh-session/SKILL.md`를 Read하고 재시작한다.
 
 어느 단계에서든 개발 정책이나 도메인 정책을 정하거나 바꾸는 사용자 답을 받으면 `~/.claude/skills/policy-record/SKILL.md`를 Read하고 그 답을 기록한 뒤 이어간다. 기록이 `trello-pending.md`에 남았어도 이어가고 9단계에서 알린다.
