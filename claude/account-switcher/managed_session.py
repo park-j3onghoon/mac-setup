@@ -20,7 +20,7 @@ from refresh import (ALTERNATE_PROFILE_ENV, CONTINUE_PROMPT, LIMIT_WAIT_STEP_SEC
                      process_children, transcript_lines)
 from refresh_hook import configured_terminal, state_dir
 from switchcore.choices import TERMINALS, pick
-from storage import State, SwitcherError, read_json
+from storage import State, SwitcherError, read_json, signal_handlers
 
 
 def continuation_id(sid, since, generation=None):
@@ -47,6 +47,8 @@ def receipt_in_history(projects, sid, since, generation=None):
                     continue
                 if not isinstance(entry, dict) or not isinstance(entry.get('type'), str):
                     incomplete = True
+                    continue
+                if entry.get('isSidechain'):
                     continue
                 if entry.get('type') in ('user', 'assistant'):
                     readable = True
@@ -93,11 +95,16 @@ def notice(message):
 
 def finish_receipt(state, sid, since, projects, *, clean_exit, generation=None):
     """Resolve only our saved claim; a newer switch may already own the state file."""
+    def pending(record):
+        return (record.get('since') == since and record.get('generation') == generation
+                and sid in record.get('pending', []))
+
+    if not pending(state.load('resume_prompts')):
+        return
     received = receipt_in_history(projects, sid, since, generation)
     with state.lock('resume-prompts', blocking=True):
         record = state.load('resume_prompts')
-        if (record.get('since') != since or record.get('generation') != generation
-                or sid not in record.get('pending', [])):
+        if not pending(record):
             return
         if received is not True and (not clean_exit or received is None):
             notice(f'복구 지시 접수 여부를 확인할 수 없습니다. 대화 {sid}의 마지막 입력을 확인해 주세요.')
@@ -248,16 +255,15 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
         # The child belongs to this same foreground process group and receives the key itself.
         pass
 
-    handlers = {sig: signal.signal(sig, handler) for sig, handler in (
-        (signal.SIGHUP, shutdown), (signal.SIGTERM, shutdown),
-        (signal.SIGINT, terminal_interrupt), (signal.SIGQUIT, terminal_interrupt))}
+    handlers = ((signal.SIGHUP, shutdown), (signal.SIGTERM, shutdown),
+                (signal.SIGINT, terminal_interrupt), (signal.SIGQUIT, terminal_interrupt))
     env = os.environ.copy()
     cwd = None
     sid = None
     continuation = None
     handled_switch = None
     pane = terminal.pane_in(env) if not (env.get('TMUX') or env.get('STY')) else None
-    try:
+    with signal_handlers(handlers):
         while stopping is None:
             # A fresh process already reads the current login, even if the wall clock
             # moved backwards relative to the switch recorded before this launch.
@@ -408,9 +414,6 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
             continuation = (sid, handled_switch, restart.generation) if unfinished else None
             env['CLAUDE_CODE_RESUME_INTERRUPTED_TURN'] = '0'
         return 128 + stopping
-    finally:
-        for sig, handler in handlers.items():
-            signal.signal(sig, handler)
 
 
 def main(binary, args):

@@ -33,6 +33,7 @@ class HookIssue:
         self.files = files
         self.checking = None
         self.orders = set()
+        self.incomplete = None
 
 
 class PluginHooks:
@@ -146,10 +147,15 @@ def confirmed(hook, issue):
     """Every synchronous command in this declaration ran in one later turn, including the missing script."""
     root = hook.declaration.parents[len(hook.relative_declaration) - 1]
     try:
+        stamp = hook.declaration.stat()
+        signature = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size, stamp.st_ctime_ns)
+        if issue.incomplete and issue.incomplete[0] == signature and len(issue.orders) < issue.incomplete[1]:
+            return False
         groups = json.loads(hook.declaration.read_bytes())['hooks']['PreToolUse']
         commands = [handler['command'] for group in groups for handler in group['hooks']
                     if handler.get('type') == 'command' and not handler.get('async') and not handler.get('asyncRewake')]
         if not commands or len(issue.orders) < len(commands):
+            issue.incomplete = (signature, len(commands))
             return False
         arguments = {argument for command in commands for argument in shlex.split(command)}
         for path in issue.files:

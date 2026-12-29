@@ -43,9 +43,11 @@ class Terminal(CmuxTerminal):
     def surfaces(self):
         result = self._run('--json', '--id-format', 'uuids', 'tree', '--all')
         result.check_returncode()
-        return {surface['tty']: surface['id'] for window in json.loads(result.stdout)['windows']
-                for workspace in window['workspaces'] for pane in workspace['panes']
-                for surface in pane['surfaces'] if surface.get('type') == 'terminal' and surface.get('tty')}
+        windows = json.loads(result.stdout)['windows']
+        return {surface['tty']: surface['id'] for window in windows
+                for workspace in window.get('workspaces') or [] for pane in workspace.get('panes') or []
+                for surface in pane.get('surfaces') or []
+                if surface.get('type') == 'terminal' and surface.get('tty') and surface.get('id')}
 
     def dismiss(self, pane):
         self._run('send-key', '--surface', pane, 'Escape').check_returncode()
@@ -89,7 +91,9 @@ def recover(terminal):
     state = load()
     active = state.get('active')
     switched = state.get('last_switch_at')
-    account_id = state.get('accounts', {}).get(active, {}).get('account_id')
+    accounts = state.get('accounts')
+    account = accounts.get(active) if isinstance(accounts, dict) and isinstance(active, str) else None
+    account_id = account.get('account_id') if isinstance(account, dict) else None
     if not (state.get('status') == 'ready' and active == state.get('desired') and switched and account_id):
         return 0
     verified = False
@@ -147,6 +151,9 @@ def watch(socket_path, generation):
             info = socket_path.stat()
         except FileNotFoundError:
             break
+        except OSError:
+            time.sleep(2)
+            continue
         if f'{info.st_dev}-{info.st_ino}' != generation:
             break
         state = changed_file(STATE_FILE)

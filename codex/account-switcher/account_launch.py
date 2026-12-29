@@ -235,11 +235,21 @@ def has_directory_option(arguments):
 def option_without_remote(options):
     # Codex 0.172.0 refuses these with --remote: "--add-dir is not supported with --remote" and
     # "sandbox_workspace_write.writable_roots overrides are not supported with --remote".
-    for index, option in enumerate(options):
+    options = iter(options)
+    for option in options:
         if option == "--add-dir" or option.startswith("--add-dir="):
             return "--add-dir"
-        value = options[index + 1] if option in ("-c", "--config") and index + 1 < len(options) else option
-        if value.removeprefix("--config=").startswith("sandbox_workspace_write.writable_roots"):
+        if option in ("-c", "--config"):
+            value = next(options, "")
+        elif option.startswith("--config="):
+            value = option[len("--config="):]
+        elif option.startswith("-c") and len(option) > 2:
+            value = option[2:].lstrip("=")
+        else:
+            if option in VALUE_OPTIONS:
+                next(options, None)
+            continue
+        if value.partition("=")[0].strip() == "sandbox_workspace_write.writable_roots":
             return "sandbox_workspace_write.writable_roots"
     return None
 
@@ -490,8 +500,10 @@ def wait_for_fresh_usage(state):
     # A request can arrive during an existing poll. Budget for both polls.
     next_health_check = time.monotonic() + 1
     seen = file_identity(STATE_FILE)
+    if state.get('status') not in ('stopped', 'failed') and state.get('upgrade_status') not in ('verifying_drain', 'draining'):
+        state = load() or state
     while usage_timestamp(state.get('usage_request_at')) < requested:
-        if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
+        if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') in ('verifying_drain', 'draining'):
             break
         if time.monotonic() >= next_health_check:
             if not running(state):
@@ -565,7 +577,7 @@ def launch(arguments, options, local_provider):
         usages, observed_ids, unusable = {}, {}, []
         from service import running
         state = load()
-        if state.get('upgrade_status') != 'draining' and running(state):
+        if state.get('upgrade_status') not in ('verifying_drain', 'draining') and running(state):
             # The supervisor checks again within the policy's interval, so a reading before that is current.
             state = subscribed_state(state, homes)
             current = (time.time() < state.get('next_check_at', 0) and not state.get('errors')

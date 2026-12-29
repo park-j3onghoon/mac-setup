@@ -81,6 +81,8 @@ def hook():
     state = session_id = None
     try:
         payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            return 0
         session_id = payload.get('session_id')
         state = State(state_dir())
         start_helpers(payload, state)
@@ -458,6 +460,7 @@ def reap_listener(directory):
                 path.unlink()
             listener.bind(str(path))
         except OSError:
+            listener.close()
             yield None
             return
         try:
@@ -465,6 +468,7 @@ def reap_listener(directory):
             listener.listen(1)
             listener.setblocking(False)
         except OSError:
+            listener.close()
             path.unlink(missing_ok=True)
             yield None
             return

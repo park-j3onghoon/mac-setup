@@ -32,29 +32,37 @@ def worker():
         print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
 
 
-def descriptors(pid):
-    output = subprocess.run(['lsof', '-nP', '-a', '-p', str(pid), '-F', 'ft'],
-                            capture_output=True, text=True).stdout
-    types = Counter()
+def descriptors(pids):
+    result = subprocess.run(['lsof', '-nP', '-a', '-p', ','.join(map(str, pids)), '-F', 'pft'],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode and (result.returncode != 1 or result.stderr.strip() or not result.stdout):
+        result.check_returncode()
+    counts = {pid: Counter() for pid in pids}
+    current = None
     numeric = False
-    for line in output.splitlines():
-        if line.startswith('f'):
+    for line in result.stdout.splitlines():
+        if line.startswith('p'):
+            current = counts.get(int(line[1:]))
+            numeric = False
+        elif line.startswith('f'):
             numeric = line[1:].isdigit()
-        elif line.startswith('t') and numeric:
-            types[line[1:]] += 1
-    return types
+        elif line.startswith('t') and numeric and current is not None:
+            current[line[1:]] += 1
+    return counts
 
 
 def sample(pid):
-    types = descriptors(pid)
-    processes = subprocess.check_output(['ps', '-axo', 'pid=,ppid=,comm='], text=True)
+    processes = subprocess.check_output(['ps', '-axo', 'pid=,ppid=,comm='], text=True, timeout=10)
     children = []
     for line in processes.splitlines():
         parts = line.split(None, 2)
         if int(parts[1]) == pid:
-            child_types = descriptors(int(parts[0]))
-            children.append({'pid': int(parts[0]), 'command': parts[2],
-                             'fds':sum(child_types.values()),'types':dict(child_types)})
+            children.append({'pid': int(parts[0]), 'command': parts[2]})
+    counts = descriptors([pid, *(child['pid'] for child in children)])
+    for child in children:
+        child_types = counts[child['pid']]
+        child.update(fds=sum(child_types.values()), types=dict(child_types))
+    types = counts[pid]
     return {'pid': pid, 'fds': sum(types.values()), 'types': dict(types), 'children': children}
 
 

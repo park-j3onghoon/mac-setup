@@ -239,7 +239,8 @@ def install_registration(destination, watch):
         replace_loaded = True
         if not saved:
             raise UsageUnavailable('Previous supervisor registration is unavailable for rollback')
-    publish_registration(destination, plistlib.dumps(configuration))
+    if saved != configuration:
+        publish_registration(destination, plistlib.dumps(configuration))
     removed = False
     try:
         if replace_loaded:
@@ -254,7 +255,8 @@ def install_registration(destination, watch):
         if original is None:
             destination.unlink(missing_ok=True)
         else:
-            publish_registration(destination, original)
+            if saved != configuration:
+                publish_registration(destination, original)
             if removed and job_status(target).returncode:
                 rollback = launchctl('bootstrap', domain, str(destination))
                 if rollback.returncode and job_status(target).returncode:
@@ -267,7 +269,10 @@ def refusal(result):
     """launchctl이 거부한 이유: 종료 코드와 그 오류 출력, launchd가 이 작업을 꺼 뒀으면 켜는 곳."""
     error = result.stderr.strip() if isinstance(result.stderr, str) else ''
     reason = f'status={result.returncode} {error}'.rstrip()
-    disabled = launchctl('print-disabled', f'gui/{os.getuid()}').stdout
+    try:
+        disabled = launchctl('print-disabled', f'gui/{os.getuid()}').stdout
+    except (OSError, UsageUnavailable):
+        return reason
     if isinstance(disabled, str) and re.search(rf'^\s*"{re.escape(LABEL)}" => (?:disabled|true)\s*$', disabled, re.M):
         reason += '; launchd has it disabled: allow it in System Settings > General > Login Items'
     return reason
@@ -283,7 +288,7 @@ def stop_service():
             if result.returncode:
                 raise UsageUnavailable(f'Could not stop the automatic supervisor: status={result.returncode}')
         registration.unlink(missing_ok=True)
-    return drain_shared_server()
+        return drain_shared_server()
 
 
 def ensure(settings):

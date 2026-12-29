@@ -106,6 +106,8 @@ def version_from_initialize(result):
 
 class Rpc:
     def __init__(self, binary, home, socket_path=None, handlers=None, notification=None, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise RpcNotSent("Codex connection cancelled")
         self.process = self.websocket = None
         self.closing = threading.Event()
         self.reader_wakeup = None
@@ -183,6 +185,8 @@ class Rpc:
                         self.process.terminate()
                 raise
             except (ValueError, OSError) as error:
+                if isinstance(error, TimeoutError) and getattr(error, 'bytes_written', None) == 0:
+                    raise RpcNotSent("Codex request was not sent") from error
                 self.closed = True
                 self.wake_reader()
                 if self.websocket:
@@ -301,7 +305,7 @@ class Rpc:
                         self.handler_slots.release()
                         HANDLER_CAPACITY.release()
                         raise
-                elif "id" in message:
+                elif "id" in message and ("error" in message or "result" in message):
                     with self.lock:
                         target = self.pending.pop(message["id"], None)
                     if target is not None:
@@ -362,6 +366,8 @@ class Rpc:
                 while (end := buffered.find(b'\n', search)) != -1:
                     if end - start > STDIO_LINE_LIMIT:
                         raise OSError('Oversized Codex stdio message')
+                    if self.closing.is_set():
+                        return
                     yield buffered[start:end]
                     start = search = end + 1
                 del buffered[:start]
@@ -372,18 +378,18 @@ class Rpc:
     def respond(owner, handler, cancelled, slots, message):
         try:
             if cancelled.is_set():
-                raise UsageUnavailable("Connection closed before the server request was handled")
-            params = message.get("params") or {}
-            if 'cancel' in inspect.signature(handler).parameters:
-                result = handler(params, cancel=cancelled)
-            else:
-                result = handler(params)
-            reply = {"id": message["id"], "result": result}
-        except Exception:
-            reply = {"id": message["id"], "error": {
-                "code": -32603, "message": "Account refresh unavailable",
-            }}
-        try:
+                return
+            try:
+                params = message.get("params") or {}
+                if 'cancel' in inspect.signature(handler).parameters:
+                    result = handler(params, cancel=cancelled)
+                else:
+                    result = handler(params)
+                reply = {"id": message["id"], "result": result}
+            except Exception:
+                reply = {"id": message["id"], "error": {
+                    "code": -32603, "message": "Account refresh unavailable",
+                }}
             connection = owner()
             if connection and not cancelled.is_set():
                 connection.send(reply)

@@ -26,7 +26,7 @@ from compatibility import CompatibilityStepFailed, IncompatibleLayout
 from macos import (ActiveLoginReadTimeout, Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError,
                    TransientKeychainError, UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
-                     fingerprint, folder_changes, read_json)
+                     fingerprint, folder_changes, read_json, signal_handlers)
 from switchcore.subscriptions import CLAUDE_ROLES, claude_roles
 from switchcore.version import SWITCHER_VERSION
 
@@ -437,7 +437,8 @@ def save_running_health(app, name, report, log):
               'reauthentication_required': report.get('reauthentication_required', []),
               'compatibility': getattr(app, 'compatibility', {})}
     now = time.time()
-    if record != log.health or now - log.health_at >= HEALTH_REFRESH_SECONDS:
+    if (record != log.health or now - log.health_at >= HEALTH_REFRESH_SECONDS
+            or not (app.state.root / f'{name}.json').is_file()):
         app.state.save(name, {'observed_at': now, **record})
         log.health, log.health_at = record, now
 
@@ -477,7 +478,10 @@ def clear_problem(app, log):
         return
     log.problem = False
     if reason is not None:
-        log_line(resolved=reason, lasted_seconds=round(time.time() - since))
+        if type(since) in (int, float) and 0 <= since <= time.time():
+            log_line(resolved=reason, lasted_seconds=round(time.time() - since))
+        else:
+            log_line(resolved=reason)
 
 
 def measure_and_review(app, measurement, report, delay, *, overlap=None, skipped=False):
@@ -657,11 +661,18 @@ class StateChanges:
     from the dashboard, halt.json from resume (kqueue NOTE_WRITE on the folder). Without kqueue every
     wait ends as a possible change."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, *, allow_polling=False):
+        self.allow_polling = allow_polling
         self.changes = folder_changes(folder) if hasattr(select, 'kqueue') else contextlib.nullcontext()
 
     def __enter__(self):
-        self.changed = self.changes.__enter__()
+        try:
+            self.changed = self.changes.__enter__()
+        except OSError:
+            if not self.allow_polling:
+                raise
+            self.changes = contextlib.nullcontext()
+            self.changed = self.changes.__enter__()
         return self
 
     def __exit__(self, *exc):
@@ -695,18 +706,21 @@ def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, ha
 
 
 def run(app, apply):
+    stopping = Event()
+    with signal_handlers((signum, lambda *_: stopping.set()) for signum in (signal.SIGTERM, signal.SIGINT)):
+        run_service(app, apply, stopping)
+
+
+def run_service(app, apply, stopping):
     from concurrent.futures import ThreadPoolExecutor
     from measurement import Measurement
     from service import config_warnings
-    stopping = Event()
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, lambda *_: stopping.set())
     measurement = Measurement(app.state, Path(app.config['config_home']) / 'projects')
     mode_lock = (app.state.lock('claude-account-writer', directory=writer_directory(app))
                  if apply else app.state.lock('observer'))
     with mode_lock as locked, (app.state.lock('daemon') if apply else contextlib.nullcontext()), \
             ThreadPoolExecutor(max_workers=1, thread_name_prefix='usage-monitor') as monitor, \
-            StateChanges(app.state.root) as changes:
+            StateChanges(app.state.root, allow_polling=True) as changes:
         measuring = None
         overlap = None
         skipped = False
@@ -900,8 +914,8 @@ def _remove_service(state, destination):
         raise SwitcherError('Owned service plist was not found')
     with destination.open('rb') as stream:
         data = plistlib.load(stream)
-    arguments = data.get('ProgramArguments', [])
-    if (data.get('Label') != LABEL or len(arguments) != 6
+    arguments = data.get('ProgramArguments') if isinstance(data, dict) else None
+    if (not isinstance(arguments, list) or data.get('Label') != LABEL or len(arguments) != 6
             or arguments[1] != str(Path(__file__).resolve())
             or arguments[2:] != ['--state-dir', str(state.root.resolve()), 'run', '--apply']):
         raise SwitcherError('Service belongs to another switcher configuration')
@@ -1078,8 +1092,11 @@ def doctor(app):
             registered[email] = False
     arguments = installed_service_arguments()
     interpreters = {path: interpreter_status(path) for path in service_interpreters(app, arguments)}
-    state_dir = {'service': arguments[arguments.index('--state-dir') + 1] if '--state-dir' in arguments else None,
-                 'hooks': str(hook_state_dir())}
+    service_dir = None
+    if '--state-dir' in arguments:
+        values = arguments[arguments.index('--state-dir') + 1:]
+        service_dir = values[0] if values else ''
+    state_dir = {'service': service_dir, 'hooks': str(hook_state_dir())}
     print(json.dumps({'version': getattr(app, 'compatibility', {}).get('version'), 'keychain_no_ui': 'ok' if accounts else None,
                       'active': active_email, 'active_verified': live_verified, 'registered': registered,
                       'unverified': unverified, 'interpreters': interpreters, 'state_dir': state_dir}, indent=2))
@@ -1109,10 +1126,15 @@ def owner_verified(app, bundle, email, unverified):
 def installed_service_arguments():
     import plistlib
     plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
-    if not plist.is_file():
+    try:
+        with plist.open('rb') as stream:
+            data = plistlib.load(stream)
+    except FileNotFoundError:
         return []
-    with plist.open('rb') as stream:
-        return plistlib.load(stream).get('ProgramArguments', [])
+    arguments = data.get('ProgramArguments') if isinstance(data, dict) else None
+    if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
+        raise SwitcherError('Installed service plist has invalid ProgramArguments')
+    return arguments
 
 
 def service_interpreters(app, arguments):
@@ -1123,7 +1145,8 @@ def service_interpreters(app, arguments):
         for groups in read_json(settings).get('hooks', {}).values():
             for group in groups:
                 paths += [shlex.split(hook['command'])[0] for hook in group.get('hooks', [])
-                          if 'refresh_hook.py' in hook.get('command', '')]
+                          if isinstance(hook, dict) and isinstance(hook.get('command'), str)
+                          and 'refresh_hook.py' in hook['command']]
     return paths
 
 
@@ -1177,11 +1200,11 @@ def run_app_command(args, state, app):
     elif args.command == 'measure-once':
         from measurement import Measurement, observe
         with state.lock('daemon'):
-            measurement = Measurement(state, Path(app.config['config_home']) / 'projects')
             now = time.time()
             if max(measurement_deadline(state)[1], state.load('runtime').get('retry_after', 0)) > now:
                 print('null')
                 return 0
+            measurement = Measurement(state, Path(app.config['config_home']) / 'projects')
             if not measurement.enabled(now):
                 print('null')
                 return 0

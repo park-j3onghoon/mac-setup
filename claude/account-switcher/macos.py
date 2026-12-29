@@ -4,7 +4,6 @@ import ctypes as C
 from contextlib import ExitStack, contextmanager
 import functools
 import getpass
-import itertools
 import json
 import os
 from pathlib import Path
@@ -93,9 +92,13 @@ def process_strings(pid):
     # argc, then the executable path, NUL padding, argv and the environment, each NUL-terminated; an
     # empty string ends the environment.
     raw = data.raw[:size.value]
-    words = [os.fsdecode(word) for word in raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0')]
     argc = int.from_bytes(raw[:4], sys.byteorder)
-    return words[:argc], list(itertools.takewhile(bool, words[argc:]))
+    words = raw[4:].partition(b'\0')[2].lstrip(b'\0').split(b'\0', argc)
+    argv = [os.fsdecode(word) for word in words[:argc]]
+    if len(words) <= argc or words[argc].startswith(b'\0'):
+        return argv, []
+    environment = words[argc].partition(b'\0\0')[0]
+    return argv, [os.fsdecode(word) for word in environment.split(b'\0') if word]
 
 
 class ProcFdInfo(C.Structure):

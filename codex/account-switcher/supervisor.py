@@ -2,7 +2,7 @@
 """Monitor saved plan limits and switch idle automatic Codex sessions."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import math
 import os
@@ -69,11 +69,28 @@ class Wakeup:
     def __init__(self):
         self.condition = threading.Condition(threading.RLock())
         self.stopped = self.woken = False
+        self.watcher_stop = None
 
     def set(self):
         with self.condition:
-            self.stopped = True
+            if not self.stopped:
+                self.stopped = True
+                if self.watcher_stop is not None:
+                    os.write(self.watcher_stop, b'x')
             self.condition.notify_all()
+
+    @contextmanager
+    def watch_stop(self):
+        reader, writer = os.pipe()
+        try:
+            with self.condition:
+                self.watcher_stop = writer
+            yield reader
+        finally:
+            with self.condition:
+                self.watcher_stop = None
+            os.close(writer)
+            os.close(reader)
 
     def is_set(self):
         return self.stopped
@@ -131,12 +148,13 @@ def watch_folder(folder, stop):
     """상태 폴더의 항목이 바뀌면(요청 파일 저장, 소켓 생성과 삭제) 멈출 때까지 감독 루프를 깨운다."""
     descriptor = os.open(folder, os.O_RDONLY)
     try:
-        with closing(select.kqueue()) as queue:
+        with closing(select.kqueue()) as queue, stop.watch_stop() as stopped:
             queue.control([select.kevent(descriptor, filter=select.KQ_FILTER_VNODE,
                                          flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                                         fflags=select.KQ_NOTE_WRITE)], 0, 0)
+                                         fflags=select.KQ_NOTE_WRITE),
+                           select.kevent(stopped, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)], 0, 0)
             while not stop.is_set():
-                if queue.control(None, 1, 1):
+                if queue.control(None, 1, None):
                     stop.wake()
     finally:
         os.close(descriptor)
@@ -735,6 +753,7 @@ def _remove_save_temporaries(directory):
 
 
 def run_runtimes(profiles, stop, state, settings):
+    recovery_saved = None
     while not stop.is_set():
         observe_plans(profiles, state)
         if not subscribed_profiles():
@@ -742,12 +761,16 @@ def run_runtimes(profiles, stop, state, settings):
             continue
         runtime = Runtime(profiles, policy=settings.policy, server_config=settings.server_config)
         pid, started = state.get('runtime_pid'), state.get('runtime_pid_start')
-        if started and not runtime.socket.exists() and process_start(pid) == started:
-            state.update(status='waiting_for_socket', active=None, updated_at=time.time())
-            drain_lost_runtime(state, runtime.home / STATE_FILE.name)
-            save(state, runtime.home / STATE_FILE.name)
+        if started and (not runtime.socket.exists() or not runtime.socket.is_socket()) and process_start(pid) == started:
+            now = time.monotonic()
+            if recovery_saved is None or now - recovery_saved >= 30:
+                state.update(status='waiting_for_socket', active=None, updated_at=time.time())
+                drain_lost_runtime(state, runtime.home / STATE_FILE.name)
+                save(state, runtime.home / STATE_FILE.name)
+                recovery_saved = now
             stop.wait(2)
             continue
+        recovery_saved = None
         runtime.workspace_handoffs = dict(state.get('workspace_handoffs', {}))
         # 첫 사용량 조회(프로필 서버 기동과 백엔드 왕복)를 공유 서버 기동과 함께 시작한다. 다크 웨이크에는 조회와
         # 그 안의 선제 토큰 갱신을 미루므로 감독 루프가 완전히 깬 뒤 조회한다.

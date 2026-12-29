@@ -65,6 +65,9 @@ def write_all(connection, parts, deadline, cancel=None, guard=None):
                     with guard() if guard is not None else nullcontext():
                         count = os.write(connection, remaining) if isinstance(connection, int) else connection.send(remaining)
                 except BlockingIOError:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise TimeoutError('Codex transport write timed out') from None
                     wait_ready([connection], writing=True, timeout=min(.05, timeout) if cancel is not None else timeout)
                     continue
                 if not count:
@@ -104,9 +107,11 @@ def read_handshake(connection, deadline=None, owner_watch=None):
                 raise TimeoutError("WebSocket handshake timed out")
         connection.settimeout(remaining)
         block = connection.recv(4096)
-        if not block or len(buffer) > 16384:
+        if not block:
             raise OSError("Invalid WebSocket handshake")
         buffer += block
+        if len(buffer) > 16384 + 3 and b"\r\n\r\n" not in buffer:
+            raise OSError("Invalid WebSocket handshake")
     header, rest = buffer.split(b"\r\n\r\n", 1)
     if len(header) > 16384:
         raise OSError("Invalid WebSocket handshake")
@@ -180,6 +185,8 @@ class UnixWebSocket:
     def send_now(self, data):
         """작은 메시지를 버퍼에 자리가 있을 때만 기다리지 않고 쓴다. 쓰지 못하면 아무것도 보내지 않고 BlockingIOError를 낸다.
         macOS AF_UNIX의 send는 MSG_DONTWAIT을 무시하고 자리가 날 때까지 블록하므로 poll로 자리를 먼저 본다."""
+        if self.deadline is not None and self.deadline <= time.monotonic():
+            raise TimeoutError("Codex socket deadline expired")
         if len(data) + FRAME_OVERHEAD > SEND_LOW_WATER or not self.lock.acquire(blocking=False):
             raise BlockingIOError
         try:
@@ -187,7 +194,8 @@ class UnixWebSocket:
             room.register(self.socket, select.POLLOUT)
             if not room.poll(0):
                 raise BlockingIOError
-            write_all(self.socket, self.frame(1, data), time.monotonic() + WRITE_TIMEOUT)
+            deadline = time.monotonic() + WRITE_TIMEOUT
+            write_all(self.socket, self.frame(1, data), min(deadline, self.deadline) if self.deadline is not None else deadline)
         finally:
             self.lock.release()
 
@@ -219,17 +227,21 @@ class UnixWebSocket:
         self.buffer_offset = offset + len(buffered)
         if self.buffer_offset >= len(self.buffer):
             self.buffer, self.buffer_offset = b'', 0
-        chunks = [buffered]
-        remaining = count - len(buffered)
-        while remaining:
+        if len(buffered) == count:
+            return buffered
+        # A short read may be as small as one byte. Keep one buffer, not a list entry per read.
+        body = bytearray(buffered)
+        while len(body) < count:
+            remaining = count - len(body)
             self._apply_deadline()
             data = self.socket.recv(max(4096, min(65536, remaining)))
             if not data:
                 raise EOFError("Codex socket closed")
-            chunks.append(data[:remaining])
             self.buffer = data[remaining:]
-            remaining -= len(chunks[-1])
-        return b"".join(chunks)
+            if not body and len(data) >= count:
+                return data[:count]
+            body.extend(data[:remaining])
+        return bytes(body)
 
     def messages(self):
         chunks = []

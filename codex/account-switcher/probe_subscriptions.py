@@ -1,6 +1,7 @@
 """가짜 로컬 Responses·MCP로 구독 잔류와 유휴 회수의 작업·기록 보존을 검증한다."""
 
 import http.server
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -96,9 +97,11 @@ def wait_turn(client, thread_id, turn_id):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='codex-subscription-', dir='/private/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='codex-subscription-', dir='/private/tmp') as directory, ExitStack() as resources:
         model = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
+        resources.callback(model.server_close)
         threading.Thread(target=model.serve_forever, daemon=True).start()
+        resources.callback(model.shutdown)
         root = Path(directory)
         (root/'config.toml').write_text(f'''model = "gpt-5.1"
     model_provider = "fixture"
@@ -117,14 +120,16 @@ thread_unload_delay_secs = {5 if '--child-restart' in sys.argv else 1}
     args = [{json.dumps(str(Path(__file__).with_name("probe_lifecycle.py")))}, "--worker"]
     ''')
         sock = root/'s.sock'
-        p = subprocess.Popen(['/opt/homebrew/bin/codex', 'app-server', '--listen', 'unix://'+str(sock)],
-                             env=dict(os.environ, CODEX_HOME=directory), stdout=subprocess.DEVNULL,
-                             stderr=(root/'stderr').open('w'))
+        with (root/'stderr').open('w') as stderr:
+            p = subprocess.Popen(['/opt/homebrew/bin/codex', 'app-server', '--listen', 'unix://'+str(sock)],
+                                 env=dict(os.environ, CODEX_HOME=directory), stdout=subprocess.DEVNULL, stderr=stderr)
         owner = observer = None
         records = []
         try:
             deadline = time.monotonic()+15
             while not sock.exists():
+                if (code := p.poll()) is not None:
+                    raise RuntimeError(f'Fixture server exited before startup: status={code}')
                 if time.monotonic()>deadline: raise TimeoutError('server')
                 time.sleep(.1)
             observer = Rpc(None, None, sock)
@@ -298,7 +303,6 @@ thread_unload_delay_secs = {5 if '--child-restart' in sys.argv else 1}
             if owner: owner.close()
             if observer: observer.close()
             p.terminate(); p.wait(timeout=10)
-            model.shutdown(); model.server_close()
             if '--proxy' not in sys.argv:
                 Path('/private/tmp/codex-subscription-result.json').write_text(json.dumps(records,indent=2))
 

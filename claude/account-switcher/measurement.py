@@ -1,6 +1,7 @@
 """Quota snapshots paired with local token-counter increments; no inference calls."""
 
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -46,6 +47,7 @@ class TokenTail:
         self.projects = Path(projects)
         self.registry = self.projects.parent / 'sessions'
         self.registry_identity = None
+        self.registry_check_at = 0
         self.live = set()
         self.started_at = time.time() if started_at is None else started_at
         self.last_scan = None
@@ -110,9 +112,10 @@ class TokenTail:
             identity = self.registry.stat().st_mtime_ns
         except OSError:
             identity = None
-        if identity == self.registry_identity:
+        if identity == self.registry_identity and now < self.registry_check_at:
             return
         self.registry_identity = identity
+        self.registry_check_at = now + LIVE_COLD_SECONDS
         live = set()
         for path in self.registry.glob('*.json') if identity is not None else ():
             try:
@@ -171,7 +174,7 @@ class TokenTail:
                     self.unfinished.pop(path, None)
                     old = self.files.pop(path, None)
                     self.retry_files.discard(path)
-                    if old:
+                    if old and old[0] == identity and old[1] <= info.st_size:
                         checkpoint = old
                     elif cold and cold[1][0] == identity and cold[1][1] == info.st_size:
                         checkpoint = cold[1]
@@ -185,8 +188,8 @@ class TokenTail:
                     quiet = LIVE_COLD_SECONDS if transcript_session(path) in self.live else IDLE_COLD_SECONDS
                     self.cold[path] = (now if old or newly_discovered else now + quiet, checkpoint)
                     continue
-                stamp = (identity, info.st_size, info.st_mtime_ns)
-                if prefixes is None and self.unfinished.get(path) == stamp:
+                file_stamp = (identity, info.st_size, info.st_mtime_ns)
+                if prefixes is None and self.unfinished.get(path) == file_stamp:
                     continue
                 self.unfinished.pop(path, None)
                 if (not cold and path not in self.retry_files
@@ -238,7 +241,7 @@ class TokenTail:
                                 found.update(marker for marker in USAGE_MARKERS if marker in carried + line)
                             if not line.endswith(b'\n'):
                                 if limit is None:
-                                    self.unfinished[path] = stamp
+                                    self.unfinished[path] = file_stamp
                                 break
                             end = stream.tell()
                             if len(found) < len(USAGE_MARKERS):
@@ -260,7 +263,7 @@ class TokenTail:
                             continue
                         if not line.endswith(b'\n'):
                             if limit is None:
-                                self.unfinished[path] = stamp
+                                self.unfinished[path] = file_stamp
                             break
                         offset = stream.tell()
                         if projected is None and (b'"usage"' not in line or b'"assistant"' not in line):
@@ -287,7 +290,7 @@ class TokenTail:
                                 offset = start
                                 self.retry_files.add(path)
                                 break
-                            values = tuple(usage.get(k, 0) or 0 for k in TOKEN_FIELDS)
+                            values = tuple(0 if usage.get(k) is None else usage[k] for k in TOKEN_FIELDS)
                             if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
                                 errors += 1
                                 continue
@@ -342,7 +345,13 @@ class ConfigLogin:
         return info.st_ino, info.st_size, info.st_mtime_ns
 
     def changed(self):
-        return self.stat() != self.identity and read_json(self.path).get('oauthAccount') != self.account
+        identity = self.stat()
+        if identity == self.identity:
+            return False
+        if read_json(self.path).get('oauthAccount', {}) != self.account:
+            return True
+        self.identity = identity
+        return False
 
 
 def observe(app):
@@ -453,8 +462,12 @@ def quota_deltas(previous, current):
 def latest_sample(state):
     """The last complete row of the newest measurement file; a crash can leave its final line torn."""
     days = sorted(path for path in (state.root / 'measurements').glob('????-??-??.jsonl')
-                  if not path.is_symlink())
+                  if not path.is_symlink() and path.is_file())
     for day in reversed(days):
+        try:
+            datetime.strptime(day.stem, '%Y-%m-%d')
+        except ValueError:
+            continue
         try:
             with day.open('rb') as stream:
                 offset = stream.seek(0, os.SEEK_END)
@@ -538,7 +551,7 @@ class Measurement:
                     self.appended = None
                     return
                 stream.seek(start)
-                tail = stream.read(len(raw) + 1)
+                tail = stream.read(len(raw))
                 if tail == raw:
                     os.fsync(stream.fileno())
                     self.pending = None
@@ -565,7 +578,9 @@ class Measurement:
             if len(prefixes) != len(saved['files']):
                 return
             started = float(saved.get('started_at', previous))
-        except (OSError, SwitcherError, KeyError, TypeError, ValueError):
+            if not math.isfinite(started) or started > previous:
+                return
+        except (OSError, SwitcherError, KeyError, TypeError, ValueError, OverflowError):
             return
         self.tokens.reset(started)
         baseline = self.tokens.sample(previous, prefixes=prefixes)
@@ -659,6 +674,8 @@ class Measurement:
         days = {}
         for path in directory.glob('*.jsonl'):
             try:
+                if path.is_symlink() or not path.is_file():
+                    continue
                 days[path] = datetime.strptime(path.stem, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
             except ValueError:
                 continue
@@ -718,7 +735,7 @@ def valid_sample(row):
                for d in deltas)
 
 
-def summarize(state, since=None, until=None):
+def summarize(state, since=None, until=None, *, include_latest=True):
     """Observed maxima only; rounded quota snapshots do not prove a future safety bound."""
     total = new_tally()
     first_day = datetime.fromtimestamp(since, timezone.utc).date().isoformat() if since is not None else None
@@ -730,16 +747,19 @@ def summarize(state, since=None, until=None):
             file_day = None
         if file_day and ((first_day and file_day < first_day) or (last_day and file_day > last_day)):
             continue
-        if path.is_symlink():
+        if path.is_symlink() or not path.is_file():
             continue
-        add_tally(total, day_tally(path, since, until))
+        try:
+            add_tally(total, day_tally(path, since, until))
+        except FileNotFoundError:
+            continue
     return {'samples': total['count'], 'switch_thresholds': sorted(total['thresholds']),
             'first_at': total['first'], 'last_at': total['last'],
             'paired_account_window_intervals': total['paired'], 'windows': list(total['groups'].values()),
             'quality': {'failed_samples': total['failed'], 'empty_usage_samples': total['empty'],
                         'malformed_rows': total['malformed'], 'token_read_errors': total['token_read_errors'],
                         'gaps_over_180_seconds': total['long_gaps']},
-            'latest': latest_sample(state),
+            **({'latest': latest_sample(state)} if include_latest else {}),
             'error': state.load('measurement_error'),
             'note': 'Observed quota deltas over the actual polling intervals; not an exact rolling 60s maximum. '
                     'Token counts are local log-counter increments, account attribution is approximate.'}
@@ -775,6 +795,9 @@ def tally_rows(path, since, until):
     groups = tally['groups']
     with path.open('rb') as stream:
         for line in stream:
+            if not line.endswith(b'\n'):
+                tally['malformed'] += 1
+                continue
             try:
                 row = json.loads(line)
             except (ValueError, RecursionError):
@@ -795,6 +818,7 @@ def tally_rows(path, since, until):
             tally['long_gaps'] += (row.get('token_interval_seconds') or 0) > 180
             tally['first'] = at if tally['first'] is None else min(tally['first'], at)
             tally['last'] = max(tally['last'] or 0, at)
+            active_models = None
             for d in row.get('quota_deltas', []):
                 if not d['valid'] or not 30 <= d['seconds'] <= MAX_MEASUREMENT_INTERVAL:
                     continue
@@ -819,16 +843,16 @@ def tally_rows(path, since, until):
                                              'end_percent': d['end_percent'],
                                              'tokens': row['tokens']['by_model']
                                              if row['token_account_estimate'] == d['account'] else None}
-                local = row['tokens']['by_model']
-                active_tokens = (row['token_account_estimate'] == d['account']
-                                 and any(sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0
-                                         for v in local.values()))
-                if active_tokens:
+                if row['token_account_estimate'] != d['account']:
+                    continue
+                if active_models is None:
+                    active_models = [name for name, values in row['tokens']['by_model'].items()
+                                     if sum(values.get(f, 0) for f in TOKEN_FIELDS) > 0]
+                    opus_only = all(name.startswith('claude-opus-5-5') for name in active_models)
+                if active_models:
                     tally['paired'] += 1
                     group['active_token_intervals'] += 1
                     group['positive_active_intervals'] += int(d['delta_pp'] > 0 and not d['saturated'])
-                    opus_only = all(name.startswith('claude-opus-5-5') for name, v in local.items()
-                                    if sum(v.get(f, 0) for f in TOKEN_FIELDS) > 0)
                     group['opus55_only_intervals'] += int(opus_only)
                     group['positive_opus55_intervals'] += int(opus_only and d['delta_pp'] > 0
                                                               and not d['saturated'])
@@ -840,13 +864,13 @@ def add_tally(total, part):
     for key, group in part['groups'].items():
         mine = total['groups'].get(key)
         if mine is None:
-            total['groups'][key] = dict(group)
+            total['groups'][key] = deepcopy(group)
             continue
         for field in SUMMED_GROUP_FIELDS:
             mine[field] += group[field]
         if group['max_delta_pp'] is not None and (mine['max_delta_pp'] is None
                                                   or group['max_delta_pp'] > mine['max_delta_pp']):
-            mine['max_delta_pp'], mine['max_interval'] = group['max_delta_pp'], group['max_interval']
+            mine['max_delta_pp'], mine['max_interval'] = group['max_delta_pp'], deepcopy(group['max_interval'])
     total['thresholds'] |= part['thresholds']
     for field in ('count', 'paired', 'failed', 'empty', 'token_read_errors', 'long_gaps', 'malformed'):
         total[field] += part[field]

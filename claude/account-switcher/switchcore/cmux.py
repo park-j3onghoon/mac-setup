@@ -39,7 +39,7 @@ class CmuxTerminal:
         # empty-input precondition, so only text typed after the caller's last look can mix in.
         result = self._send('rpc', 'terminal.paste', json.dumps({
             'surface_id': pane, 'text': text, 'submit_key': 'enter'}))
-        if json.loads(result.stdout).get('submitted') is not True:
+        if self._confirmation(result).get('submitted') is not True:
             raise OSError('cmux accepted the paste without confirming submission')
 
     def press_enter(self, pane):
@@ -52,13 +52,25 @@ class CmuxTerminal:
         # 0.64.22 answers {"queued": true} when it holds the keys for a surface whose terminal has not started
         # (pendingSocketInputQueue) and sends them in order with later input once it starts.
         result = self._send('rpc', 'terminal.input', json.dumps({'surface_id': pane, 'text': keys}))
-        return json.loads(result.stdout).get('queued') is True
+        return self._confirmation(result).get('queued') is True
+
+    @staticmethod
+    def _confirmation(result):
+        try:
+            message = json.loads(result.stdout)
+        except ValueError:
+            message = None
+        if not isinstance(message, dict):
+            raise OSError('cmux did not return a readable input confirmation')
+        return message
 
     def _send(self, *args):
         """Run a command that types into a pane. A command cmux ends with an error status typed
         nothing; one it does not answer in time may still have been typed."""
         try:
             result = self._run(*args)
+        except UnicodeDecodeError as error:
+            raise OSError('cmux did not return a readable input confirmation') from error
         except subprocess.TimeoutExpired as error:
             raise OSError(f'cmux {args[0]} did not answer in time; it may have been typed') from error
         if result.returncode:
@@ -68,4 +80,7 @@ class CmuxTerminal:
     def _run(self, *args):
         if self.path is None:
             raise TerminalUnavailable('cmux CLI not found')
-        return self.runner([self.path, *args], capture_output=True, text=True, timeout=10, check=False)
+        try:
+            return self.runner([self.path, *args], capture_output=True, text=True, timeout=10, check=False)
+        except (FileNotFoundError, PermissionError) as error:
+            raise TerminalUnavailable('cmux CLI cannot be executed') from error

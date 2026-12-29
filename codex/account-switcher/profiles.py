@@ -81,7 +81,7 @@ def load_settings(path=None):
         raise UsageUnavailable("Invalid switcher setting: homes (company and personal must differ)")
     threshold = value.get("threshold", DEFAULT_THRESHOLD)
     if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
-            or not math.isfinite(threshold) or not 1 <= threshold <= 100):
+            or not 1 <= threshold <= 100):
         raise UsageUnavailable("Invalid switcher setting: threshold (a number from 1 to 100)")
     try:
         policy = pick("policy", value.get("policy", DEFAULT_POLICY_NAME), POLICIES)(threshold, SHORTEST_POLL)

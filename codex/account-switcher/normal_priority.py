@@ -27,14 +27,20 @@ def exec_at_normal_priority(arguments):
         signal.signal(number, signal.SIG_DFL)
     libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     attributes = ctypes.c_void_p()
-    libc.posix_spawnattr_init(ctypes.byref(attributes))
-    libc.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(POSIX_SPAWN_SETEXEC))
-    libc.posix_spawnattr_setprocesstype_np(ctypes.byref(attributes), POSIX_SPAWN_PROC_TYPE_DAEMON_STANDARD)
-    argv = (ctypes.c_char_p * (len(arguments) + 1))(*map(os.fsencode, arguments), None)
-    environment = [os.fsencode(f'{key}={value}') for key, value in os.environ.items()]
-    envp = (ctypes.c_char_p * (len(environment) + 1))(*environment, None)
-    error = libc.posix_spawn(None, os.fsencode(arguments[0]), None, ctypes.byref(attributes), argv, envp)
-    raise OSError(error, f'{os.strerror(error)}: {arguments[0]}')
+    attr = ctypes.byref(attributes)
+    def check(error):
+        if error:
+            raise OSError(error, f'{os.strerror(error)}: {arguments[0]}')
+    check(libc.posix_spawnattr_init(attr))
+    try:
+        check(libc.posix_spawnattr_setflags(attr, ctypes.c_short(POSIX_SPAWN_SETEXEC)))
+        check(libc.posix_spawnattr_setprocesstype_np(attr, POSIX_SPAWN_PROC_TYPE_DAEMON_STANDARD))
+        argv = (ctypes.c_char_p * (len(arguments) + 1))(*map(os.fsencode, arguments), None)
+        environment = [os.fsencode(f'{key}={value}') for key, value in os.environ.items()]
+        envp = (ctypes.c_char_p * (len(environment) + 1))(*environment, None)
+        check(libc.posix_spawn(None, os.fsencode(arguments[0]), None, attr, argv, envp))
+    finally:
+        libc.posix_spawnattr_destroy(attr)
 
 
 if __name__ == '__main__':

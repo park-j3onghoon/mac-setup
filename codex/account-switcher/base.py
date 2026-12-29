@@ -5,6 +5,7 @@ import한다(12-01 점검 P-082, P-071).
 """
 
 import fcntl
+from functools import lru_cache
 import json
 import math
 import os
@@ -106,9 +107,10 @@ def request_usage(directory, acknowledged=0, deadline=None, *, coalesce=False):
                 fcntl.flock(lock, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise UsageUnavailable('Timed out waiting for the local switcher lock') from None
-                time.sleep(.05)
+                time.sleep(min(.05, remaining))
         if coalesce:
             acknowledged = read_record(directory / STATE_FILE.name).get('usage_request_at', 0)
         acknowledged = usage_timestamp(acknowledged)
@@ -157,6 +159,15 @@ def peer_process(connection):
     return pid, started
 
 
+@lru_cache(maxsize=1)
+def process_sysctl():
+    import ctypes
+    sysctl = ctypes.CDLL(None, use_errno=True).sysctl
+    sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                       ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    return sysctl
+
+
 def process_start(pid):
     """명령 인자와 환경을 읽지 않고 PID의 재사용을 구분한다.
 
@@ -168,9 +179,7 @@ def process_start(pid):
     import ctypes
     if not isinstance(pid, int) or pid < 2:
         return None
-    sysctl = ctypes.CDLL(None, use_errno=True).sysctl
-    sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
-                       ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    sysctl = process_sysctl()
     info = ctypes.create_string_buffer(1024)
     size = ctypes.c_size_t(len(info))
     if sysctl((ctypes.c_int * 4)(*KERN_PROC_PID, pid), 4, info, ctypes.byref(size), None, 0) or not size.value:
@@ -191,14 +200,19 @@ def remote_terminals():
         return []
     found.check_returncode()
     rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()), '-o', 'pid=,tty=,stat=,command='],
-                          capture_output=True, text=True, timeout=5)
+                          capture_output=True, text=True, errors='surrogateescape', timeout=5)
     # pgrep 뒤에 그 codex가 모두 끝났을 때도 macOS ps는 1로 끝난다(12-03 실측). 그때는 부른 쪽이 다음에 다시 본다.
     if rows.returncode == 1 and not rows.stdout.strip() and not rows.stderr.strip():
         return []
     rows.check_returncode()
     terminals = []
     for row in rows.stdout.splitlines():
-        pid, tty, stat, command = row.split(None, 3)
+        fields = row.split(None, 3)
+        if len(fields) != 4:
+            if len(fields) == 3 and fields[2].startswith('Z'):
+                continue
+            raise UsageUnavailable('Cannot identify a terminal from incomplete process data')
+        pid, tty, stat, command = fields
         match = REMOTE_ENDPOINT.search(command)
         if not match:
             continue

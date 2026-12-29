@@ -29,12 +29,17 @@ class Chunks:
 def receive(websocket, size):
     connection = object.__new__(websocket)
     connection.socket, connection.buffer = Chunks(size), b""
-    tracemalloc.start()
-    started = time.process_time()
-    data = connection._read(size)
-    elapsed = time.process_time() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    started_tracing = not tracemalloc.is_tracing()
+    if started_tracing:
+        tracemalloc.start()
+    try:
+        started = time.process_time()
+        data = connection._read(size)
+        elapsed = time.process_time() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if started_tracing:
+            tracemalloc.stop()
     assert data == b"x" * size
     return {"size_mib": size >> 20, "cpu_seconds": elapsed, "peak_mib": peak / (1 << 20)}
 

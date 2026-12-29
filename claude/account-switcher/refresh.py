@@ -578,7 +578,7 @@ def prompt_counts(path, prompt):
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or 'type' not in entry:
+        if not isinstance(entry, dict) or 'type' not in entry or is_transcript_only(entry):
             continue
         if completed(entry):
             break
@@ -799,6 +799,7 @@ def live_session(config_home, session_id, runner=subprocess.run, prior=None, anc
             unreadable = True
             continue
         if (entry.get('sessionId') != session_id or entry.get('kind') != 'interactive'
+                or not isinstance(entry.get('procStart'), str) or not entry['procStart']
                 or type(entry.get('pid')) is not int or str(entry['pid']) != path.stem):
             continue
         if same_process(entry['pid'], entry.get('procStart')):
@@ -940,21 +941,23 @@ def prune_session_records(state, registered, now):
     """Remove the records of a session no longer registered once they stayed untouched for RECORD_DAYS,
     as storage.prune_handoffs does for receipts; nothing removed them (2026-12-01: 11 continue pairs)."""
     active = {session_key(session_id) for session_id in registered}
-    for prefix in SESSION_RECORDS:
-        for path in state.root.glob(f'{prefix}*.json'):
-            try:
-                if path.stem.removeprefix(prefix) in active or now - path.stat().st_mtime < RECORD_DAYS * 86400:
-                    continue
-                if prefix == 'plugin-reload-' and session_key(state.load_record(path.stem).get('session_id', '')) in active:
-                    continue
-                with state.lock(path.stem):
-                    if now - path.stat().st_mtime < RECORD_DAYS * 86400:
-                        continue
-                    path.unlink()
-                    if prefix != 'background-':
-                        path.with_suffix('.lock').unlink()
-            except (OSError, LockBusy):
+    for path in state.root.glob('*.json'):
+        prefix = next((item for item in SESSION_RECORDS if path.name.startswith(item)), None)
+        if prefix is None:
+            continue
+        try:
+            if path.stem.removeprefix(prefix) in active or now - path.stat().st_mtime < RECORD_DAYS * 86400:
                 continue
+            if prefix == 'plugin-reload-' and session_key(state.load_record(path.stem).get('session_id', '')) in active:
+                continue
+            with state.lock(path.stem):
+                if now - path.stat().st_mtime < RECORD_DAYS * 86400:
+                    continue
+                path.unlink()
+                if prefix != 'background-':
+                    path.with_suffix('.lock').unlink()
+        except (OSError, LockBusy):
+            continue
 
 
 def session_transcript(config_home, entry):
@@ -1009,7 +1012,10 @@ def stop_counts(cache, counted, session_id, transcript, prompt):
     key = f'{session_id}/{prompt}'
     stamp = [info.st_ino, info.st_size, info.st_mtime_ns]
     hit = cache.get(key)
-    counted[key] = hit if hit and len(hit) == 5 and hit[:3] == stamp else [*stamp, *prompt_counts(transcript, STOP_PROMPTS[prompt])]
+    if (not isinstance(hit, list) or len(hit) != 5 or hit[:3] != stamp
+            or not all(type(value) is int and value >= 0 for value in hit[3:])):
+        hit = [*stamp, *prompt_counts(transcript, STOP_PROMPTS[prompt])]
+    counted[key] = hit
     return counted[key][3:]
 
 
@@ -1023,12 +1029,14 @@ def relaunches_due(state, registered, now, runner):
     found = []
     for path in state.root.glob('relaunch-*.json'):
         record = state.load_record(path.stem)
-        pids = registered.get(record.get('session_id'), set())
-        exiting = record.get('pid') in pids
+        sid, pid = record.get('session_id'), record.get('pid')
+        pids = registered.get(sid, set()) if isinstance(sid, str) else set()
+        exiting = type(pid) is int and pid in pids
         age = now - record['at'] if type(record.get('at')) in (int, float) else -1
-        if pids - {record.get('pid')} or not 0 <= age <= (RESTART_TIMEOUT_SECONDS if exiting else REFRESH_WINDOW_SECONDS):
+        if any(other != pid for other in pids) or not 0 <= age <= (RESTART_TIMEOUT_SECONDS if exiting else REFRESH_WINDOW_SECONDS):
             path.unlink(missing_ok=True)
-        elif not exiting:
+        elif (not exiting and isinstance(sid, str) and type(record.get('shell')) is int
+              and isinstance(record.get('pane'), str)):
             try:
                 if '+' in process_state(record['shell'], runner)[0]:
                     found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
@@ -1062,6 +1070,8 @@ def process_state(pid, runner):
     """(ps state, program name) of a process; ('', '') once it exited."""
     result = runner(['/bin/ps', '-o', 'stat=,comm=', '-p', str(pid)], capture_output=True, text=True,
                     timeout=5, check=False)
+    if result.returncode:
+        return '', ''
     state, _, command = result.stdout.strip().partition(' ')
     # A login shell's name starts with -.
     return state, Path(command.strip().lstrip('-')).name
@@ -1159,19 +1169,18 @@ def finished_agent(path):
     other 20 were 7 resumed after a completion notice and 13 cut off with their process)."""
     meta = path.with_suffix('.meta.json')
     try:
-        return marked_finished(meta, meta.stat().st_mtime_ns)
-    except FileNotFoundError:
+        info = meta.stat()
+        return marked_finished(meta, info.st_ino, info.st_mtime_ns)
+    except (FileNotFoundError, ValueError):
         return False
 
 
 @functools.lru_cache(maxsize=4096)
-def marked_finished(meta, mtime_ns):
+def marked_finished(meta, inode, mtime_ns):
     """The meta file's `finished` mark; mtime_ns keys the cache, so a waiting helper reads a meta file
     again only after Claude Code rewrote it."""
-    try:
-        return json.loads(meta.read_text()).get('finished') is True
-    except (FileNotFoundError, ValueError):
-        return False
+    data = json.loads(meta.read_text())
+    return isinstance(data, dict) and data.get('finished') is True
 
 
 class SessionUnavailable(OSError):
@@ -1695,15 +1704,22 @@ class SelfRestart:
             info = path.stat()
             stamp = (path, info.st_size, info.st_mtime_ns)
             if self.cut_read.get('stamp') != stamp:
-                self.cut_read.update(stamp=stamp, entry=last_entry(path), counts=prompt_counts(path, RESUME_PROMPT))
+                self.cut_read = {'stamp': stamp, 'entry': last_entry(path)}
         except FileNotFoundError:
             self.transcript = None
             raise SessionUnavailable('Session transcript is being replaced') from None
-        entry, (attempts, total) = self.cut_read['entry'], self.cut_read['counts']
+        entry = self.cut_read['entry']
         if is_api_error(entry) and not is_interruption(entry):
             return f"resume_skipped:{entry.get('apiError') or entry.get('error')}"
         if not is_interruption(entry) or entry == self.last_resumed:
             return 'resume_superseded'
+        if 'counts' not in self.cut_read:
+            try:
+                self.cut_read['counts'] = prompt_counts(path, RESUME_PROMPT)
+            except FileNotFoundError:
+                self.transcript = None
+                raise SessionUnavailable('Session transcript is being replaced') from None
+        attempts, total = self.cut_read['counts']
         if attempts >= RESUME_ATTEMPTS or total >= RESUME_TOTAL:
             return 'resume_gave_up'
         if waits_for_login(entry) and not (self.session() and self.login_stored()):

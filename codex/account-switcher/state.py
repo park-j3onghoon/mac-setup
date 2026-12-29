@@ -97,6 +97,17 @@ def snapshot(result, observed_at=None):
             "plan_type": limits.get("planType"), "windows": windows}
 
 
+def newer_window(window, old, now):
+    observed, before = window.get('observed_at'), old.get('observed_at')
+    if observed is not None and before is not None and observed != before:
+        return observed > before
+    # Old checkpoints do not have per-window timestamps. Keep the stricter
+    # unexpired limit until a direct observation resolves the ambiguity.
+    def remaining_limit(item):
+        return item.get('used_percent', 0) if (item.get('resets_at') or 0) > now else -1
+    return remaining_limit(window) > remaining_limit(old)
+
+
 def record(previous, current):
     previous = previous or {}
     if current.get('account_id') and previous.get('account_id') not in (None, current['account_id']):
@@ -115,7 +126,15 @@ def record(previous, current):
             current[observed] = after
         if current.get(field) is blocked:
             current['used_percent'] = 100.0
-    history = {**previous.get('window_history', {}), **previous.get('windows', {})}
+    # A fresh response may carry an older retained window. Compare when that
+    # window was actually read, independently of the enclosing response.
+    history = dict(previous.get('window_history', {}))
+    for name, window in previous.get('windows', {}).items():
+        history[name] = dict(window, observed_at=previous.get('observed_at', 0))
+    for name, window in current.pop('window_history', {}).items():
+        old = history.get(name)
+        if old is None or newer_window(window, old, current['observed_at']):
+            history[name] = window
     for name, window in current["windows"].items():
         old = history.pop(name, {})
         if old.get("last_reset_confirmed_at"):
@@ -204,6 +223,8 @@ def reading_waits(account, serving, policy, now):
     if account is None:
         return False
     age = now - account['observed_at']
+    if age < 0:
+        return False
     if (account.get('spend_control_reached') is True or account.get('ordinary_usage_allowed') is False
             or blocked_by_window(account, policy, now)):
         return age < BLOCKED_RECHECK_SECONDS

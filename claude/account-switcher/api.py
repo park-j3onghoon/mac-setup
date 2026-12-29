@@ -99,7 +99,7 @@ def parse_usage(data, now):
     newer = [name for name in data if name.startswith('seven_day_') and name not in MODEL_LIMITS]
     for name in (*MODEL_LIMITS, *newer):
         window = data.get(name)
-        if name in newer and not reported(window, 'utilization'):
+        if name not in MODEL_LIMITS and not reported(window, 'utilization'):
             continue
         if window is not None:
             if not isinstance(window, dict) or 'utilization' not in window:
@@ -117,8 +117,10 @@ def parse_usage(data, now):
             continue
         if 'percent' not in limit:
             raise SchemaChanged('scoped quota schema')
-        scope = json.dumps(limit.get('scope', {}), sort_keys=True)
-        name = LIMIT_KINDS.get(kind) or (scope if kind == 'weekly_scoped' else f'{kind}:{scope}')
+        name = LIMIT_KINDS.get(kind)
+        if name is None:
+            scope = json.dumps(limit.get('scope', {}), sort_keys=True)
+            name = scope if kind == 'weekly_scoped' else f'{kind}:{scope}'
         windows.append(Window(name, limit['percent'], epoch(limit.get('resets_at')),
                               limit.get('locked_reason') not in (None, '')))
     if not windows:

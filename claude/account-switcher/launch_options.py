@@ -60,8 +60,11 @@ def resume_options(args):
                 i += 1
             if not equals and i == start:
                 return None
-            new = [item for item in ([value] if equals else args[start:i]) if (flag, item) not in listed]
-            listed.update((flag, item) for item in new)
+            new = []
+            for item in [value] if equals else args[start:i]:
+                if (flag, item) not in listed:
+                    listed.add((flag, item))
+                    new.append(item)
             if new:
                 keep.extend([arg] if equals else [arg, *new])
         elif arg in FLAGS:
@@ -84,6 +87,8 @@ def relaunch_command(arguments, session_id):
     runs the executable itself and not the wrapper."""
     settings, rest, i = [], [], 1
     while i < len(arguments):
+        if arguments[i] == '--':
+            break
         if arguments[i] == '--settings' and arguments[i + 1:i + 2] and arguments[i + 1].startswith('{'):
             settings += arguments[i:i + 2]
             i += 2

@@ -278,14 +278,16 @@ def command_result(history, offset):
             if not isinstance(entry, dict) or entry.get('isSidechain') or entry.get('sessionId') != history.stem:
                 continue
             local = entry.get('type') == 'system' and entry.get('subtype') == 'local_command'
-            body = entry.get('content') if local else (entry.get('message') or {}).get('content')
+            message = entry.get('message')
+            body = entry.get('content') if local else message.get('content') if isinstance(message, dict) else None
             if not isinstance(body, str):
                 continue
             if ((local or entry.get('type') == 'user') and isinstance(entry.get('uuid'), str)
                     and body.startswith(INVOCATION)):
                 invocations.add(entry['uuid'])
             run = entry.get('commandRun') or {}
-            if not (local and run.get('command') == 'reload-plugins' and not run.get('args')
+            if not (local and isinstance(run, dict) and run.get('command') == 'reload-plugins'
+                    and not run.get('args')
                     and entry.get('parentUuid') in invocations):
                 continue
             if (entry.get('level') != 'error' and (entry.get('commandOutcome') or {}).get('kind') != 'failed'

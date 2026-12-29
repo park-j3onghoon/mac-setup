@@ -1,11 +1,13 @@
 """Own an isolated app-server; account changes stay in that server's memory."""
 
 import os
+import fcntl
 import hashlib
 import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
 import select
 import shutil
@@ -16,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 
 from base import (SWITCH_GATE, SWITCH_HOLD_SECONDS, missing_responses_auth, needs_account_check,
                   peer_process, process_start, remote_terminals)
@@ -67,7 +70,10 @@ def drain_shared_server(path=SOCKET):
         except (FileNotFoundError, ConnectionRefusedError):
             return None
         pid, _ = peer_process(probe)
-        os.kill(pid, signal.SIGHUP)
+        try:
+            os.kill(pid, signal.SIGHUP)
+        except ProcessLookupError:
+            return None
     return pid
 
 
@@ -76,7 +82,8 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
         raise UsageUnavailable(f'Company configuration is missing: {config}')
     home = Path(home)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    home.chmod(0o700)
+    if home.stat().st_mode & 0o7777 != 0o700:
+        home.chmod(0o700)
     # Company comes first, so the shared server opens with the company setup (MCP servers,
     # model); earlier versions linked the personal config here.
     target = home / "config.toml"
@@ -144,14 +151,29 @@ def server_package_cache(installed, home):
     return None
 
 
+@contextmanager
+def package_lock(packages):
+    descriptor = os.open(packages, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def preserve_server_package(binary, home):
     installed = Path(binary).resolve(strict=True)
     packages = server_package_cache(installed, home)
     if packages is None:
         return installed
 
-    release = installed.parent.parent
     packages.mkdir(mode=0o700, exist_ok=True)
+    with package_lock(packages):
+        return cache_server_package(installed, packages)
+
+
+def cache_server_package(installed, packages):
+    release = installed.parent.parent
     current = packages / release.name
     manifest = '.switcher-checksums.json'
 
@@ -167,7 +189,10 @@ def preserve_server_package(binary, home):
         for path in sorted(package.rglob('*')):
             if path == package / manifest or not path.is_file():
                 continue
-            info = path.stat()
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                return None
             if info.st_mode & 0o111 and not info.st_size:
                 # 길이 0인 실행 파일은 복사나 설치가 중간에 끊긴 흔적이다.
                 return None
@@ -212,7 +237,7 @@ def prune_server_packages(server_binary, home, keep=()):
     packages = home / "app-server-packages"
     if current.parent != packages:
         return
-    with tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
+    with package_lock(packages), tempfile.TemporaryDirectory(prefix=".staging-", dir=packages) as temporary:
         staging = Path(temporary)
         # 정리 중 종료돼도 다음 시작에서 반쯤 지운 릴리스를 재사용하지 않도록 먼저 이름을 옮긴다.
         for previous in packages.iterdir():
@@ -382,6 +407,7 @@ class Runtime:
         self.unloaded_periods = {}
         self.rejected_continuations = {}
         self.missing_methods = set()
+        self.missing_method_clients = {}
         self.continuation_error = None
         self.restore_error = None
         self.displaced_socket = None
@@ -431,7 +457,7 @@ class Runtime:
             self.load_continuations()
         except UsageUnavailable as error:
             self.continuation_error = str(error)
-        if self.socket.exists() and not self.socket.is_socket():
+        if (self.socket.exists() or self.socket.is_symlink()) and not self.socket.is_socket():
             # 복원이나 수동 작업으로 생긴 파일이나 폴더는 지우지 않고 옮긴 뒤 그 자리에 새 서버를 띄운다.
             displaced = self.socket.with_name(f'{self.socket.name}.not-socket-{time.time_ns()}')
             self.socket.rename(displaced)
@@ -527,7 +553,7 @@ class Runtime:
 
     def has_lost_socket(self):
         """연결했던 공유 소켓 경로가 사라졌다. 새 터미널은 이 서버에 붙지 못한다."""
-        return self.socket_connected and not self.socket.exists()
+        return self.socket_connected and not self.socket.is_socket()
 
     def observe_account(self):
         """Read the server's current identity even when another client changed it.
@@ -573,9 +599,10 @@ class Runtime:
             self.exit_watch = None
             self.pid_start = None
             return False
-        watch = select.kqueue()
+        watch = None
         try:
             try:
+                watch = select.kqueue()
                 watch.control([select.kevent(self.pid, filter=select.KQ_FILTER_PROC,
                                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                              fflags=select.KQ_NOTE_EXIT)], 0, 0)
@@ -689,8 +716,8 @@ class Runtime:
         self.upgrade_busy = thread_id
         yield quiet(thread) and not thread.get("ephemeral")
         params = {"threadId": thread_id}
-        yield not self.experimental_list(client.request, "thread/backgroundTerminals/list", params)
-        yield not self.experimental_list(client.request, "thread/queue/list", params)
+        yield not self.experimental_list(client, "thread/backgroundTerminals/list", params)
+        yield not self.experimental_list(client, "thread/queue/list", params)
         goal = client.request("thread/goal/get", params)["goal"]
         yield not goal or goal["status"] in ("complete", "paused", "blocked", "usageLimited", "budgetLimited")
         self.upgrade_busy = None
@@ -722,10 +749,11 @@ class Runtime:
         그래서 interrupt를 보낸 뒤에는 그 대화들만 다시 보고, 아직 끝나지 않은 같은 턴에는 다시 보내지 않는다.
         """
         self.verify_own_server()
+        retry = list(dict.fromkeys((*self.interrupted_turns, *self.drain_errors)))
         self.drain_errors = {}
         if self.interrupted_turns:
             threads = []
-            for thread_id in list(self.interrupted_turns):
+            for thread_id in retry:
                 try:
                     threads.append((thread_id, self.client.request('thread/read', {
                         'threadId': thread_id, 'includeTurns': False}).get('thread', {})))
@@ -750,10 +778,11 @@ class Runtime:
             del self.detached_interrupts[gone]
         held = read_held_threads(self.socket)
         parents = {thread_id: parent_of(thread) for thread_id, thread in threads}
+        attached = dict.fromkeys(held, True)
 
         def is_held(thread_id):
             seen = set()
-            while thread_id is not None and thread_id not in held:
+            while thread_id is not None and thread_id not in attached:
                 if thread_id in seen:
                     raise UsageUnavailable(f'Conversation ancestry loops: id={thread_id}')
                 seen.add(thread_id)
@@ -762,7 +791,9 @@ class Runtime:
                     parents[thread_id] = parent_of(self.client.request('thread/read', {
                         'threadId': thread_id, 'includeTurns': False})['thread'])
                 thread_id = parents[thread_id]
-            return thread_id is not None
+            result = attached.get(thread_id, False)
+            attached.update(dict.fromkeys(seen, result))
+            return result
 
         detached = []
         for thread_id, thread in threads:
@@ -906,10 +937,10 @@ class Runtime:
                 # 언로드된 대화에는 놓을 구독이 없다.
                 released = thread.get('status', {}).get('type') == 'notLoaded'
                 if (not released and quiet(thread)
-                        and not self.experimental_list(inspect, 'thread/backgroundTerminals/list', params)):
+                        and not self.experimental_list(self.client, 'thread/backgroundTerminals/list', params, inspect)):
                     goal = inspect('thread/goal/get', params)['goal']
                     if ((not goal or goal.get('status') == 'complete')
-                            and not self.experimental_list(inspect, 'thread/queue/list', params)):
+                            and not self.experimental_list(self.client, 'thread/queue/list', params, inspect)):
                         @contextmanager
                         def unchanged():
                             with self.activity_lock:
@@ -1197,15 +1228,15 @@ class Runtime:
                                 # 계정의 사용 주기가 지난 기록은 다시 이어하기를 막을 일이 없다.
                                 if latest and (latest['id'] != turn_id or latest['status'] == 'completed'
                                                or period != self.quota_periods.get(self.profile_name(account), 0)):
-                                    self.followups.pop(gone)
-                                    self.store_followups(gone)
+                                    self.remove_followup(gone)
                         except RpcRejected as error:
-                            if error.thread_missing:
-                                self.uncertain_continuations.pop(gone, None)
-                                self.continued.pop(gone, None)
-                                self.store_continuations()
-                                if self.followups.pop(gone, None):
-                                    self.store_followups(gone)
+                            if not error.thread_missing:
+                                continue
+                            if gone in self.uncertain_continuations:
+                                self.remove_receipt(gone)
+                            self.continued.pop(gone, None)
+                            if gone in self.followups:
+                                self.remove_followup(gone)
                         except UsageUnavailable:
                             continue
                         self.unloaded_periods[gone] = dict(self.quota_periods)
@@ -1215,7 +1246,7 @@ class Runtime:
                     self.continuation_failures = {}
                     self.continuation_seen.clear()
                     if failed:
-                        details = '; '.join(f'{thread}: {reason}' for thread, reason in list(failed.items())[:3])
+                        details = '; '.join(f'{thread}: {reason}' for thread, reason in islice(failed.items(), 3))
                         raise UsageUnavailable(f'Some limited threads could not be continued ({len(failed)}): {details}')
                     return True
                 page = scan_request(client, 'thread/loaded/list',
@@ -1237,7 +1268,7 @@ class Runtime:
                 # Finish one thread with the per-RPC timeout; restarting its metadata phases
                 # at every batch boundary would starve both slow and later threads.
                 self.continue_thread(thread_id, client)
-            except (UsageUnavailable, KeyError, AttributeError, IndexError, TypeError) as error:
+            except (UsageUnavailable, OSError, KeyError, AttributeError, IndexError, TypeError) as error:
                 # 목록을 받은 뒤 끝난 대화는 이어 갈 것이 없다. 저장되지 않은 채 끝난 임시 대화는 「thread not loaded」로
                 # 거절된다(12-07 실제 공유 서버에서 확인). 저장된 기록이 없어 다시 올라오지 않는다. 지워진 대화(「thread not
                 # found」)도 같다.
@@ -1280,8 +1311,7 @@ class Runtime:
             if prior == [turn['id'], *period] and turn['status'] == 'failed' and not auth_retry:
                 return
             if prior[0] != turn['id'] or turn['status'] == 'completed':
-                self.followups.pop(thread_id)
-                self.store_followups(thread_id)
+                self.remove_followup(thread_id)
         uncertain = self.uncertain_continuations.get(thread_id)
         if uncertain and turn and turn['id'] != uncertain:
             submitted_period = self.uncertain_periods.get(thread_id)
@@ -1308,14 +1338,14 @@ class Runtime:
                 and (turn.get('startedAt') is None or goal['updatedAt'] >= turn['startedAt'])):
             self.settle(thread_id, client)
             return
-        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}):
+        if self.experimental_list(client, 'thread/queue/list', {'threadId': thread_id}):
             return
         if auth_retry and not self.can_retry_after_missing_auth(client, thread_id, turn):
             return
         latest = newest_turn(client, thread_id)
         if self.continuation_changed or latest != turn:
             return
-        if self.experimental_list(client.request, 'thread/queue/list', {'threadId': thread_id}) or self.continuation_changed:
+        if self.experimental_list(client, 'thread/queue/list', {'threadId': thread_id}) or self.continuation_changed:
             return
         self.uncertain_continuations[thread_id] = turn['id']
         self.uncertain_periods[thread_id] = period
@@ -1380,18 +1410,24 @@ class Runtime:
         workspace = getattr(self.profiles.get(self.active), 'account_id', None)
         return [workspace if isinstance(workspace, str) else self.active, self.quota_periods.get(self.active, 0)]
 
-    def experimental_list(self, request, method, params):
+    def experimental_list(self, client, method, params, request=None):
         """0.169.0과 0.172.0의 실험 API 목록을 읽는다.
 
         서버에서 그 메서드가 없어졌으면 빈 목록으로 보고 thread/read 상태와 턴 확인만으로 판단하며 상태에
         남겨 확인이 줄었음을 알린다.
         """
+        missing_on = self.missing_method_clients.get(method)
+        if missing_on is not None and missing_on() is client:
+            return []
         try:
+            if request is None:
+                request = client.request
             return request(method, params)['data']
         except RpcRejected as error:
             if not error.method_missing:
                 raise
             self.missing_methods.add(method)
+            self.missing_method_clients[method] = weakref.ref(client)
             return []
 
     def settle(self, thread_id, client):
@@ -1408,6 +1444,25 @@ class Runtime:
     @staticmethod
     def followup_key(thread_id):
         return hashlib.sha256(thread_id.encode()).hexdigest()
+
+    def remove_receipt(self, thread_id):
+        previous = self.uncertain_continuations.pop(thread_id)
+        period = self.uncertain_periods.get(thread_id)
+        try:
+            self.store_continuations()
+        except BaseException:
+            self.uncertain_continuations[thread_id] = previous
+            if period is not None:
+                self.uncertain_periods[thread_id] = period
+            raise
+
+    def remove_followup(self, thread_id):
+        previous = self.followups.pop(thread_id)
+        try:
+            self.store_followups(thread_id)
+        except BaseException:
+            self.followups[thread_id] = previous
+            raise
 
     def store_followups(self, thread_id):
         if self.continuation_path:
@@ -1454,14 +1509,13 @@ class Runtime:
         if directory.is_symlink():
             raise UsageUnavailable('Invalid continuation checkpoint directory')
         try:
-            paths = list(directory.iterdir())
+            with os.scandir(directory) as entries:
+                paths = [Path(entry.path) for entry in entries if entry.name.endswith('.json')]
         except FileNotFoundError:
             paths = []
         except OSError as error:
             raise UsageUnavailable('Cannot read continuation checkpoint directory') from error
         for path in paths:
-            if path.suffix != '.json':
-                continue
             try:
                 if path.is_symlink():
                     raise ValueError

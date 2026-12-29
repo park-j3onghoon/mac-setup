@@ -27,6 +27,7 @@ STALE_LOCK_AWAKE_SECONDS = 15
 # Each Claude lock directory's look when this process first saw it so, and the awake time then.
 _first_seen = {}
 _owned_locks = threading.local()
+MAX_CACHED_STATE_BYTES = 64 * 1024  # 128 cached snapshots retain at most 8 MiB of file contents.
 SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-', 'background-')
 # What an operator does when another switcher process holds one of these locks.
 LOCK_ADVICE = {
@@ -79,9 +80,12 @@ def read_json(path):
     return data
 
 
+def json_text(value):
+    return json.dumps(value, indent=2, allow_nan=False) + '\n'
+
+
 def write_json(path, value):
-    raw = json.dumps(value, indent=2, allow_nan=False) + '\n'
-    write_text(path, raw)
+    write_text(path, json_text(value))
 
 
 def write_text(path, raw):
@@ -92,7 +96,7 @@ def write_text(path, raw):
         raise SwitcherError(f'Refusing to replace a symlink: {path.name}')
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8', closefd=False) as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(raw)
             stream.flush()
@@ -104,6 +108,7 @@ def write_text(path, raw):
         finally:
             os.close(directory)
     finally:
+        os.close(fd)
         if os.path.exists(temporary):
             os.unlink(temporary)
 
@@ -142,6 +147,9 @@ class State:
             raise UnreadableStateFile(path) from None
         if not isinstance(data, dict):
             raise UnreadableStateFile(path)
+        if len(raw) > MAX_CACHED_STATE_BYTES:
+            self.last_read.pop(name, None)
+            return data
         if kept is None and len(self.last_read) >= 128:
             self.last_read.clear()
         self.last_read[name] = identity, raw
@@ -328,6 +336,16 @@ def directory_lock(path, timeout=5):
     finally:
         held.discard(owner)
         os.close(fd)
+
+
+@contextmanager
+def signal_handlers(handlers):
+    import signal
+    with ExitStack() as restore:
+        for signum, handler in handlers:
+            previous = signal.signal(signum, handler)
+            restore.callback(signal.signal, signum, previous)
+        yield
 
 
 @contextmanager

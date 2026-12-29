@@ -82,10 +82,14 @@ class BackgroundSessions:
                              timeout=COMMAND_SECONDS, check=True)
         sessions = json.loads(result.stdout)
         in_terminals = {session.get('sessionId') for session in sessions if session.get('kind') == 'interactive'}
-        return [session for session in sessions
-                if session.get('kind') == 'background' and session.get('sessionId')
-                and session['sessionId'] not in in_terminals
-                and not session.get('name', '').startswith(NIGHT_WORK_NAME)]
+        found = {}
+        for session in sessions:
+            sid = session.get('sessionId')
+            name = session.get('name') or ''
+            if (session.get('kind') == 'background' and isinstance(sid, str) and sid and sid not in in_terminals
+                    and isinstance(name, str) and not name.startswith(NIGHT_WORK_NAME)):
+                found.setdefault(sid, session)
+        return list(found.values())
 
     def command(self, session, *arguments):
         result = self.runner([self.claude, *arguments], capture_output=True, text=True, timeout=COMMAND_SECONDS,
@@ -108,6 +112,8 @@ class BackgroundSessions:
     def next_step(self, session, last):
         """'continue' for a limit stop on the earlier login, 'resume' for a cut turn, 'restart' for an idle process
         that started before the switch, else None."""
+        if not last:
+            return None
         process = self.registration(session)
         if is_limit_error(last):
             step = 'continue' if self.stopped_on_earlier_login(process, last) else None
@@ -128,7 +134,7 @@ class BackgroundSessions:
                                       or process is not None and process['startedAt'] < since * 1000)
 
     def resume_left(self, session, last):
-        if self.clock() - entry_time(last) < RESUME_GAP_SECONDS:
+        if not RESUME_GAP_SECONDS <= self.clock() - entry_time(last) <= RECORD_DAYS * 86400:
             return False
         attempts, total = prompt_counts(session_transcript(self.config_home, session), RESUME_PROMPT)
         return attempts < RESUME_ATTEMPTS and total < RESUME_TOTAL

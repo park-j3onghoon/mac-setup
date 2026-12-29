@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 import time
 
 from measurement import summarize
-from storage import SwitcherError, write_json, write_text
+from storage import SwitcherError, json_text, write_text
 
 
 DAY = 86400
@@ -58,8 +58,7 @@ def review_if_due(state, now=None, *, max_reports=None):
 
 
 def write_review(state, plan, now, until, final):
-    summary = summarize(state, since=plan['starts_at'], until=until)
-    summary.pop('latest', None)
+    summary = summarize(state, since=plan['starts_at'], until=until, include_latest=False)
     config = state.load('config')
     primary = config.get('primary')
     settings = state.load('service_settings')
@@ -96,11 +95,12 @@ def write_review(state, plan, now, until, final):
     directory.mkdir(mode=0o700, exist_ok=True)
     basename = 'final' if final else datetime.fromtimestamp(plan['next_review_at'], KST).strftime('%Y-%m-%d')
     json_path = directory / f'{basename}.json'
-    write_json(json_path, report)
+    raw = json_text(report)
+    write_text(json_path, raw)
     text_path = directory / f'{basename}.md'
     text = render(report)
     write_text(text_path, text)
-    write_json(directory / 'latest.json', report)
+    write_text(directory / 'latest.json', raw)
     write_text(directory / 'latest.md', text)
     return text_path
 

@@ -225,6 +225,9 @@ class IdleThreads:
         return {**params, 'threadId': owner, 'excludeTurns': True}
 
     def schedule(self, owner, due, *, earlier=False):
+        if owner not in self.threads or self.threads[owner]['blocked']:
+            self.scheduled.pop(owner, None)
+            return
         entry = self.scheduled.get(owner)
         if entry is None or earlier and due < entry[0]:
             self.serial += 1
@@ -235,8 +238,12 @@ class IdleThreads:
             heapq.heapify(self.due)
 
     def next_due(self):
-        """candidates()가 다음에 꺼낼 예약 시각. 지워진 예약일 수도 있어 그 시각에 꺼낼 대화가 없을 수 있다."""
-        return self.due[0][0] if self.due else math.inf
+        while self.due:
+            when, serial, owner = self.due[0]
+            if self.scheduled.get(owner) == (when, serial):
+                return when
+            heapq.heappop(self.due)
+        return math.inf
 
     def candidates(self, now):
         while self.due and self.due[0][0] <= now:
@@ -255,6 +262,7 @@ class IdleThreads:
     def preserve(self, thread_id):
         if thread_id in self.threads:
             self.threads[thread_id]["blocked"] = True
+            self.scheduled.pop(thread_id, None)
 
     def touch(self, thread_id, now):
         if thread_id in self.threads:
@@ -767,10 +775,14 @@ class Proxy:
                 waiting.register(stop, selectors.EVENT_READ)
             self.relay(stop, waiting, ringing, writers, readers)
         finally:
-            if waiting is not None:
-                waiting.close()
-            ringing.close()
-            self.bell.close()
+            try:
+                if waiting is not None:
+                    waiting.close()
+            finally:
+                try:
+                    ringing.close()
+                finally:
+                    self.bell.close()
 
     def relay(self, stop, waiting, ringing, writers, readers):
         try:
@@ -820,12 +832,13 @@ class Proxy:
                     self.cancel_inspection()
             finally:
                 self.close()
-            for reader in readers:
-                reader.join(timeout=2)
-            for outgoing in list(self.writers.values())[:len(writers)]:
-                outgoing.put((None, None))
-            for writer in writers:
-                writer.join(timeout=2)
+                for reader in readers:
+                    reader.join(timeout=2)
+                for outgoing in list(self.writers.values())[:len(writers)]:
+                    outgoing.put((None, None))
+                for writer in writers:
+                    writer.join(timeout=2)
+                self.writers.clear()
 
     def request_maintenance(self):
         """주 루프를 깨워 다음 점검 시각을 다시 정하고 inspect_idle()을 부르게 한다. run() 밖에서는 할 일이 없다."""
@@ -954,6 +967,8 @@ class Proxy:
         self.check_id = self.begin_request(method, params)
 
     def begin_request(self, method, params):
+        if self.stopped.is_set():
+            raise UsageUnavailable("Proxy connection ended")
         self.serial += 1
         request_id = self.prefix + str(self.serial)
         self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.SimpleQueue()
@@ -1049,16 +1064,23 @@ class Proxy:
 
     def inspect_threads(self, now):
         for thread_id, retry_at in list(self.discoveries.items()):
+            if thread_id in self.idle.threads:
+                self.discoveries.pop(thread_id)
+                continue
             if retry_at is not None and now < retry_at:
                 continue
             self.discoveries.pop(thread_id)
-            self.discoveries[thread_id] = now + 5
+            pending = now + 5
+            self.discoveries[thread_id] = pending
             try:
                 thread = (yield 'thread/read', {'threadId': thread_id})['thread']
             except (GeneratorExit, UsageUnavailable):
-                self.discoveries[thread_id] = time.monotonic() + 5
+                if self.discoveries.get(thread_id) == pending:
+                    self.discoveries[thread_id] = time.monotonic() + 5
                 raise
-            self.discoveries.pop(thread_id, None)
+            if self.discoveries.get(thread_id) != pending:
+                break
+            self.discoveries.pop(thread_id)
             parent = thread.get('parentThreadId')
             if parent and not self.owns(parent):
                 self.release_foreign(thread_id)
@@ -1093,6 +1115,8 @@ class Proxy:
             self.deferred_count -= 1
             self.deferred_bytes -= len(payload)
             if failed:
+                if 'id' not in message:
+                    continue
                 self.send('client', json.dumps({'id': message['id'], 'error': {
                     'code': -32600, 'message': 'Could not resume the idle thread. Retry submission.',
                 }}).encode())
@@ -1277,7 +1301,10 @@ class Proxy:
             if method.endswith('/connected'):
                 if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
                     raise OSError('Too many undiscovered environments')
-                self.idle.environments[thread_id].add(environment)
+                connected = self.idle.environments[thread_id]
+                if environment not in connected and len(connected) >= self.request_limit:
+                    raise OSError('Too many connected environments')
+                connected.add(environment)
             elif thread_id in self.idle.environments:
                 connected = self.idle.environments[thread_id]
                 connected.discard(environment)
@@ -1351,6 +1378,9 @@ class Proxy:
 
     def release_foreign(self, thread_id):
         """The server subscribes every connection to each sub-agent it starts; this terminal keeps only its own."""
+        if thread_id not in self.idle.threads:
+            self.idle.environments.pop(thread_id, None)
+            self.discoveries.pop(thread_id, None)
         self.serial += 1
         self.send('server', json.dumps({'id': self.prefix + str(self.serial), 'method': 'thread/unsubscribe',
                                         'params': {'threadId': thread_id}}).encode())
