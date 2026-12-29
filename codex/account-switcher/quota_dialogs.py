@@ -146,9 +146,9 @@ def watch(socket_path, generation):
         try:
             info = socket_path.stat()
         except FileNotFoundError:
-            return
+            break
         if f'{info.st_dev}-{info.st_ino}' != generation:
-            return
+            break
         state = changed_file(STATE_FILE)
         checkpoint = (state.get('active'), state.get('last_switch_at'), state.get('last_attempt_at'))
         now = time.monotonic()
@@ -161,6 +161,8 @@ def watch(socket_path, generation):
                 retry_at = now + 30
             previous = checkpoint
         time.sleep(2)
+    if re.fullmatch(r'[0-9]+-[0-9]+', generation):
+        (RUNTIME / f'quota-dialog-watch-{generation}.lock').unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

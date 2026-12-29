@@ -3,10 +3,12 @@
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import hashlib
 import math
 import os
+import stat
 from pathlib import Path
 import time
 
@@ -30,7 +32,6 @@ IDLE_COLD_SECONDS = 1800  # any other old transcript, and a full directory resca
 LATEST_ROW_BYTES = 1 << 16  # a row holds counters and readings only, a few KB
 SUMMED_GROUP_FIELDS = ('intervals', 'saturated_intervals', 'active_token_intervals', 'positive_active_intervals',
                        'opus55_only_intervals', 'positive_opus55_intervals')
-DAY_TALLIES = {}  # (path, inode, size, mtime_ns) of a day file -> its tally
 
 
 def transcript_session(path):
@@ -57,6 +58,7 @@ class TokenTail:
         self.pending_paths = []
         self.pass_started = None
         self.cold = {}
+        self.unfinished = {}
 
     def discover(self, now):
         """Reuse unchanged directory listings, still stat files to detect resumed old sessions."""
@@ -114,7 +116,9 @@ class TokenTail:
         live = set()
         for path in self.registry.glob('*.json') if identity is not None else ():
             try:
-                live.add(read_json(path).get('sessionId'))
+                session = read_json(path).get('sessionId')
+                if isinstance(session, str):
+                    live.add(session)
             except (OSError, ValueError, SwitcherError):
                 continue
         started, self.live = live - self.live, live
@@ -136,6 +140,7 @@ class TokenTail:
             self.files = {path: value for path, value in self.files.items() if path in present}
             self.retry_files.intersection_update(present)
             self.cold = {path: value for path, value in self.cold.items() if path in present}
+            self.unfinished = {path: value for path, value in self.unfinished.items() if path in present}
         scan_started = time.monotonic()
         remaining = SAMPLE_BYTES
         if not self.pending_paths:
@@ -157,10 +162,13 @@ class TokenTail:
                 continue
             try:
                 info = path.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
                 identity = (info.st_dev, info.st_ino)
                 if prefixes is not None and identity not in prefixes:
                     continue
                 if info.st_mtime < cutoff:
+                    self.unfinished.pop(path, None)
                     old = self.files.pop(path, None)
                     self.retry_files.discard(path)
                     if old:
@@ -177,6 +185,10 @@ class TokenTail:
                     quiet = LIVE_COLD_SECONDS if transcript_session(path) in self.live else IDLE_COLD_SECONDS
                     self.cold[path] = (now if old or newly_discovered else now + quiet, checkpoint)
                     continue
+                stamp = (identity, info.st_size, info.st_mtime_ns)
+                if prefixes is None and self.unfinished.get(path) == stamp:
+                    continue
+                self.unfinished.pop(path, None)
                 if (not cold and path not in self.retry_files
                         and info.st_mtime < (self.started_at - 900 if baseline else self.last_scan - 2)):
                     continue
@@ -225,6 +237,8 @@ class TokenTail:
                                     break
                                 found.update(marker for marker in USAGE_MARKERS if marker in carried + line)
                             if not line.endswith(b'\n'):
+                                if limit is None:
+                                    self.unfinished[path] = stamp
                                 break
                             end = stream.tell()
                             if len(found) < len(USAGE_MARKERS):
@@ -245,6 +259,8 @@ class TokenTail:
                             offset = stream.tell()
                             continue
                         if not line.endswith(b'\n'):
+                            if limit is None:
+                                self.unfinished[path] = stamp
                             break
                         offset = stream.tell()
                         if projected is None and (b'"usage"' not in line or b'"assistant"' not in line):
@@ -438,23 +454,48 @@ def latest_sample(state):
     """The last complete row of the newest measurement file; a crash can leave its final line torn."""
     days = sorted(path for path in (state.root / 'measurements').glob('????-??-??.jsonl')
                   if not path.is_symlink())
-    if not days:
-        return {}
-    try:
-        with days[-1].open('rb') as stream:
-            end = stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, end - LATEST_ROW_BYTES))
-            lines = stream.read().split(b'\n')[:-1]
-    except OSError:  # measurement history must never keep the service from starting
-        return {}
-    for line in reversed(lines):
+    for day in reversed(days):
         try:
-            row = json.loads(line)
-        except ValueError:
+            with day.open('rb') as stream:
+                offset = stream.seek(0, os.SEEK_END)
+                end = None
+                while offset:
+                    size = min(offset, LATEST_ROW_BYTES)
+                    offset -= size
+                    stream.seek(offset)
+                    block = stream.read(size)
+                    cursor = len(block)
+                    while (boundary := block.rfind(b'\n', 0, cursor)) >= 0:
+                        if end is not None:
+                            row = read_sample(stream, offset + boundary + 1, end)
+                            if row:
+                                return row
+                        end, cursor = offset + boundary, boundary
+                if end is not None:
+                    row = read_sample(stream, 0, end)
+                    if row:
+                        return row
+        except OSError:
             continue
-        if isinstance(row, dict) and type(row.get('captured_at')) in (float, int):
-            return row
     return {}
+
+
+def read_sample(stream, start, end):
+    if end - start > LATEST_ROW_BYTES:
+        return None
+    stream.seek(start)
+    try:
+        row = json.loads(stream.read(end - start))
+    except (ValueError, RecursionError):
+        return None
+    if not valid_sample(row):
+        return None
+    for reading in row.get('usage', {}).values():
+        windows = reading.get('windows')
+        if (type(reading.get('checked_at')) not in (float, int) or not isinstance(windows, list)
+                or not all(isinstance(w, dict) and isinstance(w.get('name'), str) for w in windows)):
+            return None
+    return row
 
 
 class Measurement:
@@ -475,7 +516,7 @@ class Measurement:
         changed = (self.plan_start != start and
                    (self.tokens.last_scan is not None or self.plan_start is not None
                     or (start is not None and self.previous.get('captured_at', now) < start)))
-        if changed or (not enabled and (self.tokens.last_scan is not None or self.appended)):
+        if changed or (not enabled and (self.tokens.pass_started is not None or self.appended)):
             self.recover_append()
             self.tokens.reset(now)
             self.previous = {}
@@ -485,13 +526,17 @@ class Measurement:
 
     def recover_append(self):
         if self.appended is not None:
-            path, start, raw, saved = self.appended
+            path, identity, start, raw, saved = self.appended
             try:
                 stream = path.open('r+b')
             except FileNotFoundError:
                 self.appended = None
                 return
             with stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != identity or info.st_size < start:
+                    self.appended = None
+                    return
                 stream.seek(start)
                 tail = stream.read(len(raw) + 1)
                 if tail == raw:
@@ -594,7 +639,8 @@ class Measurement:
         with os.fdopen(fd, 'a+b') as stream:
             discard_torn_tail(stream)
             os.fchmod(stream.fileno(), 0o600)
-            self.appended = (path, os.fstat(fd).st_size, raw, row)
+            info = os.fstat(fd)
+            self.appended = (path, (info.st_dev, info.st_ino), info.st_size, raw, row)
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
@@ -711,10 +757,12 @@ def day_tally(path, since, until):
             or (until is not None and start + 86400 > until)):
         return tally_rows(path, since, until)
     info = path.stat()
-    key = (path, info.st_ino, info.st_size, info.st_mtime_ns)
-    if key not in DAY_TALLIES:
-        DAY_TALLIES[key] = tally_rows(path, None, None)
-    return DAY_TALLIES[key]
+    return cached_day_tally(path, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+@lru_cache(maxsize=32)
+def cached_day_tally(path, inode, size, modified):
+    return tally_rows(path, None, None)
 
 
 def new_tally():

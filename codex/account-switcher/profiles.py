@@ -247,7 +247,7 @@ class Profile:
                 self.client = (Rpc(self.binary, self.home, cancel=cancel) if cancel is not None
                                else Rpc(self.binary, self.home))
             except (OSError, UsageUnavailable):
-                self.restart_at = now + RESTART_DELAY
+                self.restart_at = time.monotonic() + RESTART_DELAY
                 raise
         return self.client
 
@@ -381,6 +381,6 @@ class Profile:
 
     def _disconnect(self):
         self.unanswered = None
-        if self.client:
-            self.client.close()
-            self.client = None
+        client, self.client = self.client, None
+        if client:
+            client.close()

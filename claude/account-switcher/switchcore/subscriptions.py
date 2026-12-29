@@ -52,9 +52,13 @@ def record_plan(name, plan):
         return
     directory = SETTINGS_FILE.parent / 'ai-plans'
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as stream:
-        json.dump(plan, stream)
-    os.replace(stream.name, directory / (name + '.json'))
+    stream = tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False)
+    try:
+        with stream:
+            json.dump(plan, stream)
+        os.replace(stream.name, directory / (name + '.json'))
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
 
 
 def claude_accounts(config):

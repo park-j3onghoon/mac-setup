@@ -75,6 +75,8 @@ def check(executable, config_home, accounts, previous=None, runner=None):
         step = LOGIN_STEP
         status = json.loads(runner([executable, 'auth', 'status', '--json'], capture_output=True,
                                    text=True, timeout=5, check=True).stdout)
+        if not isinstance(status, dict):
+            raise ValueError('Expected a login status object')
         if (status.get('loggedIn') is not True or status.get('authMethod') != 'claude.ai'
                 or email_key(status.get('email')) not in {email_key(email) for email in accounts}):
             raise SwitcherError('Installed Claude CLI cannot read the configured subscription login')

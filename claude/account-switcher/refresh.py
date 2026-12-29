@@ -31,7 +31,7 @@ except ImportError:
 
 from launch_options import relaunch_command
 from prompt_hook import typing_into
-from storage import LockBusy
+from storage import LockBusy, SESSION_RECORDS
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 # Each turn-end hook imports this module, so macos (ctypes) is imported where a helper uses it.
@@ -126,7 +126,6 @@ STOP_COUNTS = 'stop_counts'
 LIMIT_REJECTIONS = 'limit_rejections'
 # State files kept per session under session_key(): the once-per-stop record and its lock, the stop a
 # helper gave up on, and the background work reported at the turn end.
-SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-', 'background-')
 RECORD_DAYS = 7
 STATE = 'session_refresh'
 # Access tokens last 8 hours (2026-11-16: refreshed at 04:50 and 08:27, expiring at 12:50 and
@@ -664,21 +663,26 @@ def record_limit_rejections(state, found, now):
 def transcript_lines(path):
     """Locate record boundaries backwards without retaining the preceding transcript."""
     with path.open('rb') as stream:
-        end = offset = stream.seek(0, os.SEEK_END)
-        while offset:
-            size = min(offset, 32768)
-            offset -= size
-            stream.seek(offset)
-            block = stream.read(size)
-            cursor = len(block)
-            while (boundary := block.rfind(b'\n', 0, cursor)) >= 0:
-                start = offset + boundary + 1
-                if end > start:
-                    yield compact_record(stream, start, end)
-                end = offset + boundary
-                cursor = boundary
-        if end:
-            yield compact_record(stream, 0, end)
+        for start, end in transcript_ranges(stream):
+            yield compact_record(stream, start, end)
+
+
+def transcript_ranges(stream):
+    end = offset = stream.seek(0, os.SEEK_END)
+    while offset:
+        size = min(offset, 32768)
+        offset -= size
+        stream.seek(offset)
+        block = stream.read(size)
+        cursor = len(block)
+        while (boundary := block.rfind(b'\n', 0, cursor)) >= 0:
+            start = offset + boundary + 1
+            if end > start:
+                yield start, end
+            end = offset + boundary
+            cursor = boundary
+    if end:
+        yield 0, end
 
 
 def compact_record(stream, start, end):
@@ -691,7 +695,7 @@ def compact_record(stream, start, end):
     if end - start <= 32768:
         return stream.read(end - start)
     # Only an API error record has the key; tokenizing every large record for it cost 1 s per MB.
-    if contains(stream, start, end, b'"isApiErrorMessage"'):
+    if contains(stream, start, end, (b'"isApiErrorMessage"',)):
         stream.seek(start)
         try:
             projected = project(stream, end - start, error_record=True)
@@ -756,15 +760,19 @@ def compact_record(stream, start, end):
     return result
 
 
-def contains(stream, start, end, needle):
-    """True when the bytes from start to end hold needle, read 32 KB at a time."""
+def contains(stream, start, end, needles):
+    """True when the bytes from start to end hold one of the markers, read 32 KB at a time."""
     stream.seek(start)
     carried = b''
+    overlap = max(map(len, needles)) - 1
     while stream.tell() < end:
-        chunk = carried + stream.read(min(32768, end - stream.tell()))
-        if needle in chunk:
+        data = stream.read(min(32768, end - stream.tell()))
+        if not data:
+            return False
+        chunk = carried + data
+        if any(needle in chunk for needle in needles):
             return True
-        carried = chunk[1 - len(needle):]
+        carried = chunk[-overlap:] if overlap else b''
     return False
 
 
@@ -840,8 +848,10 @@ def stuck_sessions(config_home, state, terminal, runner=subprocess.run, *, switc
             session_id, pid = entry['sessionId'], entry['pid']
         except (OSError, ValueError, KeyError, TypeError):  # gone or being written
             continue
+        if not isinstance(session_id, str) or type(pid) is not int:
+            continue
         registered.setdefault(session_id, set()).add(pid)
-        if entry.get('kind') != 'interactive' or type(pid) is not int or path.stem != str(pid):
+        if entry.get('kind') != 'interactive' or path.stem != str(pid):
             continue
         try:
             if switched_at is None:
@@ -938,8 +948,11 @@ def prune_session_records(state, registered, now):
                 if prefix == 'plugin-reload-' and session_key(state.load_record(path.stem).get('session_id', '')) in active:
                     continue
                 with state.lock(path.stem):
+                    if now - path.stat().st_mtime < RECORD_DAYS * 86400:
+                        continue
                     path.unlink()
-                    path.with_suffix('.lock').unlink()
+                    if prefix != 'background-':
+                        path.with_suffix('.lock').unlink()
             except (OSError, LockBusy):
                 continue
 
@@ -994,10 +1007,10 @@ def stop_counts(cache, counted, session_id, transcript, prompt):
     mtime: the sweep walked a stuck session's cut turn every minute (one of 11.2 MB took 113 ms)."""
     info = transcript.stat()
     key = f'{session_id}/{prompt}'
-    stamp = [info.st_size, info.st_mtime_ns]
+    stamp = [info.st_ino, info.st_size, info.st_mtime_ns]
     hit = cache.get(key)
-    counted[key] = hit if hit and hit[:2] == stamp else [*stamp, *prompt_counts(transcript, STOP_PROMPTS[prompt])]
-    return counted[key][2:]
+    counted[key] = hit if hit and len(hit) == 5 and hit[:3] == stamp else [*stamp, *prompt_counts(transcript, STOP_PROMPTS[prompt])]
+    return counted[key][3:]
 
 
 def relaunches_due(state, registered, now, runner):
@@ -1015,8 +1028,12 @@ def relaunches_due(state, registered, now, runner):
         age = now - record['at'] if type(record.get('at')) in (int, float) else -1
         if pids - {record.get('pid')} or not 0 <= age <= (RESTART_TIMEOUT_SECONDS if exiting else REFRESH_WINDOW_SECONDS):
             path.unlink(missing_ok=True)
-        elif not exiting and '+' in process_state(record['shell'], runner)[0]:
-            found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
+        elif not exiting:
+            try:
+                if '+' in process_state(record['shell'], runner)[0]:
+                    found.append((record['session_id'], record['pane'], record['shell'], '--helper'))
+            except (OSError, subprocess.SubprocessError):
+                continue
     return found
 
 
@@ -2011,8 +2028,8 @@ class SelfRestart:
             due = min(self.monotonic() + step, deadline)
             if park and self.can_park(due - started):
                 raise Parked(*park, deadline)
-            while self.monotonic() < due:
-                self.sleep(min(WAIT_STEP_SECONDS, due - self.monotonic()))
+            while (remaining := due - self.monotonic()) > 0:
+                self.sleep(min(WAIT_STEP_SECONDS, remaining))
                 if self.signals() != seen:
                     break
             step = min(step * 2, LIMIT_WAIT_STEP_SECONDS)

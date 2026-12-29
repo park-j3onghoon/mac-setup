@@ -216,7 +216,11 @@ class Anthropic:
         try:
             connection.request('GET' if body is None else 'POST', url.path, body=body, headers=headers)
             response = connection.getresponse()
-            raw = response.read(RESPONSE_LIMIT + 1)
+            try:
+                raw = response.read(RESPONSE_LIMIT + 1)
+            finally:
+                if response.will_close:
+                    response.close()
         except (OSError, HTTPException) as exc:
             connection.close()
             if reused and isinstance(exc, ConnectionError):
@@ -224,7 +228,7 @@ class Anthropic:
                 # ConnectionResetError). The lookup, a GET, goes again once on a new connection.
                 return self.request(path, token, payload, operation)
             raise ApiError(operation) from None
-        if response.status >= 300 or len(raw) > RESPONSE_LIMIT or response.will_close:
+        if body is not None or response.status >= 300 or len(raw) > RESPONSE_LIMIT or response.will_close:
             connection.close()
         else:
             self.kept[url.hostname] = (connection, time.monotonic())

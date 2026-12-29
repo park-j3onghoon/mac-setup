@@ -58,12 +58,15 @@ def wait_for_save(path, seen, timeout):
 def changed_file(path):
     identity = file_identity(path)
     if identity is None:
+        _cache.pop(path, None)
         return {}
     if path not in _cache or _cache[path][0] != identity:
         try:
             value = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except OSError:
             return {}
+        except ValueError:
+            value = {}
         _cache[path] = (identity, value if isinstance(value, dict) else {})
     return _cache[path][1]
 
@@ -226,7 +229,9 @@ def recover_state(path):
     """감독이 시작할 때 이어받는 상태. 읽을 수 없는 파일은 덮어쓰기 전에 <이름>.corrupt로 옮겨 두고 빈 상태로 시작한다."""
     try:
         return read_checkpoint(path)
-    except UsageUnavailable:
+    except UsageUnavailable as error:
+        if isinstance(error.__cause__, OSError) and not isinstance(error.__cause__, PermissionError):
+            raise
         os.replace(path, Path(path).with_name(Path(path).name + '.corrupt'))
         return {}
 

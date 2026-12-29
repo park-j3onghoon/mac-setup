@@ -26,7 +26,7 @@ from compatibility import CompatibilityStepFailed, IncompatibleLayout
 from macos import (ActiveLoginReadTimeout, Keychain, KeychainError, SavedCredentialDenied, SavedCredentialError,
                    TransientKeychainError, UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
-                     fingerprint, read_json)
+                     fingerprint, folder_changes, read_json)
 from switchcore.version import SWITCHER_VERSION
 
 
@@ -544,32 +544,40 @@ def save_measurement_error(state, details):
 
 
 def rotate_logs(state):
-    # launchd retains open descriptors, so preserve the active inode when rotating.
+    error = None
     for name in ('service.log', 'service-error.log'):
-        path = state.root / name
         try:
-            if path.stat().st_size <= LOG_BYTES:
-                continue
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            rotate_log(state.root / name)
         except FileNotFoundError:
             continue
-        with os.fdopen(fd, 'r+b') as log:
-            size = os.fstat(fd).st_size
-            if size <= LOG_BYTES:
-                continue
-            log.seek(size - LOG_BYTES)
-            with tempfile.NamedTemporaryFile(dir=state.root, delete=False) as archive:
-                try:
-                    archive.write(log.read(LOG_BYTES))
-                    archive.flush()
-                    os.fsync(archive.fileno())
-                    os.replace(archive.name, path.with_suffix('.log.1'))
-                finally:
-                    Path(archive.name).unlink(missing_ok=True)
-            log.truncate(0)
-            for descriptor in (1, 2):
-                if os.path.samestat(os.fstat(fd), os.fstat(descriptor)):
-                    os.lseek(descriptor, 0, os.SEEK_END)
+        except OSError as exc:
+            error = exc
+    if error:
+        raise error
+
+
+def rotate_log(path):
+    # launchd retains open descriptors, so preserve the active inode when rotating.
+    if path.stat().st_size <= LOG_BYTES:
+        return
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'r+b') as log:
+        size = os.fstat(fd).st_size
+        if size <= LOG_BYTES:
+            return
+        log.seek(size - LOG_BYTES)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as archive:
+            try:
+                archive.write(log.read(LOG_BYTES))
+                archive.flush()
+                os.fsync(archive.fileno())
+                os.replace(archive.name, path.with_suffix('.log.1'))
+            finally:
+                Path(archive.name).unlink(missing_ok=True)
+        log.truncate(0)
+        for descriptor in (1, 2):
+            if os.path.samestat(os.fstat(fd), os.fstat(descriptor)):
+                os.lseek(descriptor, 0, os.SEEK_END)
 
 
 def writer_directory(app):
@@ -649,26 +657,20 @@ class StateChanges:
     wait ends as a possible change."""
 
     def __init__(self, folder):
-        self.queue = None
-        if hasattr(select, 'kqueue'):
-            self.folder = os.open(folder, os.O_EVTONLY)
-            self.queue = select.kqueue()
-            self.queue.control([select.kevent(self.folder, select.KQ_FILTER_VNODE,
-                                              select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+        self.changes = folder_changes(folder) if hasattr(select, 'kqueue') else contextlib.nullcontext()
 
     def __enter__(self):
+        self.changed = self.changes.__enter__()
         return self
 
-    def __exit__(self, *_):
-        if self.queue is not None:
-            self.queue.close()
-            os.close(self.folder)
+    def __exit__(self, *exc):
+        return self.changes.__exit__(*exc)
 
     def wait(self, timeout, stopping):
-        if self.queue is None:
+        if self.changed is None:
             stopping.wait(timeout)
             return True
-        return bool(self.queue.control(None, 1, timeout))
+        return bool(self.changed(timeout))
 
 
 def wait_for_poll(app, stopping, changes, power, delay, requested, ticked_at, halted):
@@ -869,10 +871,13 @@ def install_service(app):
         except (OSError, subprocess.SubprocessError, SwitcherError):
             if migrate:
                 with tempfile.NamedTemporaryFile(dir=directory, delete=False) as backup:
-                    backup.write(existing)
-                    backup.flush()
-                    os.fsync(backup.fileno())
-                os.replace(backup.name, destination)
+                    try:
+                        backup.write(existing)
+                        backup.flush()
+                        os.fsync(backup.fileno())
+                        os.replace(backup.name, destination)
+                    finally:
+                        Path(backup.name).unlink(missing_ok=True)
                 if loaded and call('print', f'{domain}/{LABEL}').returncode:
                     if call('bootstrap', domain, str(destination)).returncode:
                         raise SwitcherError('Original plist restored; service needs registration')

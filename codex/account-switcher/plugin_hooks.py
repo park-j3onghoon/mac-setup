@@ -84,9 +84,15 @@ class PluginHooks:
                 (package / version).stat()
                 return None
             except FileNotFoundError:
-                if not any(child.joinpath(*parts[3:]).is_file() for child in package.iterdir()
-                           if child.name != version and PACKAGE_PART.fullmatch(child.name)):
+                try:
+                    replacement = any(child.joinpath(*parts[3:]).is_file() for child in package.iterdir()
+                                      if child.name != version and PACKAGE_PART.fullmatch(child.name))
+                except OSError:
                     return None
+                if not replacement:
+                    return None
+            except OSError:
+                return None
         return HookCompletion(f'{name}@{market}', version, declaration, parts[3:], run['displayOrder'], script)
 
     def notice(self, thread, turn, hook):

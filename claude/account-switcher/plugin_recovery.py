@@ -1,14 +1,14 @@
 """Recover the missing version of a marketplace PreToolUse hook in its own Claude session."""
 
 import json
-import mmap
 from pathlib import Path
 import re
 import sys
 import time
 
-from refresh import compact_record, receipt_name, SessionEnded, switch_pending
+from refresh import compact_record, contains, receipt_name, SessionEnded, switch_pending, transcript_ranges
 from storage import LockBusy, read_json, SwitcherError, write_json
+from transcript_usage import CONTAINER_PRESENT, project
 
 
 PART = r'[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}'
@@ -28,21 +28,14 @@ REPORT = 'last_plugin_hook'
 def records(path):
     """Search large tool outputs in-place. Only decode a Claude prompt marker or an actual hook diagnostic."""
     with path.open('rb') as stream:
-        if not stream.seek(0, 2):
-            return
-        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            end = len(data)
-            while end > 0:
-                start = data.rfind(b'\n', 0, end) + 1
-                if any(data.find(key, start, end) != -1 for key in KEYS):
-                    try:
-                        entry = json.loads(compact_record(stream, start, end))
-                    except (UnicodeError, ValueError):
-                        pass
-                    else:
-                        if isinstance(entry, dict):
-                            yield entry
-                end = start - 1
+        for start, end in transcript_ranges(stream):
+            if contains(stream, start, end, KEYS):
+                try:
+                    entry = json.loads(compact_record(stream, start, end))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(entry, dict):
+                    yield entry
 
 
 def diagnostic(entry):
@@ -204,18 +197,84 @@ def version_paths(config_home, incident):
     return package / incident['before'], package / incident['after']
 
 
+INVOCATION = '<command-name>/reload-plugins</command-name>'
+RELOADED = '<local-command-stdout>Reloaded:'
+RELOAD_PROBLEMS = ('installed but not applied', 'during load', 'could not be reached', 'not loaded',
+                   '/reload-plugins --force')
+COMMAND_FIELDS = {**dict.fromkeys(('sessionId', 'isSidechain', 'type', 'subtype', 'content', 'uuid',
+                                   'parentUuid', 'level')), 'message': {'content': None},
+                  'commandRun': {'command': None, 'args': CONTAINER_PRESENT}, 'commandOutcome': {'kind': None}}
+
+
+def command_body(stream, bounds):
+    """Reduce a large JSON string to its command prefix and any failure anywhere in the decoded output."""
+    start, end = bounds
+    stream.seek(start)
+    pending = b''
+    prefix = tail = ''
+    while stream.tell() < end:
+        block = pending + stream.read(min(32768, end - stream.tell()))
+        if block == pending:
+            raise ValueError('Incomplete command output')
+        # A read can split a UTF-8 character or a six-byte JSON Unicode escape.
+        for cut in range(min(6, len(block)) + 1):
+            stop = len(block) - cut
+            try:
+                part = json.loads(b'"' + block[:stop] + b'"')
+            except ValueError:
+                continue
+            pending = block[stop:]
+            break
+        else:
+            raise ValueError('Invalid command output')
+        prefix = (prefix + part[:len(INVOCATION)])[:len(INVOCATION)]
+        sample = tail + part
+        if any(reason in sample for reason in RELOAD_PROBLEMS):
+            return prefix + RELOAD_PROBLEMS[0]
+        tail = sample[-max(map(len, RELOAD_PROBLEMS)):]
+    if pending:
+        raise ValueError('Incomplete command output')
+    return prefix
+
+
+def command_entries(stream):
+    marker = b'reload-plugins'
+    while True:
+        start = stream.tell()
+        block = stream.readline(32768)
+        if not block:
+            return
+        matched = marker in block
+        while block and not block.endswith(b'\n'):
+            tail = block[1 - len(marker):]
+            block = stream.readline(32768)
+            matched = matched or marker in tail + block
+        if matched:
+            end = stream.tell()
+            stream.seek(start)
+            try:
+                if end - start <= 32768:
+                    entry = json.loads(stream.read(end - start))
+                else:
+                    entry = project(stream, end - start, schema=COMMAND_FIELDS, text_ranges=True)
+                    body = entry if entry.get('type') == 'system' else entry.get('message')
+                    if isinstance(body, dict) and isinstance(body.get('content'), tuple):
+                        if entry.get('type') not in ('user', 'system'):
+                            continue
+                        body['content'] = command_body(stream, body['content'])
+            except (ValueError, RecursionError):
+                continue
+            finally:
+                stream.seek(end)
+            yield entry
+
+
 def command_result(history, offset):
     """Claude's local command receipt, paired to its invocation after the key was sent."""
     invocations = set()
     with history.open('rb') as stream:
         stream.seek(offset)
-        for line in stream:
-            if b'reload-plugins' not in line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
+        for entry in command_entries(stream):
             if not isinstance(entry, dict) or entry.get('isSidechain') or entry.get('sessionId') != history.stem:
                 continue
             local = entry.get('type') == 'system' and entry.get('subtype') == 'local_command'
@@ -223,16 +282,14 @@ def command_result(history, offset):
             if not isinstance(body, str):
                 continue
             if ((local or entry.get('type') == 'user') and isinstance(entry.get('uuid'), str)
-                    and body.startswith('<command-name>/reload-plugins</command-name>')):
+                    and body.startswith(INVOCATION)):
                 invocations.add(entry['uuid'])
             run = entry.get('commandRun') or {}
             if not (local and run.get('command') == 'reload-plugins' and not run.get('args')
                     and entry.get('parentUuid') in invocations):
                 continue
             if (entry.get('level') != 'error' and (entry.get('commandOutcome') or {}).get('kind') != 'failed'
-                    and body.startswith('<local-command-stdout>Reloaded:') and
-                    not any(s in body for s in ('installed but not applied', 'during load', 'could not be reached',
-                                               'not loaded', '/reload-plugins --force'))):
+                    and body.startswith(RELOADED) and not any(s in body for s in RELOAD_PROBLEMS)):
                 return 'reloaded'
             return 'unconfirmed'
     return None

@@ -99,6 +99,9 @@ def read_handshake(connection, deadline=None, owner_watch=None):
                 raise EOFError("Terminal exited during WebSocket handshake")
             if not ready:
                 raise TimeoutError("WebSocket handshake timed out")
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("WebSocket handshake timed out")
         connection.settimeout(remaining)
         block = connection.recv(4096)
         if not block or len(buffer) > 16384:
@@ -141,7 +144,7 @@ class UnixWebSocket:
             if " 101 " not in lines[0] or headers.get("sec-websocket-accept", "") != expected:
                 raise OSError("Codex socket refused the WebSocket handshake")
             self.socket.settimeout(None)
-        except Exception:
+        except BaseException:
             self.socket.close()
             raise
 
@@ -165,7 +168,10 @@ class UnixWebSocket:
         return (header + mask + masked,) if length <= SINGLE_WRITE else (header + mask, masked)
 
     def send_frame(self, opcode, data, deadline=None, **options):
-        if deadline is not None and time.monotonic() >= deadline:
+        cancel = options.get('cancel')
+        if ((cancel is not None and cancel.is_set())
+                or (deadline is not None and time.monotonic() >= deadline)
+                or (self.deadline is not None and time.monotonic() >= self.deadline)):
             error = TimeoutError('Codex transport write deadline expired')
             error.bytes_written = 0
             raise error
@@ -206,6 +212,8 @@ class UnixWebSocket:
         self.send_frame(1, data, deadline, **options)
 
     def _read(self, count):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError("Codex socket deadline expired")
         offset = getattr(self, 'buffer_offset', 0)
         buffered = self.buffer[offset:offset + count]
         self.buffer_offset = offset + len(buffered)
@@ -232,6 +240,11 @@ class UnixWebSocket:
             if first & 112:
                 raise OSError("Unexpected WebSocket extension")
             length = second & 127
+            if opcode in (8, 9, 10):
+                if not final or length > 125:
+                    raise OSError("Invalid WebSocket control frame")
+            elif opcode != (0 if chunks else 1):
+                raise OSError("Invalid Codex socket frame sequence")
             if length == 126:
                 length = struct.unpack("!H", self._read(2))[0]
             elif length == 127:
@@ -252,8 +265,6 @@ class UnixWebSocket:
                 continue
             if opcode == 10:
                 continue
-            if opcode != (0 if chunks else 1):
-                raise OSError("Invalid Codex socket frame sequence")
             chunks.append(data)
             message_size += len(data)
             del data

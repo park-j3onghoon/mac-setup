@@ -21,7 +21,7 @@ import time
 if __name__ == "__main__" and stat.S_ISREG(os.fstat(2).st_mode) and os.fstat(2).st_size > 1 << 20:
     os.ftruncate(2, 0)
 
-from base import DRAIN_REPORT
+from base import DRAIN_REPORT, usage_timestamp
 from switchcore.policy import StrictPriorityPolicy
 from switchcore.power import system_awake
 from switchcore.version import SWITCHER_VERSION
@@ -405,8 +405,8 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             state['preferred'] = next(iter(enabled), None)
             state.pop('preference_immediate', None)
         requested = preference()
-        manual = changed_file(RUNTIME / 'usage-request.json').get('requested_at', 0)
-        usage_requested = manual > state.get('usage_request_at', 0)
+        manual = usage_timestamp(changed_file(RUNTIME / 'usage-request.json').get('requested_at'))
+        usage_requested = manual > usage_timestamp(state.get('usage_request_at'))
         if usage_requested:
             poll_now()
         legacy = changed_file(RUNTIME / 'profile-registration.json')
@@ -537,7 +537,7 @@ def monitor(runtime, profiles, stop, state, first_usage=None):
             readings = {**{name: history[name] for name in unread
                            if name in history and reading_waits(history[name], None, policy, now)},
                         **fresh}
-            if lookup_request > state.get('usage_request_at', 0):
+            if lookup_request > usage_timestamp(state.get('usage_request_at')):
                 state['usage_request_at'] = lookup_request
                 # A foreground failure can reach only the terminal proxy after we released the subscription.
                 check_limited = True
@@ -706,6 +706,13 @@ def loaded_sources():
 
 def remove_orphan_temporaries(directory):
     """save()가 쓰다 남긴 임시 파일 중 쓰던 프로세스가 끝난 것을 지운다. pid가 없는 옛 이름은 하루 뒤에 지운다."""
+    _remove_save_temporaries(directory)
+    followups = Path(directory) / 'continuation-followups'
+    if followups.is_dir() and not followups.is_symlink():
+        _remove_save_temporaries(followups)
+
+
+def _remove_save_temporaries(directory):
     with os.scandir(directory) as entries:
         for entry in entries:
             match = SAVE_TEMPORARY.fullmatch(entry.name)
@@ -718,7 +725,7 @@ def remove_orphan_temporaries(directory):
                         continue
                     except ProcessLookupError:
                         pass
-                    except PermissionError:
+                    except (PermissionError, OverflowError, ValueError):
                         continue
                 elif time.time() - entry.stat(follow_symlinks=False).st_mtime < 86400:
                     continue

@@ -15,6 +15,7 @@ LOG_FILE = Path.home() / 'Library/Logs/codex-update.log'
 
 def install_service():
     destination = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
+    destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(plistlib.dumps({
         'Label': LABEL,
         # 내려받는 동안 유휴 잠자기로 멈추지 않게 한다.

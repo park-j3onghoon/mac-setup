@@ -34,8 +34,11 @@ class BackgroundSessions:
         for session in self.listed():
             last = self.last_entry(session)
             rejections += filter(None, [limit_rejection(last)])
-            if self.next_step(session, last):
-                found.append(session['sessionId'])
+            try:
+                if self.next_step(session, last):
+                    found.append(session['sessionId'])
+            except FileNotFoundError:
+                continue
         record_limit_rejections(self.state, rejections, self.clock())
         return found
 
@@ -62,6 +65,8 @@ class BackgroundSessions:
     def end_process(self, session):
         """Stop the session; True once its process is gone."""
         started = process_start(session['pid'], self.runner)
+        if started is None:
+            return False
         self.command(session, 'stop', session['id'])
         for _ in range(EXIT_SECONDS):
             # Claude Code 2.1.358 drops a stopped session from its list about 2 seconds before the process ends

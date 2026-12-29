@@ -26,10 +26,8 @@ STALE_LOCK_SECONDS = 60
 STALE_LOCK_AWAKE_SECONDS = 15
 # Each Claude lock directory's look when this process first saw it so, and the awake time then.
 _first_seen = {}
-# Each thread keeps its owner records open: reopening a record just rewritten and synced took 0.64 ms
-# against 27-62 us (12-01 measurement). Threads keep separate descriptors because flock excludes per
-# open file, and the owner lock is what keeps one holder from reclaiming another's live directory.
-_owner_records = threading.local()
+_owned_locks = threading.local()
+SESSION_RECORDS = ('continue-', 'stop-', 'tasks-', 'plugin-reload-', 'background-')
 # What an operator does when another switcher process holds one of these locks.
 LOCK_ADVICE = {
     'daemon': 'stop the background service first (switcher.py service-uninstall; service-install '
@@ -140,10 +138,12 @@ class State:
         raw = kept[1] if kept and kept[0] == identity else path.read_bytes()
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise UnreadableStateFile(path) from None
         if not isinstance(data, dict):
             raise UnreadableStateFile(path)
+        if kept is None and len(self.last_read) >= 128:
+            self.last_read.clear()
         self.last_read[name] = identity, raw
         return data
 
@@ -188,8 +188,12 @@ class State:
                             continue
                         except (ValueError, OSError, SwitcherError):
                             return
-                        active_ids.add(session.get('sessionId'))
-                        active_pids.add(session.get('pid'))
+                        session_id, pid = session.get('sessionId'), session.get('pid')
+                        if (session_id is not None and not isinstance(session_id, str)
+                                or pid is not None and type(pid) is not int):
+                            return
+                        active_ids.add(session_id)
+                        active_pids.add(pid)
                 # Its helpers' locks only for a receipt to remove: taking each makes and removes its file here,
                 # which wakes the watcher and the service, and a long-lived session's receipt was locked to be
                 # kept at every sweep (12-07 round-3 review W6).
@@ -202,8 +206,11 @@ class State:
                 continue
 
     def prune_restart_locks(self):
-        for path in self.root.glob('restart-*.lock'):
+        from itertools import chain
+        for path in chain(self.root.glob('restart-*.lock'), self.root.glob('background-*.lock')):
             try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    continue
                 fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
             except FileNotFoundError:
                 continue
@@ -219,7 +226,7 @@ class State:
     @contextmanager
     def lock(self, name='operation', *, blocking=False, directory=None):
         path = (self.root if directory is None else Path(directory)) / f'{name}.lock'
-        transient = name.startswith('restart-')
+        transient = name.startswith(('restart-', 'background-'))
         while True:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             try:
@@ -229,7 +236,7 @@ class State:
                 except BlockingIOError:
                     advice = f'; {LOCK_ADVICE[name]}' if name in LOCK_ADVICE else ''
                     raise LockBusy(f'Another switcher process holds {name}{advice}') from None
-                if transient:
+                if transient or name.startswith(SESSION_RECORDS):
                     # A contender can open the old inode just before its owner unlinks it.
                     try:
                         if not os.path.samestat(os.fstat(fd), path.stat()):
@@ -270,21 +277,20 @@ def directory_locks(paths, timeout=5):
     lock a dead holder left delays a call by up to STALE_LOCK_AWAKE_SECONDS and fails none."""
     deadline, pause = time.monotonic() + timeout, 0.005
     while True:
-        stack = ExitStack()
-        try:
-            for path in paths:
-                stack.enter_context(directory_lock(path, timeout=0))
-        except RetryLater:
-            stack.close()
-            takeovers = [at for at in map(takeover_at, paths) if at is not None]
-            if time.monotonic() >= max([deadline, *takeovers]):
-                raise
-            time.sleep(pause)
-            pause = min(pause * 2, 0.1)
-            continue
-        with stack:
-            yield
-        return
+        with ExitStack() as stack:
+            try:
+                for path in paths:
+                    stack.enter_context(directory_lock(path, timeout=0))
+            except RetryLater:
+                stack.close()
+                takeovers = [at for at in map(takeover_at, paths) if at is not None]
+                if time.monotonic() >= max([deadline, *takeovers]):
+                    raise
+            else:
+                yield
+                return
+        time.sleep(pause)
+        pause = min(pause * 2, 0.1)
 
 
 @contextmanager
@@ -293,12 +299,11 @@ def directory_lock(path, timeout=5):
     takeover_at allows it."""
     path = Path(path)
     owner = Path(str(path) + '.switcher-owner')
-    held = _owner_records.__dict__.setdefault('held', set())
+    held = _owned_locks.__dict__.setdefault('held', set())
     if owner in held:
-        # flock lets this thread's own descriptor lock again, which would reclaim its live directory.
         raise RetryLater(f'Claude is busy: lock={path.name}')
-    fd = owner_record(owner)
     deadline = time.monotonic() + timeout
+    fd = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         while True:
             try:
@@ -321,24 +326,25 @@ def directory_lock(path, timeout=5):
         with owned_directory_lock(path, max(0, deadline - time.monotonic()), fd):
             yield
     finally:
-        if owner in held:
-            held.discard(owner)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-
-
-def owner_record(owner):
-    """This thread's open descriptor of a lock's owner record, reopened when the file was replaced."""
-    records = _owner_records.__dict__.setdefault('fds', {})
-    fd = records.get(owner)
-    if fd is not None:
-        try:
-            if os.path.samestat(os.fstat(fd), owner.lstat()):
-                return fd
-        except FileNotFoundError:
-            pass
+        held.discard(owner)
         os.close(fd)
-    records[owner] = os.open(owner, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    return records[owner]
+
+
+@contextmanager
+def folder_changes(folder, listener=None):
+    """Wait for state file changes or a connection on the watcher's optional local socket."""
+    import select
+    with ExitStack() as resources:
+        descriptor = os.open(folder, os.O_RDONLY | os.O_EVTONLY)
+        resources.callback(os.close, descriptor)
+        queue = select.kqueue()
+        resources.callback(queue.close)
+        events = [select.kevent(descriptor, select.KQ_FILTER_VNODE,
+                                select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)]
+        if listener is not None:
+            events.append(select.kevent(listener.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD))
+        queue.control(events, 0)
+        yield lambda timeout: queue.control(None, 1, timeout)
 
 
 @functools.lru_cache(maxsize=None)

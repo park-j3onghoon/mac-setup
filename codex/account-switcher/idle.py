@@ -304,12 +304,15 @@ class IdleThreads:
         finally:
             for owner, checks, _ in work:
                 checks.close()
-                self.schedule(owner, now, earlier=True)
+                if owner in self.threads:
+                    self.schedule(owner, now, earlier=True)
             self.inspecting = None
 
     def inspect_candidates(self, now, candidates, cache):
         started = time.monotonic()
         for thread_id, saved in candidates:
+            if self.threads.get(thread_id) is not saved:
+                continue
             activity = saved['last_activity']
             revision = self.discovery_revision()
             if cache.get('revision') != revision:
@@ -357,6 +360,7 @@ class IdleThreads:
             if ancestors is None:
                 ancestors, parents = set(), {}
                 cursor = catalog_cursor = None
+                cursors = set()
                 catalog_done = False
                 while True:
                     loaded = yield 'thread/loaded/list', {'cursor': cursor}
@@ -386,6 +390,9 @@ class IdleThreads:
                     cursor = loaded.get('nextCursor')
                     if not cursor:
                         break
+                    if not isinstance(cursor, str) or cursor in cursors:
+                        return  # An incomplete graph cannot establish that parking is safe.
+                    cursors.add(cursor)
                 cache['ancestors'] = ancestors
             if thread_id in ancestors:
                 saved["blocked"] = True
@@ -478,7 +485,7 @@ class ForwardQueue(queue.Queue):
 
     def _put(self, event):
         size = len(event[1]) if event[1] is not None else 0
-        if size and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= self.max_items):
+        if event[1] is not None and (self.queued_bytes + size > self.max_bytes or len(self.queue) >= self.max_items):
             raise queue.Full
         self.queued_bytes += size
         super()._put(event)
@@ -522,6 +529,7 @@ class Proxy:
         self.held_changed = held_changed
         self.plugin_hooks = plugin_hooks if plugin_hooks is not None else PluginHooks(gate.parent)
         self.held = deque()
+        self.held_bytes = 0
         self.held_since = 0
         self.upstream.message_limit = ClientSocket.message_limit
         # 수신 스레드 둘과 주 루프는 프록시 상태(붙잡은 메시지, 응답 대기, 유휴 추적 등)를 이 잠금 아래에서만 읽고 쓴다.
@@ -564,6 +572,7 @@ class Proxy:
         self.check_params = {}
         self.writers = {}
         self.stopped = threading.Event()
+        self.stop_lock = threading.Lock()
         self.idle = IdleThreads(self.request, delay, self.can_park, lambda: self.discovery_revision,
                                 self.report_held_threads)
         self.initialized = False
@@ -583,6 +592,8 @@ class Proxy:
                 and owner not in self.discoveries and not self.owner_counts[owner] and not self.global_transitions)
 
     def request(self, method, params):
+        if self.stopped.is_set():
+            raise UsageUnavailable("Proxy connection ended")
         self.serial += 1
         request_id = self.prefix + str(self.serial)
         response = queue.SimpleQueue()
@@ -652,7 +663,7 @@ class Proxy:
                         self.idle.sleeping.discard(owner)
                         if early:
                             self.forward(*early)
-                elif target is not None:
+                elif target is not None and target.empty():
                     target.put_nowait(message)
                     self.next_wake_check = 0
                 # 주 루프가 이 응답을 처리하거나, 끝난 unsubscribe 뒤에 미뤄 둔 입력을 보낸다.
@@ -747,12 +758,21 @@ class Proxy:
         """수신 스레드 하나가 끝나거나 stop(serve()의 kqueue)을 읽을 수 있게 될 때까지 두 연결을 중계한다."""
         writers, readers = [], []
         ringing, self.bell = socket.socketpair()
-        self.bell.setblocking(False)
-        # 깰 때마다 kqueue를 새로 만들지 않도록 기다릴 selector를 한 번만 만든다(serve() 참고).
-        waiting = selectors.DefaultSelector()
-        waiting.register(ringing, selectors.EVENT_READ)
-        if stop is not None:
-            waiting.register(stop, selectors.EVENT_READ)
+        waiting = None
+        try:
+            self.bell.setblocking(False)
+            waiting = selectors.DefaultSelector()
+            waiting.register(ringing, selectors.EVENT_READ)
+            if stop is not None:
+                waiting.register(stop, selectors.EVENT_READ)
+            self.relay(stop, waiting, ringing, writers, readers)
+        finally:
+            if waiting is not None:
+                waiting.close()
+            ringing.close()
+            self.bell.close()
+
+    def relay(self, stop, waiting, ringing, writers, readers):
         try:
             try:
                 for side, transport in (('client', self.client), ('server', self.upstream)):
@@ -776,7 +796,7 @@ class Proxy:
                     self.planned_maintenance = wake_at
                 timeout = None if wake_at == math.inf else max(0, wake_at - time.monotonic())
                 ready = [key.fileobj for key, _ in waiting.select(timeout)]
-                if stop in ready:
+                if stop in ready or self.stopped.is_set() and self.failure is None:
                     break
                 if ringing in ready:
                     ringing.recv(4096)
@@ -806,9 +826,6 @@ class Proxy:
                 outgoing.put((None, None))
             for writer in writers:
                 writer.join(timeout=2)
-            waiting.close()
-            ringing.close()
-            self.bell.close()
 
     def request_maintenance(self):
         """주 루프를 깨워 다음 점검 시각을 다시 정하고 inspect_idle()을 부르게 한다. run() 밖에서는 할 일이 없다."""
@@ -940,14 +957,22 @@ class Proxy:
         self.serial += 1
         request_id = self.prefix + str(self.serial)
         self.pending[request_id] = MaintenanceReply(self) if method == 'thread/resume' else queue.SimpleQueue()
-        self.send('server', json.dumps({'id': request_id, 'method': method, 'params': params}).encode())
+        try:
+            self.send('server', json.dumps({'id': request_id, 'method': method, 'params': params}).encode())
+        except BaseException:
+            self.pending.pop(request_id, None)
+            raise
         return request_id
 
     def wake_target(self, owner):
         """A sleeping ancestor resumes before its child. Independent roots can resume concurrently."""
         target = None
         thread = owner
+        seen = set()
         while thread in self.idle.threads:
+            if thread in seen:
+                raise OSError('Invalid thread ancestry')
+            seen.add(thread)
             if thread in self.idle.sleeping or thread in self.wake_requests:
                 target = thread
             thread = self.idle.threads[thread]['parent']
@@ -1075,9 +1100,16 @@ class Proxy:
                 self.admit_client(message, payload)
 
     def close(self):
-        self.stopped.set()
-        self.client.close()
-        self.upstream.close()
+        with self.stop_lock:
+            if self.stopped.is_set():
+                return
+            self.stopped.set()
+        self.request_maintenance()
+        for transport in (self.client, self.upstream):
+            try:
+                transport.close()
+            except OSError:
+                pass
         for response in list(self.pending.values()):
             response.put_nowait({'error': {'message': 'Proxy connection ended'}})
 
@@ -1090,20 +1122,23 @@ class Proxy:
 
     def admit_client(self, message, payload):
         """감독이 계정을 바꾸는 동안 온 모델 호출 요청과 그 뒤의 터미널 메시지는 받은 순서대로 붙잡는다."""
-        if self.held:
-            self.held.append((message, payload))
-        elif message.get('method') in MODEL_REQUESTS and is_switching_accounts(self.gate):
+        if not self.held:
+            if message.get('method') not in MODEL_REQUESTS or not is_switching_accounts(self.gate):
+                self.forward_client(message, payload)
+                return
             self.held_since = time.monotonic()
-            self.held.append((message, payload))
             # 주 루프가 표시를 SWITCH_CHECK_SECONDS마다 다시 보도록 깨운다.
             self.request_maintenance()
-        else:
-            self.forward_client(message, payload)
+        if len(self.held) >= self.request_limit or self.held_bytes + len(payload) > self.request_byte_limit:
+            raise OSError('Too many requests awaiting account switch')
+        self.held.append((message, payload))
+        self.held_bytes += len(payload)
 
     def release_held(self):
         if time.monotonic() - self.held_since < SWITCH_HOLD_SECONDS and is_switching_accounts(self.gate):
             return
         held, self.held = self.held, deque()
+        self.held_bytes = 0
         for message, payload in held:
             self.forward_client(message, payload)
 
@@ -1168,6 +1203,7 @@ class Proxy:
         if method in ('thread/archived', 'thread/deleted') or (method == 'thread/closed' and thread_id not in self.idle.sleeping):
             self.external_roots.pop(thread_id, None)
             self.explicit_resumes.pop(thread_id, None)
+            self.unsubscribe_waiters.pop(thread_id, None)
             for request_id, (operation, saved) in list(self.client_requests.items()):
                 if operation == 'thread/resume' and saved.get('threadId') == thread_id:
                     self.client_requests.pop(request_id)
@@ -1237,13 +1273,13 @@ class Proxy:
                     self.flush_deferred(owner, failed="result" not in message)
                     self.report_held_threads()
         if method in ('thread/environment/connected', 'thread/environment/disconnected') and thread_id:
-            if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
-                raise OSError('Too many undiscovered environments')
-            connected = self.idle.environments[thread_id]
             environment = params.get('environmentId')
             if method.endswith('/connected'):
-                connected.add(environment)
-            else:
+                if thread_id not in self.idle.environments and len(self.idle.environments) >= self.request_limit:
+                    raise OSError('Too many undiscovered environments')
+                self.idle.environments[thread_id].add(environment)
+            elif thread_id in self.idle.environments:
+                connected = self.idle.environments[thread_id]
                 connected.discard(environment)
                 if not connected:
                     self.idle.environments.pop(thread_id, None)
@@ -1286,9 +1322,9 @@ class Proxy:
                 self.idle.track(params, {}, time.monotonic())
         elif (method == "thread/status/changed" and thread_id not in self.idle.threads
                 and self.external_roots.get(thread_id, 0) <= time.monotonic()):
-            if len(self.discoveries) >= self.request_limit:
-                raise OSError('Too many undiscovered threads')
             if thread_id not in self.discoveries:
+                if len(self.discoveries) >= self.request_limit:
+                    raise OSError('Too many undiscovered threads')
                 self.discovery_revision += 1
                 self.discoveries[thread_id] = None
         self.send('client', payload)
@@ -1396,7 +1432,7 @@ def remove_stale_proxies(base):
             os.kill(json.loads((folder / 'tui.json').read_text())['pid'], 0)
         except ProcessLookupError:
             shutil.rmtree(folder, ignore_errors=True)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             continue
 
 
@@ -1404,7 +1440,7 @@ def keep_status_file(path, stop):
     while not stop.wait(STATUS_TOUCH_SECONDS):
         try:
             os.utime(path)
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -1417,11 +1453,12 @@ def start_proxy(upstream, delay):
     if len(os.fsencode(directory / 'tui.sock')) >= 104:
         directory.rmdir()
         directory = Path(tempfile.mkdtemp(prefix="codex-idle-", dir="/tmp"))
-    remove_stale_proxies(directory.parent)
     endpoint = directory / "tui.sock"
-    read_fd, write_fd = os.pipe()
+    read_fd = write_fd = None
     process = None
     try:
+        remove_stale_proxies(directory.parent)
+        read_fd, write_fd = os.pipe()
         # macOS malloc otherwise keeps freed large blocks dirty for the proxy's whole life, 2 to 5 times
         # each large message it relayed (measured 2026-12-01).
         # 모듈로 띄워 실행기가 idle을 import하며 만든 바이트코드로 시작한다. 스크립트로 띄우면 idle.py를 매번 컴파일하고
@@ -1453,19 +1490,15 @@ def start_proxy(upstream, delay):
                 directory.rmdir()
         raise
     finally:
-        os.close(read_fd)
+        if read_fd is not None:
+            os.close(read_fd)
         if write_fd is not None:
             os.close(write_fd)
 
 
 def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
     endpoint = Path(endpoint)
-    listener = socket.socket(socket.AF_UNIX)
-    # 터미널(owner_pid)이 끝나거나 SIGTERM, SIGHUP이 오면 읽을 수 있게 되고, 그러면 중계기가 끝난다.
-    stop = select.kqueue()
-    # 연결과 stop을 함께 기다릴 selector는 한 번만 만든다. 기다릴 때마다 kqueue를 새로 만들면 기술자나 커널 메모리가
-    # 잠깐 모자랄 때 그 기다림이 아래 accept 재시도 밖에서 실패해 중계기가 끝나고 소켓이 사라진다.
-    waiting = selectors.DefaultSelector()
+    listener = stop = waiting = None
     stopping = False
     identity = None
     def finished():
@@ -1478,7 +1511,6 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
     status = {'pid': os.getpid(), 'owner_pid': owner_pid, 'started_at': time.time(),
               'source_revision': SOURCE_REVISION, 'connected': False, 'connections': 0, 'held_threads': []}
     status_kept = threading.Event()
-    plugin_hooks = PluginHooks(Path(upstream).parent)
     def record_status():
         try:
             save(status, endpoint.with_suffix('.json'))
@@ -1493,6 +1525,10 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
             status['held_threads'] = held
             record_status()
     try:
+        plugin_hooks = PluginHooks(Path(upstream).parent)
+        listener = socket.socket(socket.AF_UNIX)
+        stop = select.kqueue()
+        waiting = selectors.DefaultSelector()
         # Kernel registration follows this process incarnation, even after reparenting/PID reuse.
         # 신호는 main()이 무시로 둬도 kqueue에 기록된다(kqueue(2) EVFILT_SIGNAL).
         stop.control([select.kevent(owner_pid, filter=select.KQ_FILTER_PROC,
@@ -1551,19 +1587,26 @@ def serve(upstream, endpoint, delay, owner_pid, ready_fd=None):
         status_kept.set()
         if ready_fd is not None:
             os.close(ready_fd)
-        waiting.close()
-        stop.close()
-        listener.close()
+        for resource in (waiting, stop, listener):
+            if resource is not None:
+                resource.close()
         if identity is not None:
             try:
                 current = endpoint.stat()
             except FileNotFoundError:
-                pass
-            else:
-                if (current.st_dev, current.st_ino) == identity:
-                    endpoint.unlink()
-                    endpoint.with_suffix('.json').unlink(missing_ok=True)
+                current = None
+            if current is None or (current.st_dev, current.st_ino) == identity:
+                endpoint.unlink(missing_ok=True)
+                status_file = endpoint.with_suffix('.json')
+                try:
+                    if json.loads(status_file.read_text()).get('pid') == status['pid']:
+                        status_file.unlink(missing_ok=True)
+                except (OSError, ValueError, AttributeError):
+                    pass
+                try:
                     endpoint.parent.rmdir()
+                except OSError:
+                    pass  # Another owner or an unrecognized status file remains.
 
 
 def main(arguments):

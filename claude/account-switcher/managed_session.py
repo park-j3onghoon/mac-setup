@@ -1,6 +1,7 @@
 """Reopen the foreground Claude process on a committed local account switch."""
 
 from datetime import datetime
+from contextlib import closing
 import json
 import math
 import os
@@ -208,15 +209,18 @@ def switch_target(pid, launched, since, config_home, session=None, *, advanced=F
 def wait_exit(child, timeout):
     """The child's exit code once it exits within timeout, else None. The kernel reports the exit:
     Popen.wait(timeout) polls waitpid about 22 times a second (CPython 3.14.7)."""
-    queue = select.kqueue()
     try:
-        if child.poll() is None:
-            queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                         select.KQ_NOTE_EXIT)], 1, timeout)
+        with closing(select.kqueue()) as queue:
+            if child.poll() is None:
+                queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                             select.KQ_NOTE_EXIT)], 1, timeout)
     except ProcessLookupError:
         pass  # it exited after the poll
-    finally:
-        queue.close()
+    except OSError:
+        try:
+            return child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
     return child.poll()
 
 
@@ -226,7 +230,7 @@ def file_stamp(path):
         info = os.stat(path)
     except FileNotFoundError:
         return None
-    return info.st_mtime_ns, info.st_size
+    return info.st_ino, info.st_mtime_ns, info.st_size
 
 
 def run_session(binary, args, options, state, terminal, config_home, interval=2):
@@ -319,7 +323,9 @@ def run_session(binary, args, options, state, terminal, config_home, interval=2)
                     # undid the record cache above (12-01 review 5).
                     registration = config_home / 'sessions' / f'{child.pid}.json'
                     stamp = file_stamp(registration)
-                    if stamp is None or stamp != registry_stamp:
+                    if stamp is None:
+                        continue
+                    if stamp != registry_stamp:
                         registry, registry_stamp = read_json(registration), stamp
                     if restart and registry.get('sessionId') != restart.sid:
                         restart = handoff = None

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import socket
 import struct
+import sys
 import time
 
 
@@ -86,6 +87,12 @@ def save(value, path=STATE_FILE, *, durable=False):
 USAGE_REQUEST_COALESCE_SECONDS = 15
 
 
+def usage_timestamp(value):
+    if type(value) in (int, float) and 0 <= value < sys.float_info.max:
+        return value
+    return 0
+
+
 def request_usage(directory, acknowledged=0, deadline=None, *, coalesce=False):
     """Ask the supervisor for an immediate usage lookup; the request time, always later than an earlier
     request and than acknowledged (its state's usage_request_at). deadline (time.monotonic) bounds the
@@ -104,7 +111,8 @@ def request_usage(directory, acknowledged=0, deadline=None, *, coalesce=False):
                 time.sleep(.05)
         if coalesce:
             acknowledged = read_record(directory / STATE_FILE.name).get('usage_request_at', 0)
-        previous = max(acknowledged, read_record(path).get('requested_at', 0))
+        acknowledged = usage_timestamp(acknowledged)
+        previous = max(acknowledged, usage_timestamp(read_record(path).get('requested_at')))
         now = time.time()
         if coalesce and previous > acknowledged and 0 <= now - previous < USAGE_REQUEST_COALESCE_SECONDS:
             return previous
@@ -185,6 +193,8 @@ def remote_terminals():
     rows = subprocess.run(['/bin/ps', '-ww', '-p', ','.join(found.stdout.split()), '-o', 'pid=,tty=,stat=,command='],
                           capture_output=True, text=True, timeout=5)
     # pgrep 뒤에 그 codex가 모두 끝났을 때도 macOS ps는 1로 끝난다(12-03 실측). 그때는 부른 쪽이 다음에 다시 본다.
+    if rows.returncode == 1 and not rows.stdout.strip() and not rows.stderr.strip():
+        return []
     rows.check_returncode()
     terminals = []
     for row in rows.stdout.splitlines():

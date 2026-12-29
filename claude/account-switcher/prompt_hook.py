@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 import time
 
-from storage import read_json, write_json
+from storage import SwitcherError, read_json, write_json
 
 MARKS = 'typing'  # under the state folder; prompt_hook.sh looks there too
 # Longer than a helper types one input: up to DRAW_SECONDS for the draw, RETRY_SECONDS of refused Enter and
@@ -55,7 +55,10 @@ def judge(marks, session_id, prompt):
     for path in Path(marks).glob('*.json'):
         try:
             mark = read_json(path)
-        except FileNotFoundError:  # its helper is done with it
+        except (FileNotFoundError, ValueError, SwitcherError):
+            continue
+        if (type(mark.get('until')) not in (int, float) or not isinstance(mark.get('session_id'), str)
+                or not isinstance(mark.get('text'), str)):
             continue
         if mark['until'] < time.time():
             path.unlink(missing_ok=True)

@@ -48,10 +48,14 @@ def source_revision(files):
     digest = hashlib.sha256()
     for name in files:
         try:
-            content = (Path(__file__).parent / name).read_bytes()
+            stream = (Path(__file__).parent / name).open('rb')
         except FileNotFoundError:
-            content = b'missing'
-        digest.update(f'{name}\0{len(content)}\0'.encode() + content)
+            digest.update(name.encode() + b'\x007\x00missing')
+            continue
+        with stream:
+            digest.update(f'{name}\0{os.fstat(stream.fileno()).st_size}\0'.encode())
+            while chunk := stream.read(128 << 10):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -105,12 +109,17 @@ def finish_pending_reload():
             registered = job_status(target)
             pid = job_pid(registered.stdout) if registered.returncode == 0 else None
             if pid:
-                with closing(select.kqueue()) as watcher:
+                with pending.open('rb') as marker, closing(select.kqueue()) as watcher:
                     watcher.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
-                                                   fflags=select.KQ_NOTE_EXIT)], 0, 0)
+                                                   fflags=select.KQ_NOTE_EXIT),
+                                     select.kevent(marker, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
+                                                  fflags=select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)], 0, 0)
                     # Recheck the job after registering so a recycled PID cannot strand this watcher.
                     if job_pid(job_status(target).stdout) == pid:
-                        watcher.control([], 1, None)
+                        if not os.fstat(marker.fileno()).st_nlink:
+                            return
+                        if any(event.filter == select.KQ_FILTER_VNODE for event in watcher.control([], 1, None)):
+                            return
             with registration_lock(time.monotonic() + 60) as destination:
                 # 감독이 끝나기를 기다리는 동안 정지 명령(stop_service)이 대기 표시를 지웠으면 다시 등록하지 않는다.
                 if not pending.exists():
@@ -121,8 +130,12 @@ def finish_pending_reload():
                 install_registration(destination, False)
         except (OSError, subprocess.TimeoutExpired, UsageUnavailable) as error:
             failures += 1
-            if pending.exists():
-                pending.write_text(f'{type(error).__name__}: {error}\n')
+            try:
+                with pending.open('r+') as record:
+                    record.write(f'{type(error).__name__}: {error}\n')
+                    record.truncate()
+            except FileNotFoundError:
+                return
             if failures >= RELOAD_ATTEMPTS:
                 return
         if pending.exists():
@@ -158,18 +171,22 @@ def publish_registration(destination, data):
 
 def install_registration(destination, watch):
     import plistlib  # 등록할 때만 불러 exec, 상태 명령, 감독 시작이 그 비용을 내지 않는다.
+    from xml.parsers.expat import ExpatError
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
     original = destination.read_bytes() if destination.exists() else None
     try:
         saved = plistlib.loads(original or b'')
-    except (ValueError, plistlib.InvalidFileException):
+    except (ValueError, plistlib.InvalidFileException, ExpatError):
+        saved = {}
+    if not isinstance(saved, dict):
         saved = {}
     # 처음 등록할 때 고른 인터프리터와 감독 파일을 그 파일이 있는 동안 계속 쓴다. 가상환경이나 다른 PATH의
     # python, 다른 체크아웃(작업 트리)의 실행기로 불러도 감독을 다시 등록하지 않는다. Cellar의 패치 버전 경로는
     # Homebrew 업데이트로 사라질 수 있다.
     previous = saved.get('ProgramArguments')
-    previous = previous if isinstance(previous, list) and len(previous) == 2 else [None, None]
+    if not (isinstance(previous, list) and len(previous) == 2 and all(isinstance(arg, str) for arg in previous)):
+        previous = [None, None]
     python = Path(previous[0]) if previous[0] else None
     if python is None or not python.is_file():
         python = Path(f'/opt/homebrew/opt/python@{sys.version_info.major}.{sys.version_info.minor}'
@@ -234,7 +251,9 @@ def install_registration(destination, watch):
         if result.returncode and job_status(target).returncode:
             raise UsageUnavailable(f'Automatic supervisor registration failed: {refusal(result)}')
     except (OSError, subprocess.SubprocessError, UsageUnavailable):
-        if original is not None:
+        if original is None:
+            destination.unlink(missing_ok=True)
+        else:
             publish_registration(destination, original)
             if removed and job_status(target).returncode:
                 rollback = launchctl('bootstrap', domain, str(destination))

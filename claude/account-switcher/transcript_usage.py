@@ -29,9 +29,10 @@ class LimitText:
 
 
 LIMIT_CONTENT = object()
+CONTAINER_PRESENT = object()
 
 
-def tokens(stream, size, *, limit_text=False):
+def tokens(stream, size, *, limit_text=False, text_ranges=False):
     string = escape = False
     value = bytearray()
     phrase = None
@@ -40,6 +41,7 @@ def tokens(stream, size, *, limit_text=False):
         if not block:
             raise ValueError('Incomplete usage record')
         size -= len(block)
+        block_start = stream.tell() - len(block) if text_ranges else 0
         pos = 0
         while pos < len(block):
             if string:
@@ -59,8 +61,12 @@ def tokens(stream, size, *, limit_text=False):
                     phrase.feed(piece)
                 value.extend(piece[:max(0, 4096 - len(value))])
                 if not string:
-                    yield (bytes(value) if len(value) < 4096 else b'"usage limit reached"'
-                           if phrase and phrase.matched else b'""')
+                    if len(value) < 4096:
+                        yield bytes(value)
+                    elif text_ranges:
+                        yield (string_start, block_start + pos - 1)
+                    else:
+                        yield b'"usage limit reached"' if phrase and phrase.matched else b'""'
                     phrase = None
                     value.clear()
                 continue
@@ -75,6 +81,7 @@ def tokens(stream, size, *, limit_text=False):
                 value.clear()
             if piece == b'"':
                 string = True
+                string_start = block_start + pos
                 phrase = LimitText() if limit_text else None
                 value.extend(piece)
             elif not piece.isspace():
@@ -85,14 +92,17 @@ def tokens(stream, size, *, limit_text=False):
         yield bytes(value)
 
 
-def project(stream, size, fields=(), *, error_record=False):
-    source = iter(tokens(stream, size, limit_text=error_record))
+def project(stream, size, fields=(), *, error_record=False, schema=None, text_ranges=False):
+    source = iter(tokens(stream, size, limit_text=error_record, text_ranges=text_ranges))
 
     def skip_container():
         depth = 1
+        occupied = False
         while depth:
             item = next(source)
             depth += (item in (b'{', b'[')) - (item in (b'}', b']'))
+            occupied |= depth > 0
+        return occupied
 
     def content_blocks():
         phrase = LimitText()
@@ -115,18 +125,20 @@ def project(stream, size, fields=(), *, error_record=False):
         result = {}
         token = next(source)
         while token != b'}':
-            if not token.startswith(b'"') or next(source) != b':':
+            if (not isinstance(token, tuple) and not token.startswith(b'"')) or next(source) != b':':
                 raise ValueError('Invalid usage record')
-            key = json.loads(token)
+            key = None if isinstance(token, tuple) else json.loads(token)
             value = next(source)
             if key in wanted and isinstance(wanted[key], dict) and value == b'{':
                 result[key] = read_object(wanted[key])
             elif wanted.get(key) is LIMIT_CONTENT and value == b'[':
                 result[key] = content_blocks()
             elif value in (b'{', b'['):
-                skip_container()
+                occupied = skip_container()
+                if wanted.get(key) is CONTAINER_PRESENT:
+                    result[key] = occupied
             elif key in wanted:
-                result[key] = json.loads(value)
+                result[key] = value if isinstance(value, tuple) else json.loads(value)
             token = next(source)
             if token == b',':
                 token = next(source)
@@ -140,7 +152,8 @@ def project(stream, size, fields=(), *, error_record=False):
         if error_record:
             schema = dict.fromkeys(('type', 'uuid', 'timestamp', 'apiError', 'error', 'isApiErrorMessage'))
             schema['message'] = {'stop_reason': None, 'content': LIMIT_CONTENT}
-        else:
+            schema['quotaLimits'] = {'rateLimitType': None, 'resetsAt': None}
+        elif schema is None:
             schema = {'type': None, 'timestamp': None,
                       'message': {'model': None, 'id': None, 'usage': dict.fromkeys(fields)}}
         result = read_object(schema)

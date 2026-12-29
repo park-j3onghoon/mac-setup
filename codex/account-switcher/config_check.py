@@ -13,11 +13,11 @@ import shutil
 import subprocess
 import tempfile
 
-from base import RUNTIME, STATE_FILE, save
+from base import RUNTIME, STATE_FILE, read_record, save
 
 
 CONFIG = RUNTIME / "config.toml"
-# 마지막으로 검사한 [설정 파일 mtime_ns, 크기, 공유 서버 버전]. 같으면 다시 검사하지 않아 같은 문제를 한 번만 알린다.
+# 마지막으로 검사한 설정 파일의 식별 정보와 서버 버전. 같으면 같은 문제를 한 번만 알린다.
 STAMP = RUNTIME / "config-check.json"
 # 12-08 실측: 0.173.0의 features list는 정상 설정에서 17ms에 끝난다.
 CHECK_TIMEOUT_SECONDS = 5
@@ -25,9 +25,9 @@ CHECK_TIMEOUT_SECONDS = 5
 
 def server_binary():
     """지금 공유 서버가 도는 버전과 그 바이너리. 공유 서버를 띄운 적이 없거나 그 패키지가 정리됐으면 None."""
-    if not STATE_FILE.exists():
+    version = read_record(STATE_FILE).get("runtime_version")
+    if not isinstance(version, str) or not version:
         return None
-    version = json.loads(STATE_FILE.read_text()).get("runtime_version")
     binary = RUNTIME / "app-server-packages" / str(version) / "bin" / "codex"
     return (version, binary) if version and binary.exists() else None
 
@@ -37,7 +37,7 @@ def rejection(binary):
     with tempfile.TemporaryDirectory(prefix="codex-config-check-") as home:
         shutil.copyfile(CONFIG, Path(home) / "config.toml")
         result = subprocess.run([str(binary), "features", "list"], env=dict(os.environ, CODEX_HOME=home),
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                 timeout=CHECK_TIMEOUT_SECONDS)
     return result.stderr.strip() if result.returncode else None
 
@@ -49,8 +49,12 @@ def check():
         return None
     version, binary = server
     status = CONFIG.stat()
-    stamp = [status.st_mtime_ns, status.st_size, version]
-    if STAMP.exists() and json.loads(STAMP.read_text()) == stamp:
+    stamp = [status.st_ino, status.st_ctime_ns, status.st_mtime_ns, status.st_size, version]
+    try:
+        previous = json.loads(STAMP.read_text())
+    except (FileNotFoundError, ValueError):
+        previous = None
+    if previous == stamp:
         return None
     error = rejection(binary)
     save(stamp, STAMP)

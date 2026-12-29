@@ -24,6 +24,7 @@ from policy import DEFAULT_POLICY, UsageUnavailable, subscribed_profiles, to_usa
 from profiles import BINARY, DEFAULT_SETTINGS, usage_account
 from rpc import REQUEST_TIMEOUT, Rpc, RpcNotSent, RpcRejected, guard_request
 from state import RUNTIME, load, read_checkpoint, save
+from unix_ws import wait_ready
 
 
 SOCKET = RUNTIME / "auto.sock"
@@ -89,10 +90,12 @@ def prepare_home(home=RUNTIME, shared=Path.home() / ".codex", *, config):
                 # A setting saved by an automatic session replaced the link with a file; keep the latest
                 # one and say where it went, since the company config does not have it.
                 backup = home / 'previous-config.toml'
-                backup.unlink(missing_ok=True)
-                os.link(target, backup)
+                new_backup = Path(directory) / 'previous-config.toml'
+                os.link(target, new_backup)
+                os.replace(new_backup, backup)
                 for older in home.glob('previous-config-*'):
-                    shutil.rmtree(older)
+                    if older.is_dir() and not older.is_symlink():
+                        shutil.rmtree(older)
                 print(f'[codex] An automatic session saved settings; they are now in {backup}. '
                       f'Copy what you need into {config} (diff "{config}" "{backup}").', file=sys.stderr)
             os.replace(replacement, target)
@@ -192,9 +195,15 @@ def preserve_server_package(binary, home):
         if copied is None or {name: info[2] for name, info in copied.items()} != sizes or identity(release) != original:
             raise UsageUnavailable(f"Codex package {release.name} changed during staging")
         save({'source': original, 'cache': copied}, staged / manifest)
+        replaced = staging / 'replaced'
         if current.exists() or current.is_symlink():
-            current.rename(staging / 'replaced')
-        staged.rename(current)
+            current.rename(replaced)
+        try:
+            staged.rename(current)
+        except OSError:
+            if replaced.exists() or replaced.is_symlink():
+                replaced.rename(current)
+            raise
     return current / "bin" / installed.name
 
 
@@ -238,12 +247,25 @@ def scan_request(client, method, params, deadline=None):
     return result
 
 
+def next_loaded_cursor(page, cursors):
+    cursor = page.get("nextCursor")
+    if not cursor:
+        cursors.clear()
+        return None
+    if not isinstance(cursor, str) or cursor in cursors:
+        cursors.clear()
+        raise UsageUnavailable('Repeated cursor while listing loaded threads')
+    cursors.add(cursor)
+    return cursor
+
+
 def loaded_thread_ids(client, deadline=None):
     cursor = None
+    cursors = set()
     while True:
         response = scan_request(client, 'thread/loaded/list', {'cursor': cursor}, deadline)
         yield from response['data']
-        cursor = response.get("nextCursor")
+        cursor = next_loaded_cursor(response, cursors)
         if not cursor:
             return
 
@@ -375,11 +397,13 @@ class Runtime:
         self.continuation_future = None
         self.continuation_ids = deque()
         self.continuation_cursor = None
+        self.continuation_cursors = set()
         self.continuation_started = False
         # 이번 이어하기 한 바퀴에서 실패한 대화와 이유. 한 바퀴가 끝나면 오류 문구에 넣고 비운다.
         self.continuation_failures = {}
         self.release_ids = deque()
         self.release_cursor = None
+        self.release_cursors = set()
         self.idle_pool = None
         self.idle_job = None
         self.busy_thread = None
@@ -458,13 +482,15 @@ class Runtime:
         finally:
             os.close(reported)
         self.pid = self.process.pid
-        self.pid_start = process_start(self.pid)
         try:
             with os.fdopen(report, 'rb') as stream:
-                failure = stream.read().decode(errors='replace')
+                self.pid_start = process_start(self.pid)
+                deadline = time.monotonic() + 20
+                if not wait_ready([stream], timeout=max(0, deadline - time.monotonic())):
+                    raise UsageUnavailable('Automatic Codex runtime did not start before the deadline')
+                failure = os.read(stream.fileno(), 4096).decode(errors='replace')
             if failure:
                 raise UsageUnavailable(f"Automatic Codex runtime did not start: {failure}")
-            deadline = time.monotonic() + 20
             while True:
                 if self.process.poll() is not None or time.monotonic() >= deadline:
                     raise UsageUnavailable("Automatic Codex runtime did not start")
@@ -580,6 +606,8 @@ class Runtime:
     def drain_for_upgrade(self, installed):
         if self.prepared_upgrade != installed:
             if self.upgrade_staging is None or self.upgrade_staging[0] != installed:
+                if self.upgrade_staging and not self.upgrade_staging[1].done():
+                    return False
                 self.upgrade_staging = installed, UPGRADE_STAGING.submit(self.stage_upgrade, installed)
             if not self.upgrade_staging[1].done():
                 return False
@@ -717,6 +745,9 @@ class Runtime:
         self.verify_own_server()
         self.detached_errors = {}
         threads = list(loaded_threads(self.client, errors=self.detached_errors))
+        loaded = {thread_id for thread_id, _ in threads} | self.detached_errors.keys()
+        for gone in self.detached_interrupts.keys() - loaded:
+            del self.detached_interrupts[gone]
         held = read_held_threads(self.socket)
         parents = {thread_id: parent_of(thread) for thread_id, thread in threads}
 
@@ -814,7 +845,13 @@ class Runtime:
         if self.client.closed:
             self.release_ids.clear()
             self.release_progress.clear()
+            self.release_retries.clear()
+            self.held_subscriptions.clear()
+            with self.activity_lock:
+                self.new_subscriptions.clear()
+            self.scanned_client = None
             self.release_cursor = None
+            self.release_cursors.clear()
             return True
         deadline = time.monotonic() + 2
 
@@ -831,8 +868,12 @@ class Runtime:
                 if not self.release_cursor:
                     self.held_subscriptions.clear()
                 page = self.client.request('thread/loaded/list', {'cursor': self.release_cursor}, timeout=2)
+                try:
+                    self.release_cursor = next_loaded_cursor(page, self.release_cursors)
+                except UsageUnavailable:
+                    self.release_cursor = self.scanned_client = None
+                    raise
                 self.release_ids.extend(page.get('data', []))
-                self.release_cursor = page.get('nextCursor')
                 if not self.release_cursor:
                     self.scanned_client = self.client
             elif time.monotonic() >= self.next_subscription_scan:
@@ -945,7 +986,11 @@ class Runtime:
         try:
             idle = job['future'].result(timeout=.02)
         except FutureTimeout:
-            return False
+            if job['future'].done():
+                self.idle_job = None
+                idle = job['future'].result()
+            else:
+                return False
         except Exception:
             self.idle_job = None
             raise
@@ -1111,7 +1156,10 @@ class Runtime:
         try:
             complete = self.continuation_future.result(timeout=.02)
         except FutureTimeout:
-            return False
+            if not self.continuation_future.done():
+                return False
+            completed, self.continuation_future = self.continuation_future, None
+            return completed.result()
         except Exception:
             self.continuation_future = None
             raise
@@ -1172,9 +1220,16 @@ class Runtime:
                     return True
                 page = scan_request(client, 'thread/loaded/list',
                                     {'cursor': self.continuation_cursor}, deadline)
+                try:
+                    self.continuation_cursor = next_loaded_cursor(page, self.continuation_cursors)
+                except UsageUnavailable:
+                    self.continuation_cursor = None
+                    self.continuation_started = False
+                    self.continuation_seen.clear()
+                    self.continuation_failures.clear()
+                    raise
                 self.continuation_ids.extend(page.get('data', []))
                 self.continuation_seen.update(page.get('data', []))
-                self.continuation_cursor = page.get('nextCursor')
                 self.continuation_started = True
                 continue
             thread_id = self.continuation_ids[0]
@@ -1357,6 +1412,17 @@ class Runtime:
     def store_followups(self, thread_id):
         if self.continuation_path:
             path = self.home / 'continuation-followups' / (self.followup_key(thread_id) + '.json')
+            if thread_id not in self.followups and thread_id not in read_checkpoint(self.home / 'continuation-followups.json'):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    return
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                return
             save({'thread_id': thread_id, 'value': self.followups.get(thread_id)}, path, durable=True)
 
     def store_continuations(self):
@@ -1404,7 +1470,13 @@ class Runtime:
                 if not isinstance(key, str) or self.followup_key(key) != path.stem or 'value' not in checkpoint:
                     raise ValueError
                 if checkpoint['value'] is None:
-                    followups.pop(key, None)
+                    if key in followups:
+                        del followups[key]
+                    else:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass  # A redundant tombstone is safe in a read-only checkpoint directory.
                 else:
                     followups[key] = checkpoint['value']
             except (UsageUnavailable, ValueError):
@@ -1418,25 +1490,32 @@ class Runtime:
         self.continued.update(turns)
 
     def close(self):
+        if self.upgrade_staging:
+            self.upgrade_staging[1].cancel()
+            self.upgrade_staging = None
         if self.exit_watch is not None:
             self.exit_watch.close()
             self.exit_watch = None
-        if self.client:
-            self.client.close()
+        try:
+            if self.client:
+                self.client.close()
+        finally:
             self.client = None
-        self.settled_threads.clear()
-        if self.idle_pool:
-            self.idle_pool.shutdown(wait=False, cancel_futures=True)
-            self.idle_pool = None
-            self.idle_job = None
+            self.settled_threads.clear()
+            if self.idle_pool:
+                self.idle_pool.shutdown(wait=False, cancel_futures=True)
+                self.idle_pool = None
+                self.idle_job = None
 
     def stop(self):
         """새 서버 시작 실패와 명시적인 종료에서만 소유 프로세스를 내린다."""
-        self.close()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        try:
+            self.close()
+        finally:
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()

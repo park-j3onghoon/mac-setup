@@ -1,6 +1,7 @@
 """Framework-backed private vault and Claude's login item through /usr/bin/security."""
 
 import ctypes as C
+from contextlib import ExitStack, contextmanager
 import functools
 import getpass
 import itertools
@@ -214,25 +215,26 @@ class Keychain:
             self.constants[name] = C.c_void_p.in_dll(library, name).value
         return self.constants[name]
 
+    @contextmanager
     def dictionary(self, values):
-        owned = []
         keys, vals = [], []
-        for key, value in values.items():
-            keys.append(self.constant(key))
-            if isinstance(value, str):
-                ptr = self.cf.CFStringCreateWithCString(None, value.encode(), 0x08000100)
-                owned.append(ptr)
-            elif isinstance(value, bytes):
-                ptr = self.cf.CFDataCreate(None, value, len(value))
-                owned.append(ptr)
-            else:
-                ptr = value
-            vals.append(ptr)
-        array = C.c_void_p * len(keys)
-        result = self.cf.CFDictionaryCreate(None, array(*keys), array(*vals),
-                                             len(keys), C.byref(self.key_callbacks),
-                                             C.byref(self.value_callbacks))
-        return result, owned
+        with ExitStack() as owned:
+            def created(pointer):
+                if not pointer:
+                    raise KeychainError('Could not allocate Keychain dictionary')
+                owned.callback(self.cf.CFRelease, pointer)
+                return pointer
+
+            for key, value in values.items():
+                keys.append(self.constant(key))
+                if isinstance(value, str):
+                    value = created(self.cf.CFStringCreateWithCString(None, value.encode(), 0x08000100))
+                elif isinstance(value, bytes):
+                    value = created(self.cf.CFDataCreate(None, value, len(value)))
+                vals.append(value)
+            array = C.c_void_p * len(keys)
+            yield created(self.cf.CFDictionaryCreate(None, array(*keys), array(*vals), len(keys),
+                                                     C.byref(self.key_callbacks), C.byref(self.value_callbacks)))
 
     def query(self, service, account):
         return {'kSecClass': self.constant('kSecClassGenericPassword'),
@@ -241,18 +243,12 @@ class Keychain:
                     'kSecUseAuthenticationUIAllow' if self.allow_interaction
                     else 'kSecUseAuthenticationUIFail')}
 
-    def release(self, dictionary, owned):
-        self.cf.CFRelease(dictionary)
-        for item in owned:
-            self.cf.CFRelease(item)
-
     def read(self, service, account):
         values = self.query(service, account)
         values['kSecReturnData'] = self.constant('kCFBooleanTrue')
         values['kSecMatchLimit'] = self.constant('kSecMatchLimitOne')
-        query, owned = self.dictionary(values)
         result = C.c_void_p()
-        try:
+        with self.dictionary(values) as query:
             status = self.sec.SecItemCopyMatching(query, C.byref(result))
             if status == -25300:
                 return None
@@ -264,39 +260,26 @@ class Keychain:
                 return json.loads(raw)
             finally:
                 self.cf.CFRelease(result)
-        finally:
-            self.release(query, owned)
 
     def write(self, service, account, value):
         raw = json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
-        query, owned = self.dictionary(self.query(service, account))
-        attrs, attr_owned = self.dictionary({'kSecValueData': raw})
-        try:
+        with self.dictionary(self.query(service, account)) as query, self.dictionary({'kSecValueData': raw}) as attrs:
             status = self.sec.SecItemUpdate(query, attrs)
             if status == -25300:
                 values = self.query(service, account)
                 values['kSecValueData'] = raw
-                added, added_owned = self.dictionary(values)
-                try:
+                with self.dictionary(values) as added:
                     status = self.sec.SecItemAdd(added, None)
-                finally:
-                    self.release(added, added_owned)
             if status:
                 raise self.failure('write', status)
-        finally:
-            self.release(query, owned)
-            self.release(attrs, attr_owned)
         if self.read(service, account) != value:
             raise KeychainError('Keychain read-back verification failed')
 
     def delete(self, service, account):
-        query, owned = self.dictionary(self.query(service, account))
-        try:
+        with self.dictionary(self.query(service, account)) as query:
             status = self.sec.SecItemDelete(query)
             if status not in (0, -25300):
                 raise self.failure('delete', status)
-        finally:
-            self.release(query, owned)
 
     def replace_existing(self, service, account, value):
         """Read, update and verify the existing login through the owning Apple CLI."""

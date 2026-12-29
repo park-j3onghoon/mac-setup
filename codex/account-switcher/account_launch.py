@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from base import BINARY, SWITCH_GATE, is_switching_accounts, request_usage
+from base import BINARY, SWITCH_GATE, is_switching_accounts, request_usage, usage_timestamp
 from policy import UsageUnavailable, choose
 from rpc import version_from_initialize
 from profiles import DEFAULT_SETTINGS, RegistrationMismatch, credentials, load_settings, observe_plan, registered_accounts
@@ -490,7 +490,7 @@ def wait_for_fresh_usage(state):
     # A request can arrive during an existing poll. Budget for both polls.
     next_health_check = time.monotonic() + 1
     seen = file_identity(STATE_FILE)
-    while state.get('usage_request_at', 0) < requested:
+    while usage_timestamp(state.get('usage_request_at')) < requested:
         if state.get('status') in ('stopped', 'failed') or state.get('upgrade_status') == 'draining':
             break
         if time.monotonic() >= next_health_check:
@@ -504,7 +504,7 @@ def wait_for_fresh_usage(state):
         wait_for_save(STATE_FILE, seen, min(1, max(0, deadline - time.monotonic())))
         seen = file_identity(STATE_FILE)
         state = load()
-    return state, state.get('usage_request_at', 0) >= requested
+    return state, usage_timestamp(state.get('usage_request_at')) >= requested
 
 
 def register_profile(name):

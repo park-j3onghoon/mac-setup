@@ -18,6 +18,7 @@ from unix_ws import UnixWebSocket, WRITE_TIMEOUT, write_all
 
 
 REQUEST_TIMEOUT = 30
+STDIO_LINE_LIMIT = 128 << 20  # Same ceiling as the local TUI transport.
 SERVER_REQUEST_LIMIT = 8
 HANDLER_CAPACITY = threading.BoundedSemaphore(SERVER_REQUEST_LIMIT * 2)
 # The app-server subscribes every initialized connection to the threads it creates itself
@@ -111,13 +112,6 @@ class Rpc:
         self.workers = set()
         self.cleanup_lock = threading.Lock()
         self.timeouts = {}
-        if socket_path:
-            self.websocket = UnixWebSocket(socket_path)
-        else:
-            self.process = subprocess.Popen(
-                [str(binary), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=dict(os.environ, CODEX_HOME=str(home)),
-            )
         self.handlers = handlers or {}
         self.notification = notification
         self.pending = {}
@@ -128,7 +122,13 @@ class Rpc:
         self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True)
         try:
-            if self.process:
+            if socket_path:
+                self.websocket = UnixWebSocket(socket_path)
+            else:
+                self.process = subprocess.Popen(
+                    [str(binary), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, env=dict(os.environ, CODEX_HOME=str(home)),
+                )
                 self.reader_wakeup = socket.socketpair()
                 os.set_blocking(self.process.stdin.fileno(), False)
             self.reader.start()
@@ -140,7 +140,7 @@ class Rpc:
             }, cancel=cancel)
             self.version = version_from_initialize(result)
             self.send({"method": "initialized"})
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -157,6 +157,9 @@ class Rpc:
                 raise RpcNotSent("Codex connection is closed")
             try:
                 payload = json.dumps(message).encode()
+            except (TypeError, ValueError, RecursionError) as error:
+                raise RpcNotSent("Codex request could not be serialized") from error
+            try:
                 fenced = getattr(_sending, 'guard', None)
                 guard = fenced[1] if fenced and fenced[0] == message.get('method') else None
                 options = {}
@@ -231,6 +234,8 @@ class Rpc:
             with self.lock:
                 self.timeouts.pop(method, None)
             if "error" in message:
+                if not isinstance(message['error'], dict):
+                    raise UsageUnavailable('Invalid Codex error response')
                 if method == 'thread/goal/get' and message['error'].get('message') == 'goals feature is disabled':
                     return {'goal': None}
                 # 서버의 거절 이유를 붙여 감독 상태와 실행 메시지만 보고 원인을 알게 한다(12-08 설정 오류가 이름만 남았던 사고).
@@ -263,27 +268,34 @@ class Rpc:
             for line in source:
                 try:
                     message = json.loads(line)
-                except (ValueError, UnicodeDecodeError):
+                except (ValueError, RecursionError):
                     del line
+                    continue
+                if (not isinstance(message, dict)
+                        or ('method' in message and not isinstance(message['method'], str))
+                        or ('id' in message and type(message['id']) not in (int, str))):
+                    del message, line
                     continue
                 if "method" in message and "id" in message:
                     handler = self.handlers.get(message["method"])
                     if handler is None:
                         # 서버는 같은 요청을 구독한 모든 연결에 보내고 먼저 온 응답을 쓴다. 승인과
                         # 입력 요청은 사용자가 TUI에서 답하도록 이 연결은 응답하지 않는다.
+                        del message, line
                         continue
                     if not self.handler_slots.acquire(blocking=False):
                         raise UsageUnavailable('Too many pending server requests')
                     if not HANDLER_CAPACITY.acquire(blocking=False):
                         self.handler_slots.release()
                         raise UsageUnavailable('Server request workers are busy')
-                    worker = threading.Thread(target=Rpc.respond, args=(
-                        weakref.ref(self), handler, self.closing, self.handler_slots, message), daemon=True)
+                    worker = None
                     try:
+                        worker = threading.Thread(target=Rpc.respond, args=(
+                            weakref.ref(self), handler, self.closing, self.handler_slots, message), daemon=True)
                         with self.lock:
                             self.workers.add(worker)
                         worker.start()
-                    except RuntimeError:
+                    except BaseException:
                         with self.lock:
                             self.workers.discard(worker)
                         self.handler_slots.release()
@@ -291,13 +303,14 @@ class Rpc:
                         raise
                 elif "id" in message:
                     with self.lock:
-                        target = self.pending.get(message["id"])
+                        target = self.pending.pop(message["id"], None)
                     if target is not None:
                         target.put_nowait(message)
+                    del target
                 elif self.notification and 'method' in message:
                     self.notification(message['method'], message.get('params') or {})
                 del message, line
-        except (OSError, EOFError, ValueError):
+        except (OSError, EOFError, ValueError, RuntimeError, UsageUnavailable):
             pass
         finally:
             self.wake_reader()
@@ -309,8 +322,10 @@ class Rpc:
                 for target in self.pending.values():
                     target.put_nowait({'_connection_closed': True})
             if self.process:
-                self.close_process()
-                self.close_wakeup()
+                try:
+                    self.close_process()
+                finally:
+                    self.close_wakeup()
 
     def wake_reader(self):
         self.closing.set()
@@ -323,8 +338,10 @@ class Rpc:
     def close_wakeup(self):
         pair = self.reader_wakeup
         if pair:
-            for endpoint in pair:
-                endpoint.close()
+            try:
+                pair[0].close()
+            finally:
+                pair[1].close()
 
     def stdio_lines(self):
         fd = self.process.stdout.fileno()
@@ -343,9 +360,13 @@ class Rpc:
                 buffered.extend(chunk)
                 start = 0
                 while (end := buffered.find(b'\n', search)) != -1:
+                    if end - start > STDIO_LINE_LIMIT:
+                        raise OSError('Oversized Codex stdio message')
                     yield buffered[start:end]
                     start = search = end + 1
                 del buffered[:start]
+                if len(buffered) > STDIO_LINE_LIMIT:
+                    raise OSError('Oversized Codex stdio message')
 
     @staticmethod
     def respond(owner, handler, cancelled, slots, message):
@@ -407,5 +428,7 @@ class Rpc:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
-            self.process.stdin.close()
-            self.process.stdout.close()
+            try:
+                self.process.stdin.close()
+            finally:
+                self.process.stdout.close()

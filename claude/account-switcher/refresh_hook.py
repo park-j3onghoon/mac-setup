@@ -17,7 +17,6 @@ import functools
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import time
@@ -30,7 +29,7 @@ from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT
                      REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
                      close_unattended_exit_questions, helper_lock, helper_running, hook_ancestors, is_interruption,
                      is_limit_error, last_message, note_turn_end, process_children, stuck_sessions, switch_pending)
-from storage import LockBusy, State, SwitcherError, read_json  # noqa: E402
+from storage import LockBusy, State, SwitcherError, folder_changes, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
 DEFAULT_STATE = HERE.parents[1] / 'private/claude/account-switcher'
@@ -370,7 +369,8 @@ def watch_switches(state):
                 except Exception as error:
                     failed.add(type(error).__name__)
             for name in sorted(failed - logged):
-                record_outcome(state, 'watch', f'watch_error:{name}')
+                with suppress(OSError):
+                    record_outcome(state, 'watch', f'watch_error:{name}')
             logged = failed
             if failed:
                 # Here even when the folder changed: a failed save makes and removes its temporary file in it,
@@ -407,6 +407,9 @@ def wake_parked(state, waits, failed):
                                     'next': min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline'])}
                 continue
             restart = watched['restart']
+            helper = watched.get('helper')
+            if helper is not None and helper.poll() is None:
+                continue
             signals = restart.signals()
             if time.monotonic() < watched['next'] and signals == watched['signals']:
                 continue
@@ -419,9 +422,11 @@ def wake_parked(state, waits, failed):
             if state.lock_held(path.stem.removeprefix(PARKED)):
                 continue  # its helper or a resume helper a newer cut started is taking it up
             environment = dict(helper_environment(state, record['terminal'], record['context']), **{WOKEN: '1'})
-            helpers.append(launch([record['mode'], record['session_id'], record['pane']], environment))
+            watched['helper'] = launch([record['mode'], record['session_id'], record['pane']], environment)
+            helpers.append(watched['helper'])
         except Exception as error:
             failed.add(type(error).__name__)
+    snapshot.cache_clear()
     for name in waits.keys() - parked:
         del waits[name]
     return helpers
@@ -452,10 +457,15 @@ def reap_listener(directory):
             if path.is_socket() and not path.is_symlink():
                 path.unlink()
             listener.bind(str(path))
+        except OSError:
+            yield None
+            return
+        try:
             path.chmod(0o600)
             listener.listen(1)
             listener.setblocking(False)
         except OSError:
+            path.unlink(missing_ok=True)
             yield None
             return
         try:
@@ -467,13 +477,17 @@ def reap_listener(directory):
 def reap_helpers(helpers, listener=None):
     """The helpers still running; the finished ones are reaped, and a waiting cleanup request gets their pids
     as one JSON line. Only helpers this watcher started are polled, so other processes keep their exit status."""
-    running = [helper for helper in helpers if helper.poll() is None]
-    reaped = [helper.pid for helper in helpers if helper not in running]
-    while listener is not None:
+    running, reaped = [], []
+    for helper in helpers:
+        if helper.poll() is None:
+            running.append(helper)
+        else:
+            reaped.append(helper.pid)
+    if listener is not None:
         try:
             client, _ = listener.accept()
         except OSError:
-            break  # no request waits
+            return running  # no request waits
         with client:
             try:
                 client.settimeout(0.5)
@@ -487,7 +501,9 @@ def take_watch(state, watch):
     """Claim the watch, then hold its lock once the watcher before this one sees the claim and lets go;
     LockBusy when it keeps the watch past WATCH_HANDOVER_SECONDS. The claim tells helpers that this watcher wakes
     parked waits."""
-    state.save(WATCH, {'pid': os.getpid(), 'started': time.time(), 'code': code_version(), 'wakes_parked': True})
+    claim = {'pid': os.getpid(), 'started': time.time(), 'code': code_version(), 'wakes_parked': True}
+    with state.lock('watch-claim', blocking=True):
+        state.save(WATCH, claim)
     deadline = time.monotonic() + WATCH_HANDOVER_SECONDS
     while True:
         try:
@@ -496,28 +512,11 @@ def take_watch(state, watch):
         except LockBusy:
             if time.monotonic() >= deadline:
                 # The next turn end tries again.
-                state.save(WATCH, {'pid': os.getpid(), 'started': 0, 'code': None})
+                with state.lock('watch-claim', blocking=True):
+                    if state.load_record(WATCH) == claim:
+                        state.save(WATCH, {'pid': os.getpid(), 'started': 0, 'code': None})
                 raise
             time.sleep(0.5)
-
-
-@contextmanager
-def folder_changes(folder, listener=None):
-    """A wait(timeout) that returns once a file in folder is created, replaced or removed, as every
-    State.save does, once listener has a connection to accept, or after timeout seconds; a switch is seen at
-    once without waking every few seconds."""
-    descriptor = os.open(folder, os.O_RDONLY | os.O_EVTONLY)
-    queue = select.kqueue()
-    try:
-        events = [select.kevent(descriptor, select.KQ_FILTER_VNODE,
-                                select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)]
-        if listener is not None:
-            events.append(select.kevent(listener.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD))
-        queue.control(events, 0)
-        yield lambda timeout: queue.control(None, 1, timeout)
-    finally:
-        queue.close()
-        os.close(descriptor)
 
 
 def dispatch_switch(state):
