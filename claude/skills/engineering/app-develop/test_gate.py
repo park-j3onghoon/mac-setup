@@ -956,7 +956,9 @@ subprocess.run(["git", "-C", os.environ["APP_DEVELOP_REPO"], "add", "late"], che
         self.cli("start", self.plan, "order")
         self.source.write_text("new")
         self.git("commit", "-qam", "done")
-        self.assertIn("완료 범위", self.git("push", "origin", "main", ok=False))
+        message = self.git("push", "origin", "main", ok=False)
+        self.assertIn("완료 범위", message)
+        self.assertIn("묻지 않고 push하게 한 저장소면 사용자에게 묻지 말고", message)
 
     def test_push_requires_evidence_for_this_commit_and_the_configured_destination(self):
         self.plan.write_text(BRIEF.replace("로컬 커밋", "push"))

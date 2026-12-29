@@ -1125,7 +1125,10 @@ def check_push(remote: str, url: str) -> None:
         if needs_approval or len(tips) > 1:
             report = next(iter(tips)).with_name("review-log.md")
             if not report.is_file() or "## 추가 전송 승인" not in report.read_text():
-                raise ValueError(f"완료 범위 밖의 이력입니다. {base}..{head}의 변경 목록을 보여 주고 사용자 승인을 확인하세요.")
+                raise ValueError(
+                    f"완료 범위 밖의 이력입니다. {base}..{head}의 변경 목록을 확인하고 review-log.md에 '추가 전송 승인' 절을 적으세요"
+                    "(~/.claude/lib/gates.md). ~/.claude/lib/side-project.md 커밋 절이 묻지 않고 push하게 한 저장소면 사용자에게 묻지 말고 "
+                    "그 절을 승인 근거로 적고, 다른 저장소면 목록을 보여 주고 승인을 받으세요.")
             approval = section(report, "추가 전송 승인", ("전송 범위", "사용자 승인 근거", "검토 근거"))
             if approval["전송 범위"] != f"{base}..{head}":
                 raise ValueError("승인된 커밋 범위와 다릅니다.")
