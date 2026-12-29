@@ -43,6 +43,19 @@ class TempOnlyTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [])
 
+    def test_allows_only_what_is_under_the_plans_temp_folder(self):
+        for command in ["rm -rf ~/plans/temp/build-1", 'rm -rf "$HOME/plans/temp/a/b"', "mv ~/plans/temp/a ~/plans/temp/b"]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [])
+        for command, target in [
+            ("rm -rf ~/plans/temp", "~/plans/temp"),
+            ("rm -rf ~/plans/temp/../other", "~/plans/temp/../other"),
+            ("rm -rf ~/plans/temporary/a", "~/plans/temporary/a"),
+            ("mv ~/plans/temp/a ~/plans/kept", "~/plans/kept"),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [target])
+
     def test_resolves_relative_paths_from_the_tool_working_folder(self):
         self.assertEqual(self.blocked("rm -f a.txt", cwd=self.temp), [])
         self.assertEqual(self.blocked("rm -f a.txt"), ["a.txt"])
