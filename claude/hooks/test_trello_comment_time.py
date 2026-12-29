@@ -95,6 +95,22 @@ class HookCommandTests(unittest.TestCase):
 
         self.assertIn('2026-12-13 02:03 KST', json.loads(stdout)['reason'])
 
+    def test_command_denies_an_incomplete_comment_before_reading_its_time(self):
+        for arguments, expected in [({}, 'action'), ({'action': 'update_comment'}, 'commentId'),
+                                    ({'action': 'update_comment', 'commentId': COMMENT_ARI}, 'text')]:
+            with self.subTest(arguments=arguments):
+                output = json.loads(self.run_hook(pre_tool_use(**arguments)))['hookSpecificOutput']
+                self.assertEqual(output['permissionDecision'], 'deny')
+                self.assertIn(expected, output['permissionDecisionReason'])
+
+    def test_command_updates_an_existing_comments_time(self):
+        payload = pre_tool_use(action='update_comment', commentId=COMMENT_ARI, text='2026-12-13 00:00 KST 수정')
+
+        output = json.loads(self.run_hook(payload))['hookSpecificOutput']
+
+        self.assertEqual(output['updatedInput'], {**payload['tool_input'], 'text': '2026-12-13 02:03 KST 수정'})
+        self.assertNotIn('permissionDecision', output)
+
     def test_command_prints_nothing_when_there_is_nothing_to_fix(self):
         payload = pre_tool_use(action='update_comment', commentId=COMMENT_ARI, text='2026-12-13 02:03 KST 맞다')
 

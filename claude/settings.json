@@ -135,13 +135,24 @@
         ]
       },
       {
-        "matcher": "mcp__trello__trelloWriteCard",
+        "matcher": "^mcp__trello__trello(ReadCard|ReadBoard|Search)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/trello_inputs.py\"",
+            "timeout": 5,
+            "statusMessage": "Trello 동작별 필수 인자 확인"
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__trello__trelloWriteCard$",
         "hooks": [
           {
             "type": "command",
             "command": "/usr/bin/python3 \"$HOME/git/mac-setup/claude/hooks/trello_comment_time.py\"",
             "timeout": 5,
-            "statusMessage": "Trello 댓글 첫 줄 시각 맞춤"
+            "statusMessage": "Trello 쓰기 필수 인자와 댓글 시각 확인"
           }
         ]
       },

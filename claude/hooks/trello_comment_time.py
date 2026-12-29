@@ -9,6 +9,8 @@ import json
 import re
 import sys
 
+from trello_inputs import check_input
+
 KST = timezone(timedelta(hours=9))
 LEADING_STAMP = re.compile(r'\A\d{4}-\d{2}-\d{2} \d{2}:\d{2} KST')
 # Trello action id(24자리 16진수)의 앞 8자리는 작성 시각의 Unix 초다. 도구 입력은 ARI, 응답은 id 만 준다.
@@ -17,7 +19,8 @@ ACTION_ID = re.compile(r'(?:\A|/)([0-9a-f]{24})\Z')
 
 def handle(payload):
     if payload['hook_event_name'] == 'PreToolUse':
-        return stamp_updated_comment(payload['tool_input'])
+        arguments = payload['tool_input']
+        return check_input('mcp__trello__trelloWriteCard', arguments) or stamp_updated_comment(arguments)
     return check_added_comment(payload['tool_input'], payload['tool_response'])
 
 
