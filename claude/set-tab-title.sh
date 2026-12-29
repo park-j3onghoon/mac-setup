@@ -36,9 +36,9 @@ set_title_via_osc() {
   printf '\033]2;%s\007' "$title" > "$device"
 }
 
-if [ -n "${CMUX_SURFACE_ID:-}" ] && command -v cmux >/dev/null 2>&1 \
-   && cmux rename-tab --surface "$CMUX_SURFACE_ID" "$title" >/dev/null 2>&1; then
-  :
+if [ -n "${CMUX_SURFACE_ID:-}" ]; then
+  title=$("$HOME/.local/bin/cmux-session" "$@") || exit $?
+  printf '%s\n' "$title"
 elif ! set_title_via_osc; then
   echo "set-tab-title: 탭 제목 설정 실패 (PTY 를 가진 조상 프로세스를 못 찾음)" >&2
   rc=1

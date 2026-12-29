@@ -180,6 +180,7 @@ fi
 # ---- 5. Codex 설정 ----
 log "~/.codex/ 설정 symlink"
 mkdir -p "$HOME/.codex/skills" "$HOME/.codex/rules" "$HOME/.local/bin"
+link_file "$REPO_DIR/cmux/session.py" "$HOME/.local/bin/cmux-session"
 
 # codex는 회사 우선 계정 자동 전환 실행기로 연다. 실제 CLI는 /opt/homebrew/bin/codex다.
 link_file "$REPO_DIR/codex/account-switcher/launcher.py" "$HOME/.local/bin/codex"

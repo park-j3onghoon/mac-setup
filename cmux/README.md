@@ -1,3 +1,15 @@
+# cmux 세션 이름
+
+Claude Code와 Codex는 `claude/lib/plans-path.md`에 따라 주 작업의 Linear 제목과 짧은 작업명을 정한다. 직접 쓰는 zsh는 폴더와 Git 브랜치를 기본으로 표시한다. 고정할 이름은 해당 탭에서 지정한다.
+
+```sh
+cmux-session '표 검토' --card '월간 보고서 작성'
+cmux-session '개발 환경 정리'
+cmux-session --html ~/plans/example/notes/report.html
+```
+
+첫 명령은 다른 터미널에 같은 이름이 있으면 `월간 보고서 작성 - 표 검토`를 쓴다. 작업명까지 같으면 ` (2)`부터 붙인다. 두 번째 명령은 카드가 없는 경우다. 마지막 명령은 현재 탭의 실제 이름을 UTF-8 HTML의 첫 줄과 브라우저 탭 제목에 붙인다. 이 명령은 파일을 열지 않는다.
+
 # cmux notification policy
 
 `notification-filter.py` is registered as a global notification hook in
