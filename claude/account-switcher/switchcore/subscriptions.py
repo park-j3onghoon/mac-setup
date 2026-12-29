@@ -7,7 +7,8 @@ import tempfile
 
 
 SETTINGS_FILE = Path(__file__).resolve().parents[3] / 'private/ai-subscriptions.json'
-ACCOUNTS = frozenset(('claude.company', 'claude.personal', 'codex.company', 'codex.personal'))
+CLAUDE_ROLES = {'primary': 'claude.personal', 'fallback': 'claude.company', 'personal2': 'claude.personal2'}
+ACCOUNTS = frozenset((*CLAUDE_ROLES.values(), 'codex.company', 'codex.personal'))
 HIGH_TIERS = {
     'codex': {'pro', 'prolite', 'promax', 'self_serve_business_prolite'},
     'claude': {'max', 'ultra', 'default_claude_max_5x', 'default_claude_max_20x'},
@@ -67,6 +68,4 @@ def claude_accounts(config):
 
 
 def claude_roles(config):
-    # The Claude switcher's personal login is primary. Weekly priority and manual pins vary independently.
-    roles = {'primary': 'claude.personal', 'fallback': 'claude.company'}
-    return {config[role]: name for role, name in roles.items() if config.get(role)}
+    return {config[role]: name for role, name in CLAUDE_ROLES.items() if config.get(role)}

@@ -27,6 +27,7 @@ from macos import (ActiveLoginReadTimeout, Keychain, KeychainError, SavedCredent
                    TransientKeychainError, UnusableLoginError, Vault, security_agent_running, system_awake)
 from storage import (LiveClaude, LockBusy, RetryLater, State, SwitcherError, UnreadableStateFile, email_key,
                      fingerprint, folder_changes, read_json)
+from switchcore.subscriptions import CLAUDE_ROLES, claude_roles
 from switchcore.version import SWITCHER_VERSION
 
 
@@ -69,7 +70,7 @@ def parser():
     monitor.add_argument('--days', type=int, default=14)
     for name in ('capture', 'enroll'):
         command = commands.add_parser(name)
-        command.add_argument('role', choices=('primary', 'fallback'))
+        command.add_argument('role', choices=tuple(CLAUDE_ROLES))
     for name in ('once', 'run'):
         command = commands.add_parser(name)
         command.add_argument('--apply', action='store_true', help='permit live credential changes')
@@ -136,7 +137,7 @@ def vault_namespace(state, previous_root=None):
             keychain = Keychain(False)
             config = state.load('config')
             names = set(state.load('roster')) | {'__transaction__'}
-            names.update(config[key] for key in ('primary', 'fallback') if key in config)
+            names.update(claude_roles(config))
             def populated(namespace, store):
                 vault = Vault(keychain, namespace, security_store=store.get('store') == 'security')
                 return any(vault.read(name) is not None for name in names)
@@ -229,7 +230,7 @@ def vault_stores(state):
     from service import JOURNAL_ITEMS
     keychain = Keychain(True)
     namespace = vault_namespace(state)
-    names = list(dict.fromkeys((config['primary'], config['fallback'], *state.load('roster'), *JOURNAL_ITEMS)))
+    names = list(dict.fromkeys((*claude_roles(config), *state.load('roster'), *JOURNAL_ITEMS)))
     return Vault(keychain, namespace), Vault(keychain, namespace, security_store=True), names
 
 
@@ -995,6 +996,12 @@ def may_pass(error):
     return isinstance(error, (RetryLater, LockBusy, TransientKeychainError, ActiveLoginReadTimeout))
 
 
+def configured_email(config, role):
+    if not config.get(role):
+        raise SwitcherError(f'config.json has no {role} account; add "{role}": "<email>" and restart the service')
+    return config[role]
+
+
 def enroll(app, role):
     from refresh import record_switch
     # Hold only the switcher's operation lock while the browser is open. Claude
@@ -1002,7 +1009,7 @@ def enroll(app, role):
     with waiting_writer_operation(app):
         app.prepare_write(app.journal())
         previous = save_current_login(app)
-        expected = app.config[role]
+        expected = configured_email(app.config, role)
         # Without a saved login there is nothing to restore, so no recovery journal either.
         intent = {'enrollment': expected, 'previous': previous}
         if previous is not None:
@@ -1143,7 +1150,7 @@ def run_app_command(args, state, app):
         print('Current account enrolled. Run doctor to verify access without a prompt.')
     elif args.command == 'capture':
         with waiting_writer_operation(app):
-            app.capture_locked(app.config[args.role])
+            app.capture_locked(configured_email(app.config, args.role))
         print(f'Enrolled {args.role} account.')
     elif args.command == 'enroll':
         enroll(app, args.role)

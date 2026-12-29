@@ -18,7 +18,7 @@ from storage import LockBusy, RetryLater, SwitcherError, email_key, fingerprint,
 from switchcore.choices import TERMINALS, pick
 from switchcore.policy import LONGEST_POLL_SECONDS, POLICIES, Decision, PriorityPolicy, poll_interval
 from switchcore.quota import Usage, Window
-from switchcore.subscriptions import claude_accounts, claude_roles, record_plan
+from switchcore.subscriptions import CLAUDE_ROLES, claude_accounts, claude_roles, record_plan
 from weekly_policy import EarliestResetPolicy, PinnedAccountPolicy
 
 
@@ -81,11 +81,12 @@ def validate_config(config):
                 'claude_executable', 'supported_version')
     if any(not isinstance(config.get(k), str) or not config[k] for k in required):
         raise SwitcherError('Run init to create a complete configuration')
-    if email_key(config['primary']) == email_key(config['fallback']):
-        raise SwitcherError('Primary and fallback must be different accounts')
-    for email in (config['primary'], config['fallback']):
-        if '@' not in email or any(c.isspace() for c in email):
+    emails = [config[role] for role in CLAUDE_ROLES if role in config]
+    for email in emails:
+        if not isinstance(email, str) or '@' not in email or any(c.isspace() for c in email):
             raise SwitcherError('Invalid configured account email')
+    if len({email_key(email) for email in emails}) != len(emails):
+        raise SwitcherError('Every configured role must be a different account')
     for key, low, high in (('threshold', 1, 100), ('poll_seconds', 30, 300),
                            ('settle_seconds', 45, 300)):
         value = config.get(key)
@@ -151,7 +152,7 @@ class Switcher:
         validate_config(config)
         self.config, self.state, self.live = config, state, live
         self.vault, self.api = vault, api
-        self.accounts = (config['primary'], config['fallback'])
+        self.accounts = tuple(claude_roles(config))
         self.policy = pick('policy', config.get('policy', DEFAULT_POLICY_NAME), CLAUDE_POLICIES)(
             config['threshold'], config['poll_seconds'])
         self.pinned_policy = PinnedAccountPolicy(config['threshold'], config['poll_seconds'])
@@ -830,18 +831,19 @@ class Switcher:
         preferred = self.account_key(preference.get('preferred'))
         order = tuple(sorted(accounts, key=lambda candidate: candidate != preferred))
         policy = self.pinned_policy if preferred else self.policy
-        other = next((key for key in accounts if key != email), None)
         previous = runtime.get('usage', {})
-        last = saved_usage(previous.get(other))
+        last = {name: reading for name in accounts if name != email and (reading := saved_usage(previous.get(name)))}
+        signed_out = [name for name in runtime.get('reauthentication_required', []) if name != email]
+        assumed = {name: replace(reading, checked_at=now) for name, reading in last.items()}
         readings, errors, reading_tokens, stages, oauth_errors = {}, {}, {}, {}, {}
-        kept, expiring = None, {}
+        kept, expiring = [], {}
         for candidate in sorted(accounts, key=lambda candidate: candidate != email):
-            # The inactive account's last reading stands in unless the rule may move to it now.
-            if (candidate == other and email in accounts and apply and not immediate and active_error is None
-                    and self.last_reading_holds(previous.get(other), now)
-                    and policy.choose(order, email, dict(readings, **{other: replace(last, checked_at=now)}),
-                                      now).target != other):
-                kept = other
+            # An inactive account's last reading stands in unless the rule may move to it now.
+            if (candidate != email and email in accounts and apply and not immediate and active_error is None
+                    and self.last_reading_holds(previous.get(candidate), now)
+                    and policy.choose(self.usable(order, signed_out, preferred), email, {**assumed, **readings},
+                                      now).target != candidate):
+                kept.append(candidate)
                 continue
             try:
                 if candidate == email and active_error:
@@ -902,27 +904,28 @@ class Switcher:
                 errors[candidate] = 'authentication_needs_attention'
             except SavedCredentialError:
                 errors[candidate] = 'saved_credential_unavailable'
-        if kept in runtime.get('login_expires_soon', {}):
-            expiring[kept] = runtime['login_expires_soon'][kept]
+        expiring.update({name: end for name, end in runtime.get('login_expires_soon', {}).items() if name in kept})
         slept = clock() - now - (time.monotonic() - started) > SLEEP_GAP_SECONDS
         now = clock()
         # An inactive account not read now still orders the earliest-reset rule by its weekly reset. Dated
         # 0, no rule takes that reading for a verified one: a switch uses only a reading from this cycle.
-        stored = {other: replace(last, checked_at=0)} if last else {}
-        decision = policy.choose(order, email if email in accounts else None, {**stored, **readings}, now)
+        known = {**{name: replace(reading, checked_at=0) for name, reading in last.items()}, **readings}
+        reauth = [name for name in accounts
+                  if oauth_errors.get(name) in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')
+                  or errors.get(name) == 'login_empty']
+        candidates = self.usable(order, [name for name in reauth if name != email], preferred)
+        decision = policy.choose(candidates, email if email in accounts else None, known, now)
         if active_error is not None:
             replaceable = (isinstance(active_error, EmptyLogin)
                            or (active_error.status == 401 and self.vault.read(email) == active))
-            if (replaceable and preferred in (None, other)
-                    and other in readings and policy.available(readings[other], now)):
-                decision = Decision(other, 'active_reauthentication_required')
+            others = [name for name in candidates if name != email]
+            target = policy.choose(others, None, known, now).target if others and preferred != email else None
+            if replaceable and target in readings and policy.available(readings[target], now):
+                decision = Decision(target, 'active_reauthentication_required')
             else:
                 decision = Decision(None, 'active_authentication_unverified')
         if slept:
             decision = Decision(None, 'slept_during_poll')
-        reauth = [name for name in accounts
-                  if oauth_errors.get(name) in ('invalid_grant', 'rotation_uncertain', 'owner_unverified')
-                  or errors.get(name) == 'login_empty']
         report = {'observed_at': now, 'active': email, 'target': decision.target,
                   'reauthentication_required': reauth,
                   'reason': decision.reason, 'apply': apply, 'switched': False, 'error_stages': stages,
@@ -933,7 +936,7 @@ class Switcher:
                                                  if (names := unrecognized_windows(u))},
                   'login_expires_soon': expiring}
         for candidate in accounts:
-            if candidate == kept:
+            if candidate in kept:
                 report['usage'][candidate] = previous[candidate]
             elif candidate not in report['usage'] and candidate in previous:
                 report['usage'][candidate] = dict(previous[candidate], stale=True)
@@ -983,6 +986,11 @@ class Switcher:
             runtime['switched'] = report['switched']
             self.state.save('runtime', runtime)
         return report
+
+    @staticmethod
+    def usable(order, signed_out, preferred):
+        """The accounts the automatic rule chooses among. A pinned account stays first even when signed out."""
+        return order if preferred else tuple(name for name in order if name not in signed_out)
 
     def last_reading_holds(self, entry, now):
         """Whether the inactive account's last runtime reading can stand in for a new one: read without error

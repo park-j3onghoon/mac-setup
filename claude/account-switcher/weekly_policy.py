@@ -1,5 +1,7 @@
 """Claude's weekly reset rule uses the overall weekly window returned by the usage API."""
 
+import math
+
 from switchcore.policy import Decision, PriorityPolicy
 
 
@@ -27,10 +29,13 @@ class EarliestResetPolicy(PriorityPolicy):
         for account in order:
             usage = readings.get(account)
             window = next((w for w in usage.windows if w.name == 'seven_day'), None) if usage else None
-            if (window is None or window.percent is None or window.resets_at is None
-                    or window.resets_at <= now):
+            if window is None or window.percent is None:
                 return Decision(None, 'weekly_unverified')
-            weekly[account] = window
+            week_not_started = window.percent == 0 and window.resets_at is None
+            resets_at = math.inf if week_not_started else window.resets_at
+            if resets_at is None or resets_at <= now:
+                return Decision(None, 'weekly_unverified')
+            weekly[account] = resets_at if week_not_started else round(resets_at)
 
-        earliest_first = sorted(order, key=lambda account: round(weekly[account].resets_at))
+        earliest_first = sorted(order, key=weekly.get)
         return super().choose(earliest_first, active, readings, now)

@@ -17,8 +17,8 @@ class SubscriptionTests(unittest.TestCase):
         self.addCleanup(setting.stop)
 
     def test_subscription_changes_apply_without_reloading_modules(self):
-        config = {'primary': 'alice', 'fallback': 'bob'}
-        self.assertEqual(len(subscriptions.subscribed()), 4)
+        config = {'primary': 'alice', 'fallback': 'bob', 'personal2': 'carol'}
+        self.assertEqual(len(subscriptions.subscribed()), 5)
         self.path.write_text(json.dumps({'subscribed': ['codex.company', 'claude.company']}))
         self.assertEqual(subscriptions.subscribed(), {'codex.company', 'claude.company'})
         self.assertEqual(subscriptions.claude_accounts(config), {'bob': 'claude.company'})
@@ -26,6 +26,9 @@ class SubscriptionTests(unittest.TestCase):
         self.path.write_text(json.dumps({'subscribed': ['claude.personal', 'codex.personal']}))
         self.assertEqual(subscriptions.claude_accounts(config), {'alice': 'claude.personal'})
         self.assertEqual(subscriptions.subscribed(), {'codex.personal', 'claude.personal'})
+
+        self.path.write_text(json.dumps({'subscribed': ['claude.company', 'claude.personal2']}))
+        self.assertEqual(subscriptions.claude_accounts(config), {'bob': 'claude.company', 'carol': 'claude.personal2'})
 
     def test_bad_or_empty_settings_never_enable_extra_accounts(self):
         for data in ('', '{}', '[]', '{"subscribed": []}', '{"subscribed": ["codex"]}',

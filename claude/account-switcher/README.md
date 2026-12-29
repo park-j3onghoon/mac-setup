@@ -72,6 +72,10 @@ python3 "$tool" init --primary personal@example.com --fallback work@example.com 
    `python3 "$tool" restore-enrollment`를 실행한다.
    공식 로그인이 Keychain 항목을 새로 만들면 `authorize` 승인이 다시 필요할 수 있다.
 
+   개인 계정을 하나 더 쓰려면 `config.json`에 `"personal2": "second@example.com"`을 더하고
+   `private/ai-subscriptions.json`의 `subscribed`에 `claude.personal2:auto`를 넣는다. 서비스를 다시 띄운 뒤
+   `python3 "$tool" enroll personal2`로 로그인한다. 로그인을 등록해 등급을 확인하기 전까지는 전환 대상에서 빠진다.
+
 3. 화면 조작 없는 읽기와 사용량 조회를 확인한다.
 
    ```sh
@@ -165,7 +169,7 @@ Claude 전환기의 `config.json`에서 `"policy": "earliest-reset"`을 선택�
 |---|---|---|
 | `primary_available` | 우선 계정의 확인된 값이 모든 한도에서 기준 미만 | 우선 계정 |
 | `fallback_available` | 우선 계정의 최근 값이 기준 이상이고 대체 계정의 확인된 값은 기준 미만 | 대체 계정 |
-| `primary_unverified` | 우선 계정의 값이 없거나 90초보다 오래됐고, 최근 값으로 기준 이상인 것도 아님 | 지금 계정 유지 |
+| `primary_unverified` | 다시 로그인할 필요가 없는 우선 계정의 값이 없거나 90초보다 오래됐고, 최근 값으로 기준 이상인 것도 아님 | 지금 계정 유지 |
 | `active_blocked` | 모든 계정이 기준 이상인데 지금 계정은 100%이거나 잠겼고 다른 계정은 100% 미만 | 다른 계정 |
 | `no_verified_capacity` | 확인된 값으로 기준 미만인 계정이 없음 | 바꾸지 않음 |
 | `weekly_unverified` | (`earliest-reset`) 어느 계정의 주간 사용률이나 초기화 시각이 없거나 이미 지남 | 바꾸지 않음 |
