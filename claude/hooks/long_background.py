@@ -42,13 +42,37 @@ def hours_and_minutes(duration):
     return f"{hours}시간 {minutes}분"
 
 
-def handle(payload, processes, hook, folder, now):
+def check(payload, hook, folder):
+    if payload.get("stop_hook_active"):
+        return None
+    listing = subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,time=,ucomm="],
+                             capture_output=True, text=True, errors="replace", timeout=4)
+    return handle(payload, listing.stdout, hook, folder, time.time(), commands)
+
+
+def commands(candidates):
+    listing = subprocess.run(["ps", "-ww", "-p", ",".join(map(str, candidates)),
+                              "-o", "pid=,ppid=,etime=,time=,command="],
+                             capture_output=True, text=True, errors="replace", timeout=4)
+    return dict(filter(None, map(process, listing.stdout.splitlines())))
+
+
+def handle(payload, processes, hook, folder, now, details=None):
     if payload.get("stop_hook_active"):
         return None
     rows = dict(filter(None, map(process, processes.splitlines())))
     session = hook
     while session in rows and Path(rows[session][3].split()[0]).name != "claude":
         session = rows[session][0]
+    if session not in rows:
+        return None
+    if details:
+        candidates = {pid for pid, row in rows.items() if row[0] == session and row[1] >= LIMIT_SECONDS}
+        if not candidates:
+            return None
+        for pid, row in details(candidates).items():
+            if pid in candidates and row[0] == session and row[1] >= rows[pid][1]:
+                rows[pid] = row
     long = {pid: row for pid, row in rows.items() if row[0] == session and session in rows
             and ".claude/shell-snapshots/" in row[3] and row[1] >= LIMIT_SECONDS}
     if not long:
@@ -79,9 +103,6 @@ def describe(pid, rows):
 
 
 if __name__ == "__main__":
-    listing = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,etime=,time=,command="],
-                             capture_output=True, text=True, errors="replace")
-    result = handle(json.load(sys.stdin), listing.stdout, os.getpid(),
-                    Path(tempfile.gettempdir(), "claude-long-background"), time.time())
+    result = check(json.load(sys.stdin), os.getpid(), Path(tempfile.gettempdir(), "claude-long-background"))
     if result:
         print(json.dumps(result, ensure_ascii=False))

@@ -4,7 +4,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import long_background
 from long_background import handle
 
 HOOK = Path(__file__).with_name("long_background.py")
@@ -25,6 +27,25 @@ class LongBackgroundTest(unittest.TestCase):
         claude = ((10, 1, "2-01:00:00", "9:00.00", "claude"), (90, 10, "00:00", "0:00.01", "python3 long_background.py"))
         found = handle({"session_id": "s1", **payload}, table(*claude, *rows), hook=90, folder=self.folder, now=now)
         return found and found["reason"]
+
+    def test_reentry_avoids_listing_and_only_old_children_need_full_commands(self):
+        summary = table((10, 1, "02:00:00", "0:00.00", "claude"),
+                        (90, 10, "00:00", "0:00.01", "python3"),
+                        (91, 10, "00:59", "0:00.01", "zsh"),
+                        (92, 42, "03:00:00", "0:00.01", "zsh"),
+                        (93, 10, "02:00:00", "0:00.01", "zsh"),
+                        (94, 93, "01:00:00", "2:00.01", "python3"))
+        details = table((93, 10, "02:00:00", "0:00.01", SHELL.format("watch.sh")))
+        with patch.object(long_background.subprocess, "run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 0, output) for output in (summary, details)]
+            self.assertIsNone(long_background.check({"stop_hook_active": True}, 90, self.folder))
+            self.assertFalse(run.called)
+            result = long_background.check({"session_id":"a"}, 90, self.folder)
+            self.assertIn("watch.sh", result["reason"])
+            self.assertIn("CPU 2분", result["reason"])
+            first, second = [args[0][0] for args in run.call_args_list]
+            self.assertNotIn("command=", first[-1])
+            self.assertEqual(second[second.index("-p") + 1], "93")
 
     def test_tells_the_time_and_cpu_of_a_command_left_for_a_day_with_what_it_started(self):
         reason = self.reason((20, 10, "23:11:03", "0:00.05", SHELL.format("./build.sh --watch")),
