@@ -125,9 +125,22 @@ class ManagerSessionTest(unittest.TestCase):
         group = self.folder / "trees/group"
         group.mkdir()
         (self.folder / "trees/second").rename(group / "second")
-        for name in ("add", "move", "remove", "prune", "repair"):
-            self.assertIn("shop=ABC-2+ABC-3", self.told(**command, tool_input={"command": "git worktree " + name}))
-        self.assertIn("shop=ABC-2+ABC-3", self.told(event="PostToolUse", tool_name="EnterWorktree"))
+        self.assertIn("shop=ABC-2+ABC-3", self.told(**command, tool_input={"command": "git worktree add x"}))
+        self.assertIn("shop=ABC-2+ABC-3", self.told("child", event="PostToolUse", tool_name="EnterWorktree"))
+
+    def test_pending_collision_is_sent_once_per_recipient_and_again_after_changes(self):
+        self.worktree("first", "shop", "abc-2")
+        self.worktree("second", "shop", "abc-3")
+        for session in ("child", "manager"):
+            self.assertIn("ABC-2+ABC-3", self.told(session))
+            self.assertEqual(self.told(session), "")
+        self.worktree("third", "shop", "abc-4")
+        self.assertIn("ABC-2+ABC-3+ABC-4", self.told("manager"))
+        (self.folder / "trees/third/.git").unlink()
+        self.assertIn("ABC-2+ABC-3", self.told("manager"))
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("ABC-2 child", "ABC-3 child"))
+        self.assertIn("ABC-2+ABC-3", self.told("child"))
 
     def test_post_tool_command_filters_bash_before_starting_the_checker(self):
         wrapper = HOOK.with_name("manager_post_tool.sh")

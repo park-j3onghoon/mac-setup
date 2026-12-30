@@ -1,7 +1,9 @@
 """상위 카드를 맡은 매니저 세션에 세션을 나눌지 추천할 때와 하위 카드끼리 저장소가 겹친 때를 알린다."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,36 @@ WORKTREE_CHANGE = re.compile(r"""\bworktree["']?\s+["']?(?:add|move|remove|prune
 def field(text, name):
     found = re.search(rf"^- {name}: *(.*)$", text, re.MULTILINE)
     return found[1].strip() if found else ""
+
+
+@contextmanager
+def cache(path):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = path.open("a+")
+    except OSError:
+        yield {}
+        return
+    with stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        previous = stream.read()
+        try:
+            state = json.loads(previous)
+        except ValueError:
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        yield state
+        encoded = json.dumps(state)
+        if encoded != previous:
+            try:
+                stream.seek(0)
+                stream.truncate()
+                stream.write(encoded)
+                stream.flush()
+            except OSError:
+                pass  # A lost cache repeats a notice or scan on the next event.
 
 
 def repositories(folder, cards):
@@ -45,6 +77,8 @@ def new_overlaps(text):
     if not folder:
         return []
     cards = set(re.findall(CARD, field(text, "하위 카드")))
+    if len(cards) < 2:
+        return []
     told = defaultdict(list)
     for repository, together in re.findall(rf"([\w.-]+)=({CARD}(?:\+{CARD})+)", field(text, "알린 겹침")):
         told[repository].append(set(together.split("+")))
@@ -88,10 +122,19 @@ def notice(payload, plans, projects, today):
         managers = field(text, "매니저 세션").replace(",", " ").split()
         is_manager = managers[-1:] == [session]
         children = re.findall(rf"(?:^|,\s*)({CARD})\s+([^,\s]+)(?=\s*(?:,|$))", field(text, "하위 세션"))
-        if not is_manager and not any(child == session for _, child in children):
+        roles = [card for card, child in children if child == session]
+        if not is_manager and not roles:
             continue
         lines = []
-        overlaps = new_overlaps(text)
+        folder = projects.parent / "state/manager-session" / record.parents[1].name
+        recipient = " ".join([session, "manager" if is_manager else "child", *sorted(roles)])
+        with cache(folder / "pending.json") as pending:
+            current = new_overlaps(text)
+            for old in pending.keys() - current:
+                del pending[old]
+            overlaps = [item for item in current if recipient not in pending.get(item, [])]
+            for item in overlaps:
+                pending.setdefault(item, []).append(recipient)
         if overlaps:
             lines.append(f"하위 카드가 같은 저장소를 고치기 시작했습니다: {', '.join(overlaps)}. {RULES} 겹쳤을 때 절대로 하세요.")
         due = is_manager and payload["hook_event_name"] == "UserPromptSubmit" and advice_due(text, projects, today)
