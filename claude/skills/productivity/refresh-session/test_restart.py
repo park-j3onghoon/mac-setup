@@ -173,6 +173,66 @@ class RestartInTab(unittest.TestCase):
         self.assertTrue(wait_until(self.started.exists), '탭의 셸이 claude를 띄우지 않았다')
         self.assertEqual(json.loads(self.started.read_text(encoding='utf-8')), ['--model', 'opus', '--', prompt])
 
+    def register_session(self, **fields):
+        folder = self.home / '.claude/sessions'
+        folder.mkdir(parents=True)
+        record = dict(pid=self.session.pid, sessionId='fixture', procStart='Thu Jan  1 00:00:00 2026',
+                      kind='interactive', status='busy')
+        record.update(fields)
+        path = folder / f'{self.session.pid}.json'
+        path.write_text(json.dumps(record))
+        return path
+
+    def test_background_busy_avoids_repeated_agent_lists(self):
+        self.env.update(KIND='background', CHANGE='busy')
+        self.register_session(kind='bg', jobId='a1')
+        self.shorten_deadline()
+
+        result = self.invoke('/go')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_until((self.home / 'notice').exists))
+        self.assertFalse((self.home / 'stopped').exists())
+        self.assertLessEqual((self.home / 'listed').stat().st_size, 1)
+
+    def test_shell_status_avoids_repeated_agent_lists(self):
+        self.env['CHANGE'] = 'busy'
+        self.register_session(status='shell')
+        self.shorten_deadline()
+
+        result = self.invoke('task')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_until((self.home / 'notice').exists))
+        self.assertIsNone(self.session.poll())
+        self.assertLessEqual((self.home / 'listed').stat().st_size, 1)
+
+    def test_old_process_registration_does_not_delay_idle(self):
+        self.register_session(procStart='Wed Dec 31 00:00:00 2025')
+
+        self.restart('next')
+
+        self.assertTrue(self.typed.exists())
+
+    def test_previous_job_registration_does_not_block_stop(self):
+        self.env['KIND'] = 'background'
+        self.register_session(kind='bg', jobId='other')
+
+        result = self.invoke('next')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_until((self.home / 'stopped').exists))
+
+    def test_idle_file_alone_cannot_stop_a_busy_job(self):
+        self.env.update(KIND='background', CHANGE='busy')
+        self.register_session(kind='bg', jobId='a1', status='idle')
+        self.shorten_deadline()
+
+        self.invoke('/go')
+
+        self.assertTrue(wait_until((self.home / 'notice').exists))
+        self.assertFalse((self.home / 'stopped').exists())
+
     def test_codex_in_arguments_is_not_a_codex_process(self):
         self.env.update(AGENT='codex', PROCESS_NAME='vim')
 

@@ -14,6 +14,7 @@ import time
 STATE = Path.home() / '.claude/state/refresh-session'
 SURFACE = os.environ.get('CMUX_SURFACE_ID')
 WAIT_LIMIT = 600
+LIST_INTERVAL = 30
 CALL_TIMEOUT = 5
 LOG_LIMIT = 1024 * 1024
 USAGE = ('사용: restart.sh tab <디렉토리> <에이전트 명령> <첫 프롬프트> | '
@@ -226,19 +227,40 @@ def quote(text):
 
 def wait_for_idle(session, deadline):
     process = session.process
+    refresh_at = time.monotonic() + LIST_INTERVAL
     while True:
         remaining(deadline)
-        try:
-            if is_idle(session, deadline):
-                if not session.job_id:
-                    check_input(process, deadline)
+        if time.monotonic() >= refresh_at or not registered_busy(session):
+            refresh_at = time.monotonic() + LIST_INTERVAL
+            try:
                 if is_idle(session, deadline):
-                    check_process(process, deadline, require_foreground=not session.job_id)
-                    remaining(deadline)
-                    return
-        except LookupFailed:
-            pass
+                    if not session.job_id:
+                        check_input(process, deadline)
+                    if is_idle(session, deadline):
+                        check_process(process, deadline, require_foreground=not session.job_id)
+                        remaining(deadline)
+                        return
+            except LookupFailed:
+                pass
         time.sleep(min(2, remaining(deadline)))
+
+
+def registered_busy(session):
+    process = session.process
+    config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+    try:
+        record = json.loads((config / 'sessions' / f'{process.pid}.json').read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict) or not session.session_id:
+        return False
+    started = record.get('procStart')
+    return (record.get('pid') == process.pid and isinstance(started, str)
+            and ' '.join(started.split()) == process.started
+            and record.get('sessionId') == session.session_id
+            and record.get('kind') == ('bg' if session.job_id else 'interactive')
+            and (not session.job_id or record.get('jobId') == session.job_id)
+            and record.get('status') in ('busy', 'shell'))
 
 
 def is_idle(session, deadline):
