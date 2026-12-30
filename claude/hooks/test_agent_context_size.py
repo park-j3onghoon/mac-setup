@@ -39,6 +39,16 @@ class AgentContextSizeTest(unittest.TestCase):
         self.assertEqual([bool(self.told(tokens)) for tokens in [190_000, 210_000, 100_000, 205_000]],
                          [False, True, False, True])
 
+    def test_an_unchanged_size_leaves_the_previous_sample_untouched(self):
+        self.assertIsNone(self.told(190000))
+        path = self.folder / "state/a1"
+        for size, notice in [(300179, True), (300179, False), (150000, False), (200000, True)]:
+            before = path.read_text()
+            os.utime(path, (1, 1))
+            self.assertEqual(bool(self.told(size)), notice)
+            self.assertEqual(path.read_text(), str(size))
+            self.assertEqual(path.stat().st_mtime == 1, before == str(size))
+
     def test_keeps_the_size_of_each_agent_apart(self):
         self.told(150_000, agent="a1")
         self.assertIsNone(self.told(250_000, agent="a2"))

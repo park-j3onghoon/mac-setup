@@ -60,6 +60,8 @@ def handle(payload, folder, env):
         before = int(path.read_text())
     except (FileNotFoundError, ValueError):
         before = None
+    if before == size:
+        return None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(size))
     if before is None or not before < LIMIT <= size:
