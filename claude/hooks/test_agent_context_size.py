@@ -49,6 +49,18 @@ class AgentContextSizeTest(unittest.TestCase):
             self.assertEqual(path.read_text(), str(size))
             self.assertEqual(path.stat().st_mtime == 1, before == str(size))
 
+    def test_boundary_between_high_samples_rearms_once_without_a_low_sample(self):
+        self.assertIsNone(self.told(150000, agent=None))
+        self.assertTrue(self.told(210000, agent=None))
+        path = self.folder / "s1.jsonl"
+        with path.open("a") as log:
+            log.write('{"type":"user","subtype":"compact_boundary"}\n')
+        self.assertIsNone(self.told(210000, agent=None))
+        with path.open("a") as log:
+            log.write('{"type":"system","subtype":"compact_boundary"}\n')
+        self.assertTrue(self.told(210000, agent=None))
+        self.assertIsNone(self.told(210000, agent=None))
+
     def test_keeps_the_size_of_each_agent_apart(self):
         self.told(150_000, agent="a1")
         self.assertIsNone(self.told(250_000, agent="a2"))
