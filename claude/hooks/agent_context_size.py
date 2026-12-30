@@ -39,6 +39,30 @@ def context_size(transcript):
     return None
 
 
+def compacted_since_notice(transcript, cursor, end, high):
+    try:
+        start = int(cursor.read_text()) if high else end
+    except (FileNotFoundError, ValueError):
+        start = end
+    found = False
+    if 0 <= start < end:
+        with transcript.open("rb") as stream:
+            stream.seek(start)
+            for line in stream:
+                if b"compact_boundary" not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+                    found = True
+                    break
+    if not high or found or start > end or end - start >= 512 * 1024 or not cursor.exists():
+        cursor.write_text(str(end))
+    return found
+
+
 def handle(payload, folder, env):
     transcript = Path(payload["transcript_path"])
     if "agent_id" in payload:
@@ -52,7 +76,10 @@ def handle(payload, folder, env):
         if env.get("CLAUDE_CODE_ENTRYPOINT") != "cli" or env.get("CLAUDE_CODE_SESSION_KIND") == "bg":
             return None
         name, notice = payload["session_id"], MAIN_NOTICE
-    size = context_size(transcript) if transcript.is_file() else None
+    if not transcript.is_file():
+        return None
+    end = transcript.stat().st_size
+    size = context_size(transcript)
     if size is None:
         return None
     path = Path(folder, re.sub(r"\W", "_", name))
@@ -60,11 +87,12 @@ def handle(payload, folder, env):
         before = int(path.read_text())
     except (FileNotFoundError, ValueError):
         before = None
-    if before == size:
-        return None
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(size))
-    if before is None or not before < LIMIT <= size:
+    compacted = size >= LIMIT and compacted_since_notice(
+        transcript, path.with_suffix(".cursor"), end, before is not None and before >= LIMIT)
+    if before != size:
+        path.write_text(str(size))
+    if not compacted and (before is None or not before < LIMIT <= size):
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": notice}}
 
