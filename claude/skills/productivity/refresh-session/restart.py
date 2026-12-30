@@ -38,6 +38,7 @@ class LookupFailed(RestartError):
 class Process:
     pid: int
     parent: int
+    group: int
     tty: str
     started: str
     name: str
@@ -136,9 +137,7 @@ def restart_in_tab(session, directory, agent, prompt):
     command = prepare_command(directory, agent, prompt)
     try:
         check_input(process)
-        shell, _ = read_process(process.parent)
-        if not shell or shell.tty != process.tty or shell.name not in ('bash', 'zsh'):
-            raise RestartError('세션을 시작한 탭 셸을 확인하지 못했습니다.')
+        job, shell = read_job(process)
         check_process(process)
     except RestartError as error:
         raise RestartError(f'{error} 세션을 끄지 않았습니다. /exit 뒤 붙여 넣으세요: {command}') from error
@@ -150,11 +149,22 @@ def restart_in_tab(session, directory, agent, prompt):
         if process.name == 'claude':
             wait_for_idle(session, deadline)
             os.kill(process.pid, signal.SIGTERM)
-        wait_for_shell(process, shell, deadline)
+        wait_for_shell(job, shell, deadline)
         send(command, deadline)
     except (RestartError, OSError) as error:
         raise RestartError(f'{error} 세션이 다시 뜨지 않았다면 셸에 붙여 넣으세요: {command}') from error
     log(f'탭 {SURFACE}에 입력했습니다.')
+
+
+def read_job(process):
+    job = [process]
+    while True:
+        parent, _ = read_process(job[-1].parent)
+        if not parent or parent.tty != process.tty or parent.name not in ('bash', 'zsh'):
+            raise RestartError('세션을 시작한 탭 셸을 확인하지 못했습니다.')
+        if parent.group != process.group:
+            return job, parent
+        job.append(parent)
 
 
 def check_input(process, deadline=None):
@@ -282,14 +292,15 @@ def lookup(pid, deadline=None):
     return next((row for row in rows if row.get('pid') == pid), {})
 
 
-def wait_for_shell(process, shell, deadline):
-    while True:
-        current, _ = read_process(process.pid, deadline)
-        if current is None:
-            break
-        if current != process:
-            raise RestartError(f'프로세스 {process.pid}가 바뀌었습니다.')
-        time.sleep(min(1, remaining(deadline)))
+def wait_for_shell(job, shell, deadline):
+    for process in job:
+        while True:
+            current, _ = read_process(process.pid, deadline)
+            if current is None:
+                break
+            if current != process:
+                raise RestartError(f'프로세스 {process.pid}가 바뀌었습니다.')
+            time.sleep(min(1, remaining(deadline)))
     check_terminal(shell, deadline)
     check_process(shell, deadline)
 
@@ -304,19 +315,19 @@ def check_process(expected, deadline=None, *, require_foreground=True):
 
 def read_process(pid, deadline=None):
     try:
-        fields = call('ps', '-ww', '-o', 'ppid=,tty=,stat=,lstart=,comm=', '-p', str(pid),
-                      env=dict(os.environ, LC_ALL='C', TZ='UTC'), deadline=deadline).split(None, 8)
+        fields = call('ps', '-ww', '-o', 'ppid=,pgid=,tty=,stat=,lstart=,comm=', '-p', str(pid),
+                      env=dict(os.environ, LC_ALL='C', TZ='UTC'), deadline=deadline).split(None, 9)
     except CallError:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return None, False
         raise
-    if len(fields) != 9:
+    if len(fields) != 10:
         raise RestartError(f'프로세스 {pid}의 정보를 읽지 못했습니다.')
-    parent, tty, state = fields[:3]
+    parent, group, tty, state = fields[:4]
     name = Path(fields[-1].strip().lstrip('-')).name.split()[0]
-    return Process(pid, int(parent), tty, ' '.join(fields[3:8]), name), '+' in state
+    return Process(pid, int(parent), int(group), tty, ' '.join(fields[4:9]), name), '+' in state
 
 
 def remaining(deadline):

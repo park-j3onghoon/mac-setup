@@ -18,11 +18,14 @@ case $* in
     *args=*|*command=*) echo "${PROCESS_NAME:-$AGENT} $AGENT" ;;
     *)
         if [[ $pid == 999998 ]]; then
-            echo "1 ttys001 ${SHELL_STATE:-S+} Thu Jan  1 00:00:00 2026 -/bin/zsh"
+            echo "1 999998 ttys001 ${SHELL_STATE:-S+} Thu Jan  1 00:00:00 2026 -/bin/zsh"
+        elif [[ $pid == "$SUBSHELL_PID" ]]; then
+            [[ $(/bin/ps -o stat= -p "$pid") == [!Z]* ]] || exit 1
+            echo "999998 $pid ttys001 S+ Thu Jan  1 00:00:00 2026 -/bin/zsh"
         elif kill -0 "$pid" 2>/dev/null; then
             year=2026
             if [[ $CHANGE == pid && -f $HOME/listed && $(wc -c < "$HOME/listed") -gt 1 ]]; then year=2027; fi
-            echo "999998 ttys001 ${SESSION_STATE:-S+} Thu Jan  1 00:00:00 $year ${PROCESS_NAME:-$AGENT}"
+            echo "${SUBSHELL_PID:-999998} ${SUBSHELL_PID:-$pid} ttys001 ${SESSION_STATE:-S+} Thu Jan  1 00:00:00 $year ${PROCESS_NAME:-$AGENT}"
         else
             exit 1
         fi ;;
@@ -143,7 +146,7 @@ class RestartInTab(unittest.TestCase):
         self.env.update(SESSION_PID=str(self.session.pid), AGENT='claude', CMUX_CODEX_PID=str(self.session.pid))
 
     def invoke(self, prompt):
-        args = ['restart', self.home, str(self.session.pid), 'claude --model opus', prompt]
+        args = ['restart', self.home, self.env['SESSION_PID'], 'claude --model opus', prompt]
         if self.env['AGENT'] == 'codex':
             args = ['codex-restart', self.home, prompt]
         return subprocess.run(['/bin/bash', self.script, *args], env=self.env, text=True,
@@ -364,6 +367,20 @@ class RestartInTab(unittest.TestCase):
 
         self.assertTrue(wait_until(lambda: self.typed.exists() or (self.home/'notice').exists()))
         self.assertFalse(self.typed.exists())
+
+    def test_session_started_in_subshell_restarts(self):
+        subshell = subprocess.Popen(['/bin/bash', '-c', '/bin/sleep 60 & echo $!; wait'], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(subshell.stdout.close)
+        self.addCleanup(subshell.wait, 5)
+        self.addCleanup(subshell.kill)
+        self.session.kill()
+        self.session = subshell
+        self.env.update(SESSION_PID=subshell.stdout.readline().strip(), SUBSHELL_PID=str(subshell.pid))
+
+        self.restart('again')
+        self.open_shell_after_typing()
+
+        self.assert_started_with('again')
 
     def test_duplicate_restart_keeps_original_prompt(self):
         self.env['CHANGE'] = 'busy'
