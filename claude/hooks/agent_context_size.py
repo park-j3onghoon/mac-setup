@@ -39,6 +39,18 @@ def context_size(transcript):
     return None
 
 
+def complete_offset(path, end):
+    with open(path, "rb") as log:
+        while end:
+            size = min(end, 65536)
+            end -= size
+            log.seek(end)
+            newline = log.read(size).rfind(b"\n")
+            if newline >= 0:
+                return end + newline + 1
+    return 0
+
+
 def compacted_since_notice(transcript, cursor, end, high):
     try:
         start = int(cursor.read_text()) if high else end
@@ -59,7 +71,7 @@ def compacted_since_notice(transcript, cursor, end, high):
                     found = True
                     break
     if not high or found or start > end or end - start >= 512 * 1024 or not cursor.exists():
-        cursor.write_text(str(end))
+        cursor.write_text(str(complete_offset(transcript, end)))
     return found
 
 

@@ -61,6 +61,20 @@ class AgentContextSizeTest(unittest.TestCase):
         self.assertTrue(self.told(210000, agent=None))
         self.assertIsNone(self.told(210000, agent=None))
 
+    def test_checkpoint_in_partial_boundary_keeps_completed_line(self):
+        self.told(150000, agent=None)
+        self.assertTrue(self.told(210000, agent=None))
+        path = self.folder / "s1.jsonl"
+        with path.open("a") as log:
+            log.write(json.dumps({"type":"user","data":"x"*540000}) + '\n')
+            log.write('{"type":"system","subtype":"compact_')
+        self.assertIsNone(handle({"session_id":"s1","transcript_path":str(path)},
+                                 self.folder / "state", {"CLAUDE_CODE_ENTRYPOINT":"cli"}))
+        with path.open("a") as log:
+            log.write('boundary"}\n')
+        self.assertTrue(self.told(210000, agent=None))
+        self.assertIsNone(self.told(210000, agent=None))
+
     def test_keeps_the_size_of_each_agent_apart(self):
         self.told(150_000, agent="a1")
         self.assertIsNone(self.told(250_000, agent="a2"))
