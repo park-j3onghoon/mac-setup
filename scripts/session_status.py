@@ -15,7 +15,8 @@ def main():
     parser.add_argument("ids", metavar="UUID", nargs="*", type=session_id)
     parser.add_argument("--roster", type=Path, action="append", default=[],
                         help="AI 전체 매니저의 manager.md 또는 개인 매니저의 ops.json (여러 번 지정 가능)")
-    parser.add_argument("--previous", type=Path, help="이전 출력 JSONL. 마지막으로 확인한 파일과 다른 ID만 표시합니다.")
+    parser.add_argument("--previous", type=Path, help="직전 전체 기준 파일. 이 파일과 다른 ID만 표시합니다.")
+    parser.add_argument("--snapshot", type=Path, help="다음 --previous에 쓸 전체 기준을 새 파일에 저장합니다.")
     parser.add_argument("--schedules", action="store_true",
                         help="Claude 기록에서 예약별로 마지막에 성공한 도구와 시각도 확인합니다. 현재 실행 여부는 별도입니다.")
     args = parser.parse_args()
@@ -27,10 +28,20 @@ def main():
             ids.update(read_roster(file))
         previous = read_previous(args.previous, args.schedules)
         paths = find_transcripts(Path.home(), ids)
+        snapshot = []
         for sid in sorted(ids):
             row = inspect_session(sid, paths[sid], previous, args.schedules)
             if row:
                 print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+            if args.snapshot:
+                marker = dict(id=sid, version=row["version"] if row else previous[sid])
+                if args.schedules:
+                    marker["schedules"] = True
+                snapshot.append(json.dumps(marker))
+        if args.snapshot:
+            with args.snapshot.open("x") as stream:
+                for line in snapshot:
+                    print(line, file=stream)
     except (OSError, ValueError, KeyError, argparse.ArgumentTypeError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
 

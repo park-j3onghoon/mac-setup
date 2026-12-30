@@ -88,6 +88,19 @@ class SessionStatusTest(unittest.TestCase):
         for run in runs:
             self.assertEqual([(row["id"],row["status"]) for row in run.result()], [(CLAUDE,"in_progress")])
 
+    def test_chain_keeps_unchanged_versions_after_empty_and_partial_updates(self):
+        self.append(self.codex, self.event("task_complete"))
+        options = []
+        for i, expected in enumerate([{CLAUDE, CODEX}, set(), {CLAUDE}, set(), set()]):
+            if i == 2:
+                self.append(self.claude, self.message("user", "private"))
+            snapshot = self.home / f"snapshot-{i}"
+            rows = self.run_cli(CODEX, CLAUDE, *options, "--snapshot", snapshot)
+            self.assertEqual({row["id"] for row in rows}, expected)
+            self.assertEqual(len(snapshot.read_text().splitlines()), 2)
+            self.assertNotIn("private", snapshot.read_text())
+            options = ["--previous", snapshot]
+
     def test_schedule_reports_only_confirmed_timed_results_and_preserves_cancellations(self):
         def use(name, call):
             return self.message("assistant", [dict(type="tool_use", name=name, id=call, input={})])
