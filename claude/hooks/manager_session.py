@@ -11,7 +11,7 @@ import sys
 FIRST_ADVICE = timedelta(hours=4)
 IDLE = timedelta(minutes=15)
 CARD = r"[A-Z][A-Z0-9]*-\d+"
-ADVICE = re.compile(r"^## (\d{4}-\d{2}-\d{2})", re.MULTILINE)
+ADVICE = re.compile(r"^## (\d{4}-\d{2}-\d{2}) \d{2}:\d{2} 추천[ \t]*$", re.MULTILINE)
 RULES = "`~/.claude/lib/manager-session.md`를 Read하고"
 WORKTREE_CHANGE = re.compile(r"""\bworktree["']?\s+["']?(?:add|move|remove|prune|repair)\b""")
 
@@ -83,8 +83,12 @@ def notice(payload, plans, projects, today):
     session = payload["session_id"]
     for record in sorted(plans.glob("*/notes/manager.md")):
         text = record.read_text()
-        is_manager = session in field(text, "매니저 세션")
-        if not is_manager and session not in field(text, "하위 세션"):
+        if not re.match(rf"^# {CARD}(?:\s|$)", text):
+            continue
+        managers = field(text, "매니저 세션").replace(",", " ").split()
+        is_manager = managers[-1:] == [session]
+        children = re.findall(rf"(?:^|,\s*)({CARD})\s+([^,\s]+)(?=\s*(?:,|$))", field(text, "하위 세션"))
+        if not is_manager and not any(child == session for _, child in children):
             continue
         lines = []
         overlaps = new_overlaps(text)

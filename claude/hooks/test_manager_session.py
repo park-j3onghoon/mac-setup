@@ -60,13 +60,13 @@ class ManagerSessionTest(unittest.TestCase):
         self.assertEqual(self.told(), "")
 
     def test_advice_comes_again_on_the_next_day_of_work(self):
-        self.record("## 2026-03-08 09:00", "## 2026-03-09 09:00")
+        self.record("## 2026-03-08 09:00 추천", "## 2026-03-09 09:00 추천")
         self.assertIn("2026-03-09", self.told())
-        self.record("## 2026-03-09 09:00", "## 2026-03-10 09:00")
+        self.record("## 2026-03-09 09:00 추천", "## 2026-03-10 09:00 추천")
         self.assertEqual(self.told(), "")
 
     def test_only_the_manager_session_is_asked_for_advice_and_only_when_the_user_speaks(self):
-        self.record("## 2026-03-09 09:00")
+        self.record("## 2026-03-09 09:00 추천")
         self.assertEqual(self.told("child"), "")
         self.assertEqual(self.told("stranger"), "")
         self.assertEqual(self.told(agent_id="helper"), "")
@@ -98,6 +98,23 @@ class ManagerSessionTest(unittest.TestCase):
         gone.mkdir()
         (gone / ".git").write_text(f"gitdir: {self.folder}/nowhere\n")
         self.assertIn("shop=ABC-2+ABC-3", self.told())
+
+    def test_only_card_manager_advice_headings_count(self):
+        self.record("## 2026-03-09 09:00 작업 종료")
+        self.assertEqual(self.told(), "")
+        self.record("## 2026-03-09 09:00 추천")
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("# ABC-1 큰 카드", "# 전체 매니저"))
+        self.assertEqual(self.told(prompt="작업 종료"), "")
+
+    def test_child_registration_matches_the_full_current_id_in_the_roster(self):
+        self.worktree("first", "shop", "alice/abc-2-price")
+        self.worktree("second", "shop", "alice/abc-3-stock")
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("ABC-2 child", "ABC-2 new-child") + "\n- 인계 이력: ABC-2 child")
+        for other in ("child", "new", "ABC-2", "manage"):
+            self.assertEqual(self.told(session=other), "")
+        self.assertIn("ABC-2+ABC-3", self.told(session="new-child"))
 
     def test_reading_a_tree_is_silent_but_adding_a_nested_tree_notifies(self):
         self.worktree("shop-abc-2", "shop", "alice/abc-2-price")
