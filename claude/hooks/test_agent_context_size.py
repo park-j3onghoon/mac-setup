@@ -16,17 +16,17 @@ class AgentContextSizeTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
-    def told(self, tokens, agent="a1", role="skill-xhigh", env=None):
+    def told(self, tokens, agent="a1", role="skill-xhigh", session=None):
         """대화가 tokens만큼 읽은 요청을 기록에 더한 뒤 훅이 알린 글을 준다. agent가 None이면 메인 대화다."""
         path = self.folder / "s1/subagents" / f"agent-{agent}.jsonl" if agent else self.folder / "s1.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         usage = {"input_tokens": 2, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": tokens - 1002}
         with path.open("a") as file:
-            file.write(json.dumps({"type": "assistant", "message": {"usage": usage}}) + "\n")
+            file.write(json.dumps({"type": "assistant", "message": {"usage": usage}, **(session or {"entrypoint": "cli"})}) + "\n")
             file.write(json.dumps({"type": "user", "message": {"content": "x" * 5000}}) + "\n")
         who = {"agent_id": agent, "agent_type": role} if agent else {}
         found = handle({"session_id": "s1", "transcript_path": str(self.folder / "s1.jsonl"), "tool_calls": [], **who},
-                       self.folder / "state", env or {"CLAUDE_CODE_ENTRYPOINT": "cli"})
+                       self.folder / "state")
         return found and found["hookSpecificOutput"]["additionalContext"]
 
     def test_tells_once_when_the_conversation_passes_the_limit(self):
@@ -54,12 +54,16 @@ class AgentContextSizeTest(unittest.TestCase):
         self.assertNotIn("새 담당", found[1])
 
     def test_leaves_sessions_nobody_types_in_alone(self):
-        for env in [{"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, {"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_KIND": "bg"}]:
-            self.assertEqual([self.told(tokens, agent=None, env=env) for tokens in [150_000, 250_000]], [None, None])
+        for session in [{"entrypoint": "sdk-cli"}, {"entrypoint": "cli", "sessionKind": "bg"}]:
+            self.assertEqual([self.told(tokens, agent=None, session=session) for tokens in [150_000, 250_000]], [None, None])
+
+    def test_tells_a_skill_agent_of_a_background_session(self):
+        session = {"entrypoint": "cli", "sessionKind": "bg"}
+        self.assertEqual([bool(self.told(tokens, session=session)) for tokens in [150_000, 250_000]], [False, True])
 
     def test_a_missing_transcript_or_a_broken_record_does_not_fail(self):
         self.assertIsNone(handle({"session_id": "s1", "transcript_path": str(self.folder / "gone.jsonl"),
-                                  "agent_id": "a9", "agent_type": "skill-low", "tool_calls": []}, self.folder, {}))
+                                  "agent_id": "a9", "agent_type": "skill-low", "tool_calls": []}, self.folder))
         self.told(150_000)
         for record in (self.folder / "state").iterdir():
             record.write_text("{")
