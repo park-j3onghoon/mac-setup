@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from manager_session import handle
+from manager_session import handle, worked
 
 HOOK = Path(__file__).with_name("manager_session.py")
 TODAY = date(2026, 3, 10)
@@ -58,6 +59,22 @@ class ManagerSessionTest(unittest.TestCase):
     def test_time_away_from_the_work_is_not_counted(self):
         self.talk("manager", *range(0, 1000, 15))
         self.assertEqual(self.told(), "")
+
+    def test_worked_reuses_unchanged_sessions_and_reads_new_events_after_a_partial_line(self):
+        self.talk("old-manager", 0, 10, 20, 45)
+        self.talk("manager", 15, 30, 60)
+        projects = self.folder / "projects"
+        sessions = ["old-manager", "manager"]
+        state = {}
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=30))
+        with patch("manager_session.json.loads", side_effect=AssertionError("unchanged transcript was parsed")):
+            self.assertEqual(worked(projects, sessions, state), timedelta(minutes=30))
+        path = projects / "work/manager.jsonl"
+        with path.open("a") as log:
+            log.write('"type": "assistant", "timestamp": "' + (START + timedelta(minutes=40)).isoformat() + '"}\n')
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=45))
+        self.talk("manager", 100, 111)
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=31))
 
     def test_advice_comes_again_on_the_next_day_of_work(self):
         self.record("## 2026-03-08 09:00 추천", "## 2026-03-09 09:00 추천")

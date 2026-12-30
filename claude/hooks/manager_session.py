@@ -4,6 +4,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -87,29 +88,82 @@ def new_overlaps(text):
             if len(together) > 1 and not any(together <= before for before in told[repository])]
 
 
-def worked(projects, sessions):
-    times = []
+def merged(spans):
+    result = []
+    for start, end in sorted(spans):
+        if result and start - result[-1][1] < IDLE:
+            result[-1] = (result[-1][0], max(result[-1][1], end))
+        else:
+            result.append((start, end))
+    return result
+
+
+def timestamp(line):
+    try:
+        row = json.loads(line)
+        if isinstance(row, dict) and row.get("type") in ("user", "assistant") and row.get("timestamp"):
+            return datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        pass
+    return None
+
+
+def boundary(log, offset):
+    length = min(offset, 256)
+    log.seek(offset - length)
+    return sha256(log.read(length)).hexdigest()
+
+
+def session_spans(path, previous):
+    with path.open("rb") as log:
+        stat = os.fstat(log.fileno())
+        identity = [stat.st_dev, stat.st_ino]
+        version = [stat.st_size, stat.st_mtime_ns]
+        if previous.get("identity") == identity and previous.get("version") == version:
+            return previous
+        offset = previous.get("offset", 0)
+        if (previous.get("identity") == identity and stat.st_size > previous["version"][0]
+                and boundary(log, offset) == previous["boundary"]):
+            spans = [(datetime.fromisoformat(a), datetime.fromisoformat(b)) for a, b in previous["spans"]]
+        else:
+            offset, spans = 0, []
+        log.seek(offset)
+        tail = None
+        while log.tell() < stat.st_size:
+            line = log.readline(stat.st_size - log.tell())
+            when = timestamp(line)
+            if not line.endswith(b"\n"):
+                tail = when.isoformat() if when else None
+                break
+            if when:
+                spans.append((when, when))
+            offset = log.tell()
+        return {"identity": identity, "version": version, "offset": offset, "boundary": boundary(log, offset),
+                "spans": [[a.isoformat(), b.isoformat()] for a, b in merged(spans)], "tail": tail}
+
+
+def worked(projects, sessions, state=None):
+    if state is None:
+        state = {}
+    spans = []
     for session in sessions:
         for path in projects.glob(f"*/{session}.jsonl"):
-            with open(path, errors="replace") as log:
-                for line in log:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if row.get("type") in ("user", "assistant") and row.get("timestamp"):
-                        times.append(datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")))
-    times.sort()
-    gaps = (after - before for before, after in zip(times, times[1:]))
-    return sum((gap for gap in gaps if gap < IDLE), timedelta())
+            key = str(path)
+            entry = state[key] = session_spans(path, state.get(key, {}))
+            spans.extend((datetime.fromisoformat(a), datetime.fromisoformat(b)) for a, b in entry["spans"])
+            if entry["tail"]:
+                tail = datetime.fromisoformat(entry["tail"])
+                spans.append((tail, tail))
+    return sum((b - a for a, b in merged(spans)), timedelta())
 
 
-def advice_due(text, projects, today):
+def advice_due(text, projects, today, folder):
     days = ADVICE.findall(text)
     if days:
         return f"마지막 추천이 {max(days)}입니다." if max(days) < today.isoformat() else None
-    if worked(projects, field(text, "매니저 세션").replace(",", " ").split()) >= FIRST_ADVICE:
-        return "작업한 시간이 4시간을 넘었습니다."
+    with cache(folder / "work.json") as state:
+        if worked(projects, field(text, "매니저 세션").replace(",", " ").split(), state) >= FIRST_ADVICE:
+            return "작업한 시간이 4시간을 넘었습니다."
     return None
 
 
@@ -137,7 +191,7 @@ def notice(payload, plans, projects, today):
                 pending.setdefault(item, []).append(recipient)
         if overlaps:
             lines.append(f"하위 카드가 같은 저장소를 고치기 시작했습니다: {', '.join(overlaps)}. {RULES} 겹쳤을 때 절대로 하세요.")
-        due = is_manager and payload["hook_event_name"] == "UserPromptSubmit" and advice_due(text, projects, today)
+        due = is_manager and payload["hook_event_name"] == "UserPromptSubmit" and advice_due(text, projects, today, folder)
         if due:
             lines.append(f"{due} 사용자의 이번 요청에 답한 뒤 {RULES} 추천 절대로 세션을 나눌지와 피드백을 알리세요.")
         if lines:
