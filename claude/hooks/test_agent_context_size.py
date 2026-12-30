@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from agent_context_size import context_size, handle
+from agent_context_size import compacted_since_notice, context_size, handle
 
 HOOK = Path(__file__).with_name("agent_context_size.py")
 
@@ -74,6 +74,21 @@ class AgentContextSizeTest(unittest.TestCase):
             log.write('boundary"}\n')
         self.assertTrue(self.told(210000, agent=None))
         self.assertIsNone(self.told(210000, agent=None))
+
+    def test_append_beyond_snapshot_does_not_advance_or_replay_a_notice(self):
+        self.told(150000, agent=None)
+        self.assertTrue(self.told(210000, agent=None))
+        path = self.folder / "s1.jsonl"
+        with path.open("a") as log:
+            log.write('{}\n')
+        end = path.stat().st_size
+        with path.open("a") as log:
+            log.write('{"type":"system","subtype":"compact_boundary"}\n')
+            log.write('{"type":"assistant","message":{"usage":{"input_tokens":222222}}}\n')
+        self.assertEqual(context_size(path, end), 210000)
+        self.assertFalse(compacted_since_notice(path, self.folder / "state/s1.cursor", end, True))
+        self.assertTrue(self.told(222222, agent=None))
+        self.assertIsNone(self.told(222222, agent=None))
 
     def test_keeps_the_size_of_each_agent_apart(self):
         self.told(150_000, agent="a1")

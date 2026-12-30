@@ -4,8 +4,8 @@ import json
 import os
 
 
-def reverse_lines(stream):
-    offset = stream.seek(0, os.SEEK_END)
+def reverse_lines(stream, end=None):
+    offset = stream.seek(0, os.SEEK_END) if end is None else end
     fragments = []
     while offset:
         size = min(offset, 64 * 1024)
@@ -22,9 +22,9 @@ def reverse_lines(stream):
         yield b''.join(reversed(fragments))
 
 
-def reverse_entries(path):
+def reverse_entries(path, end=None):
     with open(path, 'rb') as stream:
-        for line in reverse_lines(stream):
+        for line in reverse_lines(stream, end):
             try:
                 entry = json.loads(line)
             except ValueError:

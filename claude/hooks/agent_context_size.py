@@ -1,5 +1,6 @@
 """대화가 20만 토큰을 넘는 순간 스킬 담당에게는 새 담당에게, 메인 대화에는 새 세션에 남은 일을 넘기라고 한 번 알린다."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -24,9 +25,9 @@ MAIN_NOTICE = (
 )
 
 
-def context_size(transcript):
+def context_size(transcript, end=None):
     """최근 압축 이후 마지막 요청이 읽은 토큰 수를 찾는다."""
-    for entry in reverse_entries(transcript):
+    for entry in reverse_entries(transcript, end):
         if entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
             break
         if entry.get("type") != "assistant" or not isinstance(entry.get("message"), dict):
@@ -61,6 +62,8 @@ def compacted_since_notice(transcript, cursor, end, high):
         with transcript.open("rb") as stream:
             stream.seek(start)
             for line in stream:
+                if stream.tell() > end:
+                    break
                 if b"compact_boundary" not in line:
                     continue
                 try:
@@ -90,16 +93,22 @@ def handle(payload, folder, env):
         name, notice = payload["session_id"], MAIN_NOTICE
     if not transcript.is_file():
         return None
+    path = Path(folder, re.sub(r"\W", "_", name))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return check_limit(transcript, path, notice)
+
+
+def check_limit(transcript, path, notice):
     end = transcript.stat().st_size
-    size = context_size(transcript)
+    size = context_size(transcript, end)
     if size is None:
         return None
-    path = Path(folder, re.sub(r"\W", "_", name))
     try:
         before = int(path.read_text())
     except (FileNotFoundError, ValueError):
         before = None
-    path.parent.mkdir(parents=True, exist_ok=True)
     compacted = size >= LIMIT and compacted_since_notice(
         transcript, path.with_suffix(".cursor"), end, before is not None and before >= LIMIT)
     if before != size:
