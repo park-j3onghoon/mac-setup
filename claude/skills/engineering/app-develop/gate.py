@@ -1396,7 +1396,16 @@ def needs_reminder(data: dict, root: Path, message: str) -> bool:
             offset = info.st_size if changed else int(saved[3])
             if offset > info.st_size:
                 changed, offset = True, info.st_size
-            if not changed:
+            if changed:
+                while offset:
+                    size = min(65536, offset)
+                    offset -= size
+                    source.seek(offset)
+                    end = source.read(size).rfind(b"\n")
+                    if end >= 0:
+                        offset += end + 1
+                        break
+            else:
                 source.seek(offset)
                 for line in source:
                     if not line.endswith(b"\n"):

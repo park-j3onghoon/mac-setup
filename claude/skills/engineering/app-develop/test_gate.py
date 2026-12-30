@@ -1021,8 +1021,11 @@ subprocess.run(["git", "-C", os.environ["APP_DEVELOP_REPO"], "add", "late"], che
         with transcript.open("a") as out:
             out.write('{"type":"user","content":"compact_boundary"}\n{"type":"system","subtype":"compact_')
         self.assertEqual(prompt(), {})
+        self.assertIn("hookSpecificOutput", prompt("partial"))
         with transcript.open("a") as out:
             out.write('boundary"}\n')
+        self.assertIn("hookSpecificOutput", prompt("partial"))
+        self.assertEqual(prompt("partial"), {})
         self.assertIn("hookSpecificOutput", prompt())
         self.assertEqual(prompt(), {})
         self.assertIn("permissionDecision", self.event("PreToolUse", tool_name="Edit",
