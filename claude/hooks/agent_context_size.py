@@ -7,8 +7,11 @@ import re
 import sys
 import tempfile
 
+# 설정의 python3 -I는 스크립트 디렉터리도 import 경로에서 제외한다.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from transcript_tail import reverse_entries
+
 LIMIT = 200_000
-TAIL_BYTES = 400_000
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 AGENT_NOTICE = (
     "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 남은 일이 한 항목이면 끝까지 하세요. 더 남았으면 하던 항목까지 검증해 마치고 "
@@ -22,16 +25,17 @@ MAIN_NOTICE = (
 
 
 def context_size(transcript):
-    """기록 끝에서 마지막 요청이 읽은 토큰 수를 찾는다."""
-    with transcript.open("rb") as file:
-        file.seek(max(0, transcript.stat().st_size - TAIL_BYTES))
-        lines = file.read().decode(errors="ignore").splitlines()
-    for line in reversed(lines):
-        try:
-            usage = json.loads(line)["message"]["usage"]
-        except (ValueError, KeyError, TypeError):
+    """최근 압축 이후 마지막 요청이 읽은 토큰 수를 찾는다."""
+    for entry in reverse_entries(transcript):
+        if entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
+            break
+        if entry.get("type") != "assistant" or not isinstance(entry.get("message"), dict):
             continue
-        return sum(usage.get(name) or 0 for name in TOKENS)
+        usage = entry["message"].get("usage")
+        if isinstance(usage, dict):
+            values = [usage[name] for name in TOKENS if usage.get(name) is not None]
+            if values and all(type(value) is int and value >= 0 for value in values):
+                return sum(values)
     return None
 
 

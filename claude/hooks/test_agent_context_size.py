@@ -1,11 +1,12 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from agent_context_size import handle
+from agent_context_size import context_size, handle
 
 HOOK = Path(__file__).with_name("agent_context_size.py")
 
@@ -75,6 +76,43 @@ class AgentContextSizeTest(unittest.TestCase):
         payload = {"session_id": "s1", "transcript_path": "/none.jsonl", "tool_calls": []}
         result = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), capture_output=True, text=True, check=True)
         self.assertEqual((result.stdout, result.stderr), ("", ""))
+
+    def test_isolated_hook_finds_the_latest_usage_after_a_long_tool_result(self):
+        transcript = self.folder / "s1.jsonl"
+        payload = {"session_id": "s1", "transcript_path": str(transcript), "tool_calls": []}
+        env = {**os.environ, "TMPDIR": str(self.folder), "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_KIND": ""}
+        tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "한글" * 140000}]}}
+        for size in [190000, 210000]:
+            usage = {"type": "assistant", "message": {"usage": {"input_tokens": size}}}
+            transcript.write_text('\n'.join([json.dumps(usage), json.dumps(tool, ensure_ascii=False), '{"type":']))
+            result = subprocess.run(['/usr/bin/python3', '-I', '-B', HOOK], input=json.dumps(payload),
+                                    env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(bool(result.stdout), size >= 200000)
+        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["hookEventName"], "PostToolBatch")
+
+    def test_ignores_usage_from_before_the_compaction_boundary(self):
+        self.told(180000, agent=None)
+        transcript = self.folder / "s1.jsonl"
+        with transcript.open('a') as log:
+            log.write(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 220000}}}) + '\n')
+            log.write(json.dumps({"type": "system", "subtype": "compact_boundary"}))
+        result = handle({"session_id": "s1", "transcript_path": str(transcript)}, self.folder / "state",
+                        {"CLAUDE_CODE_ENTRYPOINT": "cli"})
+        self.assertIsNone(result)
+        self.assertEqual((self.folder / "state/s1").read_text(), "180000")
+        with transcript.open('a') as log:
+            log.write('\n')
+        self.assertIsNone(self.told(120000, agent=None))
+        self.assertTrue(self.told(205000, agent=None))
+
+    def test_only_complete_input_counters_are_used(self):
+        for invalid in [None, {}, {"output_tokens": 1}, {"input_tokens": None}, {"input_tokens": "200000"}]:
+            with self.subTest(invalid=invalid):
+                path = self.folder / "usage.jsonl"
+                valid = {"input_tokens": 0, "cache_read_input_tokens": 1234}
+                path.write_text('\n'.join(json.dumps({"type": "assistant", "message": {"usage": usage}})
+                                          for usage in [valid, invalid]))
+                self.assertEqual(context_size(path), 1234)
 
 
 if __name__ == "__main__":
