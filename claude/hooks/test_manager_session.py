@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -97,6 +98,29 @@ class ManagerSessionTest(unittest.TestCase):
         gone.mkdir()
         (gone / ".git").write_text(f"gitdir: {self.folder}/nowhere\n")
         self.assertIn("shop=ABC-2+ABC-3", self.told())
+
+    def test_reading_a_tree_is_silent_but_adding_a_nested_tree_notifies(self):
+        self.worktree("shop-abc-2", "shop", "alice/abc-2-price")
+        self.worktree("second", "shop", "alice/abc-3-stock")
+        command = {"event": "PostToolUse", "tool_name": "Bash"}
+        self.assertEqual(self.told(**command, tool_input={"command": "git -C .worktrees/sample status"}), "")
+        self.assertEqual(self.told(**command, tool_input={"command": "git worktree list"}), "")
+        group = self.folder / "trees/group"
+        group.mkdir()
+        (self.folder / "trees/second").rename(group / "second")
+        for name in ("add", "move", "remove", "prune", "repair"):
+            self.assertIn("shop=ABC-2+ABC-3", self.told(**command, tool_input={"command": "git worktree " + name}))
+        self.assertIn("shop=ABC-2+ABC-3", self.told(event="PostToolUse", tool_name="EnterWorktree"))
+
+    def test_post_tool_command_filters_bash_before_starting_the_checker(self):
+        wrapper = HOOK.with_name("manager_post_tool.sh")
+        for tool, command, starts in (("Bash", "pwd", False), ("EnterWorktree", "", True),
+                                      ("Bash", "git worktree add x", True)):
+            payload = {"session_id": "manager", "hook_event_name": "PostToolUse", "tool_name": tool,
+                       "tool_input": {"command": command}, "tool_response": "worktree"}
+            actual = subprocess.run(["/bin/sh", "-x", wrapper], input=json.dumps(payload), text=True,
+                                    capture_output=True, env={**os.environ, "HOME": str(self.folder)}, check=True)
+            self.assertEqual("exec /usr/bin/python3" in actual.stderr, starts)
 
     def test_hook_runs_on_this_computer_and_stays_silent_for_an_unregistered_session(self):
         result = subprocess.run([sys.executable, HOOK], capture_output=True, text=True, check=True, input=json.dumps(

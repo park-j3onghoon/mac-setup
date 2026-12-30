@@ -3,6 +3,7 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -12,6 +13,7 @@ IDLE = timedelta(minutes=15)
 CARD = r"[A-Z][A-Z0-9]*-\d+"
 ADVICE = re.compile(r"^## (\d{4}-\d{2}-\d{2})", re.MULTILINE)
 RULES = "`~/.claude/lib/manager-session.md`를 Read하고"
+WORKTREE_CHANGE = re.compile(r"""\bworktree["']?\s+["']?(?:add|move|remove|prune|repair)\b""")
 
 
 def field(text, name):
@@ -22,9 +24,14 @@ def field(text, name):
 def repositories(folder, cards):
     """작업 트리마다 git이 적어 둔 저장소와 브랜치를 읽어 저장소별로 고치는 카드를 모은다."""
     found = defaultdict(set)
-    for link in folder.glob("*/.git"):
+    for directory, children, files in os.walk(folder):
+        if ".git" not in files and ".git" not in children:
+            continue
+        children.clear()
+        link = Path(directory, ".git")
         try:
-            metadata = Path(link.read_text().split("gitdir:", 1)[1].strip())
+            metadata = link.parent / link.read_text().split("gitdir:", 1)[1].strip()
+            metadata = metadata.resolve()
             branch = (metadata / "HEAD").read_text()
         except (IndexError, OSError):
             continue
@@ -94,7 +101,7 @@ def notice(payload, plans, projects, today):
 def handle(payload, plans, projects, today):
     if payload.get("agent_id"):
         return None
-    if payload.get("tool_name") == "Bash" and "worktree" not in payload["tool_input"].get("command", ""):
+    if payload.get("tool_name") == "Bash" and not WORKTREE_CHANGE.search(payload["tool_input"].get("command", "")):
         return None
     text = notice(payload, plans, projects, today)
     return text and {"hookSpecificOutput": {"hookEventName": payload["hook_event_name"], "additionalContext": text}}
