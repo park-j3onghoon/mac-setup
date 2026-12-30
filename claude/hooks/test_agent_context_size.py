@@ -51,6 +51,7 @@ class AgentContextSizeTest(unittest.TestCase):
         found = [self.told(tokens, agent=None) for tokens in [150_000, 210_000, 230_000]]
         self.assertEqual([bool(one) for one in found], [False, True, False])
         self.assertIn("새 세션", found[1])
+        self.assertIn("새로 시작하지", found[1])
         self.assertNotIn("새 담당", found[1])
 
     def test_leaves_sessions_nobody_types_in_alone(self):

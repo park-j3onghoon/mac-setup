@@ -14,7 +14,7 @@ AGENT_NOTICE = (
     "`~/.claude/lib/skill-agents.md` 단계마다 새 담당 절대로 남은 항목을 인계하세요."
 )
 MAIN_NOTICE = (
-    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 하던 단계를 마친 뒤 "
+    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 지금부터 오래 도는 명령과 담당을 새로 시작하지 말고 "
     "`~/.claude/lib/skill-agents.md` 새 세션으로 넘어갈 때 절을 따르세요. 재시작은 refresh-session 스킬이 합니다. "
     "대화 크기 기준을 따로 받은 세션이면 그 기준을 따르세요."
 )
