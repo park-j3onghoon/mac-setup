@@ -1,3 +1,6 @@
+import contextlib
+from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -5,14 +8,45 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 STATE = Path.home() / '.claude/state/refresh-session'
 SURFACE = os.environ.get('CMUX_SURFACE_ID')
 WAIT_LIMIT = 600
+CALL_TIMEOUT = 5
+LOG_LIMIT = 1024 * 1024
 USAGE = ('사용: restart.sh tab <디렉토리> <에이전트 명령> <첫 프롬프트> | '
          'restart <디렉토리> <세션 pid> <에이전트 명령> <첫 프롬프트> | '
          'codex-tab <디렉토리> <첫 프롬프트> | codex-restart <디렉토리> <첫 프롬프트>')
+
+
+class RestartError(Exception):
+    pass
+
+
+class CallError(RestartError):
+    pass
+
+
+class LookupFailed(RestartError):
+    pass
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    parent: int
+    tty: str
+    started: str
+    name: str
+
+
+@dataclass(frozen=True)
+class Session:
+    process: Process
+    session_id: str
+    job_id: str
 
 
 def main(mode='', *args):
@@ -24,87 +58,153 @@ def main(mode='', *args):
         restart(args[0], os.getenv('CMUX_CODEX_PID', ''), 'codex', args[1])
     elif mode == 'restart' and len(args) == 4:
         restart(*args)
-    elif mode == 'stop-when-idle':
-        stop_when_idle(args[0], int(args[1]))
-    elif mode == 'end-when-idle':
-        end_when_idle(int(args[0]), args[1])
-    elif mode == 'type-after-exit':
-        type_after_exit(int(args[0]), args[1])
     else:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
 
 
 def restart(directory, pid_text, agent, prompt):
-    name = agent.split()[0]
     pid = int(pid_text) if pid_text.isdecimal() else 0
-    if pid and name in process_args(pid):
-        session = session_info('pid', pid) if name == 'claude' else {'kind': 'interactive'}
-        if session.get('kind') == 'background':
-            return restart_background(directory, agent, prompt, session['id'], pid)
-        if session.get('kind') == 'interactive' and SURFACE:
-            return restart_in_tab(directory, agent, prompt, pid)
-    copy_command(directory, agent, prompt, 'restart')
+    name = agent.split()[0]
+    process, _ = read_process(pid) if pid > 1 else (None, False)
+    if not process or process.name != name:
+        return copy_command(directory, agent, prompt, 'restart')
+    try:
+        row = lookup(pid) if name == 'claude' else {'kind': 'interactive'}
+    except LookupFailed as error:
+        command = restart_command(directory, agent, quote(prompt))
+        raise RestartError(f'{error} 세션을 끄지 않았습니다. /exit 뒤 붙여 넣으세요: {command}') from error
+    background = row.get('kind') == 'background' and row.get('id')
+    if not background and (row.get('kind') != 'interactive' or not SURFACE):
+        return copy_command(directory, agent, prompt, 'restart')
+    session = Session(process, row.get('sessionId', ''), background or '')
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / 'restart.lock').open('a') as lock:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, pid)
+        except BlockingIOError:
+            raise RestartError(f'세션 {pid}의 재시작이 이미 진행 중입니다.')
+        if background:
+            return restart_background(session, directory, agent, prompt)
+        restart_in_tab(session, directory, agent, prompt)
 
 
-def restart_background(directory, agent, prompt, job_id, pid):
+def restart_background(session, directory, agent, prompt):
     first = prompt.split(maxsplit=1)[0] if prompt.strip() else ''
     name = first[1:] if re.fullmatch('/[A-Za-z0-9:_-]+', first) else 'refresh'
     args = ['claude', '--bg', '-n', name, *agent.split()[1:]]
     settings = agent_view_settings()
     if settings:
         args.extend(['--settings', settings])
-    result = subprocess.run([*args, '--', prompt], cwd=directory, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT)
-    if result.returncode:
-        sys.exit(f'claude --bg 실패: {result.stdout.strip()}')
-    match = re.search(r'^backgrounded · ([0-9a-f]+) · ', result.stdout, re.MULTILINE)
-    if not match:
-        sys.exit(f'claude --bg 출력에서 새 세션 id를 찾지 못해 이 세션을 멈추지 않았습니다: {result.stdout.strip()}')
-    detach('stop-when-idle', job_id, str(pid))
-    version = subprocess.getoutput('claude --version').split(' ')[0]
-    print(f'새 세션 {match[1]}(Claude Code {version})에서 `{prompt}`를 실행합니다. '
-          f'이 세션은 이 턴이 끝나면 멈춥니다(`claude attach {job_id}`로 다시 열 수 있습니다). '
-          'agent view에서 새 행을 여세요.')
-    if not settings:
-        print('agent view의 cmux 설정을 찾지 못해 새 세션에는 cmux 알림이 없습니다.')
+    output = call(*args, '--', prompt, cwd=directory, timeout=30, stderr=subprocess.STDOUT)
+    match = re.search(r'^backgrounded · ([0-9a-f]+) · ', output, re.MULTILINE)
+    if not match or match[1] == session.job_id:
+        raise RestartError('claude --bg에서 새 세션 id를 확인하지 못해 이 세션을 멈추지 않았습니다.')
+    try:
+        version = call('claude', '--version').split(' ')[0]
+    except CallError:
+        version = '버전 확인 실패'
+    report(f'새 세션 {match[1]}(Claude Code {version})에서 `{prompt}`를 실행합니다. '
+           f'이 세션은 이 턴이 끝나면 멈춥니다(`claude attach {session.job_id}`로 다시 열 수 있습니다). '
+           'agent view에서 새 행을 여세요.'
+           + ('' if settings else '\nagent view의 cmux 설정을 찾지 못해 새 세션에는 cmux 알림이 없습니다.'))
+    deadline = time.monotonic() + WAIT_LIMIT
+    wait_for_idle(session, deadline)
+    call('claude', 'stop', session.job_id, deadline=deadline)
+    log(f'세션을 멈췄습니다: {session.job_id}')
 
 
 def agent_view_settings():
     pid = os.getenv('CMUX_CLAUDE_PID')
     if not pid:
         return
-    match = re.search(r' --settings (\{.*\})(?= --|\s*$)', process_args(pid))
-    if match:
-        try:
+    try:
+        args = call('ps', '-ww', '-o', 'args=', '-p', pid)
+        match = re.search(r' --settings (\{.*\})(?= --|\s*$)', args)
+        if match:
             json.loads(match[1])
-        except ValueError:
-            return
-        return match[1]
+            return match[1]
+    except (CallError, ValueError):
+        return
 
 
-def process_args(pid):
-    return subprocess.run(['ps', '-ww', '-o', 'args=', '-p', str(pid)], capture_output=True, text=True).stdout
+def restart_in_tab(session, directory, agent, prompt):
+    process = session.process
+    if not Path(directory).is_dir():
+        raise RestartError(f'디렉토리를 열 수 없습니다: {directory}')
+    command = prepare_command(directory, agent, prompt)
+    try:
+        check_input(process)
+        shell, _ = read_process(process.parent)
+        if not shell or shell.tty != process.tty or shell.name not in ('bash', 'zsh'):
+            raise RestartError('세션을 시작한 탭 셸을 확인하지 못했습니다.')
+        check_process(process)
+    except RestartError as error:
+        raise RestartError(f'{error} 세션을 끄지 않았습니다. /exit 뒤 붙여 넣으세요: {command}') from error
+    try:
+        if process.name == 'codex':
+            send('/exit')
+        report(f'같은 탭에서 재시작을 예약했습니다. 자동 입력에 실패하면 셸에 붙여 넣으세요: `{command}`')
+        deadline = time.monotonic() + WAIT_LIMIT
+        if process.name == 'claude':
+            wait_for_idle(session, deadline)
+            os.kill(process.pid, signal.SIGTERM)
+        wait_for_shell(process, shell, deadline)
+        send(command, deadline)
+    except (RestartError, OSError) as error:
+        raise RestartError(f'{error} 세션이 다시 뜨지 않았다면 셸에 붙여 넣으세요: {command}') from error
+    log(f'탭 {SURFACE}에 입력했습니다.')
 
 
-def restart_in_tab(directory, agent, prompt, pid):
-    STATE.mkdir(parents=True, exist_ok=True)
-    path = STATE / f'prompt-{SURFACE}.txt'
-    path.write_text(prompt, encoding='utf-8')
-    command = restart_command(directory, agent, f'"$(< {shell_path(str(path))})"')
-    if agent.split()[0] == 'claude':
-        detach('end-when-idle', str(pid), command)
-    else:
-        cmux('send', '--surface', SURFACE, '--', '/exit')
-        cmux('send-key', '--surface', SURFACE, 'enter')
-        detach('type-after-exit', str(pid), command)
-    print(f'세션을 끄고 같은 탭에서 다시 띄웁니다: `{command}`')
+def check_input(process, deadline=None):
+    params = json.dumps(dict(surface_id=SURFACE, text=''))
+    reply = read_json('cmux', 'rpc', 'surface.send_text', params, deadline=deadline)
+    if not isinstance(reply, dict) or reply.get('surface_id') != SURFACE or reply.get('queued') is not False:
+        raise RestartError('cmux가 탭 입력을 확인하지 못했습니다.')
+    check_terminal(process, deadline)
+
+
+def check_terminal(process, deadline):
+    tree = read_json('cmux', '--json', '--id-format', 'uuids', 'tree', '--all', deadline=deadline)
+    if not isinstance(tree, dict) or not isinstance(tree.get('windows'), list):
+        raise RestartError('cmux 탭 목록을 읽지 못했습니다.')
+    for window in tree['windows']:
+        for workspace in window.get('workspaces') or []:
+            for pane in workspace.get('panes') or []:
+                for tab in pane.get('surfaces') or []:
+                    if tab.get('id') == SURFACE and tab.get('type') == 'terminal' and tab.get('tty') == process.tty:
+                        return
+    raise RestartError('cmux 탭과 세션의 터미널이 일치하지 않습니다.')
+
+
+def send(text, deadline=None):
+    call('cmux', 'send', '--surface', SURFACE, '--', text + r'\n', deadline=deadline)
+
+
+def prepare_command(directory, agent, prompt):
+    with tempfile.NamedTemporaryFile(dir=STATE, prefix='prompt-', suffix='.txt', delete=False) as file:
+        path = Path(file.name)
+        try:
+            file.write(prompt.encode())
+            file.flush()
+            source = shell_path(str(path))
+            start = restart_command(directory, agent, '"${p%.}"')
+            command = f'(p=$(/bin/cat {source} && printf .) && /bin/rm {source} && {start})'
+            if len(command.encode()) >= 1024 or re.search(r'[\x00-\x1f\\]', command):
+                raise RestartError('탭에 재시작 명령을 한 줄로 전달할 수 없습니다. 새 탭 명령을 사용하세요.')
+            return command
+        except (OSError, RestartError):
+            path.unlink(missing_ok=True)
+            raise
 
 
 def copy_command(directory, agent, prompt, mode):
     command = restart_command(directory, agent, quote(prompt))
-    subprocess.run(['pbcopy'], input=command, check=True, text=True)
-    print(f'`/exit` 뒤 붙여 넣으세요. 클립보드에 복사했습니다: `{command}`' if mode == 'restart' else command)
+    try:
+        call('pbcopy', input=command)
+    except CallError as error:
+        raise RestartError(f'{error} 직접 붙여 넣으세요: {command}') from error
+    report(f'`/exit` 뒤 붙여 넣으세요. 클립보드에 복사했습니다: `{command}`' if mode == 'restart' else command)
 
 
 def restart_command(directory, agent, argument):
@@ -124,88 +224,179 @@ def quote(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def detach(*args):
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / 'restart.log').open('ab') as output:
-        subprocess.Popen([sys.executable, '-I', __file__, *args], stdin=subprocess.DEVNULL,
-                         stdout=output, stderr=output, start_new_session=True)
+def wait_for_idle(session, deadline):
+    process = session.process
+    while True:
+        remaining(deadline)
+        try:
+            if is_idle(session, deadline):
+                if not session.job_id:
+                    check_input(process, deadline)
+                if is_idle(session, deadline):
+                    check_process(process, deadline, require_foreground=not session.job_id)
+                    remaining(deadline)
+                    return
+        except LookupFailed:
+            pass
+        time.sleep(min(2, remaining(deadline)))
 
 
-def stop_when_idle(job_id, pid):
-    for _ in range(0, WAIT_LIMIT, 2):
-        row = session_info('id', job_id)
-        if row.get('kind') != 'background' or row.get('pid') != pid:
-            return notify(f'세션이 다른 프로세스로 바뀌었거나 목록에 없어 멈추지 않았습니다: {job_id}')
-        if row.get('status') == 'idle':
-            if subprocess.run(['claude', 'stop', job_id]).returncode:
-                return notify(f'claude stop {job_id} 실패')
-            return log(f'세션을 멈췄습니다: {job_id}')
-        time.sleep(2)
-    notify(f'세션 {job_id}의 턴이 {WAIT_LIMIT}초 안에 끝나지 않아 멈추지 않았습니다. 직접 멈추려면: claude stop {job_id}')
+def is_idle(session, deadline):
+    row = lookup(session.process.pid, deadline)
+    kind = 'background' if session.job_id else 'interactive'
+    if (row.get('kind') != kind or row.get('sessionId', '') != session.session_id
+            or session.job_id and row.get('id') != session.job_id):
+        raise RestartError(f'세션 {session.process.pid}이 바뀌었거나 목록에 없습니다.')
+    return row.get('status') == 'idle'
 
 
-def end_when_idle(pid, command):
-    for waited in range(0, WAIT_LIMIT + 1, 2):
-        if not alive(pid):
-            break
-        row = session_info('pid', pid)
-        if row.get('kind') == 'interactive' and row.get('status') == 'idle':
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            break
-        if waited == WAIT_LIMIT:
-            return notify(f'세션(pid {pid})의 턴이나 백그라운드 작업이 {WAIT_LIMIT}초 안에 끝나지 않아 다시 띄우지 않았습니다: {command}')
-        time.sleep(2)
-    type_after_exit(pid, command)
-
-
-def type_after_exit(pid, command):
-    for waited in range(WAIT_LIMIT + 1):
-        if not alive(pid):
-            break
-        if waited == WAIT_LIMIT:
-            return notify(f'세션 프로세스(pid {pid})가 {WAIT_LIMIT}초 안에 끝나지 않아 다시 띄우지 않았습니다')
-        time.sleep(1)
+def lookup(pid, deadline=None):
     try:
-        cmux('send', '--surface', SURFACE, '--', command + r'\n')
-    except subprocess.CalledProcessError:
-        notify(f'탭에 재시작 명령이 들어갔는지 확인하지 못했습니다. 세션이 뜨지 않았으면 치세요: {command}')
-    else:
-        log(f'탭 {SURFACE}에 입력했습니다: {command}')
+        rows = read_json('claude', 'agents', '--json', deadline=deadline)
+    except CallError as error:
+        raise LookupFailed(str(error)) from error
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise LookupFailed('claude agents 응답 형식 오류')
+    return next((row for row in rows if row.get('pid') == pid), {})
 
 
-def alive(pid):
+def wait_for_shell(process, shell, deadline):
+    while True:
+        current, _ = read_process(process.pid, deadline)
+        if current is None:
+            break
+        if current != process:
+            raise RestartError(f'프로세스 {process.pid}가 바뀌었습니다.')
+        time.sleep(min(1, remaining(deadline)))
+    check_terminal(shell, deadline)
+    check_process(shell, deadline)
+
+
+def check_process(expected, deadline=None, *, require_foreground=True):
+    current, foreground = read_process(expected.pid, deadline)
+    if current != expected:
+        raise RestartError(f'프로세스 {expected.pid}가 바뀌었거나 끝났습니다.')
+    if require_foreground and not foreground:
+        raise RestartError(f'프로세스 {expected.pid}가 탭의 전경에 없습니다.')
+
+
+def read_process(pid, deadline=None):
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
+        fields = call('ps', '-ww', '-o', 'ppid=,tty=,stat=,lstart=,comm=', '-p', str(pid),
+                      env=dict(os.environ, LC_ALL='C', TZ='UTC'), deadline=deadline).split(None, 8)
+    except CallError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None, False
+        raise
+    if len(fields) != 9:
+        raise RestartError(f'프로세스 {pid}의 정보를 읽지 못했습니다.')
+    parent, tty, state = fields[:3]
+    name = Path(fields[-1].strip().lstrip('-')).name.split()[0]
+    return Process(pid, int(parent), tty, ' '.join(fields[3:8]), name), '+' in state
 
 
-def session_info(key, value):
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise RestartError(f'{WAIT_LIMIT}초 안에 재시작 조건이 충족되지 않았습니다.')
+    return seconds
+
+
+def read_json(*args, deadline):
+    output = call(*args, deadline=deadline)
     try:
-        rows = json.loads(subprocess.check_output(['claude', 'agents', '--json']))
-    except (ValueError, subprocess.CalledProcessError):
-        return {}
-    return next((row for row in rows if row.get(key) == value), {})
+        return json.loads(output)
+    except ValueError as error:
+        raise CallError(f'{" ".join(args[:2])} 응답 형식 오류') from error
 
 
-def cmux(*args):
-    subprocess.run(['cmux', *args], stdout=subprocess.DEVNULL, check=True)
+def call(*args, deadline=None, timeout=CALL_TIMEOUT, stderr=subprocess.PIPE, **kwargs):
+    if deadline is not None:
+        timeout = min(timeout, remaining(deadline))
+    label = ' '.join(args[:2])
+    try:
+        result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=stderr, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        raise CallError(f'{label} 시간 초과') from error
+    except OSError as error:
+        raise CallError(f'{label} 실행 실패: {error}') from error
+    if result.returncode:
+        message = (result.stderr or result.stdout).strip()[:300]
+        raise CallError(f'{label} 실패({result.returncode}): {message}')
+    return result.stdout
 
 
 def notify(message):
-    log(message)
+    with contextlib.suppress(OSError):
+        log(message)
     if SURFACE:
-        subprocess.run(['cmux', 'notify', '--title', 'refresh-session', '--body', message],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            call('cmux', 'notify', '--surface', SURFACE, '--title', 'refresh-session', '--body', message)
+            return
+        except CallError:
+            pass
+    with contextlib.suppress(CallError):
+        call('osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) '
+             'with title "refresh-session"', '-e', 'end run', message)
 
 
 def log(message):
-    print(time.strftime('%F %T'), message, flush=True)
+    path = STATE / 'restart.log'
+    with (STATE / 'log.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists() and path.stat().st_size >= LOG_LIMIT:
+            path.replace(STATE / 'restart.log.1')
+        with path.open('a', encoding='utf-8') as output:
+            print(time.strftime('%F %T'), message, file=output)
+
+
+def report(message):
+    print(message, flush=True)
+    sys.stdout.close()
+
+
+def detach():
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child:
+        os.close(writer)
+        os.waitpid(child, 0)
+        with os.fdopen(reader) as stream:
+            message = stream.read()
+        if not message:
+            sys.exit('재시작 작업을 시작하지 못했습니다.')
+        if message.startswith('ERROR\n'):
+            sys.exit(message[6:].rstrip('\n'))
+        print(message, end='')
+        sys.exit()
+    os.close(reader)
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    with open(os.devnull, 'r+') as null:
+        for fd in (0, 1, 2):
+            os.dup2(null.fileno(), fd)
+    sys.stdout = os.fdopen(writer, 'w')
+    deadline = time.monotonic() + CALL_TIMEOUT
+    while os.getppid() != 1:
+        if time.monotonic() >= deadline:
+            report('ERROR\n부모 프로세스가 끝나지 않아 재시작하지 않았습니다.')
+            sys.exit()
+        time.sleep(0.01)
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    detached = len(sys.argv) > 1 and len(sys.argv) == {'restart': 6, 'codex-restart': 4}.get(sys.argv[1])
+    if detached:
+        detach()
+    try:
+        main(*sys.argv[1:])
+    except (RestartError, OSError) as error:
+        if sys.stdout.closed:
+            notify(str(error))
+        elif detached:
+            report(f'ERROR\n{error}')
+        else:
+            sys.exit(str(error))

@@ -11,24 +11,92 @@ import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / 'restart.sh'
-SURFACE = '3053E67E-182F-4EC0-AD56-5644B979C4C6'
-FAKE_CMUX = '''#!{python} -I
-import os, sys
+SURFACE = '11111111-2222-3333-4444-555555555555'
+FAKE_PS = '''#!/bin/bash
+pid=${!#}
+case $* in
+    *args=*|*command=*) echo "${PROCESS_NAME:-$AGENT} $AGENT" ;;
+    *)
+        if [[ $pid == 999998 ]]; then
+            echo "1 ttys001 ${SHELL_STATE:-S+} Thu Jan  1 00:00:00 2026 -/bin/zsh"
+        elif kill -0 "$pid" 2>/dev/null; then
+            year=2026
+            if [[ $CHANGE == pid && -f $HOME/listed && $(wc -c < "$HOME/listed") -gt 1 ]]; then year=2027; fi
+            echo "999998 ttys001 ${SESSION_STATE:-S+} Thu Jan  1 00:00:00 $year ${PROCESS_NAME:-$AGENT}"
+        else
+            exit 1
+        fi ;;
+esac
+'''
+FAKE_CMUX = r'''#!{python} -I
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
 command, text = sys.argv[1], sys.argv[-1]
+home = Path.home()
+surface = os.environ['CMUX_SURFACE_ID']
+change = os.getenv('CHANGE')
+if command == 'rpc':
+    assert sys.argv[2] == 'surface.send_text'
+    assert json.loads(text) == dict(surface_id=surface, text='')
+    detached = subprocess.check_output(['/bin/ps', '-p', str(os.getppid()), '-o', 'ppid=']).strip() == b'1'
+    if change == 'hang':
+        time.sleep(5)
+    if change == 'deny' and detached or change == 'revoke' and (home/'probe').exists():
+        sys.exit('Access denied')
+    (home/'probe').touch()
+    print(json.dumps(dict(surface_id=surface, queued=change == 'queued')))
+    sys.exit()
+if 'tree' in sys.argv:
+    item = dict(id=surface, type='terminal', tty='ttys002' if change == 'tty' else 'ttys001')
+    print(json.dumps(dict(windows=[dict(workspaces=[dict(panes=[dict(surfaces=[item])])])])))
+    sys.exit()
+if command == 'notify':
+    (home/'notice').write_text(text)
+    sys.exit(change == 'revoke')
 if command == 'send':
-    typed = text.replace('\\\\n', '\\n')
+    if change == 'deny':
+        sys.exit('Access denied')
+    typed = text.replace('\\n', '\n')
 elif command == 'send-key':
-    typed = '\\n'
+    typed = '\n'
 else:
     sys.exit(0)
 with open(os.environ['TYPED'], 'a', encoding='utf-8') as out:
     out.write(typed)
+if (home/'typed').read_text() == '/exit\n':
+    os.kill(int(os.environ['SESSION_PID']), signal.SIGTERM)
 sys.exit(command == 'send' and int(os.environ['SEND_EXIT']))
 '''
-FAKE_CLAUDE = '''#!{python} -I
-import json, os, sys
+FAKE_CLAUDE = r'''#!{python} -I
+import json, os, sys, time
+from pathlib import Path
+home = Path.home()
+change = os.getenv('CHANGE')
 if sys.argv[1:] == ['agents', '--json']:
-    print(json.dumps([{{'kind': 'interactive', 'id': 'a1', 'pid': int(os.environ['SESSION_PID']), 'status': 'idle'}}]))
+    listed = home / 'listed'
+    count = len(listed.read_text()) if listed.exists() else 0
+    with listed.open('a') as out:
+        out.write('x')
+    if count and change == 'transient' and count == 1:
+        sys.exit(1)
+    if count and change == 'slow':
+        time.sleep(2)
+    if count and change == 'missing':
+        print('[]')
+        sys.exit()
+    row = dict(kind=os.getenv('KIND', 'interactive'), id='a1', pid=int(os.environ['SESSION_PID']),
+               sessionId='other' if count > 0 and change == 'session' else 'fixture', status='idle')
+    if change == 'turn' and count >= 2 or change == 'busy' and not (home/'release').exists():
+        row['status'] = 'busy'
+    print(json.dumps([row]))
+elif sys.argv[1] == '--bg':
+    with (home/'bg').open('a') as out:
+        out.write(json.dumps(sys.argv[1:]) + '\n')
+    print('backgrounded · b2 · ok')
+elif sys.argv[1] == '--version':
+    print('2.0')
+elif sys.argv[1] == 'stop':
+    (home/'stopped').write_text(sys.argv[2])
 else:
     with open(os.environ['STARTED'] + '.part', 'w', encoding='utf-8') as out:
         json.dump(sys.argv[1:], out)
@@ -60,20 +128,32 @@ class RestartInTab(unittest.TestCase):
         self.log = self.home / '.claude/state/refresh-session/restart.log'
         tools = self.home / 'bin'
         tools.mkdir()
-        for name, body in (('cmux', FAKE_CMUX), ('claude', FAKE_CLAUDE)):
-            (tools / name).write_text(body.format(python=sys.executable), encoding='utf-8')
+        for name, body in (('cmux', FAKE_CMUX), ('claude', FAKE_CLAUDE), ('ps', FAKE_PS),
+                           ('pbcopy', '#!/bin/bash\ncat > "$HOME/copied"'),
+                           ('osascript', '#!/bin/bash\necho "$@" > "$HOME/alert"')):
+            (tools / name).write_text(body.replace('{python}', sys.executable), encoding='utf-8')
             (tools / name).chmod(0o755)
         self.env = {'HOME': str(self.home), 'PATH': f'{tools}:/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'CMUX_SURFACE_ID': SURFACE,
                     'TYPED': str(self.typed), 'STARTED': str(self.started), 'SEND_EXIT': '0'}
 
+        self.script = SCRIPT
+        self.session = subprocess.Popen(['claude', '60'], executable='/bin/sleep')
+        self.addCleanup(self.session.wait, 5)
+        self.addCleanup(self.session.kill)
+        self.env.update(SESSION_PID=str(self.session.pid), AGENT='claude', CMUX_CODEX_PID=str(self.session.pid))
+
+    def invoke(self, prompt):
+        args = ['restart', self.home, str(self.session.pid), 'claude --model opus', prompt]
+        if self.env['AGENT'] == 'codex':
+            args = ['codex-restart', self.home, prompt]
+        return subprocess.run(['/bin/bash', self.script, *args], env=self.env, text=True,
+                              capture_output=True, timeout=15)
+
     def restart(self, prompt):
-        session = subprocess.Popen(['claude', '60'], executable='/bin/sleep')
-        self.addCleanup(session.kill)
-        self.env['SESSION_PID'] = str(session.pid)
-        subprocess.run(['bash', SCRIPT, 'restart', self.home, str(session.pid), 'claude --model opus', prompt],
-                       env=self.env, check=True, capture_output=True)
-        session.wait(timeout=20)
-        self.assertTrue(wait_until(lambda: self.log.stat().st_size))
+        result = self.invoke(prompt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.session.wait(timeout=15)
+        self.assertTrue(wait_until(lambda: self.typed.exists() and self.log.exists() and self.log.stat().st_size))
 
     def open_shell_after_typing(self):
         """셸이 프롬프트를 띄우기 전에 글자가 먼저 들어온 탭을 만든다. 이때 터미널은 한 줄에 1024바이트까지만 받는다."""
@@ -92,6 +172,233 @@ class RestartInTab(unittest.TestCase):
     def assert_started_with(self, prompt):
         self.assertTrue(wait_until(self.started.exists), '탭의 셸이 claude를 띄우지 않았다')
         self.assertEqual(json.loads(self.started.read_text(encoding='utf-8')), ['--model', 'opus', '--', prompt])
+
+    def test_codex_in_arguments_is_not_a_codex_process(self):
+        self.env.update(AGENT='codex', PROCESS_NAME='vim')
+
+        result = self.invoke('task')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.typed.exists())
+        self.assertIsNone(self.session.poll())
+        self.assertIn("codex -- 'task'", (self.home / 'copied').read_text())
+
+    def test_missing_directory_does_not_end_the_session(self):
+        result = subprocess.run(['/bin/bash', self.script, 'restart', self.home / 'gone', str(self.session.pid),
+                                 'claude', 'task'], env=self.env, text=True, capture_output=True, timeout=10)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_clipboard_failure_still_prints_the_command(self):
+        (self.home / 'bin/pbcopy').write_text('#!/bin/bash\nexit 1\n')
+
+        result = subprocess.run(['/bin/bash', self.script, 'codex-tab', self.home, 'go'], env=self.env,
+                                text=True, capture_output=True, timeout=10)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("codex -- 'go'", result.stderr)
+        self.assertEqual(result.stdout, '')
+
+    def test_tab_copies_quoted_arguments(self):
+        result = subprocess.run(['/bin/bash', self.script, 'tab', self.home, 'claude --model opus[1m]', "a'b"],
+                                env=self.env, text=True, capture_output=True, timeout=10)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = (self.home / 'copied').read_text()
+        self.assertEqual(result.stdout, command + '\n')
+        self.assertEqual(command, f"cd '{self.home}' && claude --model 'opus[1m]' -- 'a'\\''b'")
+
+    def test_detached_access_denied_keeps_session_and_gives_command(self):
+        self.env['CHANGE'] = 'deny'
+
+        result = self.invoke('keep me')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Access denied', result.stderr)
+        self.assertIn('붙여', result.stderr)
+        self.assertIn('claude --model opus', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_codex_denial_sends_no_exit(self):
+        self.env.update(CHANGE='deny', AGENT='codex')
+
+        result = self.invoke('keep')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('codex --', result.stderr)
+        self.assertFalse(self.typed.exists())
+        self.assertIsNone(self.session.poll())
+
+    def test_codex_waits_for_exit_and_sends_once(self):
+        self.env['AGENT'] = 'codex'
+
+        result = self.invoke('next')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.session.wait(timeout=10)
+        self.assertTrue(wait_until(lambda: self.typed.exists() and 'codex --' in self.typed.read_text()))
+        self.assertEqual(len(self.typed.read_text().splitlines()), 2)
+        self.assertTrue(self.typed.read_text().startswith('/exit\n'))
+
+    def test_queued_probe_keeps_session(self):
+        self.env['CHANGE'] = 'queued'
+
+        result = self.invoke('task')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.session.poll())
+
+    def test_different_terminal_keeps_session(self):
+        self.env['CHANGE'] = 'tty'
+
+        result = self.invoke('task')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.session.poll())
+
+    def test_revoked_access_alerts_outside_cmux(self):
+        self.env['CHANGE'] = 'revoke'
+
+        self.invoke('task')
+
+        self.assertTrue(wait_until((self.home/'alert').exists))
+        self.assertIn('claude --', (self.home/'alert').read_text())
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_replaced_session_is_not_killed(self):
+        self.env['CHANGE'] = 'session'
+
+        self.invoke('task')
+
+        self.assertTrue(wait_until(lambda: self.session.poll() is not None or (self.home/'notice').exists()))
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_reused_pid_is_not_killed(self):
+        self.env['CHANGE'] = 'pid'
+
+        self.invoke('task')
+
+        self.assertTrue(wait_until(lambda: self.session.poll() is not None or (self.home/'notice').exists()))
+        self.assertIsNone(self.session.poll())
+
+    def test_new_turn_after_idle_is_not_interrupted(self):
+        self.env['CHANGE'] = 'turn'
+        self.shorten_deadline()
+
+        self.invoke('task')
+
+        self.assertTrue(wait_until(lambda: self.session.poll() is not None or (self.home/'notice').exists()))
+        self.assertIsNone(self.session.poll())
+
+    def test_foreground_switched_after_exit(self):
+        self.env['SHELL_STATE'] = 'S'
+
+        self.invoke('task')
+        self.session.wait(timeout=10)
+
+        self.assertTrue(wait_until(lambda: self.typed.exists() or (self.home/'notice').exists()))
+        self.assertFalse(self.typed.exists())
+
+    def test_duplicate_restart_keeps_original_prompt(self):
+        self.env['CHANGE'] = 'busy'
+        first = self.invoke('original')
+
+        second = self.invoke('second')
+        (self.home/'release').touch()
+
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotEqual(second.returncode, 0)
+        self.session.wait(timeout=12)
+        self.assertTrue(wait_until(self.typed.exists))
+        self.open_shell_after_typing()
+        self.assert_started_with('original')
+
+    def test_prompt_is_private_and_removed_after_reading(self):
+        self.restart('private')
+        paths = list(self.log.parent.glob('prompt-*'))
+
+        self.assertEqual([path.stat().st_mode & 0o777 for path in paths], [0o600])
+        self.open_shell_after_typing()
+        self.assert_started_with('private')
+        self.assertFalse(paths[0].exists())
+
+    def test_prompt_cleanup_ignores_interactive_rm(self):
+        remove = self.home / 'bin/rm'
+        remove.write_text('#!/bin/bash\nexit 1\n')
+        remove.chmod(0o755)
+
+        self.restart('resume')
+        self.open_shell_after_typing()
+
+        self.assert_started_with('resume')
+        self.assertFalse(list(self.log.parent.glob('prompt-*')))
+
+    def test_trailing_newlines_survive(self):
+        self.restart('end\n\n')
+        self.open_shell_after_typing()
+
+        self.assert_started_with('end\n\n')
+
+    def test_previous_log_is_bounded(self):
+        self.log.parent.mkdir(parents=True)
+        self.log.write_bytes(b'x' * 1_100_000)
+
+        self.restart('task')
+
+        self.assertTrue(wait_until(lambda: self.typed.exists() and self.log.stat().st_size < 1_100_000))
+        self.assertLess(self.log.stat().st_size, 1_100_000)
+
+    def test_background_recovers_from_one_lookup_failure(self):
+        self.env.update(CHANGE='transient', KIND='background', SESSION_STATE='S')
+
+        result = self.invoke('/go hello')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_until(lambda: (self.home/'stopped').exists() or (self.home/'notice').exists()))
+        self.assertTrue((self.home/'stopped').exists())
+        self.assertEqual((self.home/'stopped').read_text(), 'a1')
+        self.assertEqual(json.loads((self.home/'bg').read_text()), ['--bg', '-n', 'go', '--model', 'opus', '--', '/go hello'])
+
+    def test_missing_job_is_not_stopped(self):
+        self.env.update(CHANGE='missing', KIND='background')
+
+        self.invoke('/go')
+
+        self.assertTrue(wait_until((self.home/'notice').exists))
+        self.assertFalse((self.home/'stopped').exists())
+
+    def test_slow_lookup_cannot_kill_after_deadline(self):
+        self.env['CHANGE'] = 'slow'
+        self.shorten_deadline()
+
+        self.invoke('task')
+
+        self.assertTrue(wait_until(lambda: self.session.poll() is not None or (self.home/'notice').exists()))
+        self.assertIsNone(self.session.poll())
+
+    def test_hung_cmux_is_bounded(self):
+        self.env['CHANGE'] = 'hang'
+        self.shorten_deadline()
+
+        result = self.invoke('task')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.session.poll())
+        self.assertIn('붙여', result.stderr)
+
+    def shorten_deadline(self):
+        self.script = self.home/'restart.sh'
+        self.script.write_text(SCRIPT.read_text().replace('wait_limit=600', 'wait_limit=1'))
+        source = SCRIPT.with_suffix('.py')
+        if source.exists():
+            text = source.read_text().replace('WAIT_LIMIT = 600', 'WAIT_LIMIT = 1')
+            self.script.with_suffix('.py').write_text(text.replace('CALL_TIMEOUT = 5', 'CALL_TIMEOUT = 1'))
 
     def test_long_prompt_typed_before_shell_is_ready_starts_whole(self):
         prompt = '''manager.md를 읽고 이어받아줘. "시작할 때 할 일" 1~3, 'env' $HOME `date` 그대로. ''' + '가' * 300 + '끝'
