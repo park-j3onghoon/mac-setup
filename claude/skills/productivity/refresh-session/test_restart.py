@@ -19,8 +19,9 @@ case $* in
     *)
         if [[ $pid == 999998 ]]; then
             echo "1 999998 ttys001 ${SHELL_STATE:-S+} Thu Jan  1 00:00:00 2026 -/bin/zsh"
-        elif [[ $pid == "$SUBSHELL_PID" ]]; then
-            [[ $(/bin/ps -o stat= -p "$pid") == [!Z]* ]] || exit 1
+        elif [[ $(/bin/ps -o stat= -p "$pid") == Z* ]]; then
+            echo "999998 $pid ?? Z Thu Jan  1 00:00:00 2026 <defunct>"
+        elif [[ $pid == "$SUBSHELL_PID" ]] && kill -0 "$pid" 2>/dev/null; then
             echo "999998 $pid ttys001 S+ Thu Jan  1 00:00:00 2026 -/bin/zsh"
         elif kill -0 "$pid" 2>/dev/null; then
             year=2026
@@ -381,6 +382,14 @@ class RestartInTab(unittest.TestCase):
         self.open_shell_after_typing()
 
         self.assert_started_with('again')
+
+    def test_waits_until_exited_session_is_reaped(self):
+        self.invoke('task')
+
+        self.assertFalse(wait_until((self.home/'notice').exists, 3))
+        self.assertFalse(self.typed.exists())
+        self.session.wait(timeout=5)
+        self.assertTrue(wait_until(self.typed.exists))
 
     def test_duplicate_restart_keeps_original_prompt(self):
         self.env['CHANGE'] = 'busy'

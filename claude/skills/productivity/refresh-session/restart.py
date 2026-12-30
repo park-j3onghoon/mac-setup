@@ -298,7 +298,7 @@ def wait_for_shell(job, shell, deadline):
             current, _ = read_process(process.pid, deadline)
             if current is None:
                 break
-            if current != process:
+            if current.started != process.started:
                 raise RestartError(f'프로세스 {process.pid}가 바뀌었습니다.')
             time.sleep(min(1, remaining(deadline)))
     check_terminal(shell, deadline)
