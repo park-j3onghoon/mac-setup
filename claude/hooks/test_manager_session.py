@@ -1,12 +1,14 @@
 from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from manager_session import handle
+from manager_session import handle, worked
 
 HOOK = Path(__file__).with_name("manager_session.py")
 TODAY = date(2026, 3, 10)
@@ -58,14 +60,30 @@ class ManagerSessionTest(unittest.TestCase):
         self.talk("manager", *range(0, 1000, 15))
         self.assertEqual(self.told(), "")
 
+    def test_worked_reuses_unchanged_sessions_and_reads_new_events_after_a_partial_line(self):
+        self.talk("old-manager", 0, 10, 20, 45)
+        self.talk("manager", 15, 30, 60)
+        projects = self.folder / "projects"
+        sessions = ["old-manager", "manager"]
+        state = {}
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=30))
+        with patch("manager_session.json.loads", side_effect=AssertionError("unchanged transcript was parsed")):
+            self.assertEqual(worked(projects, sessions, state), timedelta(minutes=30))
+        path = projects / "work/manager.jsonl"
+        with path.open("a") as log:
+            log.write('"type": "assistant", "timestamp": "' + (START + timedelta(minutes=40)).isoformat() + '"}\n')
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=45))
+        self.talk("manager", 100, 111)
+        self.assertEqual(worked(projects, sessions, state), timedelta(minutes=31))
+
     def test_advice_comes_again_on_the_next_day_of_work(self):
-        self.record("## 2026-03-08 09:00", "## 2026-03-09 09:00")
+        self.record("## 2026-03-08 09:00 추천", "## 2026-03-09 09:00 추천")
         self.assertIn("2026-03-09", self.told())
-        self.record("## 2026-03-09 09:00", "## 2026-03-10 09:00")
+        self.record("## 2026-03-09 09:00 추천", "## 2026-03-10 09:00 추천")
         self.assertEqual(self.told(), "")
 
     def test_only_the_manager_session_is_asked_for_advice_and_only_when_the_user_speaks(self):
-        self.record("## 2026-03-09 09:00")
+        self.record("## 2026-03-09 09:00 추천")
         self.assertEqual(self.told("child"), "")
         self.assertEqual(self.told("stranger"), "")
         self.assertEqual(self.told(agent_id="helper"), "")
@@ -97,6 +115,59 @@ class ManagerSessionTest(unittest.TestCase):
         gone.mkdir()
         (gone / ".git").write_text(f"gitdir: {self.folder}/nowhere\n")
         self.assertIn("shop=ABC-2+ABC-3", self.told())
+
+    def test_only_card_manager_advice_headings_count(self):
+        self.record("## 2026-03-09 09:00 작업 종료")
+        self.assertEqual(self.told(), "")
+        self.record("## 2026-03-09 09:00 추천")
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("# ABC-1 큰 카드", "# 전체 매니저"))
+        self.assertEqual(self.told(prompt="작업 종료"), "")
+
+    def test_child_registration_matches_the_full_current_id_in_the_roster(self):
+        self.worktree("first", "shop", "alice/abc-2-price")
+        self.worktree("second", "shop", "alice/abc-3-stock")
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("ABC-2 child", "ABC-2 new-child") + "\n- 인계 이력: ABC-2 child")
+        for other in ("child", "new", "ABC-2", "manage"):
+            self.assertEqual(self.told(session=other), "")
+        self.assertIn("ABC-2+ABC-3", self.told(session="new-child"))
+
+    def test_reading_a_tree_is_silent_but_adding_a_nested_tree_notifies(self):
+        self.worktree("shop-abc-2", "shop", "alice/abc-2-price")
+        self.worktree("second", "shop", "alice/abc-3-stock")
+        command = {"event": "PostToolUse", "tool_name": "Bash"}
+        self.assertEqual(self.told(**command, tool_input={"command": "git -C .worktrees/sample status"}), "")
+        self.assertEqual(self.told(**command, tool_input={"command": "git worktree list"}), "")
+        group = self.folder / "trees/group"
+        group.mkdir()
+        (self.folder / "trees/second").rename(group / "second")
+        self.assertIn("shop=ABC-2+ABC-3", self.told(**command, tool_input={"command": "git worktree add x"}))
+        self.assertIn("shop=ABC-2+ABC-3", self.told("child", event="PostToolUse", tool_name="EnterWorktree"))
+
+    def test_pending_collision_is_sent_once_per_recipient_and_again_after_changes(self):
+        self.worktree("first", "shop", "abc-2")
+        self.worktree("second", "shop", "abc-3")
+        for session in ("child", "manager"):
+            self.assertIn("ABC-2+ABC-3", self.told(session))
+            self.assertEqual(self.told(session), "")
+        self.worktree("third", "shop", "abc-4")
+        self.assertIn("ABC-2+ABC-3+ABC-4", self.told("manager"))
+        (self.folder / "trees/third/.git").unlink()
+        self.assertIn("ABC-2+ABC-3", self.told("manager"))
+        path = self.folder / "plans/big-card/notes/manager.md"
+        path.write_text(path.read_text().replace("ABC-2 child", "ABC-3 child"))
+        self.assertIn("ABC-2+ABC-3", self.told("child"))
+
+    def test_post_tool_command_filters_bash_before_starting_the_checker(self):
+        wrapper = HOOK.with_name("manager_post_tool.sh")
+        for tool, command, starts in (("Bash", "pwd", False), ("EnterWorktree", "", True),
+                                      ("Bash", "git worktree add x", True)):
+            payload = {"session_id": "manager", "hook_event_name": "PostToolUse", "tool_name": tool,
+                       "tool_input": {"command": command}, "tool_response": "worktree"}
+            actual = subprocess.run(["/bin/sh", "-x", wrapper], input=json.dumps(payload), text=True,
+                                    capture_output=True, env={**os.environ, "HOME": str(self.folder)}, check=True)
+            self.assertEqual("exec /usr/bin/python3" in actual.stderr, starts)
 
     def test_hook_runs_on_this_computer_and_stays_silent_for_an_unregistered_session(self):
         result = subprocess.run([sys.executable, HOOK], capture_output=True, text=True, check=True, input=json.dumps(
