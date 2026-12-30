@@ -2,7 +2,6 @@
 
 import fcntl
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -19,14 +18,14 @@ AGENT_NOTICE = (
     "`~/.claude/lib/skill-agents.md` 단계마다 새 담당 절대로 남은 항목을 인계하세요."
 )
 MAIN_NOTICE = (
-    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 하던 단계를 마친 뒤 "
+    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 지금부터 오래 도는 명령과 담당을 새로 시작하지 말고 "
     "`~/.claude/lib/skill-agents.md` 새 세션으로 넘어갈 때 절을 따르세요. 재시작은 refresh-session 스킬이 합니다. "
     "대화 크기 기준을 따로 받은 세션이면 그 기준을 따르세요."
 )
 
 
-def context_size(transcript, end=None):
-    """최근 압축 이후 마지막 요청이 읽은 토큰 수를 찾는다."""
+def last_request(transcript, end=None):
+    """최근 압축 이후 마지막 유효 요청과 그 요청이 읽은 토큰 수를 찾는다."""
     for entry in reverse_entries(transcript, end):
         if entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
             break
@@ -36,7 +35,7 @@ def context_size(transcript, end=None):
         if isinstance(usage, dict):
             values = [usage[name] for name in TOKENS if usage.get(name) is not None]
             if values and all(type(value) is int and value >= 0 for value in values):
-                return sum(values)
+                return entry, sum(values)
     return None
 
 
@@ -78,7 +77,7 @@ def compacted_since_notice(transcript, cursor, end, high):
     return found
 
 
-def handle(payload, folder, env):
+def handle(payload, folder):
     transcript = Path(payload["transcript_path"])
     if "agent_id" in payload:
         # 다른 담당(code-review의 리뷰어 등)은 중간에 돌아오면 덜 끝난 결과가 끝난 것으로 세어질 수 있어 알리지 않는다.
@@ -87,9 +86,6 @@ def handle(payload, folder, env):
         name, notice = payload["agent_id"], AGENT_NOTICE
         transcript = transcript.with_suffix("") / "subagents" / f"agent-{name}.jsonl"
     else:
-        # claude -p와 백그라운드 세션은 띄운 쪽이 끝과 교체를 정한다.
-        if env.get("CLAUDE_CODE_ENTRYPOINT") != "cli" or env.get("CLAUDE_CODE_SESSION_KIND") == "bg":
-            return None
         name, notice = payload["session_id"], MAIN_NOTICE
     if not transcript.is_file():
         return None
@@ -97,13 +93,17 @@ def handle(payload, folder, env):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return check_limit(transcript, path, notice)
+        return check_limit(transcript, path, notice, "agent_id" in payload)
 
 
-def check_limit(transcript, path, notice):
+def check_limit(transcript, path, notice, is_agent):
     end = transcript.stat().st_size
-    size = context_size(transcript, end)
-    if size is None:
+    found = last_request(transcript, end)
+    if found is None:
+        return None
+    record, size = found
+    # 훅 환경에는 세션 종류가 없어 사용량과 같은 요청에서 확인한다.
+    if not is_agent and (record.get("entrypoint") != "cli" or record.get("sessionKind") == "bg"):
         return None
     try:
         before = int(path.read_text())
@@ -119,6 +119,6 @@ def check_limit(transcript, path, notice):
 
 
 if __name__ == "__main__":
-    result = handle(json.load(sys.stdin), Path(tempfile.gettempdir(), "claude-agent-context-size"), os.environ)
+    result = handle(json.load(sys.stdin), Path(tempfile.gettempdir(), "claude-agent-context-size"))
     if result:
         print(json.dumps(result, ensure_ascii=False))
