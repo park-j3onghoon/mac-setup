@@ -1,4 +1,4 @@
-"""대화가 20만 토큰을 넘는 순간 스킬 담당에게는 새 담당에게, 메인 대화에는 새 세션에 남은 일을 넘기라고 한 번 알린다."""
+"""대화가 32만 토큰을 넘는 순간 스킬 담당에게는 새 담당에게, 메인 대화에는 새 세션에 남은 일을 넘기라고 한 번 알린다."""
 
 import json
 from pathlib import Path
@@ -6,15 +6,15 @@ import re
 import sys
 import tempfile
 
-LIMIT = 200_000
+LIMIT = 320_000  # 자동 압축 창 40만 토큰의 80%
 TAIL_BYTES = 400_000
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 AGENT_NOTICE = (
-    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 남은 일이 한 항목이면 끝까지 하세요. 더 남았으면 하던 항목까지 검증해 마치고 "
+    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 32만 토큰을 넘었습니다. 남은 일이 한 항목이면 끝까지 하세요. 더 남았으면 하던 항목까지 검증해 마치고 "
     "`~/.claude/lib/skill-agents.md` 단계마다 새 담당 절대로 남은 항목을 인계하세요."
 )
 MAIN_NOTICE = (
-    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 20만 토큰을 넘었습니다. 지금부터 오래 도는 명령과 담당을 새로 시작하지 말고 "
+    "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 32만 토큰을 넘었습니다. 지금부터 오래 도는 명령과 담당을 새로 시작하지 말고 "
     "`~/.claude/lib/skill-agents.md` 새 세션으로 넘어갈 때 절을 따르세요. 재시작은 refresh-session 스킬이 합니다. "
     "대화 크기 기준을 따로 받은 세션이면 그 기준을 따르세요."
 )
