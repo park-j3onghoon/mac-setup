@@ -1007,6 +1007,29 @@ subprocess.run(["git", "-C", os.environ["APP_DEVELOP_REPO"], "add", "late"], che
         self.assertNotIn("private_prompt_value", str(reminder))
         self.assertEqual(self.event("UserPromptSubmit", prompt="unrelated"), {})
 
+    def test_repeated_prompts_keep_edit_checks_and_rearm_after_compaction(self):
+        transcript = self.root / "history.jsonl"
+        transcript.write_text("{}\n")
+        self.env["TMPDIR"] = str(self.root)
+
+        def prompt(session="one"):
+            return self.event("UserPromptSubmit", session, prompt="example", transcript_path=str(transcript))
+
+        self.assertIn("hookSpecificOutput", prompt())
+        self.assertEqual(prompt(), {})
+        self.assertIn("hookSpecificOutput", prompt("two"))
+        with transcript.open("a") as out:
+            out.write('{"type":"user","content":"compact_boundary"}\n{"type":"system","subtype":"compact_')
+        self.assertEqual(prompt(), {})
+        with transcript.open("a") as out:
+            out.write('boundary"}\n')
+        self.assertIn("hookSpecificOutput", prompt())
+        self.assertEqual(prompt(), {})
+        self.assertIn("permissionDecision", self.event("PreToolUse", tool_name="Edit",
+                                                      tool_input={"file_path": str(self.source)})["hookSpecificOutput"])
+        transcript.write_text("{}\n")
+        self.assertIn("hookSpecificOutput", prompt())
+
     def test_prompt_and_edit_hooks_are_scoped_to_the_enabled_repository(self):
         def hook(event, name="", **inputs):
             data = json.dumps(dict(cwd=str(self.root), hook_event_name=event, tool_name=name, tool_input=inputs))

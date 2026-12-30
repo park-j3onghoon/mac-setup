@@ -1377,6 +1377,47 @@ def warn_changed_plans(cwd: Path, data: dict) -> None:
                           "\n".join(f"{CHANGED} {plan}" for plan in changed)}}, ensure_ascii=False))
 
 
+def needs_reminder(data: dict, root: Path, message: str) -> bool:
+    if not data.get("session_id") or not data.get("transcript_path"):
+        return True
+    try:
+        folder = Path(tempfile.gettempdir()) / "claude-gate-reminders"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        key = digest(json.dumps([data["session_id"], str(root)]))
+        rules = Path.home() / ".claude/lib/pr-rules.md"
+        version = digest(f"{message}:{rules.stat().st_mtime_ns if rules.is_file() else 0}")
+        with open(data["transcript_path"], "rb") as source, (folder / key).open("a+") as state:
+            fcntl.flock(state, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state.seek(0)
+            saved = state.read().split()
+            info = os.fstat(source.fileno())
+            identity = [version, str(info.st_dev), str(info.st_ino)]
+            changed = len(saved) != 4 or saved[:3] != identity or not saved[3].isdigit()
+            offset = info.st_size if changed else int(saved[3])
+            if offset > info.st_size:
+                changed, offset = True, info.st_size
+            if not changed:
+                source.seek(offset)
+                for line in source:
+                    if not line.endswith(b"\n"):
+                        break
+                    offset += len(line)
+                    if b"compact_boundary" in line:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict) and row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+                            changed = True
+            current = [*identity, str(offset)]
+            if saved != current:
+                state.truncate(0)
+                state.write(" ".join(current))
+            return changed
+    except OSError:
+        return True
+
+
 def assistant(data: dict) -> None:
     # 훅은 사용자와 다른 세션의 git 명령 사이에 끼어 돌고 시간 초과로 끊길 수 있어 index 잠금을 잡지 않는다.
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -1403,6 +1444,8 @@ def assistant(data: dict) -> None:
                        "inspect와 commit을 사용한다. 조회와 설계는 그대로 진행한다.")
             if (root / STATE / "project.json").is_file() or (root / "PROJECT-CONFIG.md").is_file():
                 message += " 개인 프로젝트는 app-develop의 작업 기준과 전체 점검을 적용한다."
+            if not needs_reminder(data, root, message):
+                return
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}},
                              ensure_ascii=False))
             return
