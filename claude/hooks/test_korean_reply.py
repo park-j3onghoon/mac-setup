@@ -1,5 +1,8 @@
 import json
 from pathlib import Path
+import subprocess
+import tempfile
+import tracemalloc
 import unittest
 
 from korean_reply import handle
@@ -14,7 +17,10 @@ def say(text):
 
 
 def decide(lines, active=False):
-    result = handle({'transcript_path': 'x', 'stop_hook_active': active}, read=lambda _: lines)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder, 'transcript.jsonl')
+        path.write_text('\n'.join(lines))
+        result = handle({'transcript_path': str(path), 'stop_hook_active': active})
     return result and result['decision']
 
 
@@ -52,6 +58,33 @@ class KoreanReplyTests(unittest.TestCase):
     def test_counts_text_between_tool_results(self):
         result = line('user', [{'type': 'tool_result', 'content': 'ok'}])
         self.assertEqual(decide([line('user', '확인해'), say('확인합니다.'), result, say(ENGLISH)]), 'block')
+
+    def test_stop_reads_only_the_current_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, 'transcript.jsonl')
+            path.write_text('\n'.join([say('x' * 8_000_000), line('user', '지금'), say(ENGLISH)]))
+            tracemalloc.start()
+            try:
+                result = handle({'transcript_path': str(path)})
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(result['decision'], 'block')
+            self.assertLess(peak, path.stat().st_size)
+
+    def test_isolated_stop_keeps_the_prompt_boundary_across_a_long_tool_result(self):
+        prompt = line('user', [{'type': 'tool_result', 'content': '끝'}, {'type': 'text', 'text': '요약'}])
+        tool = line('user', [{'type': 'tool_result', 'content': '한글' * 140000}])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, 'transcript.jsonl')
+            for earlier, current, blocked in [(KOREAN, ENGLISH, True), (ENGLISH, KOREAN, False)]:
+                with self.subTest(blocked=blocked):
+                    path.write_text('\n'.join([say(earlier), prompt, say(current), tool, say('끝')]))
+                    command = ['/usr/bin/python3', '-I', '-B', Path(__file__).with_name('korean_reply.py')]
+                    result = subprocess.run(command, input=json.dumps({'transcript_path': str(path)}),
+                                            text=True, capture_output=True, check=True)
+                    self.assertEqual(json.loads(result.stdout)['decision'] if result.stdout else None,
+                                     'block' if blocked else None)
 
     def test_short_english_is_allowed(self):
         self.assertIsNone(decide([line('user', '상태'), say('Done: prod 100%.')]))

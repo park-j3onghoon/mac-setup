@@ -1,9 +1,13 @@
 """Claude가 이번 턴에 쓴 글이 영어 위주이거나 묻는지 정했는지 알 수 없으면 종료를 막고 다시 쓰게 한다."""
 
 import json
+from pathlib import Path
 import re
 import sys
 
+# 설정의 python3 -I는 스크립트 디렉터리도 import 경로에서 제외한다.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from transcript_tail import reverse_entries
 
 CODE = re.compile(r'```.*?```|`[^`\n]*`|https?://\S+|\]\([^)]*\)', re.S)
 HANGUL = re.compile(r'[가-힣]')
@@ -32,13 +36,9 @@ def prompt_boundary(entry):
     return any(block.get('type') == 'text' for block in content or [])
 
 
-def turn_text(lines):
+def turn_text(entries):
     texts = []
-    for line in reversed(lines):
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
+    for entry in entries:
         if prompt_boundary(entry):
             break
         if entry.get('type') == 'assistant':
@@ -48,10 +48,10 @@ def turn_text(lines):
     return '\n'.join(reversed(texts))
 
 
-def handle(payload, read=lambda path: open(path, encoding='utf-8').read().splitlines()):
+def handle(payload):
     if payload.get('stop_hook_active'):
         return None
-    text = turn_text(read(payload['transcript_path']))
+    text = turn_text(reverse_entries(payload['transcript_path']))
     reason = english_reason(text) or vague_ask_reason(text)
     return reason and {'decision': 'block', 'reason': reason}
 
