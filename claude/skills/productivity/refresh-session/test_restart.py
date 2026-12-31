@@ -100,7 +100,7 @@ if sys.argv[1:] == ['agents', '--json']:
         sys.exit(1)
     if count and change == 'slow':
         time.sleep(2)
-    if count and change == 'missing':
+    if change == 'missing' and count or change == 'restarting' and count == 1:
         print('[]')
         sys.exit()
     row = dict(kind=os.getenv('KIND', 'interactive'), id='a1', pid=int(os.environ['SESSION_PID']),
@@ -408,6 +408,30 @@ class RestartInTab(unittest.TestCase):
 
         self.assert_started_with('again')
 
+    def test_ends_session_that_restarted_through_the_first_signal(self):
+        self.session.kill()
+        self.session.wait(5)
+        self.session = subprocess.Popen(['/bin/bash', '-c', 'trap "trap - TERM" TERM; touch "$HOME/ready"; '
+                                         'while :; do /bin/sleep 0.1; done'], env=self.env)
+        self.addCleanup(self.session.wait, 5)
+        self.addCleanup(self.session.kill)
+        self.env['SESSION_PID'] = str(self.session.pid)
+        self.assertTrue(wait_until((self.home/'ready').exists))
+        self.shorten_deadline('SIGNAL_INTERVAL')
+
+        self.restart('next')
+        self.open_shell_after_typing()
+
+        self.assert_started_with('next')
+
+    def test_waits_while_session_is_restarting(self):
+        self.env['CHANGE'] = 'restarting'
+
+        self.restart('next')
+        self.open_shell_after_typing()
+
+        self.assert_started_with('next')
+
     def test_waits_until_exited_session_is_reaped(self):
         self.invoke('task')
 
@@ -495,7 +519,7 @@ class RestartInTab(unittest.TestCase):
 
     def test_hung_cmux_is_bounded(self):
         self.env['CHANGE'] = 'hang'
-        self.shorten_deadline('READ_LIMIT')
+        self.shorten_deadline('READ_LIMIT', 'CALL_TIMEOUT')
 
         result = self.invoke('task')
 
@@ -516,7 +540,7 @@ class RestartInTab(unittest.TestCase):
     def shorten_deadline(self, *limits):
         self.script = self.home/'restart.sh'
         self.script.write_text(SCRIPT.read_text())
-        names = '|'.join([*(limits or ['WAIT_LIMIT']), 'CALL_TIMEOUT'])
+        names = '|'.join(limits or ['WAIT_LIMIT'])
         text = SCRIPT.with_suffix('.py').read_text()
         self.script.with_suffix('.py').write_text(re.sub(rf'^({names}) = \d+$', r'\1 = 1', text, flags=re.MULTILINE))
 

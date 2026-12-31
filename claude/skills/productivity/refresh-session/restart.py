@@ -16,6 +16,7 @@ SURFACE = os.environ.get('CMUX_SURFACE_ID')
 WAIT_LIMIT = 600
 PROMPT_LIMIT = 10
 LIST_INTERVAL = 30
+SIGNAL_INTERVAL = 10
 CALL_TIMEOUT = 5
 READ_LIMIT = 30
 LOG_LIMIT = 1024 * 1024
@@ -153,8 +154,7 @@ def restart_in_tab(session, directory, agent, prompt):
         report(f'같은 탭에서 재시작을 예약했습니다. 자동 입력에 실패하면 셸에 붙여 넣으세요: `{command}`')
         deadline = time.monotonic() + WAIT_LIMIT
         if process.name == 'claude':
-            wait_for_idle(session, deadline)
-            os.kill(process.pid, signal.SIGTERM)
+            end_session(session, deadline)
         wait_for_shell(job, shell, deadline)
         send(command, deadline)
     except (RestartError, OSError) as error:
@@ -256,9 +256,26 @@ def wait_for_idle(session, deadline):
                         check_process(process, deadline, require_foreground=not session.job_id)
                         remaining(deadline)
                         return
+                elif not session.job_id:
+                    check_process(process, deadline, require_foreground=False)
             except LookupFailed:
                 pass
         time.sleep(min(2, remaining(deadline)))
+
+
+def end_session(session, deadline):
+    process = session.process
+    wait_for_idle(session, deadline)
+    os.kill(process.pid, signal.SIGTERM)
+    signal_at = time.monotonic() + SIGNAL_INTERVAL
+    while read_process(process.pid, deadline)[0] == process:
+        if time.monotonic() >= signal_at:
+            signal_at = time.monotonic() + SIGNAL_INTERVAL
+            with contextlib.suppress(LookupFailed):
+                # Claude Code는 /restart를 처리하는 동안 받은 SIGTERM을 버리고 같은 pid로 다시 뜬다.
+                if is_idle(session, deadline):
+                    os.kill(process.pid, signal.SIGTERM)
+        time.sleep(min(1, remaining(deadline)))
 
 
 def registered_busy(session):
@@ -281,6 +298,8 @@ def registered_busy(session):
 
 def is_idle(session, deadline):
     row = lookup(session.process.pid, deadline)
+    if not row and not session.job_id:
+        return False
     kind = 'background' if session.job_id else 'interactive'
     if (row.get('kind') != kind or row.get('sessionId', '') != session.session_id
             or session.job_id and row.get('id') != session.job_id):
