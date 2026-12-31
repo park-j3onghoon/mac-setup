@@ -18,6 +18,10 @@ case $* in
     *args=*|*command=*) echo "${PROCESS_NAME:-$AGENT} $AGENT" ;;
     *)
         if [[ $pid == 999998 ]]; then
+            if [[ $CHANGE == hook && ! -f $HOME/hooked ]] && ! kill -0 "$SESSION_PID" 2>/dev/null; then
+                touch "$HOME/hooked"
+                SHELL_STATE=S
+            fi
             echo "1 999998 ttys001 ${SHELL_STATE:-S+} Thu Jan  1 00:00:00 2026 -/bin/zsh"
         elif [[ $(/bin/ps -o stat= -p "$pid") == Z* ]]; then
             echo "999998 $pid ?? Z Thu Jan  1 00:00:00 2026 <defunct>"
@@ -362,12 +366,22 @@ class RestartInTab(unittest.TestCase):
 
     def test_foreground_switched_after_exit(self):
         self.env['SHELL_STATE'] = 'S'
+        self.shorten_deadline('PROMPT_LIMIT = 10')
 
         self.invoke('task')
         self.session.wait(timeout=10)
 
         self.assertTrue(wait_until(lambda: self.typed.exists() or (self.home/'notice').exists()))
         self.assertFalse(self.typed.exists())
+
+    def test_waits_while_prompt_hook_holds_the_foreground(self):
+        self.env['CHANGE'] = 'hook'
+
+        self.restart('next')
+        self.open_shell_after_typing()
+
+        self.assertTrue((self.home/'hooked').exists())
+        self.assert_started_with('next')
 
     def test_session_started_in_subshell_restarts(self):
         subshell = subprocess.Popen(['/bin/bash', '-c', '/bin/sleep 60 & echo $!; wait'], stdout=subprocess.PIPE, text=True)
@@ -478,12 +492,12 @@ class RestartInTab(unittest.TestCase):
         self.assertIsNone(self.session.poll())
         self.assertIn('붙여', result.stderr)
 
-    def shorten_deadline(self):
+    def shorten_deadline(self, limit='WAIT_LIMIT = 600'):
         self.script = self.home/'restart.sh'
         self.script.write_text(SCRIPT.read_text().replace('wait_limit=600', 'wait_limit=1'))
         source = SCRIPT.with_suffix('.py')
         if source.exists():
-            text = source.read_text().replace('WAIT_LIMIT = 600', 'WAIT_LIMIT = 1')
+            text = source.read_text().replace(limit, limit.split(' = ')[0] + ' = 1')
             self.script.with_suffix('.py').write_text(text.replace('CALL_TIMEOUT = 5', 'CALL_TIMEOUT = 1'))
 
     def test_long_prompt_typed_before_shell_is_ready_starts_whole(self):

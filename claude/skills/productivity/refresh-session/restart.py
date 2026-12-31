@@ -14,6 +14,7 @@ import time
 STATE = Path.home() / '.claude/state/refresh-session'
 SURFACE = os.environ.get('CMUX_SURFACE_ID')
 WAIT_LIMIT = 600
+PROMPT_LIMIT = 10
 LIST_INTERVAL = 30
 CALL_TIMEOUT = 5
 LOG_LIMIT = 1024 * 1024
@@ -302,7 +303,10 @@ def wait_for_shell(job, shell, deadline):
                 raise RestartError(f'프로세스 {process.pid}가 바뀌었습니다.')
             time.sleep(min(1, remaining(deadline)))
     check_terminal(shell, deadline)
-    check_process(shell, deadline)
+    give_up = time.monotonic() + PROMPT_LIMIT
+    # 프롬프트 훅이 실행한 명령이 끝날 때까지 셸은 전경이 아니다.
+    while not check_process(shell, deadline, require_foreground=time.monotonic() >= give_up):
+        time.sleep(min(0.2, remaining(deadline)))
 
 
 def check_process(expected, deadline=None, *, require_foreground=True):
@@ -311,6 +315,7 @@ def check_process(expected, deadline=None, *, require_foreground=True):
         raise RestartError(f'프로세스 {expected.pid}가 바뀌었거나 끝났습니다.')
     if require_foreground and not foreground:
         raise RestartError(f'프로세스 {expected.pid}가 탭의 전경에 없습니다.')
+    return foreground
 
 
 def read_process(pid, deadline=None):
