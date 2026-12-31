@@ -154,6 +154,8 @@ def restart_in_tab(session, directory, agent, prompt):
         report(f'같은 탭에서 재시작을 예약했습니다. 자동 입력에 실패하면 셸에 붙여 넣으세요: `{command}`')
         deadline = time.monotonic() + WAIT_LIMIT
         if process.name == 'claude':
+            if has_active_goal(session.session_id):
+                send('/goal clear', deadline)
             end_session(session, deadline)
         wait_for_shell(job, shell, deadline)
         send(command, deadline)
@@ -263,6 +265,29 @@ def wait_for_idle(session, deadline):
         time.sleep(min(2, remaining(deadline)))
 
 
+def has_active_goal(session_id):
+    active = False
+    for path in config_home().glob(f'projects/*/{session_id}.jsonl'):
+        with path.open('rb') as lines:
+            for line in lines:
+                if b'"goal_status"' in line and (state := goal_status(line)):
+                    active = not state.get('met')
+    return active
+
+
+def goal_status(line):
+    try:
+        attachment = json.loads(line).get('attachment')
+    except ValueError:
+        return
+    if isinstance(attachment, dict) and attachment.get('type') == 'goal_status':
+        return attachment
+
+
+def config_home():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+
+
 def end_session(session, deadline):
     process = session.process
     wait_for_idle(session, deadline)
@@ -280,9 +305,8 @@ def end_session(session, deadline):
 
 def registered_busy(session):
     process = session.process
-    config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
     try:
-        record = json.loads((config / 'sessions' / f'{process.pid}.json').read_bytes())
+        record = json.loads((config_home() / 'sessions' / f'{process.pid}.json').read_bytes())
     except (OSError, ValueError):
         return False
     if not isinstance(record, dict) or not session.session_id:

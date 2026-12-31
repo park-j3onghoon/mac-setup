@@ -76,6 +76,8 @@ if command == 'send':
     if change == 'deny':
         sys.exit('Access denied')
     typed = text.replace('\\n', '\n')
+    if typed == '/goal clear\n':
+        (home/'release').touch()
 elif command == 'send-key':
     typed = '\n'
 else:
@@ -431,6 +433,29 @@ class RestartInTab(unittest.TestCase):
         self.open_shell_after_typing()
 
         self.assert_started_with('next')
+
+    def test_clears_active_goal_that_keeps_the_session_working(self):
+        self.env['CHANGE'] = 'busy'
+        self.record_goal(dict(met=False, sentinel=True), dict(met=False, reason='남음'))
+
+        self.restart('/goal 배포한다')
+        self.open_shell_after_typing()
+
+        self.assertEqual(self.typed.read_text().count('/goal clear\n'), 1)
+        self.assert_started_with('/goal 배포한다')
+
+    def test_finished_goal_is_not_cleared(self):
+        self.record_goal(dict(met=False, sentinel=True), dict(met=True, reason='끝남'))
+
+        self.restart('next')
+
+        self.assertNotIn('/goal', self.typed.read_text())
+
+    def record_goal(self, *states):
+        folder = self.home / '.claude/projects/work'
+        folder.mkdir(parents=True)
+        records = [dict(type='attachment', attachment=dict(type='goal_status', condition='배포한다', **state)) for state in states]
+        (folder / 'fixture.jsonl').write_text(''.join(json.dumps(record) + '\n' for record in records))
 
     def test_waits_until_exited_session_is_reaped(self):
         self.invoke('task')
