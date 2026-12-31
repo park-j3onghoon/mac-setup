@@ -73,6 +73,12 @@
             "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/app-develop/gate.py\" assistant",
             "timeout": 5,
             "statusMessage": "개인 프로젝트의 작업 기준과 변경 범위 확인"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/refresh-session/restart.py\" notice",
+            "timeout": 5,
+            "statusMessage": "예약한 재시작의 실패 확인"
           }
         ]
       }
@@ -281,6 +287,12 @@
             "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/agent_context_size.py\"",
             "timeout": 5,
             "statusMessage": "맡은 담당의 대화 크기 확인"
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/.claude/skills/refresh-session/restart.py\" notice",
+            "timeout": 5,
+            "statusMessage": "예약한 재시작의 실패 확인"
           }
         ]
       }

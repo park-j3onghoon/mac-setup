@@ -67,6 +67,8 @@ def main(mode='', *args):
         restart(args[0], os.getenv('CMUX_CODEX_PID', ''), 'codex', args[1])
     elif mode == 'restart' and len(args) == 4:
         restart(*args)
+    elif mode == 'notice' and not args:
+        tell_failure(json.load(sys.stdin))
     else:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
@@ -160,8 +162,26 @@ def restart_in_tab(session, directory, agent, prompt):
         wait_for_shell(job, shell, deadline)
         send(command, deadline)
     except (RestartError, OSError) as error:
+        failure_file(session.session_id).write_text(str(error))
         raise RestartError(f'{error} 세션이 다시 뜨지 않았다면 셸에 붙여 넣으세요: {command}') from error
+    failure_file(session.session_id).unlink(missing_ok=True)
     log(f'탭 {SURFACE}에 입력했습니다.')
+
+
+def failure_file(session_id):
+    return STATE / f'failed-{session_id}.txt'
+
+
+def tell_failure(payload):
+    path = failure_file(payload['session_id'])
+    if 'agent_id' in payload or not path.exists():
+        return
+    notice = (f'사용자 설정의 훅(refresh-session)이 알립니다. 이 세션이 예약한 재시작이 실패했습니다: {path.read_text()} '
+              '새 세션이 이어받았다는 증거가 없으면 이 세션이 일을 계속 맡습니다. 사용자에게 실패를 알리고, '
+              '하던 단계를 마친 뒤 refresh-session 스킬로 한 번 더 넘기세요. 또 실패하면 이 세션에서 이어 하세요.')
+    path.unlink()
+    print(json.dumps({'hookSpecificOutput': {'hookEventName': payload['hook_event_name'], 'additionalContext': notice}},
+                     ensure_ascii=False))
 
 
 def read_job(process):

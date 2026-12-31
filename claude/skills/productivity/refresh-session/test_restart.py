@@ -457,6 +457,41 @@ class RestartInTab(unittest.TestCase):
         records = [dict(type='attachment', attachment=dict(type='goal_status', condition='배포한다', **state)) for state in states]
         (folder / 'fixture.jsonl').write_text(''.join(json.dumps(record) + '\n' for record in records))
 
+    def test_tells_the_session_once_that_its_restart_failed(self):
+        self.env['CHANGE'] = 'busy'
+        self.shorten_deadline()
+        self.invoke('task')
+        self.assertTrue(wait_until((self.home/'notice').exists))
+
+        helper, told, again = self.told(agent_id='a1'), self.told(), self.told()
+
+        self.assertEqual((helper, again), ('', ''))
+        output = json.loads(told)['hookSpecificOutput']
+        self.assertEqual(output['hookEventName'], 'UserPromptSubmit')
+        self.assertIn('1초 안에 재시작 조건이 충족되지 않았습니다.', output['additionalContext'])
+
+    def test_restart_drops_the_notice_of_an_earlier_failure(self):
+        self.log.parent.mkdir(parents=True)
+        (self.log.parent / 'failed-fixture.txt').write_text('앞 실패')
+
+        self.restart('next')
+
+        self.assertTrue(wait_until(lambda: self.told() == ''))
+
+    def test_settings_connect_the_failure_notice(self):
+        hooks = json.loads((SCRIPT.parents[3] / 'settings.json').read_text())['hooks']
+
+        for event in ('UserPromptSubmit', 'PostToolBatch'):
+            commands = [hook['command'] for group in hooks[event] for hook in group['hooks']]
+            self.assertEqual(sum('refresh-session/restart.py" notice' in command for command in commands), 1, event)
+
+    def told(self, **fields):
+        payload = dict(session_id='fixture', hook_event_name='UserPromptSubmit', **fields)
+        result = subprocess.run(['/usr/bin/python3', '-I', '-B', SCRIPT.with_suffix('.py'), 'notice'], env=self.env,
+                                input=json.dumps(payload), text=True, capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout
+
     def test_waits_until_exited_session_is_reaped(self):
         self.invoke('task')
 
