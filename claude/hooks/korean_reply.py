@@ -81,7 +81,7 @@ def corner_bracket_reason(text):
     found = CORNER_BRACKET.search(CODE.sub(' ', text))
     return found and (
         f'답에 입력하기 번거로운 괄호 기호 {found[0]} 가 있습니다. '
-        '화면 문구, 제목과 인용은 큰따옴표로 바꿔 다시 쓰세요. 코드 안의 글자는 그대로 둡니다.'
+        '화면 문구와 이름은 기호 없이, 직접 인용은 큰따옴표로 다시 쓰세요. 코드 안의 글자는 그대로 둡니다.'
     )
 
 
