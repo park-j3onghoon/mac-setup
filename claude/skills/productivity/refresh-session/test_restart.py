@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,15 @@ command, text = sys.argv[1], sys.argv[-1]
 home = Path.home()
 surface = os.environ['CMUX_SURFACE_ID']
 change = os.getenv('CHANGE')
+def stall_once(name):
+    marker = home/f'stalled-{name}'
+    if change == 'stall' and not marker.exists():
+        marker.touch()
+        time.sleep(5)
+def session_ended():
+    return subprocess.run(['/bin/ps', '-p', os.environ['SESSION_PID'], '-o', 'pid='], stdout=subprocess.DEVNULL).returncode
 if command == 'rpc':
+    stall_once('rpc')
     assert sys.argv[2] == 'surface.send_text'
     assert json.loads(text) == dict(surface_id=surface, text='')
     detached = subprocess.check_output(['/bin/ps', '-p', str(os.getppid()), '-o', 'ppid=']).strip() == b'1'
@@ -55,6 +64,8 @@ if command == 'rpc':
     print(json.dumps(dict(surface_id=surface, queued=change == 'queued')))
     sys.exit()
 if 'tree' in sys.argv:
+    if session_ended():
+        stall_once('tree')
     item = dict(id=surface, type='terminal', tty='ttys002' if change == 'tty' else 'ttys001')
     print(json.dumps(dict(windows=[dict(workspaces=[dict(panes=[dict(surfaces=[item])])])])))
     sys.exit()
@@ -366,7 +377,7 @@ class RestartInTab(unittest.TestCase):
 
     def test_foreground_switched_after_exit(self):
         self.env['SHELL_STATE'] = 'S'
-        self.shorten_deadline('PROMPT_LIMIT = 10')
+        self.shorten_deadline('PROMPT_LIMIT')
 
         self.invoke('task')
         self.session.wait(timeout=10)
@@ -484,7 +495,7 @@ class RestartInTab(unittest.TestCase):
 
     def test_hung_cmux_is_bounded(self):
         self.env['CHANGE'] = 'hang'
-        self.shorten_deadline()
+        self.shorten_deadline('READ_LIMIT')
 
         result = self.invoke('task')
 
@@ -492,13 +503,22 @@ class RestartInTab(unittest.TestCase):
         self.assertIsNone(self.session.poll())
         self.assertIn('붙여', result.stderr)
 
-    def shorten_deadline(self, limit='WAIT_LIMIT = 600'):
+    def test_restarts_when_cmux_answers_late(self):
+        self.env['CHANGE'] = 'stall'
+        self.shorten_deadline('CALL_TIMEOUT')
+
+        self.restart('next')
+        self.open_shell_after_typing()
+
+        self.assertTrue((self.home/'stalled-rpc').exists() and (self.home/'stalled-tree').exists())
+        self.assert_started_with('next')
+
+    def shorten_deadline(self, *limits):
         self.script = self.home/'restart.sh'
-        self.script.write_text(SCRIPT.read_text().replace('wait_limit=600', 'wait_limit=1'))
-        source = SCRIPT.with_suffix('.py')
-        if source.exists():
-            text = source.read_text().replace(limit, limit.split(' = ')[0] + ' = 1')
-            self.script.with_suffix('.py').write_text(text.replace('CALL_TIMEOUT = 5', 'CALL_TIMEOUT = 1'))
+        self.script.write_text(SCRIPT.read_text())
+        names = '|'.join([*(limits or ['WAIT_LIMIT']), 'CALL_TIMEOUT'])
+        text = SCRIPT.with_suffix('.py').read_text()
+        self.script.with_suffix('.py').write_text(re.sub(rf'^({names}) = \d+$', r'\1 = 1', text, flags=re.MULTILINE))
 
     def test_long_prompt_typed_before_shell_is_ready_starts_whole(self):
         prompt = '''manager.md를 읽고 이어받아줘. "시작할 때 할 일" 1~3, 'env' $HOME `date` 그대로. ''' + '가' * 300 + '끝'

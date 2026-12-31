@@ -17,6 +17,7 @@ WAIT_LIMIT = 600
 PROMPT_LIMIT = 10
 LIST_INTERVAL = 30
 CALL_TIMEOUT = 5
+READ_LIMIT = 30
 LOG_LIMIT = 1024 * 1024
 USAGE = ('사용: restart.sh tab <디렉토리> <에이전트 명령> <첫 프롬프트> | '
          'restart <디렉토리> <세션 pid> <에이전트 명령> <첫 프롬프트> | '
@@ -28,6 +29,10 @@ class RestartError(Exception):
 
 
 class CallError(RestartError):
+    pass
+
+
+class CallTimeout(CallError):
     pass
 
 
@@ -343,11 +348,20 @@ def remaining(deadline):
 
 
 def read_json(*args, deadline):
-    output = call(*args, deadline=deadline)
+    output = call_until_answered(*args, deadline=deadline or time.monotonic() + READ_LIMIT)
     try:
         return json.loads(output)
     except ValueError as error:
         raise CallError(f'{" ".join(args[:2])} 응답 형식 오류') from error
+
+
+def call_until_answered(*args, deadline):
+    while True:
+        try:
+            return call(*args, deadline=deadline)
+        except CallTimeout:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def call(*args, deadline=None, timeout=CALL_TIMEOUT, stderr=subprocess.PIPE, **kwargs):
@@ -357,7 +371,7 @@ def call(*args, deadline=None, timeout=CALL_TIMEOUT, stderr=subprocess.PIPE, **k
     try:
         result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=stderr, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired as error:
-        raise CallError(f'{label} 시간 초과') from error
+        raise CallTimeout(f'{label} 시간 초과') from error
     except OSError as error:
         raise CallError(f'{label} 실행 실패: {error}') from error
     if result.returncode:
