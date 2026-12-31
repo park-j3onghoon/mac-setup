@@ -12,7 +12,7 @@ import sys
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Name this cmux tab or label local HTML with its current name.')
+    parser = argparse.ArgumentParser(description='Name this cmux tab or label local HTML with its workspace and tab names.')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('task', nargs='?', type=clean_title)
     action.add_argument('--html', type=Path, nargs='+', metavar='FILE')
@@ -31,9 +31,9 @@ def main():
             title = tab['title']
             if args.task:
                 title = choose_title(args.task, args.card, others)
-                run_cmux('rename-tab', '--workspace', workspace, '--surface', tab['id'], '--title', title)
+                run_cmux('rename-tab', '--workspace', workspace['id'], '--surface', tab['id'], '--title', title)
         for path in args.html or ():
-            label_report(path, title)
+            label_report(path, workspace['title'], title)
         print(title)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f'cmux-session: {error}')
@@ -57,7 +57,7 @@ def read_tabs(surface):
                     if tab['type'] != 'terminal':
                         continue
                     if tab['id'].lower() == surface.lower():
-                        current = workspace['id'], tab
+                        current = workspace, tab
                     else:
                         others.add(tab['title'])
     if current is None:
@@ -81,7 +81,7 @@ def choose_title(task, card, others):
     return title
 
 
-def label_report(path, title):
+def label_report(path, workspace, title):
     if path.suffix.lower() not in ('.html', '.htm'):
         raise ValueError(f'Expected a local HTML report: {path}')
     original = path.read_bytes().decode('utf-8')
@@ -89,10 +89,11 @@ def label_report(path, title):
     name = escape(title)
     banner = ('<div data-cmux-session style="background:#eff6ff;color:#17365d;padding:8px 12px;'
               'margin:0 0 16px;font:14px/1.5 system-ui,sans-serif;overflow-wrap:anywhere">'
-              f'cmux 세션 <strong>{name}</strong></div>')
+              f'cmux 워크스페이스 <strong>{escape(workspace)}</strong>, 탭 <strong>{name}</strong></div>')
     body = original[positions.content:]
     head = original[:positions.content]
-    previous = re.match(r'<div data-cmux-session [^>]*>cmux 세션 <strong>([^<]*)</strong></div>', body)
+    previous = re.match(r'<div data-cmux-session [^>]*>(?:cmux 워크스페이스 <strong>[^<]*</strong>, 탭|cmux 세션) '
+                        r'<strong>([^<]*)</strong></div>', body)
     if previous:
         body = body[previous.end():]
     if positions.title is None:

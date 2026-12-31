@@ -49,7 +49,7 @@ if sys.argv[1:] == ['--id-format', 'both', '--json', 'tree', '--all']:
         tab = dict(id=key, type='terminal', title=title)
         browser = dict(id='browser-' + key, type='browser', title='문서 정리')
         pane = dict(surfaces=[browser, tab])
-        windows.append(dict(workspaces=[dict(id='ws-' + key, panes=[pane])]))
+        windows.append(dict(workspaces=[dict(id='ws-' + key, title=f'{key} <공간>', panes=[pane])]))
     print(json.dumps(dict(windows=windows)))
 elif sys.argv[1] == 'rename-tab':
     key = sys.argv[sys.argv.index('--surface') + 1]
@@ -113,6 +113,7 @@ else:
         name = '기존 작업 - 확인 &lt;1&gt; &amp; 검토'
         self.assertIn(f'<title>[{name}] 보고 &amp; 질문</title>', html)
         self.assertIn(body + '<div data-cmux-session', html)
+        self.assertIn(f'>cmux 워크스페이스 <strong>here &lt;공간&gt;</strong>, 탭 <strong>{name}</strong></div>', html)
         self.assertEqual(html.count(name), 2)
         self.assertTrue(html.endswith(content))
 
@@ -138,6 +139,18 @@ else:
         self.assertIn('<title>[교정] 결과</title>', html)
         self.assertIn('교정</strong></div>첫 문장<p>설명</p>', html)
         self.assertEqual(html.count('data-cmux-session'), 1)
+
+    def test_report_labeled_before_workspace_names_gets_one_new_label(self):
+        self.report.write_text('<head><title>[예전 이름] 결과</title></head><body>'
+                               '<div data-cmux-session style="color:black">cmux 세션 <strong>예전 이름</strong></div>'
+                               '<p>설명</p></body>')
+
+        self.invoke('--html', self.report, surface='other')
+
+        html = self.report.read_text()
+        self.assertIn('<title>[기존 작업] 결과</title>', html)
+        self.assertIn('cmux 워크스페이스 <strong>other &lt;공간&gt;</strong>, 탭 <strong>기존 작업</strong></div><p>설명</p>', html)
+        self.assertNotIn('예전 이름', html)
 
     def test_only_local_html_reports_can_be_labeled(self):
         path = self.root / 'notes.txt'
