@@ -42,3 +42,8 @@ class EarliestResetPolicy(PriorityPolicy):
 
         earliest_first = sorted(order, key=weekly.get)
         return super().choose(earliest_first, active, readings, now)
+
+    def window_reached(self, window, limit):
+        if self.threshold == 100:
+            return window.blocked
+        return super().window_reached(window, limit)

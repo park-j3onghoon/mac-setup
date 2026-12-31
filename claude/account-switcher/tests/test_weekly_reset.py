@@ -100,6 +100,33 @@ class WeeklyResetTests(unittest.TestCase):
 
         self.assertEqual(self.app.tick(apply=True, now=NOW + 700)['target'], self.personal)
 
+    def test_full_five_hour_reading_only_switches_when_the_server_locks_it(self):
+        self.use_up_limits()
+        self.readings['token-work'].append(Window('five_hour', 100, NOW + 500))
+
+        first = self.app.tick(apply=True, now=NOW)
+
+        self.assertEqual((first['target'], first['switched']), (self.work, True))
+        self.assertEqual(self.app.next_delay(NOW), 60)
+        self.readings['token-work'][-1] = Window('five_hour', 100, NOW + 500, blocked=True)
+
+        locked = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((locked['target'], locked['switched']), (self.personal, True))
+
+    def test_all_accounts_showing_100_keep_polling_until_they_are_locked(self):
+        self.use_up_limits()
+        self.readings['token-work'] = [Window('seven_day', 100, NOW + 4000)]
+        self.readings['token-personal'] = [Window('seven_day', 100, NOW + 8000)]
+
+        self.app.tick(apply=True, now=NOW)
+
+        self.assertEqual(self.app.next_delay(NOW), 60)
+        self.reject(NOW + 55)
+        moved = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((moved['target'], moved['switched']), (self.personal, True))
+
     def test_a_limit_error_of_another_reset_blocks_nothing(self):
         """초기화 시각이 다른 한도 오류(다른 계정이나 지난 주의 한도)는 회사 계정을 막지 않는다."""
         self.use_up_limits()

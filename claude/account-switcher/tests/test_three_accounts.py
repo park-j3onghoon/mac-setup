@@ -54,22 +54,30 @@ class ThreeAccountTests(unittest.TestCase):
                              (('token-personal', 'token-third', 'token-work'), None)]:
             with self.subTest(full=full):
                 for token in full:
-                    self.week[token] = (100, self.week[token][1])
+                    self.week[token] = (100, self.week[token][1], True)
 
                 self.assertEqual(self.app.tick(now=NOW)['target'], target)
 
     def start_last_percent(self):
         self.use(THIRD)
-        self.week = {'token-work': (100, NOW + 5000), 'token-third': (99, NOW + 7000),
+        self.week = {'token-work': (100, NOW + 5000, True), 'token-third': (99, NOW + 7000),
                      'token-personal': (0, NOW + 9000)}
         self.app.tick(apply=True, now=NOW)
 
-    def test_uses_the_last_percent_then_switches_on_the_first_full_reading(self):
+    def test_keeps_working_at_100_until_the_week_is_refused(self):
         self.start_last_percent()
         self.assertEqual(self.app.live.read()[1]['emailAddress'], THIRD)
         self.week['token-third'] = (100, NOW + 7000)
 
-        report = self.app.tick(apply=True, now=NOW + 60)
+        full = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertFalse(full['switched'])
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], THIRD)
+        self.assertEqual(full['usage'][THIRD]['windows'][0]['percent'], 100)
+        self.app.state.save('limit_rejections', {'windows': [
+            {'window': 'seven_day', 'resets_at': NOW + 7000, 'at': NOW + 110}]})
+
+        report = self.app.tick(apply=True, now=NOW + 120)
 
         self.assertTrue(report['switched'])
         self.assertEqual(self.app.live.read()[1]['emailAddress'], PERSONAL)
@@ -90,7 +98,7 @@ class ThreeAccountTests(unittest.TestCase):
         self.week = {'token-work': (99, NOW + 7000), 'token-third': (99, NOW + 5000),
                      'token-personal': (0, NOW + 9000)}
         self.app.tick(apply=True, now=NOW)
-        self.week['token-third'] = (100, NOW + 5000)
+        self.week['token-third'] = (100, NOW + 5000, True)
         self.app.state.save('api_backoff', {WORK: {'usage': NOW + 120}})
 
         report = self.app.tick(apply=True, now=NOW + 60)
@@ -104,7 +112,7 @@ class ThreeAccountTests(unittest.TestCase):
         self.week['token-third'] = (99, NOW + 7000)
         first = self.app.tick(apply=True, now=NOW)
         self.assertFalse(first['switched'])
-        self.week['token-third'] = (100, NOW + 7000)
+        self.week['token-third'] = (100, NOW + 7000, True)
 
         report = self.app.tick(apply=True, now=NOW + 60)
 
@@ -112,7 +120,7 @@ class ThreeAccountTests(unittest.TestCase):
 
     def test_rechecks_the_spare_when_the_active_reading_takes_time(self):
         self.app.tick(apply=True, now=NOW)
-        self.week['token-personal'] = (100, NOW + 5000)
+        self.week['token-personal'] = (100, NOW + 5000, True)
         clock = [NOW + 60]
 
         def timed_usage(oauth, now):
@@ -127,7 +135,7 @@ class ThreeAccountTests(unittest.TestCase):
 
     def test_does_not_switch_to_an_account_with_unconfirmed_capacity(self):
         self.start_last_percent()
-        self.week['token-third'] = (100, NOW + 7000)
+        self.week['token-third'] = (100, NOW + 7000, True)
         self.app.state.save('api_backoff', {PERSONAL: {'usage': NOW + 120}})
 
         report = self.app.tick(apply=True, now=NOW + 60)
@@ -141,10 +149,10 @@ class ThreeAccountTests(unittest.TestCase):
         self.week['token-third'] = (0, None)
         self.assertEqual(self.app.tick(now=NOW)['target'], PERSONAL)
 
-        self.week['token-personal'] = (100, NOW + 5000)
+        self.week['token-personal'] = (100, NOW + 5000, True)
         self.assertEqual(self.app.tick(now=NOW)['target'], WORK)
 
-        self.week['token-work'] = (100, NOW + 9000)
+        self.week['token-work'] = (100, NOW + 9000, True)
         self.assertEqual(self.app.tick(now=NOW)['target'], THIRD)
 
     def test_a_signed_out_account_does_not_hold_the_other_two(self):
@@ -154,7 +162,7 @@ class ThreeAccountTests(unittest.TestCase):
         self.week['token-third'] = (10, NOW + 9500)
         self.app.tick(apply=True, now=NOW)
         self.assertEqual(self.app.state.load('runtime')['reauthentication_required'], [PERSONAL])
-        self.week['token-work'] = (100, NOW + 9000)
+        self.week['token-work'] = (100, NOW + 9000, True)
 
         report = self.app.tick(apply=True, now=NOW + 60)
 

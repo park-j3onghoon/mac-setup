@@ -101,13 +101,16 @@ class PriorityPolicy:
     def below(self, usage, now, limit):
         """A verified reading under `limit` percent on every binding window, none locked or past its reset."""
         return self.verified(usage, now) and all(
-            w.percent < limit and not w.blocked and (w.resets_at is None or w.resets_at > now)
+            not self.window_reached(w, limit) and (w.resets_at is None or w.resets_at > now)
             for w in usage.binding_windows)
 
     def reached(self, usage, now, limit):
         """A binding window not yet reset is locked or at `limit` percent."""
-        return any((w.blocked or (w.percent is not None and w.percent >= limit))
-                   and (w.resets_at is None or w.resets_at > now) for w in usage.binding_windows)
+        return any(self.window_reached(w, limit) and (w.resets_at is None or w.resets_at > now)
+                   for w in usage.binding_windows)
+
+    def window_reached(self, window, limit):
+        return window.blocked or (window.percent is not None and window.percent >= limit)
 
     def recent(self, usage, now):
         return 0 <= now - usage.checked_at <= self.max_age
