@@ -1,4 +1,4 @@
-"""Deny Claude Code's rm, unlink, find -delete and mv outside the temp folders so that the user runs them with `!`."""
+"""Deny Claude Code's rm, unlink, find -delete and mv outside the temp folders and worktrees so that the user runs them with `!`."""
 
 import json
 import os
@@ -21,12 +21,13 @@ REDIRECTION = re.compile(r"[&<>]*[<>][&<>|]*")
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 GLOB = re.compile(r"[*?\[]")
 TEMP_ROOTS = {os.path.realpath(path) for path in ("/tmp", tempfile.gettempdir(), os.path.expanduser("~/plans/temp"))}
+WORKTREE_ENTRY = re.compile(r"(?P<worktree>[^/]+/\.worktrees/[^/]+)/(?P<entry>[^/]+)(?:/.*)?")
 ENVIRONMENT = {name: os.environ[name] for name in ("HOME", "TMPDIR") if name in os.environ}
 UNKNOWN = "(실행할 때 정해짐)"
 REASON = (
-    "막은 대상: {targets}. 임시 폴더(/tmp, $TMPDIR, 세션 scratchpad, ~/plans/temp) 밖이거나 실행 시 정해지는 경로는 "
-    "rm, unlink, find -delete, mv 금지. 임시 파일은 변수, $(...), xargs, cd 뒤 상대 경로 대신 절대 경로를 그대로 써서 재시도하세요. "
-    "임시 폴더 밖이면 삭제나 이동 경로와 이유를 알려 사용자가 `! <명령>`으로 직접 실행하게 하고 기다리지 말고 남은 일을 계속하세요."
+    "막은 대상: {targets}. 임시 폴더(/tmp, $TMPDIR, 세션 scratchpad, ~/plans/temp)와 worktree 안이 아니거나 실행 시 정해지는 경로는 "
+    "rm, unlink, find -delete, mv 금지. 변수, $(...), xargs, cd 뒤 상대 경로 대신 절대 경로를 그대로 써서 재시도하세요. "
+    "worktree 폴더는 git worktree remove. 그 밖이면 경로와 이유를 알려 사용자가 `! <명령>`으로 직접 실행하게 하고 기다리지 말고 남은 일을 계속하세요."
 )
 
 
@@ -151,9 +152,19 @@ def outside(words, cwd, variables):
         path = target_path(word, cwd, variables)
         if path is None:
             blocked.append(word + UNKNOWN)
-        elif not any(path.startswith(root + os.sep) for root in TEMP_ROOTS):
+        elif not any(path.startswith(root + os.sep) for root in TEMP_ROOTS) and not is_inside_worktree(path):
             blocked.append(word)
     return blocked
+
+
+def is_inside_worktree(path):
+    """Tell whether the path is below a linked worktree in ~/*/.worktrees and cannot be its .git file."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    match = WORKTREE_ENTRY.fullmatch(os.path.relpath(path, home))
+    if match is None or not os.path.isfile(os.path.join(home, match["worktree"], ".git")):
+        return False
+    entry = match["entry"].casefold()  # The Mac file system ignores case, so .GIT is the same file.
+    return entry != ".git" and not (entry.startswith(".") and GLOB.search(entry))
 
 
 def target_path(word, cwd, variables):

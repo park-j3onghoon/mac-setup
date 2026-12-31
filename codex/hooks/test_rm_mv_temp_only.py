@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import rm_mv_temp_only
 
@@ -55,6 +56,41 @@ class TempOnlyTest(unittest.TestCase):
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [target])
+
+    def test_allows_only_what_is_inside_a_linked_worktree(self):
+        home = Path(os.path.realpath(self.temp))
+        worktree = home / "work/.worktrees/repo-a"
+        (worktree / "src").mkdir(parents=True)
+        (worktree / ".git").write_text("gitdir: elsewhere\n")
+        (worktree / "linked").symlink_to(home / "work")
+        (home / "work/.worktrees/clone/.git").mkdir(parents=True)
+        for patch in [
+            mock.patch.dict(os.environ, {"HOME": str(home)}),
+            mock.patch.object(rm_mv_temp_only, "TEMP_ROOTS", set()),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+        root = "~/work/.worktrees/repo-a"
+
+        for command in [
+            f"rm {root}/src/probe_test.go",
+            f"rm -rf {root}/src {root}/.cache",
+            f"rm {root}/*.log",
+            f"mv {root}/a.go {root}/src/a.go",
+            f"find {root}/src -name '*.tmp' -delete",
+            f"rm {root}/linked",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.blocked(command), [])
+        for target in [
+            root, f"{root}/", f"{root}/.", f"{root}/src/..", "~/work/.worktrees", "~/work/.worktrees/*",
+            f"{root}/.git", f"{root}/.GIT", f"{root}/.g*", f"{root}/../repo-b", f"{root}/linked/kept.txt",
+            "~/work/.worktrees/clone/a.go", "~/work/.worktrees/plain/a.go", "~/work/deep/.worktrees/repo-a/a.go",
+        ]:
+            with self.subTest(target=target):
+                self.assertEqual(self.blocked(f"rm -rf {target}"), [target])
+        self.assertEqual(self.blocked(f"mv {root}/a.go ~/work/a.go"), ["~/work/a.go"])
+        self.assertEqual(self.blocked(f"find {root} -name '*.tmp' -delete"), [root])
 
     def test_resolves_relative_paths_from_the_tool_working_folder(self):
         self.assertEqual(self.blocked("rm -f a.txt", cwd=self.temp), [])

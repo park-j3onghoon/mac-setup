@@ -4,13 +4,13 @@ Bash로 아래 패턴을 실행하기 전에 사용자에게 먼저 경고하고
 
 | 패턴 | 위험 |
 |---|---|
-| 임시 폴더 안의 `rm -rf` / `rm -r` | 재귀 삭제 |
+| 임시 폴더와 worktree 안의 `rm -rf` / `rm -r` | 재귀 삭제 |
 | `DROP TABLE` / `DROP DATABASE` | 데이터 손실 |
 | `TRUNCATE` | 데이터 손실 |
 | `kubectl delete` | 프로덕션 영향 |
 | `docker system prune` | 컨테이너/이미지 손실 |
 
-임시 폴더 밖의 `rm`·`mv`, force push·`reset --hard`·`clean -f`·`checkout .`·`restore .`·`branch -D`는 명령만 보여 주고, 실행은 사용자가 `! <명령>`으로 한다. push 전 검사 훅을 건너뛰는 push(`--no-verify`, 훅 설정을 바꾸는 `-c`와 환경 변수, Apple git)와 훅 설정을 저장하는 `git config`도 같다.
+임시 폴더와 worktree 안(`~/*/.worktrees/{worktree}/` 아래, `.git` 제외)이 아닌 곳의 `rm`·`mv`, force push·`reset --hard`·`clean -f`·`checkout .`·`restore .`·`branch -D`는 명령만 보여 주고, 실행은 사용자가 `! <명령>`으로 한다. push 전 검사 훅을 건너뛰는 push(`--no-verify`, 훅 설정을 바꾸는 `-c`와 환경 변수, Apple git)와 훅 설정을 저장하는 `git config`도 같다.
 
 ## freeze: 디렉토리 편집 제한
 
