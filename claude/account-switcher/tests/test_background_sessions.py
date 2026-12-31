@@ -1,20 +1,24 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import background_sessions
 from background_sessions import BackgroundSessions
-from refresh import CONTINUE_PROMPT, RECORD_DAYS, RESUME_PROMPT, TASK_GRACE_SECONDS, record_switch
+from refresh import CONTINUE_PROMPT, RECORD_DAYS, RESUME_PROMPT, TASK_GRACE_SECONDS, record_switch, shell_keys
 from storage import State
+from switchcore.cmux import CmuxTerminal
+from switchcore.terminal import TerminalUnavailable
 
 SWITCHED_AT = 2_000_000_000.0
 NOW = SWITCHED_AT + 3600
 SESSION = '9fe866e5-0000-4000-8000-000000000000'
 SHORT_ID = '9fe866e5'
 PID = 501
+ATTACH, SHELL, PANE = 601, 600, 'S-9'
 
 
 def written(entry, at):
@@ -43,6 +47,8 @@ class FakeClaude:
     def __init__(self, home):
         self.home, self.calls, self.exiting, self.exit_seconds = home, [], 0, 2
         self.in_terminal = 'other'
+        self.resume_error = None
+        self.processes = {}
         self.entry = {'id': SHORT_ID, 'sessionId': SESSION, 'kind': 'background', 'cwd': '/Users/test', 'name': 'work',
                       'state': 'done', 'pid': PID}
         self.register()
@@ -55,7 +61,27 @@ class FakeClaude:
     def sleep(self, seconds):
         self.exiting = max(0, self.exiting - seconds)
 
+    def attach(self, target=SHORT_ID, stat='S+'):
+        self.processes = {SHELL: {'ppid': 1, 'stat': 'S', 'args': '-/bin/zsh'},
+                          ATTACH: {'ppid': SHELL, 'stat': stat, 'args': f'/bin/claude --settings {{}} attach {target}'}}
+
+    def leave_attach(self):
+        if self.processes.pop(ATTACH, None):
+            self.processes[SHELL]['stat'] = 'S+'
+
+    def ps(self, arguments):
+        if '-ax' in arguments:
+            return Mock(returncode=0, stdout=''.join(f"{pid} {process['stat']} {process['args']}\n"
+                                                     for pid, process in self.processes.items()))
+        process = self.processes.get(int(arguments[-1]))
+        if process is None:
+            return Mock(returncode=1, stdout='')
+        return Mock(returncode=0, stdout=f"{process['ppid']}\n" if 'ppid=' in arguments
+                    else f"{process['stat']} {process['args']}\n")
+
     def process_start(self, pid, runner):
+        if pid in (ATTACH, SHELL):
+            return self.processes[pid].get('started', 'Mon Dec 28 05:00:00 2026') if pid in self.processes else None
         running = self.exiting or (self.home / 'sessions' / f'{pid}.json').exists()
         return 'Mon Dec 28 05:23:02 2026' if running else None
 
@@ -65,12 +91,17 @@ class FakeClaude:
 
     def __call__(self, command, **options):
         arguments = command[1:]
+        if command[0] == '/bin/ps':
+            return self.ps(arguments)
         if arguments[0] == 'agents':
             return Mock(stdout=json.dumps([{'kind': 'interactive', 'sessionId': self.in_terminal, 'pid': 1}, self.entry]), stderr='')
         self.calls.append(arguments)
         if arguments[0] == 'stop' and arguments[1] == SHORT_ID:
             self.end_process('stopped')
             self.exiting = self.exit_seconds
+            self.leave_attach()
+        if arguments[0] == '--bg' and self.resume_error:
+            raise self.resume_error
         copied = self.exiting and arguments[0] == '--bg'
         note = ('note: session 9fe866e5 is already running in the background, so this started a copy as db5eccb8.\n'
                 if copied else '')
@@ -102,8 +133,13 @@ class BackgroundSessionTests(unittest.TestCase):
         exiting = patch.object(background_sessions, 'process_start', self.claude.process_start)
         exiting.start()
         self.addCleanup(exiting.stop)
-        self.sessions = BackgroundSessions(self.state, home, 'claude', self.claude, lambda: self.now,
-                                           self.claude.sleep)
+        self.terminal = Mock(spec=CmuxTerminal)
+        self.terminal.pane_in.side_effect = lambda environment: environment.get('CMUX_SURFACE_ID')
+        environment = patch.object(background_sessions, 'process_environment', return_value={'CMUX_SURFACE_ID': PANE})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.sessions = BackgroundSessions(self.state, home, '/opt/claude', self.claude, lambda: self.now,
+                                           self.claude.sleep, self.terminal)
 
     def transcript(self, *entries):
         (self.project / f'{SESSION}.jsonl').write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
@@ -271,6 +307,74 @@ class BackgroundSessionTests(unittest.TestCase):
 
         self.assertEqual(outcome, 'background_failed:copied')
         self.assertEqual(self.claude.calls[-1], ['stop', 'db5eccb8'])
+
+    def test_the_tab_that_showed_a_session_shows_it_again_once_it_continues(self):
+        for target in (SHORT_ID, SESSION):
+            with self.subTest(target=target):
+                self.reset()
+                self.transcript(asked('작업해 줘'), limit_stop())
+                self.claude.attach(target)
+
+                self.sessions.carry_on(SESSION)
+                outcome = self.sessions.reattach(SESSION)
+
+                self.assertEqual(outcome, 'background_reattached')
+                self.terminal.type_keys.assert_called_once_with(PANE, shell_keys(f'/opt/claude attach {SESSION}'))
+
+    def test_a_tab_that_did_not_show_the_session_gets_nothing(self):
+        for name, attach in (('another session', {'target': 'aaaaaaaa'}), ('suspended', {'stat': 'T'})):
+            with self.subTest(name):
+                self.reset()
+                self.transcript(asked('작업해 줘'), limit_stop())
+                self.claude.attach(**attach)
+
+                self.sessions.carry_on(SESSION)
+
+                self.assertIsNone(self.sessions.reattach(SESSION))
+                self.terminal.type_keys.assert_not_called()
+
+    def test_a_process_with_bytes_outside_utf_8_does_not_hide_the_tabs(self):
+        stranger = subprocess.Popen([b'/bin/sh', b'-c', b'read _', b'\xff'], stdin=subprocess.PIPE)
+        self.addCleanup(stranger.communicate)
+        sessions = BackgroundSessions(self.state, self.tmp.name, '/opt/claude', terminal=self.terminal)
+
+        with patch.dict('os.environ', {'LC_ALL': 'en_US.UTF-8'}):
+            self.assertEqual(sessions.attached_tabs({'id': SHORT_ID, 'sessionId': SESSION}), [])
+
+    def test_a_tab_the_user_took_or_closed_meanwhile_is_left_alone(self):
+        taken = {'ppid': 1, 'stat': 'S', 'args': '-/bin/zsh'}
+        reused = {'ppid': 1, 'stat': 'S+', 'args': '-/bin/zsh', 'started': 'Mon Dec 28 06:00:00 2026'}
+        for name, processes in (('running a command', {SHELL: taken}), ('closed', {}), ('pid reused', {SHELL: reused})):
+            with self.subTest(name):
+                self.reset()
+                self.transcript(asked('작업해 줘'), limit_stop())
+                self.claude.attach()
+                self.sessions.carry_on(SESSION)
+                self.claude.processes = processes
+
+                self.assertEqual(self.sessions.reattach(SESSION), 'background_tab_left')
+                self.terminal.type_keys.assert_not_called()
+
+    def test_a_tab_is_reattached_when_only_a_later_try_brings_the_session_back(self):
+        self.transcript(asked('작업해 줘'), limit_stop())
+        self.claude.attach()
+        self.claude.resume_error = subprocess.CalledProcessError(1, 'claude')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sessions.carry_on(SESSION)
+        self.claude.resume_error = None
+
+        self.sessions.carry_on(SESSION)
+
+        self.assertEqual(self.sessions.reattach(SESSION), 'background_reattached')
+
+    def test_a_tab_waits_for_a_terminal_that_refuses_at_first(self):
+        self.transcript(asked('작업해 줘'), limit_stop())
+        self.claude.attach()
+        self.terminal.type_keys.side_effect = [TerminalUnavailable('busy'), False]
+
+        self.sessions.carry_on(SESSION)
+
+        self.assertEqual(self.sessions.reattach(SESSION), 'background_reattached')
 
     def test_the_limit_an_error_names_is_recorded_for_the_service(self):
         limits = {'resetsAt': NOW + 9000, 'rateLimitType': 'seven_day'}

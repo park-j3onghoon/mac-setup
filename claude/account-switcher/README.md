@@ -857,12 +857,16 @@ Claude Code 2.1.333 기준이다.
 - 그대로 두는 세션: 답을 기다리는 창이 떠 있는 세션(한도 멈춤과 끊김은 제외), `claude stop`으로 멈춘 세션, 같은 대화를
   터미널에서 다시 연 세션, 멈춘 지 7일이 넘은 세션, 이름이 `night-`로 시작하는 밤 작업 세션(스스로 깨운다).
 - 같은 멈춤이나 같은 전환에는 세 번까지만 시도한다.
+- 보던 탭: 끄기 직전에 `claude attach <세션 ID>`가 화면을 잡고 있던 cmux 탭을 시도 기록에 두었다가, 세션이 이어진 뒤
+  그 탭의 zsh가 프롬프트로 돌아와 있으면 `attach`를 다시 넣는다. 15초 안에 돌아오지 않거나(다른 명령이 도는 탭) 닫힌
+  탭은 그대로 둔다. 세션 이름으로 붙은 탭과 `claude agents` 화면에서 연 세션은 찾지 않는다.
 
 `claude stop`은 프로세스가 끝나기 약 2초 전에 돌아온다. 그 사이에 이어 가면 같은 대화의 사본이 따로 뜬다(2026-12-28
 시험). 도우미는 프로세스가 끝난 것을 확인하고 이어 가며, 그래도 사본이 뜨면 그 사본을 멈추고 `background_failed:copied`를
 남긴다. cmux가 감싼 `claude`는 옵션을 덧붙여 늘 사본을 만들므로 `config.json`의 `claude_executable`을 부른다.
 결과는 `session-restarts.log`에 `background_continued`, `background_resumed`, `background_restarted`,
-`background_failed:<이유>`, `background_error:<종류>`로 남는다.
+`background_failed:<이유>`, `background_error:<종류>`로 남는다. 보던 탭이 있었으면 그 뒤에 `background_reattached`나
+`background_tab_left`(그대로 둔 탭이 있음)가 한 줄 더 남는다.
 
 감시는 cmux의 대화형 세션이 띄운다. 대화형 세션을 한 번도 열지 않으면 백그라운드 세션도 이어 가지 않는다.
 

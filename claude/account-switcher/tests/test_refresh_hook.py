@@ -414,6 +414,16 @@ class HookTests(unittest.TestCase):
                 log = (self.state_dir / refresh_hook.LOG).read_text().splitlines()
                 self.assertEqual(json.loads(log[-1])['outcome'], logged)
 
+    def test_a_tab_that_cannot_be_reattached_keeps_the_outcome_of_the_session(self):
+        State(self.state_dir).save('config', {'claude_executable': '/bin/claude'})
+        with patch('background_sessions.BackgroundSessions.carry_on', return_value='background_resumed'), \
+                patch('background_sessions.BackgroundSessions.reattach', side_effect=OSError):
+            refresh_hook.background_helper('fixture')
+
+        log = (self.state_dir / refresh_hook.LOG).read_text().splitlines()
+        self.assertEqual([json.loads(line)['outcome'] for line in log[-2:]],
+                         ['background_resumed', 'background_error:OSError'])
+
     def test_sweep_starts_a_helper_only_for_a_stopped_session_no_helper_holds(self):
         """멈춘 세션마다 도우미를 띄우되, 이미 그 세션을 맡은 도우미가 있으면 띄우지 않는다."""
         state = State(self.state_dir)

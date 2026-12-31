@@ -563,7 +563,8 @@ def close_exit_questions(state):
 
 def open_background_sessions(state):
     from background_sessions import BackgroundSessions
-    return BackgroundSessions(state, Path.home() / '.claude', state.load('config')['claude_executable'])
+    return BackgroundSessions(state, Path.home() / '.claude', state.load('config')['claude_executable'],
+                              terminal=pick('terminal', configured_terminal(state), TERMINALS)())
 
 
 def sweep_background(state):
@@ -583,11 +584,15 @@ def sweep_background(state):
 
 
 def background_helper(session_id):
-    from background_sessions import record_name
+    from background_sessions import CARRIED_ON, record_name
     state = State(state_dir())
     try:
         with state.lock(record_name(session_id)):
-            outcome = open_background_sessions(state).carry_on(session_id)
+            sessions = open_background_sessions(state)
+            outcome = sessions.carry_on(session_id)
+            if outcome in CARRIED_ON:
+                record_outcome(state, session_id, outcome)
+                outcome = sessions.reattach(session_id)
     except LockBusy:
         return 0
     except (SwitcherError, OSError, ValueError, subprocess.SubprocessError) as error:
