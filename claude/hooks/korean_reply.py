@@ -1,4 +1,4 @@
-"""Claude가 이번 턴에 쓴 글이 영어 위주이거나 묻는지 정했는지 알 수 없으면 종료를 막고 다시 쓰게 한다."""
+"""Claude가 이번 턴에 쓴 글이 영어 위주이거나 묻는지 정했는지 알 수 없거나 낫표를 쓰면 종료를 막고 다시 쓰게 한다."""
 
 import json
 import re
@@ -9,6 +9,7 @@ CODE = re.compile(r'```.*?```|`[^`\n]*`|https?://\S+|\]\([^)]*\)', re.S)
 HANGUL = re.compile(r'[가-힣]')
 LATIN_WORD = re.compile(r"^[A-Za-z][A-Za-z'’-]+$")
 VAGUE_ASK = re.compile(r'[^\n.?!]*원하(?:시면|신다면|면)[^\n.?!]*(?:말씀|알려|답)[^\n.?!]*주(?:세요|시면|십시오)')
+CORNER_BRACKET = re.compile(r'[「」『』【】〈〉《》]')
 MIN_LATIN_WORDS = 12
 MIN_HANGUL_SHARE = 0.3
 
@@ -52,7 +53,7 @@ def handle(payload, read=lambda path: open(path, encoding='utf-8').read().splitl
     if payload.get('stop_hook_active'):
         return None
     text = turn_text(read(payload['transcript_path']))
-    reason = english_reason(text) or vague_ask_reason(text)
+    reason = english_reason(text) or vague_ask_reason(text) or corner_bracket_reason(text)
     return reason and {'decision': 'block', 'reason': reason}
 
 
@@ -73,6 +74,14 @@ def vague_ask_reason(text):
         f'묻는 것인지 정한 것인지 알 수 없는 문장이 있습니다: "{found[0].strip()}". '
         '답에 따라 할 일이 달라지면 질문 창이나 답의 마지막 문단에서 고를 것을 짚어 질문으로 물으세요. '
         '물을 일이 아니면 정한 것과 이유만 적고 이 문장을 빼세요.'
+    )
+
+
+def corner_bracket_reason(text):
+    found = CORNER_BRACKET.search(CODE.sub(' ', text))
+    return found and (
+        f'답에 입력하기 번거로운 괄호 기호 {found[0]} 가 있습니다. '
+        '화면 문구, 제목과 인용은 큰따옴표로 바꿔 다시 쓰세요. 코드 안의 글자는 그대로 둡니다.'
     )
 
 

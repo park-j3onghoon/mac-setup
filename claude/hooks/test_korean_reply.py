@@ -71,6 +71,16 @@ class KoreanReplyTests(unittest.TestCase):
             with self.subTest(reply):
                 self.assertIsNone(decide([line('user', '상태'), say(reply)]))
 
+    def test_blocks_corner_brackets(self):
+        for reply in ('화면의 「시뮬레이션」을 누릅니다.', '『가이드』를 고쳤습니다.', '【공지】 배포했습니다.'):
+            with self.subTest(reply):
+                self.assertEqual(decide([line('user', '상태'), say(reply)]), 'block')
+
+    def test_allows_double_quotes_and_brackets_in_code(self):
+        for reply in ('화면의 "시뮬레이션"을 누릅니다.', '정규식 `[「」]`을 더했습니다.'):
+            with self.subTest(reply):
+                self.assertIsNone(decide([line('user', '상태'), say(reply)]))
+
     def test_does_not_block_twice(self):
         self.assertIsNone(decide([line('user', '한글로'), say(ENGLISH)], active=True))
 
