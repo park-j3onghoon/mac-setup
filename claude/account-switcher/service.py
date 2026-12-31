@@ -842,7 +842,7 @@ class Switcher:
             if (candidate != email and email in accounts and apply and not immediate and active_error is None
                     and self.last_reading_holds(previous.get(candidate), now)
                     and policy.choose(self.usable(order, signed_out, preferred), email, {**assumed, **readings},
-                                      now).target != candidate):
+                                      clock()).target in (None, email)):
                 kept.append(candidate)
                 continue
             try:

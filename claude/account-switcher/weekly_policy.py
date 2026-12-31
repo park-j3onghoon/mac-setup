@@ -23,6 +23,9 @@ class EarliestResetPolicy(PriorityPolicy):
     def choose(self, order, active, readings, now):
         # The order may come from an account's earlier reading: its weekly reset moves once a week, and
         # PriorityPolicy.choose below still needs a verified reading of the account it picks.
+        current = readings.get(active) if active in order else None
+        if current and self.recent(current, now) and self.reached(current, now, 100):
+            order = [name for name in order if name in readings and self.recent(readings[name], now)]
         if len(order) == 1:
             return super().choose(order, active, readings, now)
         weekly = {}

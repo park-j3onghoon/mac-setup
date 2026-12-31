@@ -58,6 +58,84 @@ class ThreeAccountTests(unittest.TestCase):
 
                 self.assertEqual(self.app.tick(now=NOW)['target'], target)
 
+    def start_last_percent(self):
+        self.use(THIRD)
+        self.week = {'token-work': (100, NOW + 5000), 'token-third': (99, NOW + 7000),
+                     'token-personal': (0, NOW + 9000)}
+        self.app.tick(apply=True, now=NOW)
+
+    def test_uses_the_last_percent_then_switches_on_the_first_full_reading(self):
+        self.start_last_percent()
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], THIRD)
+        self.week['token-third'] = (100, NOW + 7000)
+
+        report = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertTrue(report['switched'])
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], PERSONAL)
+
+    def test_a_refused_week_at_99_moves_to_the_remaining_account(self):
+        self.start_last_percent()
+        self.app.state.save('limit_rejections', {'windows': [
+            {'window': 'seven_day', 'resets_at': NOW + 7000, 'at': NOW + 55}]})
+        self.app.state.save('usage_request', {'requested_at': NOW + 55})
+        self.app.state.save('api_backoff', {WORK: {'usage': NOW + 120}})
+
+        report = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched']), (PERSONAL, True))
+
+    def test_an_unreadable_earlier_account_does_not_block_the_confirmed_spare(self):
+        self.use(THIRD)
+        self.week = {'token-work': (99, NOW + 7000), 'token-third': (99, NOW + 5000),
+                     'token-personal': (0, NOW + 9000)}
+        self.app.tick(apply=True, now=NOW)
+        self.week['token-third'] = (100, NOW + 5000)
+        self.app.state.save('api_backoff', {WORK: {'usage': NOW + 120}})
+
+        report = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(report['errors'][WORK], 'backoff_wait')
+        self.assertEqual((report['target'], report['switched']), (PERSONAL, True))
+
+    def test_a_missing_first_reading_only_holds_a_working_account(self):
+        self.use(THIRD)
+        self.app.state.save('api_backoff', {WORK: {'usage': NOW + 120}})
+        self.week['token-third'] = (99, NOW + 7000)
+        first = self.app.tick(apply=True, now=NOW)
+        self.assertFalse(first['switched'])
+        self.week['token-third'] = (100, NOW + 7000)
+
+        report = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual((report['target'], report['switched']), (PERSONAL, True))
+
+    def test_rechecks_the_spare_when_the_active_reading_takes_time(self):
+        self.app.tick(apply=True, now=NOW)
+        self.week['token-personal'] = (100, NOW + 5000)
+        clock = [NOW + 60]
+
+        def timed_usage(oauth, now):
+            clock[0] += 1
+            return self.usage(oauth, now)
+
+        self.app.api.usage = timed_usage
+        with patch('service.time.time', side_effect=lambda: clock[0]):
+            report = self.app.tick(apply=True)
+
+        self.assertEqual((report['target'], report['switched']), (THIRD, True))
+
+    def test_does_not_switch_to_an_account_with_unconfirmed_capacity(self):
+        self.start_last_percent()
+        self.week['token-third'] = (100, NOW + 7000)
+        self.app.state.save('api_backoff', {PERSONAL: {'usage': NOW + 120}})
+
+        report = self.app.tick(apply=True, now=NOW + 60)
+
+        self.assertEqual(report['errors'][PERSONAL], 'backoff_wait')
+        self.assertFalse(report['switched'])
+        self.assertEqual(self.app.live.read()[1]['emailAddress'], THIRD)
+
     def test_an_account_unused_this_week_waits_behind_the_started_weeks(self):
         """사용량이 0%인 한도 창은 초기화 시각이 비어서 온다(2026-11 다섯 시간 창 기록). 그 계정이 나머지 전환을 멈추지 않는다."""
         self.week['token-third'] = (0, None)
