@@ -79,6 +79,16 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "^Skill$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/review_run.py\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "^mcp__.*(send_message|post_message|reply_to_thread|schedule_message|edit_message|complete_file_upload)$",
         "hooks": [
           {
@@ -217,7 +227,29 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^Skill$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/review_run.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
+      {
+        "matcher": "^Skill$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -B \"$HOME/git/mac-setup/claude/hooks/review_run.py\"",
+            "timeout": 5
+          }
+        ]
+      },
       {
         "matcher": "^(Bash|Edit|Write|MultiEdit)$",
         "hooks": [

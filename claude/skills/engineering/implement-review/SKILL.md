@@ -10,6 +10,8 @@ effort: xhigh
 
 ## 1. 리뷰 준비
 
+인계 때는 작업 디렉토리를 만들거나 정리하기 전에 계획에 기록한 진행 중인 리뷰와 2단계의 호출 ID를 확인한다. 진행 중인 작업 디렉토리와 diff를 그대로 두고 기존 결과를 이어받는다.
+
 저장소 루트에 `PROJECT-CONFIG.md`가 있는 개인 프로젝트는 `~/.claude/lib/side-project.md`를 Read하고 커밋 절대로 커밋할 브랜치의 작업 트리를 작업 디렉토리로 쓴다. 리뷰 worktree와 리뷰 브랜치를 만들고 정리하는 단계는 건너뛴다. 작업 트리의 미커밋 변경은 리뷰에서 빼고 결과에 한 줄로 적는다.
 
 PR 링크가 있으면 `~/.claude/lib/review/prepare.md`를 Read하고 PR 링크와 클론 절을 수행한다. 작업 디렉토리와 diff 파일 경로도 그 문서를 따른다. 링크가 없으면 범위 모드 절에서 기준 ref와 경로를 정한다. head가 체크아웃된 트리 `{T}`를 찾는다.
@@ -44,6 +46,18 @@ git -C {클론} worktree list --porcelain    # "branch refs/heads/{head}" 줄이
 `~/.claude/lib/review/find-issues.md`를 Read하고 1단계의 작업 디렉토리와 diff 파일로 수행한다. 증분 리뷰의 의도는 증분 커밋 메시지와 최신 승인에서 확인한다.
 
 `~/.claude/lib/review/find-issues.md` 1절의 Risk가 HIGH이면, 서브에이전트 병렬 리뷰 절의 리뷰어와 같은 배치에서 Skill 도구로 `code-review`를 부른다. 인자는 `max` 뒤에 1단계의 diff 파일 경로 전부·기준 커밋·대상 커밋·작업 디렉토리 절대경로와 적재한 규칙·계획·승인 출처를 붙인다. PR 링크는 맥락으로만 전달하고, 리뷰 범위는 같은 diff 파일을 읽게 한다. 도구가 ref만 받으면 `{기준 커밋}..{대상 커밋}`을 쓰고 전달한 diff와 같은 범위인지 확인한다. 결과 통합 절은 code-review 결과가 돌아온 뒤 수행하고, 그 발견을 다른 리뷰어의 발견과 합쳐 출처를 `code-review`로 적는다.
+
+Claude Code에서 `code-review`를 부를 때는 아래 순서를 따른다. 독립 리뷰와 교차 검증은 유지한다.
+
+1. Skill 도구의 args 첫 줄에 아래 형식으로 실제 값을 적는다. repo는 작업 디렉토리, diff는 검토 파일 전체의 절대경로 배열이다. 검토 목적, 규칙과 승인 조건이 같으면 purpose, criteria, approval을 유지한다. 시각과 사본 경로를 구분자로 쓰지 않는다. 다음 줄부터 검토 범위와 근거를 적는다.
+
+   ```text
+   max review-scope: {"repo":"/path/repo","base":"01234567","head":"89abcdef","diff":["/path/change.diff"],"purpose":"implementation","criteria":"standard","approval":"default"}
+   ```
+
+2. 훅이 준 호출 ID, 세션, 담당, 작업 이름, 첫 줄과 결과를 받을 파일을 계획에 기록한다. `R=~/git/mac-setup/claude/hooks/review_run.py`로 두고 인계 전후에 `python3 -I -B "$R" status 호출ID`로 확인한다. 중복이 막히면 안내한 원래 ID를 쓴다. 인계나 기한 경과는 실패 근거가 아니다. 결과를 받을 담당을 유지하고 완료 알림을 기다린다.
+3. 결과를 받은 담당이 범위와 완료를 확인하고 원문을 계획 옆의 호출별 파일에 보존해 `python3 -I -B "$R" complete 호출ID 결과파일`로 등록한다. 인계 뒤 도착하면 후임에게 위치를 전한다. 후임은 완료 파일과 현재 범위를 대조해 한 번만 합친다. 결과가 없는 동안에는 2단계 미완료로 남긴다.
+4. 실행 실패, 시작 거부 또는 중단을 원래 담당이나 종료 기록으로 확인한 뒤에만 `python3 -I -B "$R" failed 호출ID "확인 근거"`로 재시도를 연다. 확인할 수 없으면 미확인으로 보존한다. 사용자가 같은 범위를 명시적으로 새로 검토하라고 하면 그 요청을 approval에 구분한다.
 
 고칠 발견이 있고 `~/.claude/lib/skill-agents.md` 단계마다 새 담당 절이 수정 적용을 나누는 작업이면, 이슈 리포트를 산출물 폴더의 파일로 두고 1단계의 작업 디렉토리, 기준 커밋, 대상 커밋과 적재한 규칙의 위치를 함께 적어 돌려준다. 3단계와 4단계는 새 담당이 그 파일에서 시작한다.
 
