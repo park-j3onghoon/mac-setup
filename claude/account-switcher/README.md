@@ -666,6 +666,10 @@ Claude Code 2.1.333이 자기 재시작에서 지키는 옵션을 따르되 다�
   항목(에이전트 수, 브랜치 PR, 백그라운드 셸 수)은 무엇이든 받고, 응답 중 표시(`esc to interrupt`)가
   있으면 빈 입력창으로 보지 않는다(2026-11-27 PR 브랜치 세션이 「· PR #번호」 때문에 멈췄다).
   기본 모드에서는 모드 표시 대신 「? for shortcuts」가 그 줄에 뜨고(2.1.333), 2.1.358은 그 앞에 「⏸ manual mode on」을 붙인다.
+- 한도에 멈춘 뒤 빈 입력창의 상태줄이 깨지거나 한도 오류 줄에서 화면이 끝나면 도우미가 두 번 확인한 뒤
+  `Ctrl+L`로 한 번 다시 그린다. 감시 중 새 한도 오류가 생겼으면 도우미를 깨워 같은 확인을 한다.
+  같은 탭의 Claude가 터미널 앞에서 쉬고 초안과 선택창이 없으며 해당 키에 별도 설정이 없을 때만 다시 그린다.
+  새 화면에서 빈 입력창을 확인해야 재시작이나 이어하기를 보낸다.
 - `/restart` 거부: Claude Code 2.1.331부터 `/restart`는 프로세스가 새로 받은 feature flag를 들고
   있을 때만 열린다. 한도에 멈춘 세션은 그 값을 잃어 「Unknown command: /restart」로 거부했다
   (2026-11-26~27 세션 3개에서 30번). 2.1.333은 백그라운드 작업이 돌거나 Remote Control이 연결됐거나
@@ -815,6 +819,7 @@ tmux나 screen 안의 세션과 다른 프로필로 띄운 세션은 다루지 �
 | `restarted`, `restarted_and_continued`, `restarted_continuation_deferred` | 다시 띄움. 이어하기 지시를 넣었거나 넣을 빈 입력창을 찾지 못함 |
 | `restarted_dialog_open` | 다시 띄웠지만 도우미가 모르는 창이 열려 있음. 사용자에게 둠 |
 | `continued_after_window`, `continued_after_restart` | 재시작 없이 이어하기 지시를 넣음 |
+| `waiting:<이유>` | 감시 중 대기 사유가 바뀜. `input_draft`는 초안, `input_hidden`은 입력창이 안 보임, `input_status`는 상태줄을 인식하지 못함, `limit_notice`는 한도 오류 줄에서 화면이 끝남. 그 밖에는 `busy`, `background_work`, `dialog`, `unregistered` 또는 조회 실패의 예외 이름. 화면과 입력 내용은 기록하지 않음 |
 | `continuation_deferred` | 이어하기 지시를 넣을 빈 입력창을 찾지 못함 |
 | `continuation_already_tried` | 같은 멈춤에 이미 이어하기 지시를 넣음 |
 | `continuation_superseded` | 미룬 이어하기의 턴 뒤로 사용자 메시지나 답이 와서 넣지 않음 |

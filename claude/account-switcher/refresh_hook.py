@@ -26,9 +26,10 @@ sys.path.insert(0, str(HERE))
 
 from refresh import (ALTERNATE_PROFILE_ENV, DEFAULT_TERMINAL, LIMIT_ERROR, LIMIT_FAILURE,  # noqa: E402
                      LIMIT_WAIT_STEP_SECONDS, LOGIN_ENDED, LOGIN_UNSAVED_TEXT, OWNER_TEXT, PARK_SECONDS, PARKED,
-                     REFRESH_WINDOW_SECONDS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded, SessionUnavailable,
-                     close_unattended_exit_questions, helper_lock, helper_running, hook_ancestors, is_interruption,
-                     is_limit_error, last_message, note_turn_end, process_children, stuck_sessions, switch_pending)
+                     REFRESH_WINDOW_SECONDS, RESTART_WAITS, WAIT_STEP_SECONDS, Parked, SelfRestart, SessionEnded,
+                     SessionUnavailable, close_unattended_exit_questions, helper_lock, helper_running, hook_ancestors,
+                     is_interruption, is_limit_error, last_message, note_turn_end, process_children, stuck_sessions,
+                     switch_pending)
 from storage import LockBusy, State, SwitcherError, folder_changes, read_json  # noqa: E402
 from switchcore.choices import TERMINALS, pick  # noqa: E402
 
@@ -418,6 +419,10 @@ def wake_parked(state, waits, failed):
             watched.update(next=min(time.monotonic() + LIMIT_WAIT_STEP_SECONDS, record['deadline']), signals=signals)
             restart.children = snapshot
             if not restart.parked_due(record):
+                reason = restart.wait_reason
+                if record.get('site') in RESTART_WAITS and reason and reason != watched.get('reason'):
+                    record_outcome(state, record['session_id'], f'waiting:{reason}')
+                    watched['reason'] = reason
                 continue
             if helpers:
                 time.sleep(DISPATCH_GAP_SECONDS)
@@ -641,6 +646,7 @@ def helper(session_id, pane, mode='--helper'):
                     state.save(parked_path.stem, {
                         'site': wait.site, 'args': wait.site_args, 'deadline': wait.deadline, 'at': time.time(),
                         'mode': mode, 'session_id': session_id, 'pane': pane, 'terminal': name, 'context': context,
+                        'redraw_checked': restart.redraw_checked,
                         'last_session': restart.last_session, 'last_resumed': restart.last_resumed})
                     outcome = None
                 last_resumed = restart.last_resumed

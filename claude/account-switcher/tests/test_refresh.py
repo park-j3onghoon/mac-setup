@@ -393,6 +393,23 @@ class FakeRunner:
             self.fixture.register('idle', self.fixture.clock() + 1)
 
 
+class RedrawRunner(FakeRunner):
+    def __init__(self, fixture, after, process='S+ /usr/local/bin/claude'):
+        super().__init__(fixture)
+        self.screen_text = screen(footer='partial frame')
+        self.after = after
+        self.process = process
+
+    def __call__(self, argv, **kwargs):
+        if 'stat=,comm=' in argv:
+            return Mock(returncode=0, stdout=self.process)
+        if typed_keys(argv) == '\x0c':
+            self.typed.append('\x0c')
+            self.screen_text = self.after
+            return Mock(returncode=0, stdout='{"queued":false}')
+        return super().__call__(argv, **kwargs)
+
+
 class RefusingRunner(FakeRunner):
     """Claude Code 2.1.332 holding a session at a usage limit: it refuses `/restart` with a note in
     the transcript (2026-11-27), `/exit` gives the pane back to the shell the session runs from, and
@@ -1631,6 +1648,95 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('session_ended:user_continued', []))
 
+    def test_a_limit_stop_redraws_a_stale_status_and_checks_the_empty_box_again(self):
+        fixture = self.fixture()
+        fixture.transcript(user_text('계속'), limit_error(at=fixture.clock()))
+        runner = RedrawRunner(fixture, screen())
+
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            outcome = fixture.restart(runner).run()
+
+        self.assertEqual((outcome, runner.typed), ('restarted_and_continued', ['\x0c', '/restart', CONTINUE_PROMPT]))
+        self.assertLess(fixture.clock() - SWITCHED_AT, TASK_GRACE_SECONDS)
+
+    def test_a_limit_notice_left_on_its_own_is_redrawn_before_continuing(self):
+        fixture = self.fixture()
+        fixture.clock.now = SWITCHED_AT + REFRESH_WINDOW_SECONDS + 1
+        fixture.transcript(limit_error(at=fixture.clock() - 1000))
+        runner = RedrawRunner(fixture, screen())
+        runner.screen_text = "  ⎿  You've hit your weekly limit · resets Jan 6 at 6pm (Asia/Seoul)"
+
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            result = fixture.restart(runner).run()
+
+        self.assertEqual((result, runner.typed), ('continued_after_window', ['\x0c', CONTINUE_PROMPT]))
+
+    def test_a_busy_session_gets_the_redraw_only_after_it_goes_idle(self):
+        fixture = self.fixture(status='busy')
+        fixture.transcript(limit_error(at=fixture.clock()))
+        runner = RedrawRunner(fixture, screen())
+        idle_at = fixture.clock() + 10
+        fixture.clock.at(idle_at, lambda: fixture.register('idle', fixture.started_at()))
+
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            result = fixture.restart(runner).run()
+
+        self.assertEqual((result, runner.sent), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+        self.assertGreaterEqual(fixture.clock(), idle_at)
+
+    def test_a_limit_redraw_never_submits_a_draft_or_repeats_on_a_bad_frame(self):
+        for after in (screen('❯ 아직 작성 중'), screen(footer='partial frame')):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as root:
+                fixture = SessionFixture(root)
+                record_switch(fixture.state, SWITCHED_AT)
+                fixture.transcript(limit_error(at=fixture.clock()))
+                runner = RedrawRunner(fixture, after)
+                helper = fixture.restart(runner)
+                helper.can_park = lambda waited: waited > refresh.PARK_SECONDS
+
+                with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}), \
+                        self.assertRaises(refresh.Parked):
+                    helper.run()
+
+                self.assertEqual((runner.typed, runner.sent), (['\x0c'], []))
+
+    def test_no_redraw_over_user_input_another_process_or_a_custom_binding(self):
+        for guard in ('draft', 'dialog', 'menu', 'blank', 'answer', 'busy', 'shell', 'background', 'other pane',
+                      'binding', 'no limit'):
+            with self.subTest(guard=guard), tempfile.TemporaryDirectory() as root:
+                fixture = SessionFixture(root)
+                record_switch(fixture.state, SWITCHED_AT)
+                if guard == 'dialog':
+                    fixture.register('idle', fixture.started_at(), waitingFor=refresh.OPEN_DIALOG)
+                if guard == 'busy':
+                    fixture.register('busy', fixture.started_at())
+                if guard == 'binding':
+                    (fixture.home / 'keybindings.json').write_text(json.dumps({
+                        'bindings': [{'context': 'Chat', 'bindings': {'ctrl+l': 'command:help'}}]}))
+                fixture.transcript(user_text('작업') if guard == 'no limit' else limit_error(at=fixture.clock()))
+                runner = RedrawRunner(fixture, screen())
+                if guard == 'draft':
+                    runner.screen_text = screen('❯ draft')
+                if guard == 'menu':
+                    runner.screen_text = limit_menu()
+                if guard == 'blank':
+                    runner.screen_text = ''
+                if guard == 'answer':
+                    runner.screen_text = screen(footer='⏵⏵ auto mode on · esc to interrupt')
+                if guard == 'shell':
+                    runner.process = 'S+ /bin/zsh'
+                if guard == 'background':
+                    runner.process = 'S /usr/local/bin/claude'
+                pane = 'another' if guard == 'other pane' else SURFACE
+                helper = fixture.restart(runner)
+                helper.can_park = lambda waited: waited > refresh.PARK_SECONDS
+
+                with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': pane}), \
+                        self.assertRaises(refresh.Parked):
+                    helper.run()
+
+                self.assertEqual(runner.typed, [])
+
     def test_work_that_outlasts_the_window_ends_in_a_continue_without_a_restart(self):
         """재시작 기간이 끝나기 5분 전에 한도에 멈춘 세션은 기간이 지나도 백그라운드 셸이 돌면, 멈추고 10분 뒤 재시작 없이 이어하기만 넣는다.
         그때는 세션 토큰이 만료돼 다음 요청에서 바뀐 로그인을 읽고(11-25 ai봇), 넣은 글은 작업을 멈추지 않는다."""
@@ -1644,6 +1750,7 @@ class SelfRestartTests(unittest.TestCase):
 
         self.assertEqual((outcome, runner.typed), ('continued_after_window', [CONTINUE_PROMPT]))
         self.assertGreaterEqual(fixture.clock(), stopped_at + TASK_GRACE_SECONDS)
+        self.assertEqual(fixture.state.load_record(fixture.restart(runner).receipt)['phase'], outcome)
 
     def test_a_limit_stop_found_after_the_window_is_continued_once(self):
         """재시작 기간이 지난 뒤 한도 멈춤을 처음 보면 이어하기만 넣고, 그 뒤 또 멈춘 것에는 다시 넣지 않는다."""
@@ -3029,6 +3136,7 @@ class ParkingTests(unittest.TestCase):
             run()
         wait = left.exception
         return json.loads(json.dumps({'site': wait.site, 'args': wait.site_args, 'deadline': wait.deadline,
+                                      'redraw_checked': restart.redraw_checked,
                                       'last_session': restart.last_session, 'last_resumed': restart.last_resumed}))
 
     def take_up(self, fixture, runner, record):
@@ -3095,6 +3203,42 @@ class ParkingTests(unittest.TestCase):
         self.assertEqual((record['site'], due, keys_from_the_watcher), ('ready', True, []))
         self.assertEqual((outcome, runner.chosen, runner.pressed, runner.typed),
                          ('restarted', [STOP_AND_WAIT], ['enter'], ['/restart']))
+
+    def test_a_new_limit_wakes_a_parked_restart_even_if_the_prompt_has_not_redrawn(self):
+        fixture = SessionFixture(self.tmp.name, status='shell')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업'))
+        runner = RedrawRunner(fixture, screen())
+        helper = fixture.restart(runner)
+        record = self.park(helper, helper.run)
+        fixture.clock.now += 120
+        fixture.register('idle', fixture.started_at())
+        fixture.note(dict(limit_error(at=fixture.clock()), apiError='usage_limit_reached'))
+
+        due = self.take_up(fixture, runner, record).parked_due(record)
+        self.assertEqual((due, runner.typed), (True, []))
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            outcome = self.take_up(fixture, runner, record).run()
+
+        self.assertEqual((outcome, runner.sent), ('restarted_and_continued', ['/restart', CONTINUE_PROMPT]))
+
+    def test_a_limit_before_parking_can_redraw_once_when_background_work_ends_later(self):
+        fixture = SessionFixture(self.tmp.name, status='idle')
+        record_switch(fixture.state, SWITCHED_AT)
+        fixture.transcript(user_text('작업'), limit_error(at=fixture.clock()))
+        runner = RedrawRunner(fixture, screen(footer='partial frame'))
+        runner.children = '201 101 /bin/zsh\n'
+        helper = fixture.restart(runner)
+        record = self.park(helper, helper.run)
+        watcher = self.take_up(fixture, runner, record)
+        self.assertFalse(watcher.parked_due(record))
+        runner.children = ''
+        self.assertTrue(watcher.parked_due(record))
+        woken = self.take_up(fixture, runner, record)
+        with patch('macos.process_environment', return_value={'CMUX_SURFACE_ID': SURFACE}):
+            again = self.park(woken, woken.run)
+        self.assertEqual(runner.typed, ['\x0c'])
+        self.assertFalse(self.take_up(fixture, runner, again).parked_due(again))
 
     def test_the_watcher_leaves_a_wait_for_the_switch_parked_under_the_limit_menu(self):
         """전환을 기다리며 맡긴 기다림은 한도 선택창이 떠도 깨우지 않는다. 전환 전의 선택창은 사용자에게 둔다."""

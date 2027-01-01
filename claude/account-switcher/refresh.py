@@ -31,7 +31,7 @@ except ImportError:
 
 from launch_options import relaunch_command
 from prompt_hook import typing_into
-from storage import LockBusy, SESSION_RECORDS
+from storage import LockBusy, SESSION_RECORDS, SwitcherError, read_json
 from transcript_usage import project
 from switchcore.terminal import TerminalUnavailable
 # Each turn-end hook imports this module, so macos (ctypes) is imported where a helper uses it.
@@ -238,6 +238,9 @@ PROMPT_HINTS = ('resend your message to try again', 'once fixed, resend your mes
 RULE_MIN_DASHES = 10
 # What a terminal sends for the Backspace key; Claude Code 2.1.333 reads each such byte as one backspace.
 BACKSPACE = '\x7f'
+REDRAW = '\x0c'
+RESTART_WAITS = ('ready', 'window', 'limit')
+REDRAW_REASONS = ('input_status', 'limit_notice')
 # How long the helper looks for Claude Code to draw the keys it typed: a screen read right after typing may
 # still show the input box as it was.
 DRAW_SECONDS = 3
@@ -358,6 +361,21 @@ def input_text(screen):
             text = ''.join(line.strip() for line in lines[i:end]).removeprefix('❯').strip()
             return '' if is_prompt_hint(text) else text
     return None
+
+
+def redraw_available(config_home):
+    try:
+        config = read_json(config_home / 'keybindings.json')
+        for group in config['bindings']:
+            for chord in group['bindings'].keys():
+                for stroke in chord.lower().split():
+                    if {'ctrl', 'l'} <= set(stroke.replace('control', 'ctrl').split('+')):
+                        return False
+    except FileNotFoundError:
+        return True
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, SwitcherError):
+        return False
+    return True
 
 
 def before_command(box, command, drawn):
@@ -1235,6 +1253,8 @@ class SelfRestart:
         self.unknown_power = None  # (awake time of the first unknown answer since the last wake, last wall, last awake)
         self.last_resumed = None
         self.last_failure = None
+        self.wait_reason = None
+        self.redraw_checked = None
         self.confirmed = {}
         self.no_login_seen = None
         self.receipt = receipt_name(session_id, pane)
@@ -1839,6 +1859,9 @@ class SelfRestart:
         if not result:
             return self.gave_up(self.unready('continuation_deferred'))
         if self.type(CONTINUE_PROMPT, only_if=self.limited):
+            receipt = self.state.load_record(self.receipt)
+            if waits_for_restart(receipt, since):
+                return self.finish(receipt, outcome)
             return outcome
         return 'continuation_deferred'
 
@@ -2027,18 +2050,24 @@ class SelfRestart:
         started = self.monotonic()
         deadline = started + timeout
         if park and self.resuming(park):
+            self.redraw_checked = self.parked.get('redraw_checked')
             deadline, self.parked = self.parked['deadline'], None
+        previous_reason = None
         while True:
             self.last_failure = None
+            self.wait_reason = None
             seen = self.signals()
             try:
                 result = check()
                 if result:
                     return result
+                if park and park[0] in RESTART_WAITS and previous_reason == self.wait_reason:
+                    self.redraw_limit_prompt()
             except TRANSIENT as error:
                 # 2026-11-16 11:08: many sessions stopped at a limit at once and five helpers gave
                 # up on one slow ps; a slow check only means "not ready yet".
                 self.last_failure = type(error).__name__
+            previous_reason = self.wait_reason
             if self.monotonic() >= deadline:
                 return None
             due = min(self.monotonic() + step, deadline)
@@ -2077,14 +2106,22 @@ class SelfRestart:
     def parked_due(self, record):
         """True once the helper of the parked wait record should take it up: its check found what it waits for
         or why it ends, its session ended, or its deadline passed."""
+        self.wait_reason = None
         if self.monotonic() >= record['deadline']:
             return True
         try:
-            return (bool(self.parked_check(record['site'], record['args'])())
-                    or self.asking(questions_at(record['site'])))
+            if self.parked_check(record['site'], record['args'])() or self.asking(questions_at(record['site'])):
+                return True
+            if record['site'] in RESTART_WAITS and self.wait_reason in REDRAW_REASONS:
+                session = self.last_session or {}
+                if session.get('status') == 'idle' and not session.get('waitingFor'):
+                    stopped = self.limit_stop_time()
+                    return stopped is not None and stopped != record.get('redraw_checked')
+            return False
         except (SessionEnded, WindowPassed):
             return True
-        except TRANSIENT:
+        except TRANSIENT as error:
+            self.wait_reason = type(error).__name__
             return False
 
     def signals(self):
@@ -2119,18 +2156,64 @@ class SelfRestart:
     def stalled(self):
         """The session marked `stop_tasks` once it has stood at a limit for TASK_GRACE_SECONDS with
         an empty input box, whatever background work still runs, else None."""
+        stopped = self.limit_stop_time()
+        if stopped is None or self.clock() - stopped < TASK_GRACE_SECONDS:
+            return None
+        session = self.session()
+        return dict(session, stop_tasks=True) if session and self.input_empty() else None
+
+    def limit_stop_time(self):
         try:
             entry = last_entry(self.transcript_path())
         except FileNotFoundError:
             self.transcript = None
             raise SessionUnavailable('Session transcript is being replaced') from None
-        if not is_limit_error(entry):
-            return None
-        session = self.session() if self.clock() - entry_time(entry) >= TASK_GRACE_SECONDS else None
-        return dict(session, stop_tasks=True) if session and self.input_empty() else None
+        return entry_time(entry) if is_limit_error(entry) else None
 
     def input_empty(self):
-        return input_ready(self.screen())
+        screen = self.screen()
+        if input_ready(screen):
+            self.wait_reason = None
+            return True
+        text = input_text(screen)
+        if text:
+            self.wait_reason = 'input_draft'
+        elif 'esc to interrupt' in screen.casefold():
+            self.wait_reason = 'busy'
+        elif ends_with_question(question_lines(screen)):
+            self.wait_reason = 'dialog'
+        elif text is None:
+            last = screen.rstrip().rpartition('\n')[2].strip()
+            self.wait_reason = 'limit_notice' if last.startswith('⎿') and LIMIT_ERROR.search(last) else 'input_hidden'
+        else:
+            self.wait_reason = 'input_status'
+        return False
+
+    def redraw_limit_prompt(self):
+        if self.wait_reason not in REDRAW_REASONS:
+            return
+        stopped = self.limit_stop_time()
+        if stopped is None or self.redraw_checked == stopped:
+            return
+        from macos import process_environment
+        with self.state.lock('restart-input-' + session_key(self.pane), blocking=True):
+            session = self.session()
+            if not session or session.get('status') != 'idle' or session.get('waitingFor'):
+                return
+            self.redraw_checked = stopped
+            pid = session['pid']
+            state, command = process_state(pid, self.runner)
+            if '+' not in state or command != 'claude' or not redraw_available(self.config_home):
+                return
+            try:
+                pane = self.terminal.pane_in(process_environment(pid))
+            except OSError:
+                return
+            if pane != self.pane or self.limit_stop_time() != stopped:
+                return
+            if self.input_empty() or self.wait_reason not in REDRAW_REASONS:
+                return
+            self.terminal.type_keys(self.pane, REDRAW)
 
     def screen(self):
         return self.terminal.read_screen(self.pane, 12)
@@ -2141,13 +2224,17 @@ class SelfRestart:
         stands until the model answers again; without a report the session's processes tell."""
         session = self.session()
         if not session:
+            self.wait_reason = 'unregistered'
             return None
         if session.get('status') != 'idle' and not self.limited():
+            self.wait_reason = 'busy'
             return None
         tasks = self.reported_tasks(session)
         if tasks or self.refusals()[:1] == ['background_work']:
+            self.wait_reason = 'background_work'
             return None
         if tasks is None and background_work(session, self.children(), self.projects, self.clock()):
+            self.wait_reason = 'background_work'
             return None
         return session
 

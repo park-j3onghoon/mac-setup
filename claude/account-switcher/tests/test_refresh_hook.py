@@ -242,6 +242,7 @@ class HookTests(unittest.TestCase):
                 patch.dict(os.environ, CLAUDE_SWITCHER_REGISTRY_PID='4242'):
             restart.return_value.run.side_effect = refresh.Parked('window', {'pending': {'since': 95}}, 1234.5)
             restart.return_value.last_session, restart.return_value.last_resumed = {'pid': 4242}, None
+            restart.return_value.redraw_checked = 99
             refresh_hook.helper('abc-123', 'S-1')
         with patch.object(refresh_hook, 'SelfRestart', restart_stub(needed=True)), patch('subprocess.Popen') as popen, \
                 patch.object(refresh_hook, 'stuck_sessions', return_value=[('abc-123', 'S-1', 4242, '--switch-helper')]):
@@ -255,6 +256,7 @@ class HookTests(unittest.TestCase):
                          {'site': 'window', 'args': {'pending': {'since': 95}}, 'deadline': 1234.5, 'mode': '--helper',
                           'session_id': 'abc-123', 'pane': 'S-1', 'terminal': 'cmux', 'last_session': {'pid': 4242}})
         self.assertEqual(record['context']['CLAUDE_SWITCHER_REGISTRY_PID'], '4242')
+        self.assertEqual(record['redraw_checked'], 99)
         self.assertFalse((self.state_dir / refresh_hook.LOG).exists())
         self.assertFalse(state.lock_held(key))
         popen.assert_not_called()
@@ -877,9 +879,26 @@ class WatcherTests(unittest.TestCase):
         self.state.save(refresh.PARKED + key, record)
         return key
 
+    def test_the_watcher_logs_only_changes_in_what_blocks_a_restart(self):
+        self.park('abc-123')
+        restart = Mock(signals=Mock(return_value=[1]), parked_due=Mock(return_value=False))
+        waits, failures = {}, set()
+        with patch.object(refresh_hook, 'parked_restart', return_value=restart):
+            for reason in ('busy', 'input_draft', 'input_draft', 'input_status', 'TerminalUnavailable'):
+                restart.wait_reason = reason
+                self.clock += refresh.LIMIT_WAIT_STEP_SECONDS
+                refresh_hook.wake_parked(self.state, waits, failures)
+
+        self.assertFalse(failures)
+        log = (self.state.root / refresh_hook.LOG).read_text().splitlines()
+        self.assertEqual([json.loads(line)['outcome'] for line in log],
+                         ['waiting:input_draft', 'waiting:input_status', 'waiting:TerminalUnavailable'])
+
     def test_the_watcher_wakes_a_parked_wait_once_its_check_settles_sharing_one_snapshot_a_round(self):
         """감시는 맡긴 기다림마다 그 도우미가 하던 확인을 맡은 지 30초 뒤부터 30초마다, 세션 등록이나 전환 기록이 바뀌면 바로 하고, 확인이 끝난 기다림에만 같은 모드의 도우미를 그 문맥으로 띄운다. 한 번에 보는 기다림은 ps 스냅샷 하나를 나눠 쓴다(12-01 P-010)."""
         class StandIn:
+            wait_reason = None
+
             def __init__(self, due):
                 self.due, self.checks, self.changes = due, 0, 0
 
