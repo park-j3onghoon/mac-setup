@@ -21,7 +21,7 @@ CALL_TIMEOUT = 5
 READ_LIMIT = 30
 LOG_LIMIT = 1024 * 1024
 USAGE = ('사용: restart.sh tab <디렉토리> <에이전트 명령> <첫 프롬프트> | '
-         'restart <디렉토리> <세션 pid> <에이전트 명령> <첫 프롬프트> | '
+         'restart 또는 restart-for-size <디렉토리> <세션 pid> <에이전트 명령> <첫 프롬프트> | '
          'codex-tab <디렉토리> <첫 프롬프트> | codex-restart <디렉토리> <첫 프롬프트>')
 
 
@@ -38,6 +38,10 @@ class CallTimeout(CallError):
 
 
 class LookupFailed(RestartError):
+    pass
+
+
+class KeepSession(Exception):
     pass
 
 
@@ -65,8 +69,8 @@ def main(mode='', *args):
         copy_command(*args, mode)
     elif mode == 'codex-restart' and len(args) == 2:
         restart(args[0], os.getenv('CMUX_CODEX_PID', ''), 'codex', args[1])
-    elif mode == 'restart' and len(args) == 4:
-        restart(*args)
+    elif mode in ('restart', 'restart-for-size') and len(args) == 4:
+        restart(*args, for_size=mode == 'restart-for-size')
     elif mode == 'notice' and not args:
         tell_failure(json.load(sys.stdin))
     else:
@@ -74,18 +78,24 @@ def main(mode='', *args):
         sys.exit(2)
 
 
-def restart(directory, pid_text, agent, prompt):
+def restart(directory, pid_text, agent, prompt, for_size=False):
     pid = int(pid_text) if pid_text.isdecimal() else 0
     name = agent.split()[0]
     process, _ = read_process(pid) if pid > 1 else (None, False)
     if not process or process.name != name:
+        if for_size:
+            raise KeepSession('전경 Claude 세션을 확인할 수 없어 현재 세션에서 이어갑니다.')
         return copy_command(directory, agent, prompt, 'restart')
     try:
         row = lookup(pid) if name == 'claude' else {'kind': 'interactive'}
     except LookupFailed as error:
+        if for_size:
+            raise KeepSession(f'{error} 현재 세션에서 이어갑니다.') from error
         command = restart_command(directory, agent, quote(prompt))
         raise RestartError(f'{error} 세션을 끄지 않았습니다. /exit 뒤 붙여 넣으세요: {command}') from error
     background = row.get('kind') == 'background' and row.get('id')
+    if for_size and (name != 'claude' or row.get('kind') != 'interactive' or not row.get('sessionId') or not SURFACE):
+        raise KeepSession('전경 Claude 세션을 확인할 수 없어 현재 세션에서 이어갑니다.')
     if not background and (row.get('kind') != 'interactive' or not SURFACE):
         return copy_command(directory, agent, prompt, 'restart')
     session = Session(process, row.get('sessionId', ''), background or '')
@@ -97,7 +107,47 @@ def restart(directory, pid_text, agent, prompt):
             raise RestartError(f'세션 {pid}의 재시작이 이미 진행 중입니다.')
         if background:
             return restart_background(session, directory, agent, prompt)
-        restart_in_tab(session, directory, agent, prompt)
+        size_guard = check_size_before_restart(session.session_id) if for_size else None
+        restart_in_tab(session, directory, agent, prompt, size_guard)
+
+
+def check_size_before_restart(session_id):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'hooks'))
+    from agent_context_size import LIMIT, TAIL_BYTES, is_user_input, last_request
+
+    paths = list(config_home().glob(f'projects/*/{session_id}.jsonl'))
+    unknown = '현재 대화 크기를 확인할 수 없어 이 세션에서 이어갑니다.'
+    if len(paths) != 1:
+        raise KeepSession(unknown)
+    transcript = paths[0]
+    try:
+        initial = transcript.stat()
+    except OSError as error:
+        raise KeepSession(unknown) from error
+
+    def check():
+        try:
+            current = transcript.stat()
+            added = current.st_size - initial.st_size
+            if not os.path.samestat(initial, current) or not 0 <= added <= TAIL_BYTES:
+                raise KeepSession(unknown)
+            with transcript.open('rb') as stream:
+                stream.seek(initial.st_size)
+                for line in stream.read(added).splitlines():
+                    record = json.loads(line)
+                    if isinstance(record, dict) and is_user_input(record):
+                        raise KeepSession('재시작을 기다리는 동안 사용자 입력이 들어와 현재 세션에서 이어갑니다.')
+            found = last_request(transcript, main_session=session_id, check_pending_input=True)
+            latest = transcript.stat()
+            if not found or not os.path.samestat(current, latest) or latest.st_mtime_ns != current.st_mtime_ns:
+                raise KeepSession(unknown)
+        except (OSError, ValueError) as error:
+            raise KeepSession(unknown) from error
+        if found[1] < LIMIT:
+            raise KeepSession(f'현재 대화가 {found[1]:,}토큰이므로 이 세션에서 이어갑니다.')
+
+    check()
+    return check
 
 
 def restart_background(session, directory, agent, prompt):
@@ -139,28 +189,38 @@ def agent_view_settings():
         return
 
 
-def restart_in_tab(session, directory, agent, prompt):
+def restart_in_tab(session, directory, agent, prompt, size_guard=None):
     process = session.process
     if not Path(directory).is_dir():
         raise RestartError(f'디렉토리를 열 수 없습니다: {directory}')
-    command = prepare_command(directory, agent, prompt)
+    command, prompt_file = prepare_command(directory, agent, prompt)
     try:
         check_input(process)
         job, shell = read_job(process)
         check_process(process)
     except RestartError as error:
+        if size_guard:
+            prompt_file.unlink(missing_ok=True)
+            raise KeepSession(f'{error} 현재 세션에서 이어갑니다.') from error
         raise RestartError(f'{error} 세션을 끄지 않았습니다. /exit 뒤 붙여 넣으세요: {command}') from error
     try:
         if process.name == 'codex':
             send('/exit')
-        report(f'같은 탭에서 재시작을 예약했습니다. 자동 입력에 실패하면 셸에 붙여 넣으세요: `{command}`')
+        if size_guard:
+            size_guard()
+            report('이 턴이 끝나면 대화 크기를 다시 확인해 같은 탭에서 재시작합니다.')
+        else:
+            report(f'같은 탭에서 재시작을 예약했습니다. 자동 입력에 실패하면 셸에 붙여 넣으세요: `{command}`')
         deadline = time.monotonic() + WAIT_LIMIT
         if process.name == 'claude':
-            if has_active_goal(session.session_id):
+            if not size_guard and has_active_goal(session.session_id):
                 send('/goal clear', deadline)
-            end_session(session, deadline)
+            end_session(session, deadline, size_guard)
         wait_for_shell(job, shell, deadline)
         send(command, deadline)
+    except KeepSession:
+        prompt_file.unlink(missing_ok=True)
+        raise
     except (RestartError, OSError) as error:
         failure_file(session.session_id).write_text(str(error))
         raise RestartError(f'{error} 세션이 다시 뜨지 않았다면 셸에 붙여 넣으세요: {command}') from error
@@ -231,7 +291,7 @@ def prepare_command(directory, agent, prompt):
             command = f'(p=$(/bin/cat {source} && printf .) && /bin/rm {source} && {start})'
             if len(command.encode()) >= 1024 or re.search(r'[\x00-\x1f\\]', command):
                 raise RestartError('탭에 재시작 명령을 한 줄로 전달할 수 없습니다. 새 탭 명령을 사용하세요.')
-            return command
+            return command, path
         except (OSError, RestartError):
             path.unlink(missing_ok=True)
             raise
@@ -308,9 +368,16 @@ def config_home():
     return Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
 
 
-def end_session(session, deadline):
+def end_session(session, deadline, size_guard=None):
     process = session.process
-    wait_for_idle(session, deadline)
+    try:
+        wait_for_idle(session, deadline)
+    except (RestartError, OSError) as error:
+        if size_guard:
+            raise KeepSession(f'{error} 전경 세션을 종료하지 않았습니다.') from error
+        raise
+    if size_guard:
+        size_guard()
     os.kill(process.pid, signal.SIGTERM)
     signal_at = time.monotonic() + SIGNAL_INTERVAL
     while read_process(process.pid, deadline)[0] == process:
@@ -319,6 +386,8 @@ def end_session(session, deadline):
             with contextlib.suppress(LookupFailed):
                 # Claude Code는 /restart를 처리하는 동안 받은 SIGTERM을 버리고 같은 pid로 다시 뜬다.
                 if is_idle(session, deadline):
+                    if size_guard:
+                        size_guard()
                     os.kill(process.pid, signal.SIGTERM)
         time.sleep(min(1, remaining(deadline)))
 
@@ -503,11 +572,16 @@ def detach():
 
 
 if __name__ == '__main__':
-    detached = len(sys.argv) > 1 and len(sys.argv) == {'restart': 6, 'codex-restart': 4}.get(sys.argv[1])
+    detached = len(sys.argv) > 1 and len(sys.argv) == {'restart': 6, 'restart-for-size': 6, 'codex-restart': 4}.get(sys.argv[1])
     if detached:
         detach()
     try:
         main(*sys.argv[1:])
+    except KeepSession as kept:
+        if sys.stdout.closed:
+            notify(str(kept))
+        else:
+            report(str(kept))
     except (RestartError, OSError) as error:
         if sys.stdout.closed:
             notify(str(error))

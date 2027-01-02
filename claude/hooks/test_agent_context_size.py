@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from agent_context_size import handle
+from agent_context_size import handle, last_request
 
 HOOK = Path(__file__).with_name("agent_context_size.py")
 
@@ -52,7 +52,21 @@ class AgentContextSizeTest(unittest.TestCase):
         self.assertEqual([bool(one) for one in found], [False, True, False])
         self.assertIn("새 세션", found[1])
         self.assertIn("새로 시작하지", found[1])
+        self.assertIn("restart-for-size", found[1])
         self.assertNotIn("새 담당", found[1])
+
+    def test_selects_latest_valid_usage_from_the_main_session(self):
+        path = self.folder / "s1.jsonl"
+        record = {"type": "assistant", "sessionId": "s1", "message": {"usage": {"input_tokens": 300_000}}}
+        rows = [record, {**record, "isSidechain": True}, {**record, "sessionId": "other"},
+                {**record, "message": {"usage": {"input_tokens": "4"}}},
+                {**record, "message": {"usage": {"output_tokens": 500}}},
+                {**record, "message": {"model": "<synthetic>", "usage": {"input_tokens": 1}}}]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        found = last_request(path, main_session="s1")
+
+        self.assertEqual(found, (record, 300_000))
 
     def test_leaves_sessions_nobody_types_in_alone(self):
         for session in [{"entrypoint": "sdk-cli"}, {"entrypoint": "cli", "sessionKind": "bg"}]:

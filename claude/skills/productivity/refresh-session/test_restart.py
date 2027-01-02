@@ -163,8 +163,8 @@ class RestartInTab(unittest.TestCase):
         self.addCleanup(self.session.kill)
         self.env.update(SESSION_PID=str(self.session.pid), AGENT='claude', CMUX_CODEX_PID=str(self.session.pid))
 
-    def invoke(self, prompt):
-        args = ['restart', self.home, self.env['SESSION_PID'], 'claude --model opus', prompt]
+    def invoke(self, prompt, mode='restart'):
+        args = [mode, self.home, self.env['SESSION_PID'], 'claude --model opus', prompt]
         if self.env['AGENT'] == 'codex':
             args = ['codex-restart', self.home, prompt]
         return subprocess.run(['/bin/bash', self.script, *args], env=self.env, text=True,
@@ -443,6 +443,111 @@ class RestartInTab(unittest.TestCase):
 
         self.assertEqual(self.typed.read_text().count('/goal clear\n'), 1)
         self.assert_started_with('/goal 배포한다')
+
+    def append_record(self, **record):
+        path = self.home / '.claude/projects/work/fixture.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as stream:
+            print(json.dumps(dict(sessionId='fixture', entrypoint='cli', **record)), file=stream)
+
+    def record_usage(self, tokens):
+        self.append_record(type='assistant', message={'usage': {'input_tokens': tokens}})
+
+    def test_size_restart_keeps_compacted_session_and_goal(self):
+        self.record_goal(dict(met=False))
+        self.record_usage(330_000)
+        self.record_usage(319_999)
+
+        result = self.invoke('/goal continue', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('319,999', result.stdout)
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+        self.assertFalse(list(self.log.parent.glob('prompt-*')))
+
+    def test_size_restart_keeps_session_without_post_compaction_usage(self):
+        self.record_usage(350_000)
+        self.append_record(type='system', subtype='compact_boundary')
+
+        result = self.invoke('next', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_size_restart_keeps_session_without_a_transcript(self):
+        result = self.invoke('next', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+        self.assertFalse((self.home/'copied').exists())
+
+    def test_size_restart_keeps_pending_user_input(self):
+        self.record_usage(350_000)
+        self.append_record(type='queue-operation', operation='enqueue', content='another task')
+
+        result = self.invoke('next', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_size_restart_uses_current_boundary_after_regrowth(self):
+        for tokens in [340_000, 110_000, 320_000]:
+            self.record_usage(tokens)
+        self.append_record(type='assistant', isApiErrorMessage=True, message={'usage': {'input_tokens': 1}})
+        self.append_record(type='user', message={'content': [{'type': 'tool_result', 'content': 'ok'}]})
+
+        result = self.invoke('next', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.session.wait(timeout=10)
+        self.assertTrue(wait_until(self.typed.exists))
+        self.open_shell_after_typing()
+        self.assert_started_with('next')
+
+    def test_size_restart_rechecks_compaction_after_waiting_for_idle(self):
+        self.env['CHANGE'] = 'busy'
+        self.record_goal(dict(met=False))
+        self.record_usage(350_000)
+        result = self.invoke('next', 'restart-for-size')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.record_usage(250_000)
+        (self.home/'release').touch()
+
+        self.assertTrue(wait_until((self.home/'notice').exists))
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+        self.assertFalse(list(self.log.parent.glob('prompt-*')))
+
+    def test_size_restart_preserves_user_input_received_while_waiting(self):
+        self.env['CHANGE'] = 'busy'
+        self.record_usage(350_000)
+        result = self.invoke('next', 'restart-for-size')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.append_record(type='user', message={'content': 'changed task'})
+        self.record_usage(350_001)
+        (self.home/'release').touch()
+
+        self.assertTrue(wait_until((self.home/'notice').exists))
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+
+    def test_size_restart_cancels_when_session_identity_changes(self):
+        self.env['CHANGE'] = 'session'
+        self.record_usage(350_000)
+
+        result = self.invoke('next', 'restart-for-size')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_until((self.home/'notice').exists))
+        self.assertIsNone(self.session.poll())
+        self.assertFalse(self.typed.exists())
+        self.assertEqual(self.told(), '')
 
     def test_finished_goal_is_not_cleared(self):
         self.record_goal(dict(met=False, sentinel=True), dict(met=True, reason='끝남'))

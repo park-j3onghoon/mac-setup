@@ -15,12 +15,25 @@ AGENT_NOTICE = (
 )
 MAIN_NOTICE = (
     "사용자 설정의 훅(agent_context_size.py)이 알립니다. 이 대화가 32만 토큰을 넘었습니다. 지금부터 오래 도는 명령과 담당을 새로 시작하지 말고 "
-    "`~/.claude/lib/skill-agents.md` 새 세션으로 넘어갈 때 절을 따르세요. 재시작은 refresh-session 스킬이 합니다. "
+    "`~/.claude/lib/skill-agents.md` 새 세션으로 넘어갈 때 절을 따르세요. 크기 경고로만 재시작할 때는 refresh-session 스킬의 restart-for-size를 쓰세요. "
     "대화 크기 기준을 따로 받은 세션이면 그 기준을 따르세요."
 )
 
 
-def last_request(transcript):
+def is_user_input(record):
+    if record.get("type") == "queue-operation":
+        return record.get("operation") == "enqueue"
+    if record.get("type") != "user" or record.get("isMeta") or record.get("isCompactSummary") or record.get("isSidechain"):
+        return False
+    if record.get("toolUseResult") is not None:
+        return False
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return not isinstance(content, list) or any(
+        not isinstance(block, dict) or block.get("type") != "tool_result" for block in content)
+
+
+def last_request(transcript, *, main_session=None, check_pending_input=False):
     """기록 끝에서 마지막 요청의 줄과 그 요청이 읽은 토큰 수를 찾는다."""
     with transcript.open("rb") as file:
         file.seek(max(0, transcript.stat().st_size - TAIL_BYTES))
@@ -28,10 +41,28 @@ def last_request(transcript):
     for line in reversed(lines):
         try:
             record = json.loads(line)
-            usage = record["message"]["usage"]
+            if not isinstance(record, dict):
+                continue
+            if main_session and (record.get("isSidechain") or record.get("sessionId", main_session) != main_session):
+                continue
+            if record.get("subtype") == "compact_boundary" or record.get("isCompactSummary"):
+                return None
+            if check_pending_input and is_user_input(record):
+                return None
+            if record.get("type") != "assistant" or record.get("isApiErrorMessage"):
+                continue
+            message = record["message"]
+            if not isinstance(message, dict) or message.get("model") == "<synthetic>":
+                continue
+            usage = message["usage"]
+            if not isinstance(usage, dict):
+                continue
+            counts = [usage.get(name, 0) for name in TOKENS]
+            if any(type(count) is not int or count < 0 for count in counts) or not any(counts):
+                continue
         except (ValueError, KeyError, TypeError):
             continue
-        return record, sum(usage.get(name) or 0 for name in TOKENS)
+        return record, sum(counts)
     return None
 
 
@@ -45,7 +76,8 @@ def handle(payload, folder):
         transcript = transcript.with_suffix("") / "subagents" / f"agent-{name}.jsonl"
     else:
         name, notice = payload["session_id"], MAIN_NOTICE
-    found = last_request(transcript) if transcript.is_file() else None
+    main_session = None if "agent_id" in payload else name
+    found = last_request(transcript, main_session=main_session) if transcript.is_file() else None
     if found is None:
         return None
     record, size = found
