@@ -44,15 +44,23 @@ class TempOnlyTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [])
 
-    def test_allows_only_what_is_under_the_plans_temp_folder(self):
-        for command in ["rm -rf ~/plans/temp/build-1", 'rm -rf "$HOME/plans/temp/a/b"', "mv ~/plans/temp/a ~/plans/temp/b"]:
+    def test_allows_only_what_is_under_the_plans_folder(self):
+        for command in [
+            "rm -rf ~/plans/temp/build-1",
+            'rm -rf "$HOME/plans/my-work/notes/old.md"',
+            "mv ~/plans/my-work/runs/held ~/plans/my-work/runs/held-cut",
+            "find ~/plans/my-work -name '*.png' -delete",
+            "rm -rf ~/plans/temp/../other",
+        ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [])
         for command, target in [
-            ("rm -rf ~/plans/temp", "~/plans/temp"),
-            ("rm -rf ~/plans/temp/../other", "~/plans/temp/../other"),
-            ("rm -rf ~/plans/temporary/a", "~/plans/temporary/a"),
-            ("mv ~/plans/temp/a ~/plans/kept", "~/plans/kept"),
+            ("rm -rf ~/plans", "~/plans"),
+            ("rm -rf ~/plans/", "~/plans/"),
+            ("rm -rf ~/plans/../other", "~/plans/../other"),
+            ("rm -rf ~/plans-old/a", "~/plans-old/a"),
+            ("mv ~/plans/my-work/a ~/kept", "~/kept"),
+            ("mv ~/kept ~/plans/my-work/a", "~/kept"),
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [target])
@@ -173,7 +181,7 @@ class TempOnlyTest(unittest.TestCase):
 
         self.assertLess(len(reason), 309)
         for detail in [
-            "막은 대상: README.md, draft.md, README.md.", "/tmp", "$TMPDIR", "세션 scratchpad", "~/plans/temp",
+            "막은 대상: README.md, draft.md, README.md.", "/tmp", "$TMPDIR", "세션 scratchpad", "~/plans",
             "실행 시", "rm", "unlink", "find -delete", "mv", "변수", "$(...)", "xargs", "cd 뒤 상대 경로",
             "절대 경로", "그대로", "재시도", "경로와 이유", "사용자", "`! <명령>`", "직접 실행",
             "기다리지 말고 남은 일",
