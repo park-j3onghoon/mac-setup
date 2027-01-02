@@ -21,6 +21,7 @@ REDIRECTION = re.compile(r"[&<>]*[<>][&<>|]*")
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 GLOB = re.compile(r"[*?\[]")
 TEMP_ROOTS = {os.path.realpath(path) for path in ("/tmp", tempfile.gettempdir(), os.path.expanduser("~/plans/temp"))}
+SIDE_PROJECTS = Path(__file__).resolve().parents[2] / "private/codex/hooks/side-projects"
 WORKTREE_ENTRY = re.compile(r"(?P<worktree>[^/]+/\.worktrees/[^/]+)/(?P<entry>[^/]+)(?:/.*)?")
 ENVIRONMENT = {name: os.environ[name] for name in ("HOME", "TMPDIR") if name in os.environ}
 UNKNOWN = "(실행할 때 정해짐)"
@@ -162,10 +163,10 @@ def is_inside_temp(path):
 
 
 def is_side_project_plan(path):
-    """Tell whether the path is in a ~/plans folder named after a side project, a ~/git repository with PROJECT-CONFIG.md."""
-    home = Path(os.path.realpath(os.path.expanduser("~")))
-    projects = tuple(config.parent.name for config in home.glob("git/*/PROJECT-CONFIG.md"))
-    return os.path.relpath(path, home / "plans").startswith(projects)
+    """Tell whether the path is in a ~/plans folder whose name starts with a name listed in SIDE_PROJECTS."""
+    projects = SIDE_PROJECTS.read_text().split() if SIDE_PROJECTS.is_file() else []
+    plans = os.path.realpath(os.path.expanduser("~/plans"))
+    return os.path.relpath(path, plans).startswith(tuple(projects))
 
 
 def is_inside_worktree(path):

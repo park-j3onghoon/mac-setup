@@ -46,12 +46,12 @@ class TempOnlyTest(unittest.TestCase):
 
     def test_allows_only_the_temp_and_side_project_folders_under_plans(self):
         home = Path(os.path.realpath(self.temp))
-        for repo in ["alice", "bob"]:
-            (home / "git" / repo).mkdir(parents=True)
-        (home / "git/alice/PROJECT-CONFIG.md").write_text("")
+        projects = home / "side-projects"
+        projects.write_text("alice\n\ncarol\n")
         for patch in [
             mock.patch.dict(os.environ, {"HOME": str(home)}),
             mock.patch.object(rm_mv_temp_only, "TEMP_ROOTS", {str(home / "plans/temp")}),
+            mock.patch.object(rm_mv_temp_only, "SIDE_PROJECTS", projects),
         ]:
             patch.start()
             self.addCleanup(patch.stop)
@@ -59,6 +59,7 @@ class TempOnlyTest(unittest.TestCase):
         for command in [
             "rm -rf ~/plans/temp/build-1",
             "rm -rf ~/plans/alice",
+            "rm -rf ~/plans/carol-app/a",
             "rm -rf ~/plans/alice-login/notes/old.md",
             "mv ~/plans/alice-login/runs/held ~/plans/alice-login/runs/held-cut",
             "find ~/plans/alice-login -name '*.png' -delete",
@@ -78,6 +79,9 @@ class TempOnlyTest(unittest.TestCase):
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [target])
+
+        projects.unlink()
+        self.assertEqual(self.blocked("rm -rf ~/plans/alice/a"), ["~/plans/alice/a"])
 
     def test_allows_only_what_is_inside_a_linked_worktree(self):
         home = Path(os.path.realpath(self.temp))
