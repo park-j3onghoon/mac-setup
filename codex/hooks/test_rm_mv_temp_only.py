@@ -44,23 +44,37 @@ class TempOnlyTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [])
 
-    def test_allows_only_what_is_under_the_plans_folder(self):
+    def test_allows_only_the_temp_and_side_project_folders_under_plans(self):
+        home = Path(os.path.realpath(self.temp))
+        for repo in ["alice", "bob"]:
+            (home / "git" / repo).mkdir(parents=True)
+        (home / "git/alice/PROJECT-CONFIG.md").write_text("")
+        for patch in [
+            mock.patch.dict(os.environ, {"HOME": str(home)}),
+            mock.patch.object(rm_mv_temp_only, "TEMP_ROOTS", {str(home / "plans/temp")}),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+
         for command in [
             "rm -rf ~/plans/temp/build-1",
-            'rm -rf "$HOME/plans/my-work/notes/old.md"',
-            "mv ~/plans/my-work/runs/held ~/plans/my-work/runs/held-cut",
-            "find ~/plans/my-work -name '*.png' -delete",
-            "rm -rf ~/plans/temp/../other",
+            "rm -rf ~/plans/alice",
+            "rm -rf ~/plans/alice-login/notes/old.md",
+            "mv ~/plans/alice-login/runs/held ~/plans/alice-login/runs/held-cut",
+            "find ~/plans/alice-login -name '*.png' -delete",
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [])
         for command, target in [
             ("rm -rf ~/plans", "~/plans"),
-            ("rm -rf ~/plans/", "~/plans/"),
-            ("rm -rf ~/plans/../other", "~/plans/../other"),
-            ("rm -rf ~/plans-old/a", "~/plans-old/a"),
-            ("mv ~/plans/my-work/a ~/kept", "~/kept"),
-            ("mv ~/kept ~/plans/my-work/a", "~/kept"),
+            ("rm -rf ~/plans/*", "~/plans/*"),
+            ("rm -rf ~/plans/temp", "~/plans/temp"),
+            ("rm -rf ~/plans/temporary/a", "~/plans/temporary/a"),
+            ("rm -rf ~/plans/bob-login/a", "~/plans/bob-login/a"),
+            ("rm -rf ~/plans/work/alice/a", "~/plans/work/alice/a"),
+            ("rm -rf ~/plans/alice-login/../work", "~/plans/alice-login/../work"),
+            ("rm -rf ~/alice/a", "~/alice/a"),
+            ("mv ~/plans/alice-login/a ~/plans/work/a", "~/plans/work/a"),
         ]:
             with self.subTest(command=command):
                 self.assertEqual(self.blocked(command), [target])
@@ -181,7 +195,7 @@ class TempOnlyTest(unittest.TestCase):
 
         self.assertLess(len(reason), 309)
         for detail in [
-            "막은 대상: README.md, draft.md, README.md.", "/tmp", "$TMPDIR", "세션 scratchpad", "~/plans",
+            "막은 대상: README.md, draft.md, README.md.", "/tmp", "$TMPDIR", "세션 scratchpad", "~/plans/temp", "~/plans/{사이드 프로젝트}*",
             "실행 시", "rm", "unlink", "find -delete", "mv", "변수", "$(...)", "xargs", "cd 뒤 상대 경로",
             "절대 경로", "그대로", "재시도", "경로와 이유", "사용자", "`! <명령>`", "직접 실행",
             "기다리지 말고 남은 일",

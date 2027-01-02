@@ -1,4 +1,4 @@
-"""Deny Claude Code's rm, unlink, find -delete and mv outside the temp folders, ~/plans and worktrees so that the user runs them with `!`."""
+"""Deny Claude Code's rm, unlink, find -delete and mv outside the temp folders, side project plans and worktrees so that the user runs them with `!`."""
 
 import json
 import os
@@ -20,14 +20,14 @@ FIND_GROUPS = {"!", "(", ")"}
 REDIRECTION = re.compile(r"[&<>]*[<>][&<>|]*")
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 GLOB = re.compile(r"[*?\[]")
-TEMP_ROOTS = {os.path.realpath(path) for path in ("/tmp", tempfile.gettempdir(), os.path.expanduser("~/plans"))}
+TEMP_ROOTS = {os.path.realpath(path) for path in ("/tmp", tempfile.gettempdir(), os.path.expanduser("~/plans/temp"))}
 WORKTREE_ENTRY = re.compile(r"(?P<worktree>[^/]+/\.worktrees/[^/]+)/(?P<entry>[^/]+)(?:/.*)?")
 ENVIRONMENT = {name: os.environ[name] for name in ("HOME", "TMPDIR") if name in os.environ}
 UNKNOWN = "(실행할 때 정해짐)"
 REASON = (
-    "막은 대상: {targets}. 임시 폴더(/tmp, $TMPDIR, 세션 scratchpad), ~/plans와 worktree 안이 아니거나 실행 시 정해지는 경로는 "
-    "rm, unlink, find -delete, mv 금지. 변수, $(...), xargs, cd 뒤 상대 경로 대신 절대 경로를 그대로 써서 재시도하세요. "
-    "worktree 폴더는 git worktree remove. 그 밖이면 경로와 이유를 알려 사용자가 `! <명령>`으로 직접 실행하게 하고 기다리지 말고 남은 일을 계속하세요."
+    "막은 대상: {targets}. rm, unlink, find -delete, mv는 /tmp, $TMPDIR, 세션 scratchpad, ~/plans/temp, "
+    "~/plans/{{사이드 프로젝트}}*, worktree 안만 됩니다. 실행 시 정해지는 경로(변수, $(...), xargs, cd 뒤 상대 경로)는 절대 경로 그대로 재시도하세요. "
+    "worktree는 git worktree remove. 그 밖이면 경로와 이유를 알려 사용자가 `! <명령>`으로 직접 실행하게 하고 기다리지 말고 남은 일을 하세요."
 )
 
 
@@ -152,9 +152,20 @@ def outside(words, cwd, variables):
         path = target_path(word, cwd, variables)
         if path is None:
             blocked.append(word + UNKNOWN)
-        elif not any(path.startswith(root + os.sep) for root in TEMP_ROOTS) and not is_inside_worktree(path):
+        elif not (is_inside_temp(path) or is_side_project_plan(path) or is_inside_worktree(path)):
             blocked.append(word)
     return blocked
+
+
+def is_inside_temp(path):
+    return any(path.startswith(root + os.sep) for root in TEMP_ROOTS)
+
+
+def is_side_project_plan(path):
+    """Tell whether the path is in a ~/plans folder named after a side project, a ~/git repository with PROJECT-CONFIG.md."""
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    projects = tuple(config.parent.name for config in home.glob("git/*/PROJECT-CONFIG.md"))
+    return os.path.relpath(path, home / "plans").startswith(projects)
 
 
 def is_inside_worktree(path):
