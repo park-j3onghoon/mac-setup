@@ -116,6 +116,12 @@ class ChangePurposeTests(unittest.TestCase):
             'GIT_INDEX_FILE=/tmp/file git commit -m test',
             'git status\ngit commit',
             'bash -c "git commit -m message"',
+            'git commit --no-edit --amend',
+            'git commit --no-edit -m wip',
+            'git commit --no-edit -- a',
+            'git commit -a --no-edit',
+            'git -c core.hooksPath=/dev/null commit --no-edit',
+            'git commit --no-edit && git commit -m wip',
         ]:
             with self.subTest(command=command):
                 self.assertIn("gate.py commit", decision(command) or "")
@@ -130,6 +136,9 @@ class ChangePurposeTests(unittest.TestCase):
             'python3 -I -B ~/.claude/skills/app-develop/gate.py merge-commit',
             'git merge origin/main',
             'git merge --abort',
+            'git commit --no-edit',
+            'git -C "/tmp/other repo" commit --no-edit',
+            'cd repo && git commit --no-edit; git log -1',
         ]:
             with self.subTest(command=command):
                 self.assertIsNone(decision(command))

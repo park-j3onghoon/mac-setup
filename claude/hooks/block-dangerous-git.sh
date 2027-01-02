@@ -26,8 +26,10 @@ GIT='git'"$OPT"'*[[:space:]]+'
 
 # 에이전트의 Bash에만 적용한다. 터미널과 저장소 자체의 커밋 절차는 바꾸지 않는다.
 if [[ "$CMD" == *commit* ]]; then
+  # 충돌을 푼 머지를 준비된 메시지 그대로 마치는 커밋은 통과한다. 스택으로 쌓은 브랜치의 머지는 merge-commit이 받지 않는다.
+  FINISH_MERGE='s/git([[:space:]]+-C[[:space:]]+'"$ARG"')?[[:space:]]+commit[[:space:]]+--no-edit[[:space:]]*($|[;|&])/\3/g'
   START="(^|[[:space:];|&(]|-[lc]*c[[:space:]]+[\"'])"
-  if grep -qE "$START"'([^[:space:];|&]*/)?'"$GIT"'commit([[:space:];|&)]|$)' <<<"$CMD"; then
+  if grep -qE "$START"'([^[:space:];|&]*/)?'"$GIT"'commit([[:space:];|&)]|$)' <<<"$(sed -E "$FINISH_MERGE" <<<"$CMD")"; then
     deny "한 목적만 커밋하세요(~/.claude/lib/pr-rules.md 작업 분리 절). gate.py start와 inspect 뒤 실행
 python3 -I -B ~/.claude/skills/app-develop/gate.py commit <계획 경로>
 원격 기본 브랜치 머지 충돌은 해결하고 git add한 뒤 실행
